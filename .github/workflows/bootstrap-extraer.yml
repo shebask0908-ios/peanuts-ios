@@ -12,7 +12,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "b6dc6b4c9df690e1d4883372366340ed866d85cf6db93388c44f1f70f7e1824f  ci-repo-r246.zip" | sha256sum -c -
-          rm -rf /tmp/tree
+          rm -rf /tmp/tree /tmp/workflows-old
           mkdir -p /tmp/tree
           unzip -q ci-repo-r246.zip -d /tmp/tree
           count=$(find /tmp/tree -type f | wc -l)
@@ -22,8 +22,14 @@ jobs:
           test -d /tmp/tree/engine
           test -d /tmp/tree/tools
           test -f /tmp/tree/.github/workflows/ios.yml
+          cp -a .github/workflows /tmp/workflows-old
+          cp /tmp/tree/.github/workflows/ios.yml /tmp/ios-nuevo.yml
           git rm -r --quiet .
           cp -a /tmp/tree/. .
+          rm -rf .github/workflows
+          mkdir -p .github
+          cp -a /tmp/workflows-old .github/workflows
+          if cmp -s /tmp/ios-nuevo.yml .github/workflows/ios.yml; then echo "ios.yml sin cambios"; else cp /tmp/ios-nuevo.yml ios-yml-r246.txt; echo "ios.yml nuevo guardado en ios-yml-r246.txt"; fi
           git add -A
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
