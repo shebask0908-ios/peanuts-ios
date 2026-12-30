@@ -1,0 +1,31 @@
+name: bootstrap-extraer
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extraer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extraer ci-repo-r246.zip en la raiz
+        run: |
+          set -euo pipefail
+          echo "b6dc6b4c9df690e1d4883372366340ed866d85cf6db93388c44f1f70f7e1824f  ci-repo-r246.zip" | sha256sum -c -
+          rm -rf /tmp/tree
+          mkdir -p /tmp/tree
+          unzip -q ci-repo-r246.zip -d /tmp/tree
+          count=$(find /tmp/tree -type f | wc -l)
+          echo "archivos extraidos: $count"
+          test "$count" -eq 427
+          test -d /tmp/tree/ios
+          test -d /tmp/tree/engine
+          test -d /tmp/tree/tools
+          test -f /tmp/tree/.github/workflows/ios.yml
+          git rm -r --quiet .
+          cp -a /tmp/tree/. .
+          git add -A
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "r246: extraer ci-repo-r246.zip en la raiz"
+          git push origin HEAD:main
