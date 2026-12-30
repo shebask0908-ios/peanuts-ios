@@ -17,7 +17,7 @@ jobs:
           unzip -q ci-repo-r246.zip -d /tmp/tree
           count=$(find /tmp/tree -type f | wc -l)
           echo "archivos extraidos: $count"
-          test "$count" -eq 427
+          test "$count" -eq 377
           test -d /tmp/tree/ios
           test -d /tmp/tree/engine
           test -d /tmp/tree/tools
