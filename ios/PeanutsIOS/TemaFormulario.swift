@@ -1,3 +1,4 @@
+import CoreGraphics // r134 (06-5): CGFloat abajo, no via SwiftUI/UIKit
 import SwiftUI
 import UIKit
 
@@ -25,6 +26,10 @@ struct TemaFormulario: ViewModifier {
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
 
     func body(content: Content) -> some View {
+        // Tema una vez (r158-07.5): siete
+        // accesos por pantalla Form/List
+        // y render pagaban efectivo().
+        let tema = self.tema
         // Cadena partida en dos (patrón tanda 31): ocho modificadores
         // genéricos seguidos sobre Content cargan el type-checker
         // sin necesidad; el resultado es el mismo.

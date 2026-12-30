@@ -13,6 +13,57 @@
 #include <stdatomic.h>
 #include <sys/uio.h>
 
+/* r119 (04-9): atoi/atoll/strtoull sin endptr aceptaban prefijos con
+ * basura y desbordaban (UB) con valores enormes. Parseo estricto:
+ * solo digitos (hex con 0x opcional), con cota; invalido = -1. */
+/* r146 (04-8): sin recorte, " 1024\r\n" de env.txt era invalido en
+ * DM_ALIAS_WINDOWS/DM_APP_POOL_MB y el valor crudo se ecoaba al log. */
+static int svc_env_blank(const char *e) {
+    if (!e) return 1;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+    return !*e;
+}
+static int64_t svc_env_u64(const char *e, uint64_t cap) {
+    if (svc_env_blank(e)) return -1;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+    size_t n = strlen(e);
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (e[i] < '0' || e[i] > '9') return -1;
+        v = v * 10 + (uint64_t)(e[i] - '0');
+        if (v > cap) return -1;
+    }
+    return (int64_t)v;
+}
+/* r152 (04-5): exportado para fs (img_open): alli strtoull laxo
+ * aceptaba prefijos/signos/parciales y su cache plana podia dar un
+ * program id distinto del que responde SVC al guest. */
+uint64_t dm_program_id(void) {
+    static _Atomic uint64_t pid;
+    uint64_t v = atomic_load(&pid);
+    if (v) return v;
+    const char *e = getenv("DM_PROGRAM_ID");
+    uint64_t parsed = DM_GAME_PROGRAM_ID;
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }   /* r146 (04-8) */
+    if (e && *e) {
+        const char *p = e[0] == '0' && (e[1] == 'x' || e[1] == 'X') ? e + 2 : e;
+        size_t en = strlen(p);   /* r146 (04-8): cola de env.txt */
+        while (en && (p[en - 1] == ' ' || p[en - 1] == '\t' || p[en - 1] == '\r' || p[en - 1] == '\n')) en--;
+        uint64_t x = 0; int ok = en != 0;
+        for (size_t i = 0; i < en; i++) {
+            int d = p[i] >= '0' && p[i] <= '9' ? p[i] - '0' : p[i] >= 'a' && p[i] <= 'f' ? p[i] - 'a' + 10 : p[i] >= 'A' && p[i] <= 'F' ? p[i] - 'A' + 10 : -1;
+            if (d < 0 || i >= 16) { ok = 0; break; }
+            x = x << 4 | (uint64_t)d;
+        }
+        if (ok && x) parsed = x;
+        else LOG("[RED] DM_PROGRAM_ID: not a hex program id, the profile's is used");   /* r146 (04-8): sin eco crudo */
+    }
+    uint64_t exp = 0;
+    if (!atomic_compare_exchange_strong(&pid, &exp, parsed)) return exp;
+    return parsed;
+}
+
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
 // Size 5 GB: the game needs the first 1 GB (alias region, stacks) + one whole heap block (application memory pool of 3285 MiB, see APP_POOL below),
@@ -68,7 +119,7 @@ static void mem_init_once(void) {
     // stacks stay as they are; the block grows with it
     const char *as = getenv("DM_ALIAS_SIZE");
     guest_alias_t ga = guest_alias(RESERVE, DM_GAME_MEM_ALIAS, DM_GAME_ADDRESS_SPACE, PLAT_IOS, as, pg);
-    if (ga.from == GL_BAD_ENV) die("DM_ALIAS_SIZE %s: at least 256 MB, in whole host pages", as);
+    if (ga.from == GL_BAD_ENV) die("DM_ALIAS_SIZE: at least 256 MB, in whole host pages");   /* r146 (04-8): sin eco crudo (ESC forjaba el log) */
     size_t alias = (size_t)ga.alias;
     g_reserve = (size_t)ga.reserve;
     // On Android at a fixed address on a 64 GiB boundary, at least 2 MiB-aligned, so the regions start where placed Vulkan memory can be mapped (plat_android.c, engine/gfx/vk_android)
@@ -91,15 +142,34 @@ static void mem_init_once(void) {
             ga.from == GL_ENV ? "DM_ALIAS_SIZE" : ga.from == GL_IOS_TRIM ? "the profile's, trimmed to fit iOS's reservation cap" : "the Switch's for a 39-bit address space, the profile's address_space", DM_GAME_MEM_ALIAS / 1073741824.0,
             g_heap_cap / 1073741824.0, g_stack_cap / 1073741824.0);
     dm_gfx_guest_region(g_heap, g_heap_cap, "heap"); dm_gfx_guest_region(g_alias, g_alias_cap, "alias");
-    int mlf; g_ml = map_limit_mode(DM_GAME_MEM_MAP_LIMIT, getenv("DM_MEM_MAP_LIMIT"), PLAT_IOS, &mlf); g_ml_pool = map_limit_pool(g_ml, DM_GAME_APP_POOL);
+    const char *mle = getenv("DM_MEM_MAP_LIMIT");
+    /* r137 (04-7): un DM_MEM_MAP_LIMIT invalido caia al defecto en
+     * silencio (map_limit.h: "anything else is not set"). */
+    /* r154 (04-4): la validez se miraba en crudo: " 1\r\n" decidia en
+     * map_limit_mode pero salia un falso [RED] de defecto. Vista
+     * recortada; solo-espacios = no puesto. */
+    { const char *v = mle; if (v) { while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++; size_t vn = strlen(v);
+        while (vn && (v[vn - 1] == ' ' || v[vn - 1] == '\t' || v[vn - 1] == '\r' || v[vn - 1] == '\n')) vn--;
+        if (vn && !(vn == 1 && (v[0] == '0' || v[0] == '1' || v[0] == '2')))
+            LOG("[RED] DM_MEM_MAP_LIMIT: want 0, 1 or 2; using the default"); } }
+    int mlf; g_ml = map_limit_mode(DM_GAME_MEM_MAP_LIMIT, mle, PLAT_IOS, &mlf); g_ml_pool = map_limit_pool(g_ml, DM_GAME_APP_POOL);
     if (g_ml_pool != DM_GAME_APP_POOL || mlf != ML_FROM_HOST)
         LOG("[mem] map limit %s (%s): %.2f GB%s", g_ml == ML_OFF ? "off" : g_ml == ML_PROFILE ? "at the profile's pool" : "at the Switch's pool", mlf == ML_FROM_ENV ? "DM_MEM_MAP_LIMIT" :
             mlf == ML_FROM_PROFILE ? "the profile's mem_map_limit off" : "the host's default", (g_ml ? g_ml_pool : DM_GAME_APP_POOL) / 1073741824.0,
             g_ml_pool != DM_GAME_APP_POOL ? "; the profile's app_pool is the total GetInfo reports" : "");
     const char *aw = getenv("DM_ALIAS_WINDOWS");
-    if (aw && atoi(aw) > 0) { pthread_t th; if (!pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)atoi(aw))) pthread_detach(th); }
-    const char *rf = getenv("DM_REGIONS");
-    if (rf && *rf) { pthread_t th; if (!pthread_create(&th, NULL, regions_thread, (void *)rf)) pthread_detach(th); }
+    int64_t aw_mb = svc_env_u64(aw, 4096);
+    if (!svc_env_blank(aw) && (aw_mb <= 0 || (aw_mb & (aw_mb - 1)))) LOG("[RED] DM_ALIAS_WINDOWS: a power-of-two window in MB (1..4096) is needed, off");   /* r146 (04-8) */
+    else if (aw_mb > 0) { pthread_t th; if (!pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)aw_mb)) pthread_detach(th); }
+    /* r154 (04-2): DM_REGIONS sin recortar: " ruta\r\n" escribia en
+     * otro fichero, solo-espacios creaba el hilo sobre " ", y el hilo
+     * recibia el puntero de getenv. Copia estatica recortada. */
+    { const char *rf = getenv("DM_REGIONS"); static char rf_buf[1024];
+      if (rf) { while (*rf == ' ' || *rf == '\t' || *rf == '\r' || *rf == '\n') rf++; size_t rn = strlen(rf);
+        while (rn && (rf[rn - 1] == ' ' || rf[rn - 1] == '\t' || rf[rn - 1] == '\r' || rf[rn - 1] == '\n')) rn--;
+        if (rn && rn < sizeof rf_buf) { memcpy(rf_buf, rf, rn); rf_buf[rn] = 0;
+            pthread_t th; if (!pthread_create(&th, NULL, regions_thread, rf_buf)) pthread_detach(th); }
+        else if (rn) LOG("[RED] DM_REGIONS: path too long; no regions table"); } }
 }
 static void mem_init(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -137,7 +207,8 @@ static _Atomic uint64_t g_rep_total;   // 0 until the first read
 static uint64_t reported_total(void) {
     uint64_t t = atomic_load(&g_rep_total);
     if (t) return t;
-    const char *e = getenv("DM_APP_POOL_MB"); long long mb = e && *e ? atoll(e) : 0;
+    const char *e = getenv("DM_APP_POOL_MB"); int64_t mb = svc_env_u64(e, 1 << 20);
+    if (!svc_env_blank(e) && mb < 0) { LOG("[RED] DM_APP_POOL_MB: not a size in MiB, the pool is reported"); mb = 0; }   /* r146 (04-8) */
     uint64_t low = mb > 0 ? (uint64_t)mb << 20 : 0, exp = 0;
     t = low && low < APP_POOL ? low : APP_POOL;
     if (atomic_compare_exchange_strong(&g_rep_total, &exp, t) && mb > 0)   // no switch: no line
@@ -162,7 +233,7 @@ enum { I_CoreMask=0, I_PriorityMask=1, I_AliasAddr=2, I_AliasSize=3, I_HeapAddr=
        I_ThreadTickCount=25, I_IsSvcPermitted=26, I_IoRegionHint=27, I_AliasExtraSize=28,
        I_RemoteAddr=29, I_RemoteSize=30, I_RemoteUsage0=31, I_RemoteUsage1=32, I_PageSize=33 };
 
-static uint8_t g_seen[256];
+static _Atomic uint64_t g_seen[4];   /* r190 (04-5): seen plano entre hilos guest (carrera y log repetido) */
 
 // Stack destinations and their borrowed sources. Physical alias commits live in
 // g_alias_bits. One lock covers memory validation, protections, copying, budgets
@@ -191,15 +262,50 @@ int dm_guest_heap_read(uint64_t addr, void *out, size_t len) {
     pthread_mutex_unlock(&g_map_lock);
     return bad;
 }
+/* r148 (04-4): map_find/map_source_busy/map_source_query y el
+ * span_edge de QueryMemory escaneaban los hasta 4096 mappings en
+ * cada Map/Unmap/Query bajo g_map_lock: crear k mappings era O(k^2)
+ * y QueryMemory repetido con la tabla llena, lineal por llamada.
+ * Los destinos son disjuntos (MapMemory rechaza solape) y los
+ * origenes tambien (map_source_busy): g_map ordenado por base y un
+ * indice ordenado por src, busqueda binaria y solo vecinos. La
+ * insercion/borrado desplaza con memmove (acotado a 4096). El die
+ * de map_add sigue siendo invariante: MapMemory comprueba el tope
+ * antes (0xCE01) y es el unico llamante. */
+static struct { uint64_t src, size; } g_map_src[MAX_MAP];   // los mismos mappings, ordenados por src
+static int map_pos(uint64_t base) {   // primer indice con base' >= base; caller holds g_map_lock
+    int l = 0, r = g_nmap;
+    while (l < r) { int m = l + (r - l) / 2; if (g_map[m].base < base) l = m + 1; else r = m; }
+    return l;
+}
+static int map_src_pos(uint64_t src) {
+    int l = 0, r = g_nmap;
+    while (l < r) { int m = l + (r - l) / 2; if (g_map_src[m].src < src) l = m + 1; else r = m; }
+    return l;
+}
 static int map_find(uint64_t a, uint64_t n) {       // returns a 1-based index, 0 = no overlap; caller holds g_map_lock
-    for (int i = 0; i < g_nmap; i++) if (a < g_map[i].base + g_map[i].size && g_map[i].base < a + n) return i + 1;
+    uint64_t end = a + n < a ? UINT64_MAX : a + n;
+    int i = map_pos(a);
+    if (i < g_nmap && g_map[i].base < end) return i + 1;
+    if (i > 0 && a < g_map[i - 1].base + g_map[i - 1].size) return i;
     return 0;
 }
 static void map_add(uint64_t b, uint64_t n, uint64_t src, uint32_t st) {   // caller holds g_map_lock
     if (g_nmap >= MAX_MAP) die("mapping table full");
-    g_map[g_nmap++] = (typeof(g_map[0])){b, n, src, st};
+    int i = map_pos(b), j = map_src_pos(src);
+    memmove(g_map + i + 1, g_map + i, (size_t)(g_nmap - i) * sizeof *g_map);
+    memmove(g_map_src + j + 1, g_map_src + j, (size_t)(g_nmap - j) * sizeof *g_map_src);
+    g_map[i] = (__typeof__(g_map[0])){b, n, src, st};
+    g_map_src[j] = (__typeof__(g_map_src[0])){src, n};
+    g_nmap++;
 }
-static void map_del(int i) { g_map[i] = g_map[--g_nmap]; }   // caller holds g_map_lock
+static void map_del(int i) {   // caller holds g_map_lock
+    int j = map_src_pos(g_map[i].src);
+    if (j < g_nmap && g_map_src[j].src == g_map[i].src)
+        memmove(g_map_src + j, g_map_src + j + 1, (size_t)(g_nmap - j - 1) * sizeof *g_map_src);
+    memmove(g_map + i, g_map + i + 1, (size_t)(g_nmap - i - 1) * sizeof *g_map);
+    g_nmap--;
+}
 // writable views of module code the process made of itself (svcMapProcessMemory in a run with a hook module, process_view below: exlaunch's hooks and JIT pools), under
 // g_map_lock. before: the bytes of main's text the view covers (blen of them) as they were, for the hook guard (svc_hook_views_check, unmap); NULL for another module
 #define MAX_PMAP 64
@@ -252,15 +358,30 @@ uint64_t dm_guest_unmapped(uintptr_t a, size_t n) {
 // is an error, not a signal). If the system refuses the call itself (a seccomp filter: not seen on Android), a plain copy, with a red line once
 static size_t guest_copy(void *d, const void *s, size_t n) {
 #if defined(__APPLE__)
+    /* r244 (10-2): plat_mem_read es todo-o-nada y guest_copy
+     * promete el prefijo legible (process_vm_readv en Android):
+     * una pagina desmapeada a mitad de la racha cerraba la
+     * primera pagina entera aunque fuera legible. Reintento por
+     * pagina guest hasta la que falla; ese prefijo es el got. */
     ssize_t got = plat_mem_read((uint64_t)s, d, n) == 0 ? (ssize_t)n : -1;
-    if (got < 0) errno = EFAULT;
+    if (got < 0) {
+        size_t done = 0;
+        while (done < n) {
+            size_t chunk = 0x1000 - (((uintptr_t)s + done) & 0xFFF);
+            if (chunk > n - done) chunk = n - done;
+            if (plat_mem_read((uint64_t)s + done, (char *)d + done, chunk)) break;
+            done += chunk;
+        }
+        got = (ssize_t)done;
+        if (!done) errno = EFAULT;
+    }
 #else
     struct iovec l = {d, n}, r = {(void *)s, n};
     ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
 #endif
     if (got >= 0) return (size_t)got;
     if (errno == EFAULT) return 0;
-    static _Atomic int nred; if (!atomic_fetch_add(&nred, 1)) LOG("[RED] process_vm_readv refused (errno %d): guest pages are copied without fault protection", errno);
+    static _Atomic int nred; if (!atomic_exchange(&nred, 1))   /* r171 (04-4): once con fetch_add envolvia int */ LOG("[RED] process_vm_readv refused (errno %d): guest pages are copied without fault protection", errno);
     memcpy(d, s, n); return n;
 }
 uint64_t dm_guest_read_mapped(void *dst, uintptr_t a, size_t n) {
@@ -328,9 +449,17 @@ static int guest_release(uintptr_t lo, uintptr_t hi) {
     // The block's flags and name (plat_guestmap.h): it merges with its neighbours again (without MAP_NORESERVE it stayed a mapping of its own for the process's life)
     if (mmap((void *)lo, hi - lo, PROT_NONE, PLAT_GUEST_MAP | MAP_FIXED, -1, 0) != MAP_FAILED) { plat_mem_name_guest((void *)lo, hi - lo); return lo == olo && hi == ohi; }
     int err = errno;
-    static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) LOG("[RED] guest memory %#lx+%#lx not given back (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), err);
+    static _Atomic int nred; if (atomic_load(&nred) < 8 && atomic_fetch_add(&nred, 1) < 8 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] guest memory %#lx+%#lx not given back (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), err);
     maps_red("guest_release mmap", lo, hi - lo, err);
-    if (mprotect((void *)lo, hi - lo, PROT_NONE)) { err = errno; maps_red("guest_release mprotect", lo, hi - lo, err); die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), err); }
+    /* r146 (04-7): si mmap y mprotect fallan (mapas agotados por
+     * mappings guest) era die(); 0 ya significa "no son paginas
+     * cero" y el llamante limpia como en el fallo de mmap. */
+    if (mprotect((void *)lo, hi - lo, PROT_NONE)) { err = errno; maps_red("guest_release mprotect", lo, hi - lo, err); static _Atomic int nred2; if (atomic_load(&nred2) < 8 && atomic_fetch_add(&nred2, 1) < 8 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] guest memory %#lx+%#lx not made inaccessible (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), err);
+        /* r244 (10-1): 0 mezclaba "inaccesible pero no cero"
+         * con "sigue accesible": el llamante de UnmapProcessMemory
+         * daba la vista writable por desmapeada y borraba su
+         * registro con el alias vivo. -1 = sigue accesible. */
+        return -1; }
     return 0;
 }
 // Initialize holes using the OLD commit bitmap. Fresh anonymous host pages stay
@@ -370,8 +499,9 @@ static uint32_t map_arguments(uint64_t dst, uint64_t src, uint64_t size) {
     return memory_contains((uintptr_t)g_stack, g_stack_cap, dst, size) ? 0 : 0xDC01;
 }
 static int map_source_busy(uint64_t addr, uint64_t size) { // g_map_lock held; nonwrapping ranges
-    for (int i = 0; i < g_nmap; ++i)
-        if (addr < g_map[i].src + g_map[i].size && g_map[i].src < addr + size) return 1;
+    int i = map_src_pos(addr);   /* r148 (04-4): solo vecinos en el indice por src */
+    if (i < g_nmap && g_map_src[i].src < addr + size) return 1;
+    if (i > 0 && addr < g_map_src[i - 1].src + g_map_src[i - 1].size) return 1;
     return 0;
 }
 // Diagnostic (hle_uemalloc.c, DM_UE_FREE_CHECK): [addr, addr+size) overlaps the source of a live MapMemory (a moved thread stack); its source's base and size in *s, *n
@@ -423,19 +553,24 @@ int svc_nro_deactivate(module_t *m) {
     pthread_mutex_unlock(&g_map_lock); return 1;
 }
 static void map_source_query(uint64_t addr, uint64_t *base, uint64_t *size, uint32_t *attr, uint64_t *perm) {
-    uint64_t lo = *base, remaining = *size; // the final free page can end at 2^64
-    for (int i = 0; i < g_nmap; ++i) {
-        uint64_t src = g_map[i].src, end = src + g_map[i].size;
-        uint64_t lower = lo, upper = remaining;
-        if (addr >= src && addr < end) {
-            if (src > lower) lower = src;
-            if (end - lo < upper) upper = end - lo;
-            *attr = 1; *perm = 0; // Locked / IsBorrowed, not PermissionLocked (bit 4)
-        } else if (end <= addr && end > lower) lower = end;
-        else if (src > addr && src - lo < upper) upper = src - lo;
-        remaining = upper - (lower - lo); lo = lower;
+    /* r148 (04-4): origenes disjuntos y ordenados: el que contiene
+     * addr, o el fin del anterior y el inicio del siguiente, son
+     * los unicos bordes que el escaneo entero podia mover. */
+    uint64_t lo = *base, hi = lo + *size;
+    int hi_wrap = hi < lo;   // el span libre final puede acabar en 2^64
+    int i = map_src_pos(addr);
+    int in = i < g_nmap && g_map_src[i].src == addr ? i
+           : i > 0 && addr < g_map_src[i - 1].src + g_map_src[i - 1].size ? i - 1 : -1;
+    if (in >= 0) {
+        uint64_t src = g_map_src[in].src, end = src + g_map_src[in].size;
+        if (src > lo) lo = src;
+        if (hi_wrap || end < hi) { hi = end; hi_wrap = 0; }
+        *attr = 1; *perm = 0; // Locked / IsBorrowed, not PermissionLocked (bit 4)
+    } else {
+        if (i > 0) { uint64_t end = g_map_src[i - 1].src + g_map_src[i - 1].size; if (end <= addr && end > lo) lo = end; }
+        if (i < g_nmap && g_map_src[i].src > addr && (hi_wrap || g_map_src[i].src < hi)) { hi = g_map_src[i].src; hi_wrap = 0; }
     }
-    *base = lo; *size = remaining;
+    *base = lo; *size = hi - lo;
 }
 
 // Diagnostic DM_ALIAS_WINDOWS=<window MB>: every 30 s, the mapped memory of each window of that size in the alias region (windows aligned to the size in absolute addresses, counted from the page
@@ -506,7 +641,7 @@ static void region_got(uint64_t *r, int param) {
     int kept = g_nrgn < g_rgn_cap;
     if (kept) { g_rgn[g_nrgn].off = a - ab; g_rgn[g_nrgn].size = t_rgn_size; g_rgn[g_nrgn].via = t_rgn_via; memcpy(g_rgn[g_nrgn].who, t_rgn_who, sizeof t_rgn_who); g_nrgn++; }
     pthread_mutex_unlock(&g_rgn_lock);
-    if (!kept) { static _Atomic int once; if (!atomic_fetch_add(&once, 1)) LOG("[RED] address region table: out of memory at %d regions, later ones are not in it", g_nrgn); }
+    if (!kept) { static _Atomic int once; if (!atomic_exchange(&once, 1))   /* r171 (04-4) */ LOG("[RED] address region table: out of memory at %d regions, later ones are not in it", g_nrgn); }
     if (t_rgn_size >= 0x10000000) LOG("[mem] address region %.2f GB at alias +%.2f GB, returning to %s", t_rgn_size / 1073741824.0, (a - ab) / 1073741824.0, t_rgn_who);
 }
 static void region_free(uint64_t *r, int param) {
@@ -583,25 +718,31 @@ static void bits_span(const uint64_t *b, uint64_t lo, uint64_t hi, int64_t *firs
 // The table: alias offset, size, where the request returns to, bytes mapped now (4 KB pages), the part ever opened (host pages: from its first to its last, region-relative),
 // the sdk offset it came through
 static void *regions_thread(void *arg) {
-    const char *path = arg; char tmp[1024]; snprintf(tmp, sizeof tmp, "%s.partial", path);
-    uint64_t hpg = (uint64_t)getpagesize();
+    const char *path = arg; char tmp[1024];
+    /* r154 (04-3): snprintf/fprintf/fclose/rename sin comprobar y un
+     * malloc fallido renombraba una tabla solo-cabecera sobre la buena:
+     * con disco lleno la tabla quedaba truncada/vieja en silencio. */
+    if (snprintf(tmp, sizeof tmp, "%s.partial", path) >= (int)sizeof tmp) { LOG("[RED] DM_REGIONS: path too long; no regions table"); return NULL; }
+    uint64_t hpg = (uint64_t)getpagesize(); int said = 0;
     for (;;) {
         unlink(tmp); FILE *f = fopen(tmp, "wx"); /* r83: un symlink plantado en el .partial truncaba su destino cada 2 s */
         if (f) {
-            fprintf(f, "# alias region %#llx; offset\tsize\treturns to\tmapped\tfirst opened\tend of the last opened (region-relative; - = none)\tvia (sdk offset)\n", (unsigned long long)g_alias_cap);
+            int ok = fprintf(f, "# alias region %#llx; offset\tsize\treturns to\tmapped\tfirst opened\tend of the last opened (region-relative; - = none)\tvia (sdk offset)\n", (unsigned long long)g_alias_cap) >= 0;
             pthread_mutex_lock(&g_rgn_lock); int n = g_nrgn; region_t *t = malloc(sizeof *t * (size_t)(n ? n : 1)); if (t && n) memcpy(t, g_rgn, sizeof *t * (size_t)n); pthread_mutex_unlock(&g_rgn_lock);
             pthread_mutex_lock(&g_map_lock);
+            if (!t && n) ok = 0;   /* r154 (04-3): sin copia no se renombra una tabla vacia */
             for (int i = 0; t && i < n; i++) {
                 uint64_t lo = t[i].off, hi = t[i].off + t[i].size > g_alias_cap ? g_alias_cap : t[i].off + t[i].size, mapped = bits_set(g_alias_bits, lo >> 12, hi >> 12);
                 int64_t first, last; bits_span(g_alias_exposed, lo / hpg, (hi + hpg - 1) / hpg, &first, &last);
                 char fo[24] = "-", lo2[24] = "-";
                 if (first >= 0) { snprintf(fo, sizeof fo, "%#llx", (unsigned long long)((uint64_t)first * hpg > lo ? (uint64_t)first * hpg - lo : 0));
                                   snprintf(lo2, sizeof lo2, "%#llx", (unsigned long long)((uint64_t)(last + 1) * hpg - lo)); }
-                fprintf(f, "%#llx\t%#llx\t%s\t%#llx\t%s\t%s\t%#llx\n", (unsigned long long)t[i].off, (unsigned long long)t[i].size, t[i].who, (unsigned long long)mapped * 4096, fo, lo2,
-                        (unsigned long long)t[i].via);
+                if (fprintf(f, "%#llx\t%#llx\t%s\t%#llx\t%s\t%s\t%#llx\n", (unsigned long long)t[i].off, (unsigned long long)t[i].size, t[i].who, (unsigned long long)mapped * 4096, fo, lo2,
+                        (unsigned long long)t[i].via) < 0) ok = 0;   /* r154 (04-3) */
             }
             pthread_mutex_unlock(&g_map_lock); free(t);
-            fclose(f); rename(tmp, path);
+            if (fclose(f)) ok = 0;
+            if (!ok || rename(tmp, path)) { unlink(tmp); if (!said++) LOG("[RED] DM_REGIONS: cannot write the regions table (errno %d); keeping the previous one", errno); }   /* r154 (04-3) */
         }
         sleep(2);
     }
@@ -660,15 +801,28 @@ static uint32_t process_view(int num, uint64_t *regs) {
         else if (view_hits_live(dst, size)) { r = 0xD401; snprintf(why, sizeof why, "the destination overlaps the guest heap, a module or the stand-in rtld"); }   // MAP_FIXED would replace live pages
         else if (g_npmap == MAX_PMAP) { r = 0xCE01; snprintf(why, sizeof why, "%d views already", MAX_PMAP); }
         else if ((dst | src | size) & (pg - 1)) { r = 0xD401; snprintf(why, sizeof why, "host pages are %#llx bytes and exlaunch's 4 KiB views cannot be mapped: hook modules need a 4 KiB-page device", (unsigned long long)pg); }
-        else if (plat_mem_alias_at((void *)(uintptr_t)dst, (void *)(uintptr_t)src, size)) {
-            r = 0xD401; snprintf(why, sizeof why, "no writable view of %s (errno %d; the module arena is not shared memory)", m->name, errno);
-            (void)guest_release(dst, dst + size);
-        } else {
+        else {
             uint64_t off = src - (uintptr_t)m->base;
             size_t blen = strcmp(m->name, "main") || off >= m->text_end ? 0 : (size_t)(m->text_end - off < size ? m->text_end - off : size);
             uint8_t *before = blen ? malloc(blen) : NULL;
-            if (before) memcpy(before, (void *)(uintptr_t)src, blen);
-            g_pmap[g_npmap++] = (typeof(g_pmap[0])){dst, size, src, before, before ? blen : 0};
+            /* r150 (04-4): sin memoria para la foto previa, la vista
+             * writable de main se registraba con before=NULL y el
+             * hook guard no comparaba nada en unmap/check: escritura
+             * de codigo sin comprobar, en silencio. Sin foto no hay
+             * vista: se libera el alias y se rechaza.
+             * r151 (04-1): la foto se tomaba despues de mapear el
+             * alias writable: otro hilo guest podia escribir el hook
+             * entre el alias y el memcpy y la foto lo incluia como
+             * base, sin que el guard lo viera nunca. Foto primero. */
+            if (blen && !before) {
+                r = 0xCE01; snprintf(why, sizeof why, "no host memory for the hook guard snapshot of %zu bytes", blen);
+            } else {
+                if (before) memcpy(before, (void *)(uintptr_t)src, blen);
+                if (plat_mem_alias_at((void *)(uintptr_t)dst, (void *)(uintptr_t)src, size)) {
+                    r = 0xD401; snprintf(why, sizeof why, "no writable view of %s (errno %d; the module arena is not shared memory)", m->name, errno);
+                    (void)guest_release(dst, dst + size); free(before);
+                } else g_pmap[g_npmap++] = (__typeof__(g_pmap[0])){dst, size, src, before, before ? blen : 0};
+            }
         }
     } else {
         int k = pmap_find(dst, size);
@@ -682,15 +836,19 @@ static uint32_t process_view(int num, uint64_t *regs) {
                 }
             }
             plat_icache_invalidate((void *)(uintptr_t)src, size);   // the game's fetches see what was written (exlaunch flushes too)
-            (void)guest_release(dst, dst + size);
-            free(g_pmap[k - 1].before); g_pmap[k - 1] = g_pmap[--g_npmap];
+            /* r244 (10-1): si la vista sigue accesible (-1) no se
+             * finge el desmapeo: el registro y la foto se quedan
+             * para reintentar y el guest recibe el rechazo de
+             * siempre, en vez de una vista writable sin guard. */
+            if (guest_release(dst, dst + size) < 0) { r = 0xD401; snprintf(why, sizeof why, "the view could not be made inaccessible; it stays mapped"); }
+            else { free(g_pmap[k - 1].before); g_pmap[k - 1] = g_pmap[--g_npmap]; }
         }
     }
     pthread_mutex_unlock(&g_map_lock);
     const char *what = num == 0x74 ? "MapProcessMemory" : "UnmapProcessMemory";
-    if (r) { static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 16) LOG("[RED] %s %#llx, %s+%#llx +%#llx refused (%#x)%s%s", what, (unsigned long long)dst, m->name,
+    if (r) { static _Atomic int nred; if (atomic_load(&nred) < 16 && atomic_fetch_add(&nred, 1) < 16 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] %s %#llx, %s+%#llx +%#llx refused (%#x)%s%s", what, (unsigned long long)dst, m->name,
                                                                               (unsigned long long)(src - (uintptr_t)m->base), (unsigned long long)size, r, *why ? ": " : "", why); }
-    else { static _Atomic int nl; if (g_flag.svc || atomic_fetch_add(&nl, 1) < 64) LOG("%s %#llx, %s+%#llx +%#llx", what, (unsigned long long)dst, m->name,
+    else { static _Atomic int nl; if (g_flag.svc || atomic_load(&nl) < 64 && atomic_fetch_add(&nl, 1) < 64 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("%s %#llx, %s+%#llx +%#llx", what, (unsigned long long)dst, m->name,
                                                                                          (unsigned long long)(src - (uintptr_t)m->base), (unsigned long long)size); }
     return r;
 }
@@ -716,7 +874,7 @@ static uint32_t process_perm(uint64_t *regs) {
     if (perm != 1 && perm != 3 && perm != 5) return 0xD801;   // InvalidNewMemoryPermission
     module_t *m = module_of((void *)(uintptr_t)addr);
     if (!m || m->nro || !memory_contains((uintptr_t)m->base, m->size, addr, size) || ((addr | size) & (pg - 1))) return 0xD401;
-    if (!m->hook) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) LOG("[RED] SetProcessMemoryPermission %s+%#llx refused: only the hook module's own pages change protection", m->name, (unsigned long long)(addr - (uintptr_t)m->base)); return 0xD401; }   // main's text stays as the loader sealed it
+    if (!m->hook) { static _Atomic int nr; if (atomic_load(&nr) < 8 && atomic_fetch_add(&nr, 1) < 8 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] SetProcessMemoryPermission %s+%#llx refused: only the hook module's own pages change protection", m->name, (unsigned long long)(addr - (uintptr_t)m->base)); return 0xD401; }   // main's text stays as the loader sealed it
     if (mprotect((void *)(uintptr_t)addr, size, PROT_READ | (perm & 2 ? PROT_WRITE : 0) | (perm & 4 ? PROT_EXEC : 0))) return 0xD401;
     if (perm & 4) plat_icache_invalidate((void *)(uintptr_t)addr, size);
     LOG("SetProcessMemoryPermission %s+%#llx +%#llx %s", m->name, (unsigned long long)(addr - (uintptr_t)m->base), (unsigned long long)size, perm == 5 ? "r-x" : perm == 3 ? "rw-" : "r--");
@@ -760,7 +918,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             size_t was = g_heap_cur; g_heap_cur = size;
             (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + was);
         }
-        if (rc) { int err = errno; maps_red("SetHeapSize mprotect", (uintptr_t)g_heap + g_heap_cur, size - g_heap_cur, err); die("SetHeapSize mprotect failed: req=%#zx errno=%d", size, err); }
+        /* r145 (04-3): mprotect rechazado al crecer el heap guest era
+         * die(); ResultOutOfMemory es la respuesta de Horizon que el
+         * SDK ya sabe convertir (ver arriba) y g_heap_cur no cambia. */
+        if (rc) { int err = errno; maps_red("SetHeapSize mprotect", (uintptr_t)g_heap + g_heap_cur, size - g_heap_cur, err);
+                  pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD001; return 0; }
         if (g_flag.svc) LOG("SetHeapSize %#zx -> base %p mprotect=%d errno=%d", size, g_heap, rc, errno);
         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
         g_heap_cur = size;
@@ -791,12 +953,19 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // Apple pages are 16K, Horizon pages 4K: the accessible region is extended to a 16K boundary (the extra pages opened are unused pages of the same region, semantics unaffected)
         uint64_t mask = (size_t)getpagesize() - 1;
         uint64_t lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
-        if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapMemory mprotect errno=%d", errno);
+        /* r145 (04-3): como SetHeapSize, mprotect rechazado es error
+         * del SVC (0xD401, el de los demas rechazos de MapMemory),
+         * no die(): ni copia ni registro del mapping. */
+        if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) {
+            int err = errno; pthread_mutex_unlock(&g_map_lock);
+            LOG("[RED] MapMemory mprotect %#llx+%#llx failed (errno %d): refused", (unsigned long long)lo, (unsigned long long)(hi - lo), err);
+            regs[0] = 0xD401; return 0;
+        }
         dm_guest_write_prepare((void *)lo, hi - lo);
         memcpy((void *)dst, (void *)src, size);   // move semantics: the source region is not accessed while mapped (Horizon makes it inaccessible)
         map_add(dst, size, src, 0x0B /*MappedMemory*/);
         pthread_mutex_unlock(&g_map_lock);
-        { static _Atomic int nl; if (g_flag.svc || atomic_fetch_add(&nl, 1) < 256) LOG("MapMemory %#llx <- %#llx +%#llx", dst, src, size); }
+        { static _Atomic unsigned nl; if (g_flag.svc || (atomic_load(&nl) < 256 && atomic_fetch_add(&nl, 1) < 256)) LOG("MapMemory %#llx <- %#llx +%#llx", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size); }   /* r171 (04-4): sin carga previa el int envolvia y reabria el log */
         regs[0] = 0; return 0;
     }
     case 0x05: {  // UnmapMemory(dst, src, size): contents are moved back to the source region; a 16K page may be shared with an adjacent mapping, permissions are not revoked
@@ -811,7 +980,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         memcpy((void *)src, (void *)dst, size);
         map_del(k - 1);
         pthread_mutex_unlock(&g_map_lock);
-        { static _Atomic int nl; if (g_flag.svc || atomic_fetch_add(&nl, 1) < 256) LOG("UnmapMemory %#llx -> %#llx +%#llx (contents copied back)", dst, src, size); }
+        { static _Atomic unsigned nl; if (g_flag.svc || (atomic_load(&nl) < 256 && atomic_fetch_add(&nl, 1) < 256)) LOG("UnmapMemory %#llx -> %#llx +%#llx (contents copied back)", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size); }   /* r171 (04-4) */
         regs[0] = 0; return 0;
     }
     case 0x06: {  // QueryMemory(MemoryInfo* out, PageInfo* pout, addr) → x1 = pageinfo
@@ -845,7 +1014,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
                 uint64_t edge = mapped ? ae : rb;
                 if ((mapped || edge > ab) && edge > lo) lo = edge;
             }
-            for (int i = 0; i < g_nmap; i++) span_edge(addr, &lo, &hi, g_map[i].base, g_map[i].size);
+            { int i = map_pos(addr);   /* r148 (04-4): solo los vecinos por base mueven el span libre */
+              if (i > 0) span_edge(addr, &lo, &hi, g_map[i - 1].base, g_map[i - 1].size);
+              if (i < g_nmap) span_edge(addr, &lo, &hi, g_map[i].base, g_map[i].size); }
             for (int i = 0; i < g_npmap; i++) span_edge(addr, &lo, &hi, g_pmap[i].dst, g_pmap[i].size);
             base=lo; size=hi-lo; state=0; perm=0; }
         else if (g_rtld && a >= g_rtld && a < g_rtld + 3 * RTLD_PAGE) {   // the stand-in rtld (loader.c rtld_standin): Code+RX, Code+R, CodeData+RW, as a module
@@ -914,7 +1085,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             int64_t room = (int64_t)g_ml_pool - (int64_t)(g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes()) - atomic_load(&g_alias_mapped);
             if (need && need > room) {
                 pthread_mutex_unlock(&g_map_lock);
-                static _Atomic int nref; if (atomic_fetch_add(&nref, 1) < 8) LOG("[mem] MapPhysicalMemory +%#zx refused: %.2f GB mapped, the application pool is full (ResultLimitReached, the SDK frees cached pages and retries)",
+                static _Atomic int nref; if (atomic_load(&nref) < 8 && atomic_fetch_add(&nref, 1) < 8 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[mem] MapPhysicalMemory +%#zx refused: %.2f GB mapped, the application pool is full (ResultLimitReached, the SDK frees cached pages and retries)",
                                                                        size, atomic_load(&g_alias_mapped) / 1073741824.0);
                 regs[0] = 0x10801; return 0;
             }
@@ -934,14 +1105,18 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if (commit) {
                 dm_gfx_guest_open((void *)mlo, mhi - mlo);
                 if (mprotect((void *)mlo, mhi - mlo, PROT_READ | PROT_WRITE)) {
+                    /* r145 (04-3): los bits alias aun no se han puesto
+                     * (alias_pages va despues), asi que rechazar con
+                     * LimitReached deja el estado intacto y el SDK
+                     * libera/reintenta; antes era die() guest. */
                     int err = errno; maps_red("MapPhysicalMemory mprotect", mlo, mhi - mlo, err);
-                    die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, err);
+                    pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
                 }
                 dm_guest_write_prepare((void *)mlo, mhi - mlo);
             } else {
                 // the bits go first: a host reader (dm_guest_read_mapped) that finds a page mapped must not find it inaccessible
                 unmap_d = alias_pages(off, size, 0) * 4096; unmapped_bits = 1;
-                if (guest_release(mlo, mhi)) {   // fresh zero pages: alias_initialize has nothing to clear when they are mapped again
+                if (guest_release(mlo, mhi) == 1) {   // fresh zero pages /* r244 (10-1): -1 sigue accesible, no son cero */: alias_initialize has nothing to clear when they are mapped again
                     for (uint64_t h = (mlo - (uintptr_t)g_alias) / pg, last = (mhi - 1 - (uintptr_t)g_alias) / pg; h <= last; ++h)
                         g_alias_exposed[h >> 6] &= ~(UINT64_C(1) << (h & 63));
                 }
@@ -971,8 +1146,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint32_t res = 0;
         if (regs[1] && regs[2] >= 4) dm_guest_read_mapped(&res, (uintptr_t)regs[1], sizeof res);
         module_t *mm = module_of((void *)regs[30]);
-        static int nb;
-        LOG("Break#%d reason=%#llx Result=%#x svc at %s+%#llx", ++nb, regs[0], res, mm ? mm->name : "?", orig_addr);
+        static _Atomic unsigned nb; unsigned nbn = atomic_load_explicit(&nb, memory_order_relaxed); if (nbn < ~0u) atomic_compare_exchange_strong_explicit(&nb, &nbn, nbn + 1, memory_order_relaxed, memory_order_relaxed);   /* r174 (04-10): nb plano entre hilos guest y ++ envolvia int (UB) con Break de notificacion en bucle */
+        LOG("Break#%u reason=%#llx Result=%#x svc at %s+%#llx", nbn < ~0u ? nbn + 1 : ~0u, regs[0], res, mm ? mm->name : "?", orig_addr);
         dm_backtrace(regs[29]);
         if (regs[0] & 0x80000000ull) return 0;   // notification only, can continue
         _exit(42);
@@ -1023,7 +1198,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_SysResTotal: v = DM_GAME_SYS_RESOURCE; break; case I_SysResUsed: v = DM_GAME_SYS_RESOURCE ? 0x400000 : 0; break;
         case I_DebuggerAttached: v = 0; break;
         case I_RandomEntropy: { uint64_t dm_entropy64(void); v = dm_entropy64(); break; }   // a deterministic stream when DM_DETCLOCK is on (hle_os.c)
-        case I_ProgramId: { static uint64_t pid; if (!pid) { const char *e = getenv("DM_PROGRAM_ID"); pid = e ? strtoull(e, NULL, 16) : DM_GAME_PROGRAM_ID; } v = pid; break; }   // default from the game profile's program_id; DM_PROGRAM_ID=hex overrides
+        case I_ProgramId: v = dm_program_id(); break;   // default from the game profile's program_id; DM_PROGRAM_ID=hex overrides
         case I_IsApplication: v = 1; break;
         // nn::os::GetFreeThreadCount (SDK 11+): the thread resource limit less the threads alive, as the kernel answers it (Atmosphère kern_svc_info.cpp). pm gives an application a limit of
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
@@ -1036,6 +1211,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // Horizon's other types (Atmosphère kern_svc_info.cpp), answered 0 as before they were named: no thread tick count, no SVC permission bits, no I/O region, and no extra alias
         // region size (SDK 18 and later ask for it; only a process created with the extra-size flag has one)
         case I_ThreadTickCount: case I_IsSvcPermitted: case I_IoRegionHint: case I_AliasExtraSize: v = 0; break;
+        case I_ResourceLimit: case I_IdleTick: case I_InitProcIdRange: v = 0; break;   /* r206 (04-3): ids nombrados en el enum caian en «unknown» con exito 0; son conocidos y se responden 0 como los de arriba */
         case 0xF0000002u: v = 0; break;   // ThreadTickCount's older ID, which the kernel still answers: an older SDK's caller gets the same as I_ThreadTickCount, not the >= 64 error below
         // The Switch 2's remote region: nnosInitialize builds nn::os::detail::RemoteRegionManager's address space allocator over [type 29, type 29 + type 30), and
         // nn::os::GetRemoteMemoryUsage returns types 31 and 32. The SDK's only user is the GPU driver's boot (nv::InitializeGraphics → nn::gs::sdk::BootGraphicsSystem →
@@ -1048,10 +1224,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         default: {
             // Horizon returns ResultInvalidEnumValue (0xf001) without clobbering x1 for invalid InfoTypes >= 64 (NBA 2K26 probes InfoType 0x55 and verifies x1 stays 0x55)
             if (id >= 64) {
-                static uint64_t seen_hi; if (seen_hi != id) { seen_hi = id; LOG("svc GetInfo: invalid info type %#llx (ResultInvalidEnumValue, x1 preserved)", (unsigned long long)id); }
+                static _Atomic uint64_t seen_hi; if (atomic_exchange_explicit(&seen_hi, id, memory_order_relaxed) != id) LOG("svc GetInfo: invalid info type %#llx (ResultInvalidEnumValue, x1 preserved)", (unsigned long long)id);   /* r190 (04-5): plano entre hilos; alternar dos ids reabre el log, como antes, sin carrera */
                 regs[0] = 0xf001; return 0;
             }
-            static uint8_t seen[64]; if (!seen[id]) { seen[id] = 1; LOG("[RED] svc GetInfo: unknown info type %llu (answered 0)", (unsigned long long)id); }
+            static _Atomic uint64_t seen; if (!(atomic_fetch_or_explicit(&seen, 1ull << id, memory_order_relaxed) >> id & 1)) LOG("[RED] svc GetInfo: unknown info type %llu (answered 0)", (unsigned long long)id);   /* r190 (04-5) */
             v = 0; break;
         }
         }
@@ -1060,17 +1236,17 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     case 0x07: {   // ExitProcess. Program N (1-15) of a multi-program application goes back to program 0, as leaving it on the console does (SONIC X SHADOW
         // GENERATIONS: Sonic Generations' "Return to Game Select" exits its process); the front end starts program 0 (hle_oe.c dm_program_return). Program 0, or
         // a front end that cannot start another program: as before (the SVC returns and the SDK aborts)
-        const char *e = getenv("DM_PROGRAM_ID"); uint64_t pid = e ? strtoull(e, NULL, 16) : DM_GAME_PROGRAM_ID;
+        uint64_t pid = dm_program_id();
         int dm_program_return(int index); int idx = (int)(pid & 0xF);
         if (idx > 0 && !(pid & 0xFF0) && dm_program_return(0)) for (;;) sleep(1);
-        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
-        regs[0] = 0; return 0;
+        LOG("[RED] SVC ExitProcess without a launcher: terminating the process as on console");
+        _exit(0);   // r103: volver con éxito dejaba el guest vivo tras salir
     }
     case 0x73: case 0x74: case 0x75:   // SetProcessMemoryPermission / MapProcessMemory / UnmapProcessMemory: done only in a run with a hook module (process_view)
         if (g_hook_pack) { regs[0] = num == 0x73 ? process_perm(regs) : process_view(num, regs); return 0; }
         __attribute__((fallthrough));
     default:
-        if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("[RED] SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
-        regs[0] = 0; return 0;
+        { unsigned sn = num & 0xff; if (!(atomic_fetch_or_explicit(&g_seen[sn >> 6], 1ull << (sn & 63), memory_order_relaxed) >> (sn & 63) & 1)) LOG("[RED] SVC %#x x0=%#llx x1=%#llx x2=%#llx (not implemented: error, not success)", num, regs[0], regs[1], regs[2]); }   /* r190 (04-5) */
+        regs[0] = 0xf001; return 0;   // r103: éxito inventado corrompía aguas abajo
     }
 }

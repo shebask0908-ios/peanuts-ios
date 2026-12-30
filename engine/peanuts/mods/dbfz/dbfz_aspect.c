@@ -9,6 +9,11 @@
 #include "dbfz.h"
 #include <math.h>
 #include <stdatomic.h>
+#include <stdint.h>   /* r212 (05-8): uint8_t/uint64_t abajo, no de rebote por dbfz.h */
+#include <stddef.h>   /* r211 (05-3): offsetof/size_t abajo, no de rebote por dbfz.h ni por la TU de hle_mod.c */
+#include <stdio.h>    /* r211 (05-3): snprintf abajo */
+#include <stdlib.h>   /* r211 (05-3): getenv/atoi/strtol/strtod/strtof/strtoull abajo */
+#include <string.h>   /* r211 (05-3): strcmp/strncmp/memcpy abajo */
 #include <time.h>
 
 #define DBFZ_MAIN_BUILD "39adb54619956c8e93d3a37777f32ece"

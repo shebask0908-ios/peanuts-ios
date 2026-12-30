@@ -20,11 +20,30 @@
 #include <deque>
 #include <format>
 #include <fstream>
+#include <ios> // r130 (05-5): std::ios below, not via transitive headers
+#include <limits>
+#include <list> // r142 (05-2): expanded LRU order below
 #include <mutex>
+#include <new> // r124 (05-10): bad_alloc from RgbaToImage
 #include <stop_token>
 #include <unordered_set>
+#include <array> // r127 (05-8): direct, not via transitive headers
+#include <exception>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
+#include <stddef.h> // r131 (05-6): size_t below, not via transitive headers
+#include <cstddef> // r131 (05-6): std::ptrdiff_t below, not via transitive headers
+#include <ratio> // r131 (05-6): std::milli below, not via transitive headers
 
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
@@ -48,6 +67,11 @@ namespace NX = NxAssets;
 using NxClock = std::chrono::steady_clock;
 
 namespace {
+
+// r176 (05-2): declarada aqui para acotar tambien los logs de
+// composite/nx/msbt anteriores a su definicion (r175, abajo):
+// claves, rutas, alias y errores del paquete iban enteros.
+std::string BoundedForLog(std::string_view text);
 
 constexpr u64 MaxWholeRead = 64ull * 1024 * 1024;
 constexpr std::string_view CompositePrefix = "composite:";
@@ -224,13 +248,15 @@ struct LayerRetries {
             std::chrono::milliseconds{250}, std::chrono::milliseconds{1000},
             std::chrono::milliseconds{3000}};
         if (++failures[i] >= Attempts) {
-            LOG_ERROR(Core, "DSMod composite '{}': layer {} given up after {} attempts", name, i,
+            LOG_ERROR(Core, "DSMod composite '{}': layer {} given up after {} attempts",
+                      BoundedForLog(name), i,
                       failures[i]);
             return false;
         }
         const auto delay = Delay[failures[i] - 1];
         due[i] = NxClock::now() + delay;
-        LOG_WARNING(Core, "DSMod composite '{}': layer {} retry {}/{} in {} ms", name, i,
+        LOG_WARNING(Core, "DSMod composite '{}': layer {} retry {}/{} in {} ms", BoundedForLog(name),
+                    i,
                     failures[i], Attempts - 1, delay.count());
         return true;
     }
@@ -332,33 +358,57 @@ struct CompositeFadeState {
 
 AlphaMask ToAlphaMask(const NX::PlacedRaster& r) {
     AlphaMask m;
-    if (r.Empty()) {
+    // r190 (05-3/6): premul truncado se indexaba por w/h;
+    // y cuatro min/max por pixel opaco, como TrimTransparent
+    // antes de r188: por fila mandan primero/ultimo opacos.
+    if (r.Empty() ||
+        static_cast<u64>(r.premul.size()) < static_cast<u64>(r.w) * r.h * 4) {
         return m;
     }
     u32 x0 = r.w, y0 = r.h, x1 = 0, y1 = 0;
     for (u32 j = 0; j < r.h; ++j) {
         const u8* const row = r.premul.data() + u64{j} * r.w * 4;
+        u32 first = r.w;
         for (u32 i = 0; i < r.w; ++i) {
             if (row[u64{i} * 4 + 3] != 0) {
-                x0 = std::min(x0, i);
-                x1 = std::max(x1, i + 1);
-                y0 = std::min(y0, j);
-                y1 = std::max(y1, j + 1);
+                first = i;
+                break;
             }
         }
+        if (first == r.w) {
+            continue;
+        }
+        u32 last = first + 1;
+        for (u32 i = r.w; i-- > first + 1;) {
+            if (row[u64{i} * 4 + 3] != 0) {
+                last = i + 1;
+                break;
+            }
+        }
+        x0 = std::min(x0, first);
+        x1 = std::max(x1, last);
+        y0 = std::min(y0, j);
+        y1 = j + 1;
     }
     if (x1 <= x0 || y1 <= y0) {
         return m;
     }
-    m.x = r.x + static_cast<s32>(x0);
-    m.y = r.y + static_cast<s32>(y0);
+    // r190 (05-6): x0/y0 pasados de s32 o r.x extremo
+    // desbordaban la suma; saturada, como el resto.
+    m.x = static_cast<s32>(std::clamp<s64>(
+        static_cast<s64>(r.x) + x0, std::numeric_limits<s32>::min(),
+        std::numeric_limits<s32>::max()));
+    m.y = static_cast<s32>(std::clamp<s64>(
+        static_cast<s64>(r.y) + y0, std::numeric_limits<s32>::min(),
+        std::numeric_limits<s32>::max()));
     m.w = x1 - x0;
     m.h = y1 - y0;
-    m.a.resize(u64{m.w} * m.h);
+    // r132 (05-9): reserva + push_back, sin ceros sobrescritos.
+    m.a.reserve(u64{m.w} * m.h);
     for (u32 j = 0; j < m.h; ++j) {
         const u8* const src = r.premul.data() + (u64{y0 + j} * r.w + x0) * 4;
         for (u32 i = 0; i < m.w; ++i) {
-            m.a[u64{j} * m.w + i] = src[u64{i} * 4 + 3];
+            m.a.push_back(src[u64{i} * 4 + 3]);
         }
     }
     return m;
@@ -366,21 +416,45 @@ AlphaMask ToAlphaMask(const NX::PlacedRaster& r) {
 
 /// Multiplies a layer by a trimmed alpha mask placed anywhere in the same composite (zero outside).
 void ApplyAlphaMask(NX::PlacedRaster& layer, const AlphaMask& m) {
+    // r190 (05-4): mx/my y sus cotas se juzgaban por pixel
+    // de la capa entera y cada canal dividia /255; fuera
+    // del solape a=0 deja el pixel a cero ((0+127)/255=0),
+    // asi que el solape se calcula una vez, lo de fuera
+    // se pone a cero por tramos y dentro manda Div255
+    // exacto. Premul/mascara truncados se indexaban por
+    // w/h: sin enteros no se toca la capa.
+    if (static_cast<u64>(layer.premul.size()) < static_cast<u64>(layer.w) * layer.h * 4 ||
+        static_cast<u64>(m.a.size()) < static_cast<u64>(m.w) * m.h) {
+        return;
+    }
+    const s64 ix0 = std::clamp<s64>(static_cast<s64>(m.x) - layer.x, 0, layer.w);
+    const s64 ix1 = std::clamp<s64>(static_cast<s64>(m.x) + m.w - layer.x, ix0, layer.w);
+    const s64 iy0 = std::clamp<s64>(static_cast<s64>(m.y) - layer.y, 0, layer.h);
+    const s64 iy1 = std::clamp<s64>(static_cast<s64>(m.y) + m.h - layer.y, iy0, layer.h);
+    const s64 mox = static_cast<s64>(layer.x) + ix0 - m.x;
+    const s64 moy = static_cast<s64>(layer.y) + iy0 - m.y;
+    const auto div255 = [](u32 x) { return (x + 1 + (x >> 8)) >> 8; };
     for (u32 j = 0; j < layer.h; ++j) {
-        const s64 my = s64{layer.y} + j - m.y;
         u8* const row = layer.premul.data() + u64{j} * layer.w * 4;
-        for (u32 i = 0; i < layer.w; ++i) {
-            const s64 mx = s64{layer.x} + i - m.x;
-            u32 a = 0;
-            if (my >= 0 && mx >= 0 && my < s64{m.h} && mx < s64{m.w}) {
-                a = m.a[static_cast<u64>(my) * m.w + static_cast<u64>(mx)];
-            }
+        if (j < iy0 || j >= iy1) {
+            std::memset(row, 0, u64{layer.w} * 4);
+            continue;
+        }
+        std::memset(row, 0, static_cast<u64>(ix0) * 4);
+        std::memset(row + static_cast<u64>(ix1) * 4, 0,
+                    (static_cast<u64>(layer.w) - static_cast<u64>(ix1)) * 4);
+        const u8* const mask_row =
+            ix1 > ix0 ? m.a.data() + static_cast<u64>(moy + (j - iy0)) * m.w +
+                            static_cast<u64>(mox)
+                      : nullptr;
+        for (s64 i = ix0; i < ix1; ++i) {
+            const u32 a = mask_row[static_cast<u64>(i - ix0)];
             if (a == 255) {
                 continue;
             }
-            u8* const p = row + u64{i} * 4;
+            u8* const p = row + static_cast<u64>(i) * 4;
             for (u32 c = 0; c < 4; ++c) {
-                p[c] = static_cast<u8>((u32{p[c]} * a + 127) / 255);
+                p[c] = static_cast<u8>(div255(u32{p[c]} * a + 127));
             }
         }
     }
@@ -511,8 +585,13 @@ struct NxAssetState {
     /// Common.sblarc) decoded once instead of on every job that reads a member of it (which was
     /// the ~70 ms fixed cost of every small texture decode), and a BFRES's embedded BNTX. Bounded
     /// by ExpandedCacheBytes, least recently used out first (io_mutex).
-    std::unordered_map<std::string, FileSys::VirtualFile> expanded;
-    std::deque<std::string> expanded_order;
+    // r142 (05-2): a deque scanned and erased linearly on every cache
+    // hit, under io_mutex. A list plus each chain's node (kept with
+    // the file) keeps the same LRU order with O(1) promotion/eviction.
+    std::list<std::string> expanded_order;
+    std::unordered_map<std::string,
+                       std::pair<FileSys::VirtualFile, std::list<std::string>::iterator>>
+        expanded;
     size_t expanded_bytes{0};
     static constexpr size_t ExpandedCacheBytes = 160ull * 1024 * 1024;
     void RememberExpanded(const std::string& chain, const FileSys::VirtualFile& file) {
@@ -524,13 +603,13 @@ struct NxAssetState {
         while (!expanded_order.empty() && expanded_bytes + bytes > ExpandedCacheBytes) {
             const auto victim = expanded.find(expanded_order.front());
             if (victim != expanded.end()) {
-                expanded_bytes -= static_cast<size_t>(victim->second->GetSize());
+                expanded_bytes -= static_cast<size_t>(victim->second.first->GetSize());
                 expanded.erase(victim);
             }
             expanded_order.pop_front();
         }
-        expanded.emplace(chain, file);
         expanded_order.push_back(chain);
+        expanded.emplace(chain, std::pair{file, std::prev(expanded_order.end())});
         expanded_bytes += bytes;
     }
     FileSys::VirtualFile FindExpanded(const std::string& chain) {
@@ -540,12 +619,10 @@ struct NxAssetState {
             return nullptr;
         }
         // Least recently used goes first: a hit moves the chain to the back of the order.
-        if (const auto at = std::find(expanded_order.begin(), expanded_order.end(), chain);
-            at != expanded_order.end() && std::next(at) != expanded_order.end()) {
-            expanded_order.erase(at);
-            expanded_order.push_back(chain);
+        if (std::next(it->second.second) != expanded_order.end()) {
+            expanded_order.splice(expanded_order.end(), expanded_order, it->second.second);
         }
-        return it->second;
+        return it->second.first;
     }
 
     // ---- worker only ----
@@ -665,11 +742,15 @@ LocateStatus NxAssetState::Locate(const std::string& src, const Roots& roots, Lo
     }
     const size_t scheme = prefix.size() + 1;
     const size_t hash = src.find('#');
-    std::string path =
-        src.substr(scheme, hash == std::string::npos ? std::string::npos : hash - scheme);
-    while (!path.empty() && path.front() == '/') {
-        path.erase(path.begin());
+    // r148 (05-3): erase(begin) por barra inicial desplazaba
+    // la ruta entera cada vez; «romfs:////…» de megas era
+    // cuadrático por trabajo. Se cuentan y se corta una vez.
+    std::string_view path_view = std::string_view{src}.substr(
+        scheme, hash == std::string::npos ? std::string::npos : hash - scheme);
+    while (!path_view.empty() && path_view.front() == '/') {
+        path_view.remove_prefix(1);
     }
+    const std::string path{path_view};
     out.chain = src.substr(0, scheme) + path;
     out.has_rest = hash != std::string::npos;
     out.rest = out.has_rest ? src.substr(hash + 1) : std::string{};
@@ -762,7 +843,7 @@ LocateStatus NxAssetState::Locate(const std::string& src, const Roots& roots, Lo
             }
             const NX::SarcMember* const m = it->second.Find(member);
             if (m == nullptr) {
-                error = "archive has no member '" + member + "'";
+                error = "archive has no member '" + BoundedForLog(member) + "'"; // r179 (05-10)
                 return LocateStatus::NotFound;
             }
             found = *m;
@@ -782,8 +863,27 @@ bool NxAssetState::ReadAll(const Located& at, std::vector<u8>& bytes, std::strin
         error = "asset too large to read whole";
         return false;
     }
-    bytes.resize(static_cast<size_t>(at.size));
-    if (at.file->Read(bytes.data(), bytes.size(), static_cast<size_t>(at.base)) != bytes.size()) {
+    // r131 (06-7): reserved capacity + chunked read -- resize
+    // zero-filled up to MaxWholeRead (64 MiB) before the read
+    // overwrote it. A short chunk is the same short read.
+    bytes.clear();
+    bytes.reserve(static_cast<size_t>(at.size));
+    const auto chunk = std::unique_ptr<u8[]>(new u8[64 * 1024]);
+    while (bytes.size() < static_cast<size_t>(at.size)) {
+        const size_t want =
+            std::min<size_t>(64 * 1024, static_cast<size_t>(at.size) - bytes.size());
+        const size_t got =
+            std::min(at.file->Read(chunk.get(), want, static_cast<size_t>(at.base) + bytes.size()),
+                     want);
+        if (got == 0) {
+            break;
+        }
+        bytes.insert(bytes.end(), chunk.get(), chunk.get() + got);
+        if (got < want) {
+            break;
+        }
+    }
+    if (bytes.size() != static_cast<size_t>(at.size)) {
         error = "short read";
         return false;
     }
@@ -849,7 +949,7 @@ LocateStatus NxAssetState::LoadImage(const std::string& src, const Roots& roots,
         }
         const NX::BntxTexture* const texture = index->Find(at.rest);
         if (texture == nullptr) {
-            error = "no texture named '" + at.rest + "'";
+            error = "no texture named '" + BoundedForLog(at.rest) + "'"; // r179 (05-10)
             return LocateStatus::NotFound;
         }
         if (!NX::DecodeTextureImage(read, at.size, *texture, 0, out, error)) {
@@ -871,11 +971,33 @@ LocateStatus NxAssetState::LoadImage(const std::string& src, const Roots& roots,
             error = "glyph must be written U+XXXX";
             return LocateStatus::Error;
         }
-        const u32 code = static_cast<u32>(std::strtoul(at.rest.c_str() + 2, nullptr, 16));
+        // r120 (05-6): strtoul took "U+E0A0zz" as E0A0 and
+        // wrapped "U+10000E0A0" onto E0A0: a glyph the
+        // reference never named. Exact hex, capped.
+        u32 code = 0;
+        {
+            const std::string_view hex{at.rest.data() + 2, at.rest.size() - 2};
+            bool ok = !hex.empty() && hex.size() <= 8;
+            u64 value = 0;
+            for (const char c : hex) {
+                u32 digit;
+                if (c >= '0' && c <= '9') digit = static_cast<u32>(c - '0');
+                else if (c >= 'a' && c <= 'f') digit = static_cast<u32>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') digit = static_cast<u32>(c - 'A' + 10);
+                else { ok = false; break; }
+                value = value * 16 + digit;
+                if (value > 0x10FFFF) { ok = false; break; }
+            }
+            if (!ok) {
+                error = "glyph must be written U+XXXX";
+                return LocateStatus::Error;
+            }
+            code = static_cast<u32>(value);
+        }
         const auto glyph = font->info.cmap.find(code);
         const u32 per_sheet = u32{font->info.cols} * font->info.rows;
         if (glyph == font->info.cmap.end() || per_sheet == 0) {
-            error = "font has no glyph " + at.rest;
+            error = "font has no glyph " + BoundedForLog(at.rest); // r179 (05-10)
             return LocateStatus::NotFound;
         }
         const u32 cell = glyph->second % per_sheet;
@@ -888,14 +1010,18 @@ LocateStatus NxAssetState::LoadImage(const std::string& src, const Roots& roots,
             error = "glyph cell outside the atlas";
             return LocateStatus::Error;
         }
+        // r132 (05-9): filas con insert sobre reserva, sin ceros
+        // sobrescritos; publicar w/h con los píxeles ya dentro.
+        std::vector<u32> pixels;
+        pixels.reserve(u64{cw} * ch);
+        for (u32 y = 0; y < ch; ++y) {
+            const auto row = font->atlas.pixels.begin() +
+                             static_cast<std::ptrdiff_t>(u64{cy + y} * font->atlas.w + cx);
+            pixels.insert(pixels.end(), row, row + cw);
+        }
         out.w = cw;
         out.h = ch;
-        out.pixels.resize(u64{cw} * ch);
-        for (u32 y = 0; y < ch; ++y) {
-            std::copy_n(font->atlas.pixels.begin() +
-                            static_cast<std::ptrdiff_t>(u64{cy + y} * font->atlas.w + cx),
-                        cw, out.pixels.begin() + static_cast<std::ptrdiff_t>(u64{y} * cw));
-        }
+        out.pixels = std::move(pixels);
         return LocateStatus::Ok;
     }
     if (at.has_rest) {
@@ -918,13 +1044,23 @@ LocateStatus NxAssetState::LoadImage(const std::string& src, const Roots& roots,
         !sane ? nullptr
               : stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h,
                                       &comps, 4);
-    if (decoded == nullptr || w <= 0 || h <= 0) {
+    // r124 (05-10): as mod_map's asset site -- re-judge the
+    // size stbi_load returned, and RgbaToImage's resize
+    // failing is an error answer, not an escape.
+    if (decoded == nullptr || w <= 0 || h <= 0 || w > 8192 || h > 8192 ||
+        static_cast<long long>(w) * h > 32LL * 1024 * 1024) {
         stbi_image_free(decoded);
         error = "not a decodable picture";
         return LocateStatus::Error;
     }
-    NX::RgbaToImage({decoded, static_cast<size_t>(w) * h * 4}, static_cast<u32>(w),
-                    static_cast<u32>(h), out);
+    try {
+        NX::RgbaToImage({decoded, static_cast<size_t>(w) * h * 4}, static_cast<u32>(w),
+                        static_cast<u32>(h), out);
+    } catch (const std::bad_alloc&) {
+        stbi_image_free(decoded);
+        error = "no memory for the picture";
+        return LocateStatus::Error;
+    }
     stbi_image_free(decoded);
     return LocateStatus::Ok;
 }
@@ -1016,7 +1152,7 @@ void NxAssetState::WorkerMain(std::stop_token stop) {
                 RunCompositeStep(composite);
             }
         } catch (const std::exception& e) {
-            LOG_ERROR(Core, "DSMod nx: worker step failed: {}", e.what());
+            LOG_ERROR(Core, "DSMod nx: worker step failed: {}", BoundedForLog(e.what()));
         }
     }
 }
@@ -1054,7 +1190,7 @@ void NxAssetState::RunJob(Job& job) {
             LOG_INFO(Core,
                      "DSMod nx: font '{}' built in {:.1f} ms ({} glyphs, cap height {}, atlas "
                      "{}x{}, {} sheet(s))",
-                     job.key, MsSince(started), font->metrics.glyphs.size(),
+                     BoundedForLog(job.key), MsSince(started), font->metrics.glyphs.size(),
                      font->metrics.line_height, font->atlas.w, font->atlas.h,
                      font->info.sheet_count);
         }
@@ -1064,7 +1200,8 @@ void NxAssetState::RunJob(Job& job) {
     const LocateStatus status = LoadImage(job.key, job.roots, result.image, error);
     if (status == LocateStatus::Ok) {
         result.kind = ResultKind::Image;
-        LOG_INFO(Core, "DSMod nx: decoded '{}' ({}x{}) in {:.2f} ms (queued {:.1f} ms)", job.key,
+        LOG_INFO(Core, "DSMod nx: decoded '{}' ({}x{}) in {:.2f} ms (queued {:.1f} ms)",
+                 BoundedForLog(job.key),
                  result.image.w, result.image.h, MsSince(started), waited);
     } else if (error == "fallback") {
         result.kind = ResultKind::Fallback;
@@ -1154,7 +1291,8 @@ void NxAssetState::RunMsbtJob(const Job& job, Result& result) {
     LOG_INFO(Core,
              "DSMod msbt: '{}' decoded in {:.2f} ms ({} labels, encoding {}, {} used label(s) "
              "checked against {}: {} character(s) not drawable)",
-             job.key, out->ms, label_count, file.encoding, mj.labels.size(), out->font_used,
+             BoundedForLog(job.key), out->ms, label_count, BoundedForLog(file.encoding),
+             mj.labels.size(), BoundedForLog(out->font_used),
              out->uncovered);
     result.msbt = std::move(out);
 }
@@ -1166,8 +1304,9 @@ void NxAssetState::Rasterize(CompositeCache& cache, const CompositeRequest& requ
     std::string error;
     Image source;
     if (LoadImage(layer.src, request.roots, source, error) != LocateStatus::Ok) {
-        LOG_WARNING(Core, "DSMod composite '{}': layer {} '{}' unavailable: {}", def.name, index,
-                    layer.src, error);
+        LOG_WARNING(Core, "DSMod composite '{}': layer {} '{}' unavailable: {}",
+                    BoundedForLog(def.name), index, BoundedForLog(layer.src),
+                    BoundedForLog(error));
         cache.state[index] = LayerState::Failed;
         cache.retries.Fail(def.name, index);
         --cache.todo;
@@ -1223,8 +1362,9 @@ void NxAssetState::Rasterize(CompositeCache& cache, const CompositeRequest& requ
                     }
                 }
             } else {
-                LOG_WARNING(Core, "DSMod composite '{}': mask '{}' unavailable: {}", def.name,
-                            layer.mask_src, error);
+                LOG_WARNING(Core, "DSMod composite '{}': mask '{}' unavailable: {}",
+                            BoundedForLog(def.name), BoundedForLog(layer.mask_src),
+                            BoundedForLog(error));
                 cache.mask_state[index] = LayerState::Failed;
             }
         }
@@ -1246,8 +1386,8 @@ void NxAssetState::Rasterize(CompositeCache& cache, const CompositeRequest& requ
     cache.state[index] = LayerState::Done;
     --cache.todo;
     if (cache.retries.failures[index] != 0) {
-        LOG_INFO(Core, "DSMod composite '{}': layer {} read after {} failed attempt(s)", def.name,
-                 index, cache.retries.failures[index]);
+        LOG_INFO(Core, "DSMod composite '{}': layer {} read after {} failed attempt(s)",
+                 BoundedForLog(def.name), index, cache.retries.failures[index]);
         cache.retries.Clear(index);
         cache.recompose = true;
     }
@@ -1273,8 +1413,9 @@ NX::PlacedRaster NxAssetState::FlatLayer(FlatCache& cache, const CompositeReques
     Image source;
     failed = false;
     if (LoadImage(layer.src, request.roots, source, error) != LocateStatus::Ok) {
-        LOG_WARNING(Core, "DSMod composite '{}': layer {} '{}' unavailable: {}", def.name, index,
-                    layer.src, error);
+        LOG_WARNING(Core, "DSMod composite '{}': layer {} '{}' unavailable: {}",
+                    BoundedForLog(def.name), index, BoundedForLog(layer.src),
+                    BoundedForLog(error));
         failed = true;
         return {};
     }
@@ -1330,8 +1471,9 @@ NX::PlacedRaster NxAssetState::FlatLayer(FlatCache& cache, const CompositeReques
             const auto mask_started = NxClock::now();
             Image image;
             if (LoadImage(layer.mask_src, request.roots, image, error) != LocateStatus::Ok) {
-                LOG_WARNING(Core, "DSMod composite '{}': mask '{}' unavailable: {}", def.name,
-                            layer.mask_src, error);
+                LOG_WARNING(Core, "DSMod composite '{}': mask '{}' unavailable: {}",
+                            BoundedForLog(def.name), BoundedForLog(layer.mask_src),
+                            BoundedForLog(error));
                 failed = true;
                 return {};
             }
@@ -1356,9 +1498,16 @@ void NxAssetState::RunFlatStep(const std::string& name, const CompositeRequest& 
         fc.retries.Reset(n);
         fc.started = NxClock::now();
     }
-    std::vector<u8> wanted(n, 0);
-    for (size_t i = 0; i < n && i < request.alpha.size(); ++i) {
-        wanted[i] = request.alpha[i] > 0.0f ? 1 : 0;
+    // r135 (05-2): reserva + push_back; el vector de tamano
+    // ponia a cero marcas que el bucle sobrescribe enteras
+    // (la cola sin alfa nace a 0, como antes).
+    std::vector<u8> wanted;
+    wanted.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        wanted.push_back(i < request.alpha.size() &&
+                                 request.alpha[i] > 0.0f
+                             ? u8{1}
+                             : u8{0});
     }
     const auto mark_clean = [&] {
         std::scoped_lock lock{queue_mutex};
@@ -1368,17 +1517,23 @@ void NxAssetState::RunFlatStep(const std::string& name, const CompositeRequest& 
         }
     };
     const auto blank = [&def] {
-        std::vector<u8> canvas(u64{def.w} * def.h * 4, 0);
         const u32 bg = def.background;
         const u32 ba = bg >> 24;
+        std::vector<u8> canvas;
         if (ba != 0) {
+            // r135 (05-1): nace ya con el fondo, como el
+            // composite no plano de r134 (05-7); el lienzo a
+            // cero y el relleno encima lo escribian dos veces.
             const std::array<u8, 4> fill{static_cast<u8>(((bg >> 16) & 0xFF) * ba / 255),
                                          static_cast<u8>(((bg >> 8) & 0xFF) * ba / 255),
                                          static_cast<u8>((bg & 0xFF) * ba / 255),
                                          static_cast<u8>(ba)};
-            for (size_t p = 0; p < canvas.size(); p += 4) {
-                std::memcpy(canvas.data() + p, fill.data(), 4);
+            canvas.reserve(u64{def.w} * def.h * 4);
+            for (u64 p = 0; p < u64{def.w} * def.h; ++p) {
+                canvas.insert(canvas.end(), fill.begin(), fill.end());
             }
+        } else {
+            canvas.assign(u64{def.w} * def.h * 4, 0);
         }
         return canvas;
     };
@@ -1429,7 +1584,7 @@ void NxAssetState::RunFlatStep(const std::string& name, const CompositeRequest& 
                 }
                 if (fc.retries.failures[i] != 0) {
                     LOG_INFO(Core, "DSMod composite '{}': layer {} read after {} failed attempt(s)",
-                             name, i, fc.retries.failures[i]);
+                             BoundedForLog(name), i, fc.retries.failures[i]);
                     fc.retries.Clear(i);
                 }
                 NX::BlendPremul(fc.base, def.w, def.h, raster, def.layers[i].opacity);
@@ -1453,7 +1608,7 @@ void NxAssetState::RunFlatStep(const std::string& name, const CompositeRequest& 
                          "{:.1f} ms -- decode {:.1f} ms, resample {:.1f} ms, publish {:.1f} ms; "
                          "retained canvas {:.2f} MB, packed picture {:.2f} MB, largest full-size "
                          "decode {:.2f} MB (freed), mask alphas held at most {:.2f} MB",
-                         name, def.w, def.h, pw, ph, MsSince(fc.started), fc.decode_ms,
+                         BoundedForLog(name), def.w, def.h, pw, ph, MsSince(fc.started), fc.decode_ms,
                          fc.resample_ms, MsSince(started), fc.base.size() / 1048576.0,
                          packed_bytes / 1048576.0, fc.peak_transient / 1048576.0,
                          fc.peak_masks / 1048576.0);
@@ -1461,7 +1616,7 @@ void NxAssetState::RunFlatStep(const std::string& name, const CompositeRequest& 
                 LOG_INFO(Core,
                          "DSMod composite '{}': {}{} layer(s) added on top, published in {:.1f} ms "
                          "(decode total {:.1f} ms, mask alphas held at most {:.2f} MB)",
-                         name, fc.rebuilds != 0 ? "rebuilt (a layer went away), " : "", fc.adds,
+                         BoundedForLog(name), fc.rebuilds != 0 ? "rebuilt (a layer went away), " : "", fc.adds,
                          MsSince(started), fc.decode_ms, fc.peak_masks / 1048576.0);
             }
             fc.adds = 0;
@@ -1522,14 +1677,20 @@ void NxAssetState::RunCompositeStep(const std::string& name) {
         cache = {};
         cache.def = request.def;
         const size_t n = def.layers.size();
-        cache.rasters.assign(n, {});
-        cache.masks.assign(n, {});
-        cache.state.assign(n, LayerState::Todo);
-        cache.mask_state.assign(n, LayerState::Todo);
+        // r135 (05-10): reserva + push/emplace; los assign
+        // copiaban el hueco vacio/Todo en cada capa y el bucle
+        // sobrescribia mask_state de las capas sin mascara.
+        cache.rasters.reserve(n);
+        cache.masks.reserve(n);
+        cache.state.reserve(n);
+        cache.mask_state.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            if (def.layers[i].mask_src.empty()) {
-                cache.mask_state[i] = LayerState::Done;
-            }
+            cache.rasters.emplace_back();
+            cache.masks.emplace_back();
+            cache.state.push_back(LayerState::Todo);
+            cache.mask_state.push_back(def.layers[i].mask_src.empty()
+                                           ? LayerState::Done
+                                           : LayerState::Todo);
         }
         cache.todo = n;
         cache.retries.Reset(n);
@@ -1582,22 +1743,32 @@ void NxAssetState::RunCompositeStep(const std::string& name) {
                 break;
             }
         }
-        std::vector<float> below(split);
+        // r134 (05-6): reserva+push_back; el vector de tamano
+        // ponia a cero los alfa que el bucle sobrescribe enteros.
+        std::vector<float> below;
+        below.reserve(split);
         for (size_t i = 0; i < split; ++i) {
-            below[i] = alpha_of(i);
-        }
-        std::vector<u8> canvas;
-        const bool reuse = split < n && !cache.base.empty() && cache.base_alpha == below;
-        if (reuse) {
-            canvas = cache.base;
-        } else {
-            canvas.assign(u64{def.w} * def.h * 4, 0);
+            below.push_back(alpha_of(i));
         }
         const u32 bg = def.background;
         const u32 ba = bg >> 24;
         const std::array<u8, 4> fill{static_cast<u8>(((bg >> 16) & 0xFF) * ba / 255),
                                      static_cast<u8>(((bg >> 8) & 0xFF) * ba / 255),
                                      static_cast<u8>((bg & 0xFF) * ba / 255), static_cast<u8>(ba)};
+        std::vector<u8> canvas;
+        const bool reuse = split < n && !cache.base.empty() && cache.base_alpha == below;
+        if (reuse) {
+            canvas = cache.base;
+        } else if (ba != 0) {
+            // r134 (05-7): nace ya con el fondo; assign a cero y
+            // el relleno de despues escribian el lienzo dos veces.
+            canvas.reserve(u64{def.w} * def.h * 4);
+            for (u64 p = 0; p < u64{def.w} * def.h; ++p) {
+                canvas.insert(canvas.end(), fill.begin(), fill.end());
+            }
+        } else {
+            canvas.assign(u64{def.w} * def.h * 4, 0);
+        }
         size_t drawn = 0;
         const auto blend = [&](size_t from, size_t to) {
             for (size_t i = from; i < to; ++i) {
@@ -1610,12 +1781,7 @@ void NxAssetState::RunCompositeStep(const std::string& name) {
             }
         };
         if (!reuse) {
-            if (ba != 0) {
-                for (size_t p = 0; p < canvas.size(); p += 4) {
-                    std::memcpy(canvas.data() + p, fill.data(), 4);
-                }
-            }
-            blend(0, split);
+            blend(0, split); // r134 (05-7): el fondo ya nacio en el lienzo
             if (split < n) {
                 cache.base = canvas;
                 cache.base_alpha = std::move(below);
@@ -1638,7 +1804,7 @@ void NxAssetState::RunCompositeStep(const std::string& name) {
                      "DSMod composite '{}' ({}x{}): first image after {:.1f} ms -- {} layer(s) "
                      "drawn, decode {:.1f} ms, resample {:.1f} ms, compose {:.2f} ms; layer "
                      "rasters {:.2f} MB, largest full-size decode {:.2f} MB (freed)",
-                     name, def.w, def.h, MsSince(cache.started), drawn, cache.decode_ms,
+                     BoundedForLog(name), def.w, def.h, MsSince(cache.started), drawn, cache.decode_ms,
                      cache.resample_ms, compose_ms, cache.raster_bytes / 1048576.0,
                      cache.peak_transient / 1048576.0);
         } else {
@@ -1649,7 +1815,7 @@ void NxAssetState::RunCompositeStep(const std::string& name) {
                 LOG_INFO(Core,
                          "DSMod composite '{}': {} recompose(s) avg {:.2f} ms max {:.2f} ms "
                          "(worker thread)",
-                         name, cache.recomposes, cache.recompose_total_ms / cache.recomposes,
+                         BoundedForLog(name), cache.recomposes, cache.recompose_total_ms / cache.recomposes,
                          cache.recompose_max_ms);
                 cache.recomposes = 0;
                 cache.recompose_total_ms = 0;
@@ -1674,7 +1840,7 @@ void NxAssetState::RunCompositeStep(const std::string& name) {
                          "DSMod composite '{}': all {} layers prepared after {:.1f} ms (decode "
                          "{:.1f} ms, resample {:.1f} ms); resting layer rasters {:.2f} MB, "
                          "largest full-size decode {:.2f} MB (freed), output {:.2f} MB",
-                         name, def.layers.size(), MsSince(cache.started), cache.decode_ms,
+                         BoundedForLog(name), def.layers.size(), MsSince(cache.started), cache.decode_ms,
                          cache.resample_ms, cache.raster_bytes / 1048576.0,
                          cache.peak_transient / 1048576.0, u64{def.w} * def.h * 4 / 1048576.0);
             }
@@ -1718,6 +1884,16 @@ std::shared_ptr<const Image> ModRuntime::GetNxImage(const std::string& src) {
     if (s.pending.contains(src) || s.failed.contains(src) || s.fallback.contains(src)) {
         return nullptr;
     }
+    // r223 (05-3): la cola no tenia tope (el gemelo de
+    // module: capa pending a 128): un texto ligado que
+    // mintiera src distintos cada tick encolaba trabajos
+    // sin fin tras el worker. Tope holgado -- el preload
+    // del manifiesto ya capa a 1024 y se pide de una vez
+    // -- y el src rechazado se reintenta al dibujarse de
+    // nuevo, cuando la cola haya drenado.
+    if (s.pending.size() >= 4096) {
+        return nullptr;
+    }
     s.pending.insert(src);
     {
         std::scoped_lock lock{s.queue_mutex};
@@ -1746,8 +1922,13 @@ std::shared_ptr<const Image> ModRuntime::GetCompositeImage(const std::string& na
     const auto def = manifest.composites.find(name);
     if (def == manifest.composites.end() || !def->second || def->second->w == 0 ||
         def->second->h == 0) {
-        if (s.missing_composites.insert(name).second) {
-            LOG_WARNING(Core, "DSMod: no usable composite named '{}'", name);
+        // r223 (05-3): nombres distintos sin fin (texto
+        // ligado) retenian una entrada y una linea de log
+        // cada uno; pasado el tope se sigue sin servir,
+        // solo sin recordar ni loguear cada nombre nuevo.
+        if (s.missing_composites.size() < 2048 &&
+            s.missing_composites.insert(name).second) {
+            LOG_WARNING(Core, "DSMod: no usable composite named '{}'", BoundedForLog(name));
         }
         return nullptr;
     }
@@ -1772,11 +1953,11 @@ bool ModRuntime::ReadNxMember(const std::string& src, std::vector<u8>& out) {
     }
     out.clear();
     if (s.Locate(src, asset_sources, at, error) != LocateStatus::Ok) {
-        LOG_WARNING(Core, "DSMod: '{}': {}", src, error);
+        LOG_WARNING(Core, "DSMod: '{}': {}", BoundedForLog(src), BoundedForLog(error));
         return true;
     }
     if (!s.ReadAll(at, out, error)) {
-        LOG_WARNING(Core, "DSMod: '{}': {}", src, error);
+        LOG_WARNING(Core, "DSMod: '{}': {}", BoundedForLog(src), BoundedForLog(error));
         out.clear();
     }
     return true;
@@ -1801,7 +1982,7 @@ bool ModRuntime::RequestNxFont() {
     }
     s.EnsureWorker();
     s.cv.notify_one();
-    LOG_INFO(Core, "DSMod: font '{}' queued for the asset worker", s.font_key);
+    LOG_INFO(Core, "DSMod: font '{}' queued for the asset worker", BoundedForLog(s.font_key));
     return true;
 }
 
@@ -1948,12 +2129,24 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
                 s.msbt.icon_failed = true;
                 landed = true; // icons are drawn as "(X)" from now on
             }
+            // r232 (05-9): gemelo de image_failed -- los
+            // memos de fallo/fallback retenian cada src
+            // distinto acuñado por texto ligado para toda
+            // la sesion; pasado el tope se vacian y solo
+            // se reintenta.
+            if (s.failed.size() >= 4096) {
+                s.failed.clear();
+            }
             if (s.failed.insert(r.key).second) {
-                LOG_WARNING(Core, "DSMod: '{}' could not be loaded: {}", r.key, r.message);
+                LOG_WARNING(Core, "DSMod: '{}' could not be loaded: {}", BoundedForLog(r.key),
+                            BoundedForLog(r.message));
             }
             break;
         case ResultKind::Fallback:
             s.pending.erase(r.key);
+            if (s.fallback.size() >= 4096) { // r232 (05-9)
+                s.fallback.clear();
+            }
             s.fallback.insert(r.key);
             landed = true; // the synchronous path gets its turn on the next draw
             break;
@@ -1990,6 +2183,7 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
         }
         std::string shown;
         if (text != nullptr) {
+            shown.reserve(text->size()); // r140 (05-6): base del escapado
             for (size_t i = 0; i < text->size();) {
                 const char32_t c = Msbt::NextUtf8(*text, i);
                 if (c >= TextIconBase && c <= TextIconLast) {
@@ -2001,9 +2195,11 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
                 }
             }
         }
-        EmitConsole(text != nullptr ? std::format("DSMod msbt {} [{}/{}] = {}", it->ref,
-                                                  s.msbt.chosen.first, s.msbt.chosen.second, shown)
-                                    : std::format("DSMod msbt {} FAILED ({})", it->ref,
+        EmitConsole(text != nullptr
+                        ? std::format("DSMod msbt {} [{}/{}] = {}", BoundedForLog(it->ref), // r178 (05-8)
+                                      BoundedForLog(s.msbt.chosen.first),
+                                      BoundedForLog(s.msbt.chosen.second), BoundedForLog(shown))
+                        : std::format("DSMod msbt {} FAILED ({})", BoundedForLog(it->ref),
                                                   timeout ? "timeout" : "no such text"));
         it = s.msbt.console.erase(it);
     }
@@ -2026,7 +2222,13 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
             live.wanted = true;
             live.def = def;
             live.shown.assign(n, 0);
-            live.shown_at.assign(n, now);
+            // r135 (05-4): nace en now-1h, el valor que el
+            // primer tick (initialized falso) sobrescribia en
+            // cada capa sobre el assign a now.
+            live.shown_at.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                live.shown_at.push_back(now - std::chrono::hours{1});
+            }
             live.show.reserve(n);
             live.hide.reserve(n);
             for (const auto& layer : def->layers) {
@@ -2035,7 +2237,11 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
             }
         }
         auto& alpha = live.alpha;
-        alpha.assign(n, 0.0f);
+        // r135 (05-3): reserva + push_back por capa; el assign
+        // ponia a cero alfa que el bucle sobrescribe o deja a
+        // cero a proposito (capa no mostrada).
+        alpha.clear();
+        alpha.reserve(n);
         for (size_t i = 0; i < n; ++i) {
             const auto& layer = def->layers[i];
             const bool visible = LiveLayerVisible(live, i, snapshot);
@@ -2049,6 +2255,7 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
                 live.shown[i] = 0;
             }
             if (!live.shown[i]) {
+                alpha.push_back(0.0f); // r135 (05-3)
                 continue;
             }
             if (def->flat) {
@@ -2057,7 +2264,7 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
                 if (layer.fade_ms > 0 && live.shown_at[i] == now) {
                     live.pending_fade_ms = std::max(live.pending_fade_ms, layer.fade_ms);
                 }
-                alpha[i] = 1.0f;
+                alpha.push_back(1.0f); // r135 (05-3)
                 continue;
             }
             float a = 1.0f;
@@ -2067,7 +2274,7 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
                 a = static_cast<float>(std::clamp(ms / layer.fade_ms, 0.0, 1.0));
                 a = std::max(1.0f / 64.0f, std::round(a * 64.0f) / 64.0f);
             }
-            alpha[i] = a;
+            alpha.push_back(a); // r135 (05-3)
         }
         live.initialized = true;
         if (live.serial != 0 && alpha == live.posted) {
@@ -2096,7 +2303,11 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
     // Console image dumps waiting for their picture.
     for (auto it = s.dumps.begin(); it != s.dumps.end();) {
         const auto cached = CacheFindImage(it->src);
-        const bool failed = s.failed.contains(it->src) || image_failed.contains(it->src);
+        // r228 (05-1): image_failed bajo asset_cache_mutex, como en GetImage
+        const bool failed = s.failed.contains(it->src) || [this, &it] {
+            std::scoped_lock lock{asset_cache_mutex};
+            return image_failed.contains(it->src);
+        }();
         const bool timeout = now - it->requested > std::chrono::seconds{60};
         if (!cached && !failed && !timeout) {
             if (it->src.starts_with(CompositePrefix)) {
@@ -2112,10 +2323,10 @@ void ModRuntime::PumpNxAssets(const StateSnapshot& snapshot) {
                                            static_cast<int>(cached->w) * 4) != 0;
             EmitConsole(std::format(
                 "DSMod imgdump {} '{}' {}x{} -> {} ({:.0f} ms)", ok ? "ok" : "write-failed",
-                it->src, cached->w, cached->h, it->out,
+                BoundedForLog(it->src), cached->w, cached->h, BoundedForLog(it->out), // r178 (05-8)
                 std::chrono::duration<double, std::milli>(now - it->requested).count()));
         } else {
-            EmitConsole(std::format("DSMod imgdump FAILED '{}' ({})", it->src,
+            EmitConsole(std::format("DSMod imgdump FAILED '{}' ({})", BoundedForLog(it->src), // r178 (05-8)
                                     timeout ? "timeout" : "not decodable"));
         }
         it = s.dumps.erase(it);
@@ -2142,17 +2353,32 @@ float ModRuntime::CompositeFade(const std::string& name) {
 
 void ModRuntime::PublishNxFades(StateSnapshot& snapshot) {
     auto& s = *nx_assets;
-    std::scoped_lock state_lock{s.state_mutex}; // s.fades (+ recurses into CompositeFade)
-    std::vector<std::string> names;
-    names.reserve(s.fades.size());
-    for (const auto& [name, fade] : s.fades) {
-        names.push_back(name);
-    }
-    for (const auto& name : names) {
-        const float t = CompositeFade(name);
-        if (s.fades.contains(name)) {
-            snapshot.ints["@fade:" + name] = static_cast<s64>(std::lround(t * 1000.0f));
+    std::scoped_lock state_lock{s.state_mutex}; // s.fades
+    // r176 (05-5): se copiaban todos los nombres de fade a un
+    // vector por tick (CompositeFade podia borrar el suyo) y la
+    // clave "@fade:"+nombre se construia por fade y tick. El
+    // juicio de CompositeFade va en el sitio con el iterador
+    // (mismo borrado, mismo ui_signature_valid, mismo t) y la
+    // clave en buffer reutilizado: solo se copia al insertar.
+    static thread_local std::string fade_key;
+    for (auto it = s.fades.begin(); it != s.fades.end();) {
+        const double ms =
+            std::chrono::duration<double, std::milli>(NxClock::now() - it->second.start).count();
+        if (it->second.ms == 0 || ms >= it->second.ms) {
+            it = s.fades.erase(it);
+            ui_signature_valid = false; // draw the settled picture once more
+            continue;
         }
+        const float t = static_cast<float>(ms / it->second.ms);
+        fade_key.assign("@fade:");
+        fade_key += it->first;
+        const s64 value = static_cast<s64>(std::lround(t * 1000.0f));
+        if (const auto slot = snapshot.ints.find(fade_key); slot != snapshot.ints.end()) {
+            slot->second = value;
+        } else {
+            snapshot.ints.emplace(fade_key, value);
+        }
+        ++it;
     }
 }
 
@@ -2197,11 +2423,11 @@ void ModRuntime::NxImageDump(const std::string& args) {
             stbi_write_png(out.c_str(), static_cast<int>(image->w), static_cast<int>(image->h), 4,
                            rgba.data(), static_cast<int>(image->w) * 4) != 0;
         EmitConsole(std::format("DSMod imgdump {} '{}' {}x{} -> {} (0 ms)",
-                                ok ? "ok" : "write-failed", src, image->w, image->h, out));
+                                ok ? "ok" : "write-failed", BoundedForLog(src), image->w, image->h, BoundedForLog(out))); // r178 (05-8)
         return;
     }
     nx_assets->dumps.push_back({src, out, NxClock::now()});
-    EmitConsole(std::format("DSMod imgdump queued '{}'", src));
+    EmitConsole(std::format("DSMod imgdump queued '{}'", BoundedForLog(src))); // r178 (05-8)
 }
 #endif // EDEN_DSMOD_BUILD_DEV_TOOLS
 
@@ -2255,11 +2481,33 @@ std::string_view ApplicationLanguageName(Service::NS::ApplicationLanguage lang) 
 }
 
 std::string ReplaceAll(std::string text, std::string_view what, std::string_view with) {
-    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at)) {
-        text.replace(at, what.size(), with);
-        at += with.size();
+    // r148 (05-1): replace por ocurrencia desplazaba la cola
+    // cada vez y el resultado no tenía tope: una ruta msbt
+    // «{REGION}{REGION}…» con una región larga del manifiesto
+    // construía una cadena de GiB (bad_alloc) al pedir el
+    // archivo. Una pasada y tope de salida; pasado, vacío
+    // (la ruta no resuelve, como un archivo ausente).
+    if (what.empty()) {
+        return text;
     }
-    return text;
+    constexpr size_t kMaxOut = 4u << 20;
+    std::string out;
+    out.reserve(std::min(text.size(), kMaxOut));
+    size_t pos = 0;
+    while (true) {
+        const size_t at = text.find(what, pos);
+        const size_t end = at == std::string::npos ? text.size() : at;
+        if (end - pos > kMaxOut - out.size() ||
+            (at != std::string::npos && with.size() > kMaxOut - out.size() - (end - pos))) {
+            return {};
+        }
+        out.append(text, pos, end - pos);
+        if (at == std::string::npos) {
+            return out;
+        }
+        out += with;
+        pos = at + what.size();
+    }
 }
 
 } // namespace
@@ -2314,8 +2562,9 @@ void ModRuntime::ResolveMsbtLanguage() {
     LOG_INFO(Core,
              "DSMod msbt: settings language {} ({}), the game is given '{}' (NACP languages "
              "{:08X}) -> key '{}' -> {}/{}{} ({:.2f} ms)",
-             m.settings_index, m.settings_name, m.desired, m.nacp_languages, m.matched_key,
-             m.chosen.first, m.chosen.second, m.on_fallback ? " (fallback)" : "", MsSince(started));
+             m.settings_index, BoundedForLog(m.settings_name), BoundedForLog(m.desired),
+             m.nacp_languages, BoundedForLog(m.matched_key), BoundedForLog(m.chosen.first),
+             BoundedForLog(m.chosen.second), m.on_fallback ? " (fallback)" : "", MsSince(started));
 }
 
 void ModRuntime::RequestMsbt(const std::string& alias) {
@@ -2329,7 +2578,8 @@ void ModRuntime::RequestMsbt(const std::string& alias) {
     if (file == manifest.msbt.files.end() || !m.have_language) {
         m.failed.insert(alias);
         LOG_WARNING(Core, "DSMod msbt: {} '{}'",
-                    m.have_language ? "no \"msbt\" file for alias" : "no language for", alias);
+                    m.have_language ? "no \"msbt\" file for alias" : "no language for",
+                    BoundedForLog(alias));
         return;
     }
     const std::string path =
@@ -2340,11 +2590,17 @@ void ModRuntime::RequestMsbt(const std::string& alias) {
     job->icon_glyphs = manifest.msbt.icon_glyphs;
     job->options = {manifest.msbt.icon_group, manifest.msbt.icon_type, &job->icon_glyphs};
     const std::string prefix = "msbt:" + alias + "#";
+    // r142 (05-3): every widget/text_map ref was copied out with
+    // substr and scanned against the labels gathered so far
+    // (quadratic in distinct labels). Views into the manifest's own
+    // refs deduplicate first; only a new label is copied, in order.
+    std::unordered_set<std::string_view> seen_labels;
     const auto add_label = [&](const std::string& ref) {
         if (ref.starts_with(prefix) && ref.find("{i}") == std::string::npos) {
-            std::string label = ref.substr(prefix.size());
-            if (std::find(job->labels.begin(), job->labels.end(), label) == job->labels.end()) {
-                job->labels.push_back(std::move(label));
+            const std::string_view label =
+                std::string_view{ref}.substr(prefix.size());
+            if (seen_labels.insert(label).second) {
+                job->labels.emplace_back(label);
             }
         }
     };
@@ -2385,7 +2641,8 @@ void ModRuntime::RequestMsbt(const std::string& alias) {
     }
     s.EnsureWorker();
     s.cv.notify_one();
-    LOG_INFO(Core, "DSMod msbt: '{}' queued ({} used label(s))", path, used_labels);
+    LOG_INFO(Core, "DSMod msbt: '{}' queued ({} used label(s))", BoundedForLog(path),
+             used_labels);
 }
 
 bool ModRuntime::AcceptMsbt(const MsbtResult& r) {
@@ -2396,22 +2653,45 @@ bool ModRuntime::AcceptMsbt(const MsbtResult& r) {
     }
     // Unknown tags and unmapped icons: stripped, each reported once per session (one line).
     std::string tags, icons;
+    // r179 (05-2): tags/icons distintos sin tope se
+    // construian y volcaban enteros al log (decenas de
+    // miles en un MSBT artesanal); prefijo de 80 y total,
+    // como BoundedForLog. Corto: misma linea.
+    size_t tags_total = 0;
+    size_t icons_total = 0;
+    const auto append_bounded = [](std::string& out, size_t& total, const std::string& piece) {
+        total += piece.size();
+        if (out.size() < 80) {
+            out.append(piece, 0, std::min(piece.size(), 80 - out.size()));
+        }
+    };
+    tags.reserve(std::min<size_t>(r.stripped.size() * 16, 80));
+    icons.reserve(std::min<size_t>(r.unmapped_icons.size() * 12, 80));
     for (const u32 tag : r.stripped) {
         if (m.logged.insert(std::format("tag {}", tag)).second) {
-            tags += std::format(" {}{}.{}", (tag >> 31) != 0 ? "/" : "", (tag >> 16) & 0x7FFF,
-                                tag & 0xFFFF);
+            append_bounded(tags, tags_total,
+                           std::format(" {}{}.{}", (tag >> 31) != 0 ? "/" : "",
+                                       (tag >> 16) & 0x7FFF, tag & 0xFFFF));
         }
     }
     for (const u32 index : r.unmapped_icons) {
         if (m.logged.insert(std::format("icon {}", index)).second) {
-            icons += std::format(" {}", index);
+            append_bounded(icons, icons_total, std::format(" {}", index));
         }
     }
     if (!tags.empty() || !icons.empty()) {
+        std::string tags_shown = BoundedForLog(tags);
+        if (tags_total > 80) {
+            tags_shown += std::format("... ({} bytes)", tags_total);
+        }
+        std::string icons_shown = BoundedForLog(icons);
+        if (icons_total > 80) {
+            icons_shown += std::format("... ({} bytes)", icons_total);
+        }
         LOG_INFO(Core,
                  "DSMod msbt: '{}' stripped: tag(s) [{} ] (group.type, / = closing), icon "
                  "parameter(s) without an msbt_icons glyph [{} ]",
-                 r.path, tags, icons);
+                 BoundedForLog(r.path), tags_shown, icons_shown);
     }
     const bool usable = r.ok && r.uncovered == 0;
     const auto& fallback = manifest.msbt.fallback;
@@ -2421,15 +2701,18 @@ bool ModRuntime::AcceptMsbt(const MsbtResult& r) {
             why = std::format("'{}' could not be read ({})", r.path, r.error);
         } else {
             std::string sample;
+            sample.reserve(r.uncovered_sample.size() * 10); // r140 (05-7)
             for (const char32_t c : r.uncovered_sample) {
                 sample += std::format(" U+{:04X}", static_cast<u32>(c));
             }
             why = std::format("{} character(s) of the used labels are not in {} (e.g.{})",
                               r.uncovered, r.font_used, sample);
         }
-        LOG_WARNING(Core, "DSMod msbt: {}/{} not usable: {} -> fallback {}/{}", m.chosen.first,
-                    m.chosen.second, why, fallback.first, fallback.second);
-        m.fallback_reason = why;
+        LOG_WARNING(Core, "DSMod msbt: {}/{} not usable: {} -> fallback {}/{}",
+                    BoundedForLog(m.chosen.first), BoundedForLog(m.chosen.second),
+                    BoundedForLog(why), BoundedForLog(fallback.first),
+                    BoundedForLog(fallback.second));
+        m.fallback_reason = BoundedForLog(why); // r179 (05-4): retenido entero (ruta/error del paquete)
         m.on_fallback = true;
         m.chosen = fallback;
         ++m.serial;
@@ -2440,21 +2723,56 @@ bool ModRuntime::AcceptMsbt(const MsbtResult& r) {
     }
     if (!r.ok) {
         m.failed.insert(r.alias);
-        LOG_WARNING(Core, "DSMod msbt: '{}' could not be read: {}", r.path, r.error);
+        LOG_WARNING(Core, "DSMod msbt: '{}' could not be read: {}", BoundedForLog(r.path),
+                    BoundedForLog(r.error));
         return true;
     }
     if (r.uncovered != 0) {
         LOG_WARNING(Core, "DSMod msbt: '{}' has {} character(s) {} cannot draw; shown anyway",
-                    r.path, r.uncovered, r.font_used);
+                    BoundedForLog(r.path), r.uncovered, BoundedForLog(r.font_used));
     }
+    // r179 (05-3): una linea por etiqueta ausente (sin
+    // tope) y la clave alias#label entera retenida en
+    // logged; 20 deletreadas + resumen, clave acotada
+    // (misma forma que GetMsbtText, dedup compartida).
+    size_t spelled_missing = 0;
+    size_t unspelled_missing = 0;
     for (const auto& label : r.missing_labels) {
-        if (m.logged.insert("label " + r.alias + "#" + label).second) {
-            LOG_WARNING(Core, "DSMod msbt: '{}' has no label '{}'", r.path, label);
+        if (m.logged.insert("label " + BoundedForLog(r.alias) + "#" + BoundedForLog(label))
+                .second) {
+            if (spelled_missing < 20) {
+                ++spelled_missing;
+                LOG_WARNING(Core, "DSMod msbt: '{}' has no label '{}'", BoundedForLog(r.path),
+                            BoundedForLog(label));
+            } else {
+                ++unspelled_missing;
+            }
         }
+    }
+    if (unspelled_missing > 0) {
+        LOG_WARNING(Core, "DSMod msbt: '{}' had {} more missing label(s), not spelled out",
+                    BoundedForLog(r.path), unspelled_missing);
     }
     m.texts[r.alias] = r.texts;
     return true;
 }
+
+namespace {
+// r175 (05-8): ref/alias/label del paquete iban enteros al log
+// en GetMsbtText, como BoundedForLog (mod_actions.cpp).
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
+} // namespace
 
 std::shared_ptr<const std::string> ModRuntime::GetMsbtText(const std::string& ref) {
     // Called as RenderPage's TextProvider, so reachable from the redraw worker. Recursive: calls
@@ -2476,25 +2794,45 @@ std::shared_ptr<const std::string> ModRuntime::GetMsbtText(const std::string& re
     std::scoped_lock state_lock{nx_assets->state_mutex};
     auto& m = nx_assets->msbt;
     const size_t hash = ref.find('#');
+    // r175 (05-8): por etiqueta y render se copiaban alias y
+    // label con substr y la clave de log ("ref "+ref /
+    // "label "+...) se construia en cada llamada aunque ya
+    // estuviera registrada, con ref sin cota. Buffers
+    // reutilizados; la clave solo se copia si entra en logged.
+    thread_local std::string alias_buf;
+    thread_local std::string label_buf;
+    thread_local std::string log_key;
     if (!ref.starts_with("msbt:") || hash == std::string::npos || hash == 5) {
-        if (m.logged.insert("ref " + ref).second) {
-            LOG_WARNING(Core, "DSMod msbt: bad text reference '{}' (msbt:<alias>#<label>)", ref);
+        log_key.assign("ref ");
+        log_key += BoundedForLog(ref); // r179 (05-3): clave retenida entera por ref distinta
+        if (m.logged.insert(log_key).second) {
+            LOG_WARNING(Core, "DSMod msbt: bad text reference '{}' (msbt:<alias>#<label>)",
+                        BoundedForLog(ref));
         }
         return nullptr;
     }
     if (!m.resolved) {
         ResolveMsbtLanguage();
     }
-    const std::string alias = ref.substr(5, hash - 5);
-    const auto texts = m.texts.find(alias);
+    // Tras resolver: una reentrada no pisa los buffers en uso.
+    alias_buf.assign(ref.data() + 5, hash - 5);
+    const auto texts = m.texts.find(alias_buf);
     if (texts == m.texts.end()) {
-        RequestMsbt(alias);
+        // Copia propia: RequestMsbt puede reentrar en GetMsbtText.
+        RequestMsbt(std::string(alias_buf));
         return nullptr;
     }
-    const auto it = texts->second->find(ref.substr(hash + 1));
+    label_buf.assign(ref.data() + hash + 1, ref.size() - hash - 1);
+    const auto it = texts->second->find(label_buf);
     if (it == texts->second->end()) {
-        if (m.logged.insert("label " + ref.substr(5)).second) {
-            LOG_WARNING(Core, "DSMod msbt: no label '{}' in '{}'", ref.substr(hash + 1), alias);
+        // r179 (05-3): misma clave acotada que AcceptMsbt.
+        log_key.assign("label ");
+        log_key += BoundedForLog(alias_buf);
+        log_key += '#';
+        log_key += BoundedForLog(label_buf);
+        if (m.logged.insert(log_key).second) {
+            LOG_WARNING(Core, "DSMod msbt: no label '{}' in '{}'", BoundedForLog(label_buf),
+                        BoundedForLog(alias_buf));
         }
         return nullptr;
     }
@@ -2544,9 +2882,12 @@ void ModRuntime::MsbtConsole(const std::string& args) {
     if (ref.empty()) {
         EmitConsole(std::format("DSMod msbt lang: settings {} ({}), game given '{}', NACP {:08X}, "
                                 "key '{}' -> {}/{}{}{}",
-                                m.settings_index, m.settings_name, m.desired, m.nacp_languages,
-                                m.matched_key, m.chosen.first, m.chosen.second,
-                                m.on_fallback ? " FALLBACK: " : "", m.fallback_reason));
+                                m.settings_index, BoundedForLog(m.settings_name), // r178 (05-8)
+                                BoundedForLog(m.desired), m.nacp_languages,
+                                BoundedForLog(m.matched_key), BoundedForLog(m.chosen.first),
+                                BoundedForLog(m.chosen.second),
+                                m.on_fallback ? " FALLBACK: " : "",
+                                m.fallback_reason)); // r179 (05-4): ya acotado al guardar
         return;
     }
     if (!ref.starts_with("msbt:")) {
@@ -2564,61 +2905,180 @@ namespace NxAssets {
 
 namespace {
 
+// r120 (05-1/05-4): value<T> here threw the whole package away on
+// one mistyped key (and value<u32> wrapped a negative / was UB on
+// a float past u32, as r117 fixed in mod_manifest). Judge types.
+// r155 (05-2): contains+at buscaba la clave tres y cuatro
+// veces por llamada (cada composite/capa/msbt pasa por
+// aquí); un find, mismo veredicto (find en no-objeto es
+// end, como el is_object de antes).
+std::string StringOr(const nlohmann::json& j, const char* key) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string{};
+}
+bool BoolOr(const nlohmann::json& j, const char* key, bool fallback) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
+}
+u32 BoundedU32(const nlohmann::json& j, const char* key, u32 cap) {
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number()) {
+        return 0;
+    }
+    const auto& v = *it;
+    if (v.is_number_unsigned()) {
+        return static_cast<u32>(std::min<u64>(v.get<u64>(), cap));
+    }
+    if (v.is_number_integer()) {
+        const s64 i = v.get<s64>();
+        return i <= 0 ? 0u : static_cast<u32>(std::min<s64>(i, cap));
+    }
+    const double d = v.get<double>();
+    return std::isfinite(d)
+               ? static_cast<u32>(std::clamp(d, 0.0, static_cast<double>(cap)))
+               : 0u;
+}
+// Exact hex digits only, value capped: strtoul took a prefix
+// ("U+E0A0zz"), a sign, and wrapped past the cap (r120 05-5/05-6).
+bool ParseHexCapped(std::string_view text, u32 cap, u32& out) {
+    if (text.empty() || text.size() > 8) {
+        return false;
+    }
+    u64 value = 0;
+    for (const char c : text) {
+        u32 digit;
+        if (c >= '0' && c <= '9') digit = static_cast<u32>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<u32>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = static_cast<u32>(c - 'A' + 10);
+        else return false;
+        value = value * 16 + digit;
+        if (value > cap) return false;
+    }
+    out = static_cast<u32>(value);
+    return true;
+}
+
 void ParseMsbtConfig(const nlohmann::json& json, MsbtConfig& out) {
     out = {};
+    // r148 (05-6): sin topes, un manifiesto artesanal retenía
+    // cientos de miles de alias/rutas y PumpNxAssets pedía
+    // cada alias escaneando páginas/widgets (alias × widgets).
+    // Cotas defensivas, no verificadas contra el paquete
+    // legítimo mayor: lo que pasa no entra, como una clave
+    // mal tipada.
     const auto pair_of = [](const nlohmann::json& v, std::pair<std::string, std::string>& pair) {
-        if (!v.is_array() || v.size() != 2 || !v[0].is_string() || !v[1].is_string()) {
+        if (!v.is_array() || v.size() != 2 || !v[0].is_string() || !v[1].is_string() ||
+            v[0].get_ref<const std::string&>().size() > 64 ||
+            v[1].get_ref<const std::string&>().size() > 64) {
             return false;
         }
         pair = {v[0].get<std::string>(), v[1].get<std::string>()};
         return true;
     };
-    if (json.contains("msbt") && json.at("msbt").is_object()) {
-        for (const auto& [alias, path] : json.at("msbt").items()) {
-            if (path.is_string()) {
+    // r156 (05-8): msbt/msbt_lang/fallback/icons/tag/
+    // glyphs se buscaban dos veces (tag nueve, con get
+    // repetido) y cada glyph se copiaba entero (artesanal)
+    // para mirar sus primeros bytes; un find, un get y
+    // referencia, mismo veredicto.
+    if (const auto msbt_it = json.find("msbt");
+        msbt_it != json.end() && msbt_it->is_object()) {
+        for (const auto& [alias, path] : msbt_it->items()) {
+            if (out.files.size() >= 1024) {
+                break;
+            }
+            if (path.is_string() && alias.size() <= 256 &&
+                path.get_ref<const std::string&>().size() <= 1024) {
                 out.files[alias] = path.get<std::string>();
             }
         }
     }
-    if (json.contains("msbt_lang") && json.at("msbt_lang").is_object()) {
-        for (const auto& [key, value] : json.at("msbt_lang").items()) {
+    if (const auto lang_it = json.find("msbt_lang");
+        lang_it != json.end() && lang_it->is_object()) {
+        for (const auto& [key, value] : lang_it->items()) {
+            if (out.langs.size() >= 256) {
+                break;
+            }
             std::pair<std::string, std::string> pair;
-            if (pair_of(value, pair)) {
+            if (key.size() <= 256 && pair_of(value, pair)) {
                 out.langs[key] = std::move(pair);
             } else {
-                LOG_WARNING(Core, "DSMod: msbt_lang '{}' must be [\"<REGION>\", \"<LANG>\"]", key);
+                LOG_WARNING(Core, "DSMod: msbt_lang '{}' must be [\"<REGION>\", \"<LANG>\"]",
+                            BoundedForLog(key));
             }
         }
     }
-    if (json.contains("msbt_lang_fallback")) {
-        out.has_fallback = pair_of(json.at("msbt_lang_fallback"), out.fallback);
+    if (const auto fallback_it = json.find("msbt_lang_fallback");
+        fallback_it != json.end()) {
+        out.has_fallback = pair_of(*fallback_it, out.fallback);
     }
-    if (json.contains("msbt_icons") && json.at("msbt_icons").is_object()) {
-        const auto& icons = json.at("msbt_icons");
-        out.icon_font = icons.value("font", std::string{});
-        if (icons.contains("tag") && icons.at("tag").is_array() && icons.at("tag").size() == 2 &&
-            icons.at("tag")[0].is_number_unsigned() && icons.at("tag")[1].is_number_unsigned()) {
-            out.icon_group = static_cast<u16>(icons.at("tag")[0].get<u32>());
-            out.icon_type = static_cast<u16>(icons.at("tag")[1].get<u32>());
+    if (const auto icons_it = json.find("msbt_icons");
+        icons_it != json.end() && icons_it->is_object()) {
+        const auto& icons = *icons_it;
+        out.icon_font = StringOr(icons, "font"); // r120 (05-4)
+        if (out.icon_font.size() > 1024) { // r148 (05-6)
+            out.icon_font.clear();
         }
-        if (icons.contains("glyphs") && icons.at("glyphs").is_object()) {
-            for (const auto& [key, value] : icons.at("glyphs").items()) {
+        // r120 (05-5): get<u32> wrapped 4294967297 to 1 (then to
+        // u16): a tag the package never wrote. Judge in u64.
+        if (const auto tag_it = icons.find("tag");
+            tag_it != icons.end() && tag_it->is_array() && tag_it->size() == 2 &&
+            (*tag_it)[0].is_number_unsigned() && (*tag_it)[1].is_number_unsigned()) {
+            const u64 group = (*tag_it)[0].get<u64>();
+            const u64 type = (*tag_it)[1].get<u64>();
+            if (group <= 0xFFFF && type <= 0xFFFF) {
+                out.icon_group = static_cast<u16>(group);
+                out.icon_type = static_cast<u16>(type);
+            }
+        }
+        if (const auto glyphs_it = icons.find("glyphs");
+            glyphs_it != icons.end() && glyphs_it->is_object()) {
+            for (const auto& [key, value] : glyphs_it->items()) {
+                if (out.icon_glyphs.size() >= 4096) { // r148 (05-6)
+                    break;
+                }
+                // r120 (05-5): strtoul saturated on overflow and
+                // the u32 cast wrapped it onto another index;
+                // "U+100000041" wrapped to 'A' the same way.
                 const bool hex = key.starts_with("0x") || key.starts_with("0X");
-                char* end = nullptr;
-                const unsigned long index = std::strtoul(key.c_str(), &end, hex ? 16 : 10);
-                if (end == key.c_str() || *end != '\0' || !value.is_string()) {
+                u32 index = 0;
+                bool index_ok;
+                if (hex) {
+                    index_ok = ParseHexCapped(std::string_view{key}.substr(2),
+                                              std::numeric_limits<u32>::max(), index);
+                } else {
+                    index_ok = !key.empty() &&
+                               std::all_of(key.begin(), key.end(), [](char c) {
+                                   return c >= '0' && c <= '9';
+                               });
+                    u64 parsed = 0;
+                    if (index_ok) {
+                        for (const char c : key) {
+                            parsed = parsed * 10 + static_cast<u64>(c - '0');
+                            if (parsed > std::numeric_limits<u32>::max()) {
+                                index_ok = false;
+                                break;
+                            }
+                        }
+                        index = static_cast<u32>(parsed);
+                    }
+                }
+                if (!index_ok || !value.is_string()) {
                     continue;
                 }
-                const std::string glyph = value.get<std::string>();
+                const std::string& glyph =
+                    value.get_ref<const std::string&>();
                 char32_t code = 0;
                 if (glyph.size() > 2 && (glyph[0] == 'U' || glyph[0] == 'u') && glyph[1] == '+') {
-                    code = static_cast<char32_t>(std::strtoul(glyph.c_str() + 2, nullptr, 16));
+                    u32 parsed = 0;
+                    if (ParseHexCapped(std::string_view{glyph}.substr(2), 0xFFFF, parsed)) {
+                        code = static_cast<char32_t>(parsed);
+                    }
                 } else if (!glyph.empty()) {
                     size_t i = 0;
                     code = Msbt::NextUtf8(glyph, i);
                 }
                 if (code != 0 && code < 0x10000) {
-                    out.icon_glyphs[static_cast<u32>(index)] = code;
+                    out.icon_glyphs[index] = code;
                 }
             }
         }
@@ -2627,8 +3087,8 @@ void ParseMsbtConfig(const nlohmann::json& json, MsbtConfig& out) {
         LOG_DEBUG(Core,
                   "DSMod: msbt text: {} file(s), {} language entr(ies), fallback {}/{}, icon font "
                   "'{}' tag {}.{} with {} glyph(s)",
-                  out.files.size(), out.langs.size(), out.fallback.first, out.fallback.second,
-                  out.icon_font, out.icon_group, out.icon_type, out.icon_glyphs.size());
+                  out.files.size(), out.langs.size(), BoundedForLog(out.fallback.first),
+                  BoundedForLog(out.fallback.second), BoundedForLog(out.icon_font), out.icon_group, out.icon_type, out.icon_glyphs.size());
     }
 }
 
@@ -2636,10 +3096,10 @@ void ParseMsbtConfig(const nlohmann::json& json, MsbtConfig& out) {
 
 void ParseManifestExtras(const nlohmann::json& json, Manifest& manifest) {
     if (manifest.font_metrics_src.empty()) {
-        manifest.font_metrics_src = json.value("font_metrics_src", std::string{});
+        manifest.font_metrics_src = StringOr(json, "font_metrics_src"); // r120 (05-4)
     }
     if (manifest.font_atlas_src.empty()) {
-        manifest.font_atlas_src = json.value("font_atlas_src", std::string{});
+        manifest.font_atlas_src = StringOr(json, "font_atlas_src"); // r120 (05-4)
     }
     // A BFFNT carries its own sheets, whether it is the file itself ("x.bffnt", "x.bffnt#...") or
     // a member of an archive ("FontData.szs#TitleFont60.bffnt").
@@ -2653,82 +3113,168 @@ void ParseManifestExtras(const nlohmann::json& json, Manifest& manifest) {
 
     ParseMsbtConfig(json, manifest.msbt);
     manifest.composites.clear();
-    if (!json.contains("composites") || !json.at("composites").is_object()) {
+    const auto composites_it = json.find("composites");
+    if (composites_it == json.end() || !composites_it->is_object()) {
         return;
     }
     const auto color = [](const nlohmann::json& j, const char* key, u32 fallback) -> u32 {
-        if (!j.contains(key)) {
+        // r155 (05-3): un find, no contains+at.
+        const auto it = j.find(key);
+        if (it == j.end()) {
             return fallback;
         }
-        const auto& v = j.at(key);
+        const auto& v = *it;
+        // r120 (05-3): get<u32> wrapped an unsigned past u32 and
+        // strtoul wrapped a 9-digit hex (and took "-1") onto a
+        // colour the package never wrote.
         if (v.is_number_unsigned()) {
-            return v.get<u32>();
+            const u64 raw = v.get<u64>();
+            return raw <= std::numeric_limits<u32>::max() ? static_cast<u32>(raw) : fallback;
         }
         if (!v.is_string()) {
             return fallback;
         }
-        std::string text = v.get<std::string>();
+        // r155 (05-3): copia entera y erase(begin) que la
+        // desplazaba, para un hex de <=8 dígitos (un color
+        // artesanal de megas se copiaba y desplazaba por
+        // composite). Vista sin el «#»; mismo veredicto.
+        std::string_view text = v.get_ref<const std::string&>();
         if (!text.empty() && text.front() == '#') {
-            text.erase(text.begin());
+            text.remove_prefix(1);
         }
-        char* end = nullptr;
-        const u32 raw = static_cast<u32>(std::strtoul(text.c_str(), &end, 16));
-        if (text.empty() || end == nullptr || *end != '\0') {
+        u32 raw = 0;
+        if (!ParseHexCapped(text, std::numeric_limits<u32>::max(), raw)) {
             return fallback;
         }
         return text.size() <= 6 ? (0xFF000000u | raw) : raw;
     };
     const auto quad = [](const nlohmann::json& j, const char* key, std::array<float, 4>& out) {
-        if (j.contains(key) && j.at(key).is_array() && j.at(key).size() == 4) {
-            for (size_t i = 0; i < 4; ++i) {
-                out[i] = static_cast<float>(j.at(key)[i].get<double>());
-            }
+        // r120 (05-2): get<double> on a mistyped element threw
+        // the package away and an inf element entered the rect.
+        // All four finite numbers, or the default stays.
+        // r155 (05-3): la clave se buscaba hasta ocho veces
+        // por quad (cuatro quads por capa) y get<double>
+        // corría dos veces por elemento. Un find y un get.
+        const auto it = j.find(key);
+        if (it == j.end() || !it->is_array() || it->size() != 4) {
+            return;
         }
+        std::array<float, 4> next{};
+        for (size_t i = 0; i < 4; ++i) {
+            const auto& v = (*it)[i];
+            if (!v.is_number()) {
+                return;
+            }
+            const double d = v.get<double>();
+            // r121 (05-3): finite as double is not finite as
+            // float -- 1e300 entered the rect as inf.
+            if (!std::isfinite(static_cast<float>(d))) {
+                return;
+            }
+            next[i] = static_cast<float>(d);
+        }
+        out = next;
     };
-    for (const auto& [name, cj] : json.at("composites").items()) {
-        if (!cj.is_object()) {
+    for (const auto& [name, cj] : composites_it->items()) {
+        // r148 (05-5): sin topes, decenas de miles de capas
+        // mínimas entraban y cada paso escaneaba capas × capas
+        // buscando máscaras/duplicadas. Cotas defensivas, no
+        // verificadas contra el paquete legítimo mayor.
+        if (manifest.composites.size() >= 1024) {
+            break;
+        }
+        if (!cj.is_object() || name.size() > 256) {
             continue;
         }
         auto def = std::make_shared<CompositeDef>();
         def->name = name;
-        def->w = std::min<u32>(cj.value("w", 0u), 8192);
-        def->h = std::min<u32>(cj.value("h", 0u), 8192);
+        def->w = BoundedU32(cj, "w", 8192); // r120 (05-1)
+        def->h = BoundedU32(cj, "h", 8192);
         // r97: 8192x8192 pasaba el tope por eje y cada canvas/raster del composite asignaba 256 MB (varios a la vez: jetsam). Mismo tope de píxeles que una imagen suelta (arriba).
         if (static_cast<u64>(def->w) * def->h > 32ULL * 1024 * 1024) {
-            LOG_WARNING(Core, "DSMod: composite '{}' {}x{} over the pixel cap, skipped", name, def->w, def->h);
+            LOG_WARNING(Core, "DSMod: composite '{}' {}x{} over the pixel cap, skipped",
+                        BoundedForLog(name), def->w, def->h);
             continue;
         }
         def->background = color(cj, "background", 0);
-        def->flat = cj.value("flat", false);
-        if (cj.contains("levels") && cj.at("levels").is_array()) {
-            for (const auto& lv : cj.at("levels")) {
-                if (lv.is_number()) {
-                    def->levels.push_back(static_cast<float>(lv.get<double>()));
+        def->flat = BoolOr(cj, "flat", false); // r120 (05-1)
+        if (const auto levels = cj.find("levels");
+            levels != cj.end() && levels->is_array()) { // r155 (05-4)
+            for (const auto& lv : *levels) {
+                if (def->levels.size() >= 64) { // r148 (05-5)
+                    break;
+                }
+                if (lv.is_number()) { // r155 (05-4): un get, no dos
+                    const float f = static_cast<float>(lv.get<double>());
+                    if (std::isfinite(f)) { // r120 (05-2), r121 (05-3)
+                        def->levels.push_back(f);
+                    }
                 }
             }
         }
-        if (cj.contains("layers") && cj.at("layers").is_array()) {
-            for (const auto& lj : cj.at("layers")) {
+        if (const auto layers = cj.find("layers");
+            layers != cj.end() && layers->is_array()) { // r155 (05-4)
+            for (const auto& lj : *layers) {
+                if (def->layers.size() >= 256) { // r148 (05-5)
+                    break;
+                }
+                if (!lj.is_object()) {
+                    continue; // r120 (05-1): value<T> on it threw
+                }
+                // r155 (05-4): src/mask/binds se copiaban
+                // enteros con StringOr antes de la cota de
+                // 1024 de abajo (una capa artesanal con
+                // cadenas de megas, 256 capas x 1024
+                // composites). La cota por referencia
+                // primero: el mismo rechazo y el mismo
+                // aviso, sin copiar ni juzgar quads.
+                const auto pasa1024 = [&lj](const char* key) {
+                    const auto it = lj.find(key);
+                    return it != lj.end() && it->is_string() &&
+                           it->get_ref<const std::string&>().size() > 1024;
+                };
+                if (pasa1024("src") || pasa1024("mask_src") ||
+                    pasa1024("show_bind") || pasa1024("hide_bind")) {
+                    LOG_WARNING(Core, "DSMod: composite '{}' layer {} has no src or rect",
+                                BoundedForLog(name), def->layers.size());
+                    continue;
+                }
                 CompositeLayer layer;
-                layer.src = lj.value("src", std::string{});
+                layer.src = StringOr(lj, "src");
                 quad(lj, "rect", layer.rect);
                 quad(lj, "src_rect", layer.src_rect);
                 quad(lj, "src_px", layer.src_px);
-                layer.mask_src = lj.value("mask_src", std::string{});
+                layer.mask_src = StringOr(lj, "mask_src");
                 quad(lj, "mask_src_rect", layer.mask_src_rect);
-                layer.show_bind = lj.value("show_bind", std::string{});
-                layer.hide_bind = lj.value("hide_bind", std::string{});
-                layer.fade_ms = lj.value("fade_ms", 0u);
-                layer.opacity = static_cast<float>(lj.value("opacity", 1.0));
-                if (layer.src.empty() || layer.rect[2] <= 0.0f || layer.rect[3] <= 0.0f) {
-                    LOG_WARNING(Core, "DSMod: composite '{}' layer {} has no src or rect", name,
-                                def->layers.size());
+                layer.show_bind = StringOr(lj, "show_bind");
+                layer.hide_bind = StringOr(lj, "hide_bind");
+                layer.fade_ms = BoundedU32(lj, "fade_ms",
+                                           std::numeric_limits<u32>::max()); // r120 (05-1)
+                // r120 (05-2): a mistyped/inf opacity threw or
+                // entered; finite number or the default 1.
+                // r155 (05-4): un find y un get, no tres
+                // búsquedas y dos get por capa.
+                layer.opacity = 1.0f; // r121 (05-3): finite as float, as quad
+                if (const auto op = lj.find("opacity");
+                    op != lj.end() && op->is_number()) {
+                    const float f = static_cast<float>(op->get<double>());
+                    if (std::isfinite(f)) {
+                        layer.opacity = f;
+                    }
+                }
+                if (layer.src.empty() || layer.src.size() > 1024 ||
+                    layer.mask_src.size() > 1024 || layer.show_bind.size() > 1024 ||
+                    layer.hide_bind.size() > 1024 || // r148 (05-5)
+                    layer.rect[2] <= 0.0f || layer.rect[3] <= 0.0f) {
+                    LOG_WARNING(Core, "DSMod: composite '{}' layer {} has no src or rect",
+                                BoundedForLog(name), def->layers.size());
                     continue;
                 }
                 def->layers.push_back(std::move(layer));
             }
         }
-        LOG_DEBUG(Core, "DSMod: composite '{}' {}x{} with {} layer(s)", name, def->w, def->h,
+        LOG_DEBUG(Core, "DSMod: composite '{}' {}x{} with {} layer(s)", BoundedForLog(name), def->w,
+                  def->h,
                   def->layers.size());
         manifest.composites.emplace(name, std::move(def));
     }

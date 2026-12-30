@@ -15,8 +15,16 @@
 #include "pnrt_services.h" // PNRT
 #include <algorithm>
 #include <chrono>
+#include <iterator> // r138 (05-4): std::size below
 #include <limits>
 #include <mutex>
+#include <cstddef> // r128 (05-5): std::size_t below, not via transitive headers
+#include <memory> // r128 (05-5): std::shared_ptr/std::make_shared below, not via transitive headers
+#include <string> // r128 (05-5): std::string below, not via transitive headers
+#include <string_view> // r128 (05-5): std::string_view below, not via transitive headers
+#include <utility> // r128 (05-5): std::move below, not via transitive headers
+#include <vector> // r128 (05-5): std::vector below, not via transitive headers
+#include <ratio> // r131 (05-5): std::milli below, not via transitive headers
 
 #include "common/logging.h"
 #include "common/settings.h"
@@ -77,6 +85,12 @@ public:
             {
                 std::scoped_lock lock{mutex};
                 got = base->Read(data + done, want, offset + done);
+            }
+            // r112 (05-1): a base file reporting more than asked
+            // (ProviderFile already clamps this) made the caller
+            // believe bytes past its buffer were read.
+            if (got > want) {
+                got = want;
             }
             done += got;
             if (got != want) {
@@ -171,9 +185,11 @@ FileSys::VirtualDir BuildAoc(Core::System& system, u64 program_id) {
         return nullptr;
     }
     const auto& provider = system.GetContentProvider();
+    const auto aoc_entries =
+        provider.ListEntriesFilter(FileSys::TitleType::AOC, FileSys::ContentRecordType::Data);
     std::vector<u64> aoc_ids;
-    for (const auto& entry :
-         provider.ListEntriesFilter(FileSys::TitleType::AOC, FileSys::ContentRecordType::Data)) {
+    aoc_ids.reserve(std::size(aoc_entries)); // r138 (05-4)
+    for (const auto& entry : aoc_entries) {
         if (FileSys::GetBaseTitleID(entry.title_id) != base_title) {
             continue;
         }

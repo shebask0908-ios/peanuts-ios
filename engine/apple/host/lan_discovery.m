@@ -56,6 +56,7 @@ typedef struct {
 } lan_svc;
 
 static pthread_mutex_t g_life = PTHREAD_MUTEX_INITIALIZER;
+static char g_saved_peers[256];   /* r123 (04-5): guardados sin setenv (carrera con getenv ajenos); bajo g_life */
 static dispatch_queue_t g_queue;
 static const void *g_queue_key = &g_queue_key;
 static int g_running, g_advertise;
@@ -101,7 +102,13 @@ static int64_t g_in_due[LAN_IN_MAX];
 
 static int lan_wanted(void) {
     const char *v = getenv("DM_NETWORK");
-    return v && !strcmp(v, "lan");
+    /* r227 (04-8): " lan"/"lan\r\n" de env.txt no encendia LAN y el
+     * strcmp escaneaba un env enorme entero por tres letras. */
+    if (!v || strnlen(v, 257) > 256) return 0;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+    size_t n = strlen(v);
+    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\r' || v[n - 1] == '\n')) n--;
+    return n == 3 && !strncmp(v, "lan", 3);
 }
 static int on_queue(void) { return dispatch_get_specific(g_queue_key) != NULL; }
 static int64_t now_ms(void) {
@@ -215,8 +222,18 @@ static void ensure_instance(void) {
 
 static void parse_explicit(void) {
     g_nexplicit = 0;
-    const char *s = getenv("DM_LAN_PEERS");
-    if (s && *s && strlen(s) < 256) {   // r77
+    char saved[256];
+    pthread_mutex_lock(&g_life);
+    snprintf(saved, sizeof saved, "%s", g_saved_peers);
+    pthread_mutex_unlock(&g_life);
+    const char *env = getenv("DM_LAN_PEERS");
+    const char *s = env ? env : saved;
+    size_t sn = s ? strnlen(s, 256) : 0;   /* r227 (04-8): strlen entero (dos veces) de un env enorme para rechazarlo por largo */
+    if (sn >= 256) {   /* r123 (04-5): se ignoraban todos en silencio */
+        static int said;
+        if (!said++) fprintf(stderr, "lan: [RED] DM_LAN_PEERS does not fit; explicit peers ignored (not truncated to other peers)\n");
+    }
+    if (sn && sn < 256) {   // r77
         char buf[256];
         snprintf(buf, sizeof buf, "%s", s);
         char *save = NULL;
@@ -1052,9 +1069,18 @@ static void take_interfaces(nw_path_t path, const lan_if *eligible, int neligibl
         // Discovery's Wi-Fi route goes first, even if aliases filled the snapshot before it.
         int i = 0;
         while (i < next.nif && (next.ifs[i].index != wifi_route.index || next.ifs[i].addr != wifi_route.addr)) i++;
-        if (i == LAN_IF_MAX) i--;
-        else if (i == next.nif) next.nif++;
-        next.ifs[i] = next.ifs[0];
+        /* r123 (04-4): con la tabla llena y la ruta wifi fuera,
+         * i-- duplicaba ifs[0] en el ultimo hueco y perdia la
+         * ruta que estaba ahi. Encontrada: intercambio con el 0.
+         * No encontrada: desplazar a la derecha (cae solo la
+         * ultima si esta llena) y wifi primero. */
+        if (i < next.nif) {
+            next.ifs[i] = next.ifs[0];
+        } else {
+            int keep = next.nif < LAN_IF_MAX ? next.nif : LAN_IF_MAX - 1;
+            for (int k = keep; k > 0; k--) next.ifs[k] = next.ifs[k - 1];
+            if (next.nif < LAN_IF_MAX) next.nif++;
+        }
         next.ifs[0] = wifi_route;
         next.wifi_index = wifi_route.index;
     }
@@ -1195,15 +1221,33 @@ void dm_lan_apply_saved_peers(void) {
     if (!lan_wanted()) return;
     if (!getenv("DM_LAN_PEERS")) {
         const char *ignore = getenv("DM_SAVED_CHOICES");
+        /* r123 (04-5): como el front (DmGamepad): 0 ignora lo
+         * guardado, 1/ausente lo respeta, basura se dice y se respeta. */
+        int respect = 1;
+        /* r227 (04-8): el valor crudo iba al log (un salto/control de
+         * env.txt forjaba lineas) y " 0"/"0\r\n" no ignoraba lo guardado. */
+        if (ignore && strnlen(ignore, 257) > 256) ignore = "largo";
+        if (ignore) { while (*ignore == ' ' || *ignore == '\t' || *ignore == '\r' || *ignore == '\n') ignore++; }
+        size_t ign = ignore ? strlen(ignore) : 0;
+        while (ign && (ignore[ign - 1] == ' ' || ignore[ign - 1] == '\t' || ignore[ign - 1] == '\r' || ignore[ign - 1] == '\n')) ign--;
+        if (ign == 1 && ignore[0] == '0') respect = 0;
+        else if (ign && !(ign == 1 && ignore[0] == '1')) {
+            static _Atomic int said;
+            if (!atomic_exchange(&said, 1)) fprintf(stderr, "lan: [RED] DM_SAVED_CHOICES is not 0/1; saved peers respected\n");
+        }
         CFBundleRef bundle = CFBundleGetMainBundle();
         CFStringRef domain = bundle ? CFBundleGetIdentifier(bundle) : NULL;
-        if (!(ignore && !strcmp(ignore, "0")) && domain) {
+        if (respect && domain) {
             CFPreferencesAppSynchronize(domain);
             CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("launcher.DM_LAN_PEERS"), domain);
             if (value) {
                 if (CFGetTypeID(value) == CFStringGetTypeID()) {
                     char buf[256];
-                    if (CFStringGetCString((CFStringRef)value, buf, sizeof buf, kCFStringEncodingUTF8) && buf[0]) setenv("DM_LAN_PEERS", buf, 0);
+                    if (CFStringGetCString((CFStringRef)value, buf, sizeof buf, kCFStringEncodingUTF8) && buf[0]) {
+                        pthread_mutex_lock(&g_life);
+                        if (!g_saved_peers[0]) snprintf(g_saved_peers, sizeof g_saved_peers, "%s", buf);
+                        pthread_mutex_unlock(&g_life);
+                    }
                 }
                 CFRelease(value);
             }

@@ -1,3 +1,4 @@
+import Combine // r134 (06-2): ObservableObject/@Published abajo, no via SwiftUI
 import Darwin
 import Foundation
 import SwiftUI
@@ -40,7 +41,7 @@ final class ConstructorJuego: ObservableObject {
     struct Etapa: Identifiable, Sendable {
         let clave: String
         let texto: String
-        let estado: String // listo | en_marcha | pendiente | error
+        let estado: String // listo | en_marcha | pendiente | error | cancelado
         var id: String { clave }
     }
 
@@ -184,6 +185,18 @@ final class ConstructorJuego: ObservableObject {
     /// trabajo que el JSON describe, no las del último encolado.
     fileprivate var detalleEntradasPorTrabajo: [String: String] = [:]
 
+    /// ¿Ese juego ya está en la cola viva? Sin
+    /// refrescar ni limpiar (r234-07.1): «Construir
+    /// todo» repetido lo cuenta como encolado en vez
+    /// de saltado con motivo; un resto de trabajo ya
+    /// terminado (sin cola viva) no cuenta y
+    /// motivoSiYaEnCola lo limpia al encolar.
+    func yaEnCola(titleID: String) -> Bool {
+        let titleID = Self.tituloASCII(titleID) ?? titleID
+        return trabajosEnCola.contains(titleID)
+            && (enMarcha || esperandoPermiso || enCola > 0)
+    }
+
     /// Motivo si ese juego ya está en cola/en marcha; nil si puede
     /// encolar (un trabajo anterior ya terminado se limpia aquí,
     /// cerrando sus accesos antes de que se abran los nuevos).
@@ -309,8 +322,13 @@ final class ConstructorJuego: ObservableObject {
             detalle = "El constructor aún no está enlazado en esta compilación, así que no se ha construido nada."
             return detalle
         }
-        var error = [CChar](repeating: 0, count: 512)
-        let resultado: Int32 = conCadenas(
+        // r135 (06-1): sin poner a cero los 512; primer byte
+        // a cero e inicializados hasta el NUL del puente.
+        var resultado: Int32 = 0
+        let error = [CChar](unsafeUninitializedCapacity: 512) {
+            punteroError, inicializados in
+            punteroError[0] = 0
+            resultado = conCadenas(
             [titleID, nombre, rutaJuego, rutaClaves, rutaFirmware,
              directorioPack, directorioTrabajo, rutaKitLocal]
         ) { punteros in
@@ -333,10 +351,14 @@ final class ConstructorJuego: ObservableObject {
             peticion.storeBytes(
                 of: punteros[7].map(UnsafeRawPointer.init),
                 toByteOffset: 64, as: UnsafeRawPointer?.self)
-            return error.withUnsafeMutableBufferPointer { buffer in
-                encolar(peticion.baseAddress, buffer.baseAddress,
-                        buffer.count)
+            return encolar(peticion.baseAddress,
+                           punteroError.baseAddress,
+                           punteroError.count)
             }
+            var n = 0
+            while n < punteroError.count
+                    && punteroError[n] != 0 { n += 1 }
+            inicializados = min(n + 1, punteroError.count)
         }
         if resultado <= 0 {
             let motivo = Self.textoSeguro(textoDeBufferC(error), tope: 2048)
@@ -445,20 +467,32 @@ final class ConstructorJuego: ObservableObject {
             registrarFalloDeEstado()
             return
         }
-        var buffer = [CChar](repeating: 0, count: necesarios + 1)
+        // r134 (06-7): sin poner a cero hasta 1 MiB (dos veces
+        // si crece); el puente copia min(longitud, capacidad-1)
+        // y termina en NUL, y solo ese prefijo se inicializa.
+        let leer: (Int) -> ([CChar], Int) = { capacidad in
+            var escritos = 0
+            let bufer = [CChar](
+                unsafeUninitializedCapacity: capacidad
+            ) { puntero, inicializados in
+                escritos = funcion(puntero.baseAddress, capacidad)
+                inicializados = escritos > 0
+                    ? min(escritos, capacidad - 1) + 1 : 0
+            }
+            return (bufer, escritos)
+        }
+        var (buffer, escritos) = leer(necesarios + 1)
         // El JSON puede crecer entre medir y copiar (detalle
         // nuevo): la segunda llamada devuelve lo que haría
         // falta y se ignoraba, así que el truncado no parseaba
         // y el sondeo enseñaba el estado viejo un ciclo más
         // (o para siempre si era el refresco al abrir).
-        let escritos = funcion(&buffer, buffer.count)
         if escritos >= buffer.count {
             guard escritos <= 1 << 20 else {
                 registrarFalloDeEstado()
                 return
             }
-            buffer = [CChar](repeating: 0, count: escritos + 1)
-            _ = funcion(&buffer, buffer.count)
+            (buffer, _) = leer(escritos + 1)
         }
         let json = textoDeBufferC(buffer)
         guard let datos = json.data(using: .utf8),
@@ -598,20 +632,26 @@ final class ConstructorJuego: ObservableObject {
             var claves: Set<String> = []
             // Tope de filas: el JSON admite 1 MiB y miles de
             // etapas colgaban el ForEach de la tarjeta.
-            let etapasNuevas = lista.prefix(64).compactMap { fila in
+            // r192 (01-5): prefix(64) antes de filtrar perdía
+            // etapas válidas tras 64 filas vacías/duplicadas
+            // (y si todas caían se fingía el estado anterior).
+            // Recorrer hasta reunir 64 válidas y parar ahí.
+            var etapasNuevas: [Etapa] = []
+            for fila in lista {
+                if etapasNuevas.count >= 64 { break }
                 // Truncar antes del conjunto: dos claves que
                 // diferían tras el carácter 64 daban el mismo
                 // id de ForEach.
                 let clave = String((fila["clave"] as? String
                     ?? "").prefix(64))
                 guard !clave.isEmpty, claves.insert(clave).inserted
-                else { return nil }
-                return Etapa(
+                else { continue }
+                etapasNuevas.append(Etapa(
                     clave: clave,
                     texto: Self.textoSeguro(
                         fila["texto"] as? String ?? "", tope: 256),
                     estado: String((fila["estado"] as? String
-                        ?? "pendiente").prefix(64)))
+                        ?? "pendiente").prefix(64))))
             }
             // Todas inválidas: se quedan las de antes, no una
             // tarjeta sin pasos fingiendo que no hay trabajo.
@@ -664,6 +704,13 @@ final class ConstructorJuego: ObservableObject {
     }
 
     private func arrancarSondeo() {
+        // r218 (01-4): trabajo nuevo encolado, cuenta
+        // nueva: sin reset, los 40 fallos del trabajo
+        // anterior mataban el sondeo de este al primer
+        // fallo (registrarFalloDeEstado cancela y el
+        // detalle decía reabrir la pantalla recién
+        // encolado el trabajo).
+        fallosSeguidos = 0
         refrescar()
         iniciarTareaSondeo()
     }
@@ -785,12 +832,28 @@ struct VistaConstructorJuego: View {
                     if etapa.estado == "en_marcha" {
                         Text("\(constructor.porcentaje) %")
                             .monospacedDigit()
+                            // El % lo dice la barra con su
+                            // etiqueta (r108-07.10).
+                            .accessibilityHidden(true)
                     }
                 }
+                // Estado en palabras (r240-08.4):
+                // iba solo por icono y color, y
+                // VoiceOver paraba en el icono
+                // suelto y el texto sin decir si
+                // la etapa estaba hecha, en
+                // marcha, pendiente o fallida.
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(
+                    etapa.texto + ", "
+                        + textoEstadoEtapa(etapa.estado))
             }
             if constructor.enMarcha {
                 ProgressView(value: Double(constructor.porcentaje),
                              total: 100)
+                    .accessibilityLabel("Construcción")
+                    .accessibilityValue(
+                        "\(constructor.porcentaje) %")
             }
             if !constructor.detalle.isEmpty {
                 Text(constructor.detalle)
@@ -889,11 +952,23 @@ struct VistaConstructorJuego: View {
         }
     }
 
+    private func textoEstadoEtapa(
+        _ estado: String) -> String {
+        switch estado {
+        case "listo": return "hecha"
+        case "en_marcha": return "en marcha"
+        case "error": return "ha fallado"
+        case "cancelado": return "cancelada"
+        default: return "pendiente"
+        }
+    }
+
     private func simbolo(_ estado: String) -> String {
         switch estado {
         case "listo": return "checkmark.circle.fill"
         case "en_marcha": return "arrow.triangle.2.circlepath"
         case "error": return "exclamationmark.circle.fill"
+        case "cancelado": return "minus.circle.fill"
         default: return "circle"
         }
     }
@@ -1015,8 +1090,10 @@ extension ConstructorJuego {
                 .volumeAvailableCapacityForImportantUsage,
            libre < minimoMB * 1024 * 1024 {
             let mb = max(0, libre) / (1024 * 1024)
+            // «Al menos», no «más de» (r228-08.3):
+            // con exactamente el mínimo se construye.
             return "No hay espacio libre suficiente para construir: "
-                + "quedan \(mb) MB y hacen falta más de \(minimoMB) MB. "
+                + "quedan \(mb) MB y hacen falta al menos \(minimoMB) MB. "
                 + "Libera espacio y vuelve a intentarlo."
         }
         // Accesos de ESTE trabajo, sin pisar los de otros
@@ -1106,14 +1183,12 @@ extension ConstructorJuego {
             // Duplicada en APFS (caso o NFC/NFD): la misma
             // ruta con otra grafía pasaba el Set exacto y
             // pack_ios moría ya encolado en vez de pedir
-            // reescanear aquí. lowercased() no pliega ſ/ς/µ
-            // (en APFS son s/σ/μ): se pliegan a mano, como en
-            // clave_ruta_apfs del constructor C.
-            let claveRel = rel.lowercased()
-                .replacingOccurrences(of: "\u{17F}", with: "s")
-                .replacingOccurrences(of: "\u{3C2}", with: "\u{3C3}")
-                .replacingOccurrences(of: "\u{B5}", with: "\u{3BC}")
-                .decomposedStringWithCanonicalMapping
+            // reescanear aquí. La clave APFS compartida
+            // (r224-08.2): el plegado a mano de ſ/ς/µ
+            // dejaba «straße.nsp» y «strasse.nsp»
+            // —el mismo archivo en APFS— como dos
+            // entradas distintas.
+            let claveRel = ModKits.claveAPFS(rel)
             var esDirectorio: ObjCBool = false
             let existe = FileManager.default.fileExists(
                 atPath: carpeta.appendingPathComponent(rel).path,
@@ -1171,10 +1246,14 @@ extension ConstructorJuego {
                     .volumeAvailableCapacityForImportantUsage,
                libre < necesario {
                 deshacerAccesos()
+                // Sin MB truncados que se igualen
+                // (r228-08.2): hacen falta 512 MB y
+                // quedan 512 MB no decía qué liberar.
                 return "No hay espacio libre suficiente para "
-                    + "importar el juego: hacen falta unos "
-                    + "\(necesario / (1024 * 1024)) MB y quedan "
-                    + "\(max(0, libre) / (1024 * 1024)) MB. Libera espacio "
+                    + "importar el juego: "
+                    + textoEspacioInsuficiente(
+                        libre: libre, necesario: necesario)
+                    + " (estimado). Libera espacio "
                     + "y vuelve a intentarlo."
             }
         }
@@ -1202,12 +1281,34 @@ extension ConstructorJuego {
         let rutaEntradas = trabajo.appendingPathComponent("entradas.tsv")
         // Acotado: un entradas.tsv plantado de gigabytes se
         // leia entero en el hilo principal al encolar.
+        let valoresPrevios = try? rutaEntradas.resourceValues(
+            forKeys: [.fileSizeKey, .isRegularFileKey])
+        let tamanoPrevio = valoresPrevios?.fileSize ?? 0
         let entradasPrevias: Data? = {
-            let tamano = (try? rutaEntradas.resourceValues(
-                forKeys: [.fileSizeKey]).fileSize) ?? 0
-            guard tamano > 0, tamano <= 1 << 20 else { return nil }
+            guard tamanoPrevio > 0, tamanoPrevio <= 1 << 20
+            else { return nil }
             return try? Data(contentsOf: rutaEntradas)
         }()
+        // r217 (01-1): sin foto, el rollback de abajo leia
+        // «antes no habia archivo» y borraba un entradas.tsv
+        // previo demasiado grande o ilegible que este intento
+        // acababa de pisar. Si habia algo que no se pudo
+        // fotografiar (salvo un regular vacio, cuyo borrado
+        // equivale a restaurarlo), no se pisa ni se encola.
+        let habiaEntradas = FileManager.default.fileExists(
+            atPath: rutaEntradas.path)
+            || (try? FileManager.default
+                .destinationOfSymbolicLink(
+                    atPath: rutaEntradas.path)) != nil
+        let vacioRegular = valoresPrevios?.isRegularFile == true
+            && tamanoPrevio == 0
+        if habiaEntradas, entradasPrevias == nil, !vacioRegular {
+            deshacerAccesos()
+            return "No se pudo leer la lista de archivos "
+                + "anterior (entradas.tsv), así que no se ha "
+                + "pisado ni encolado nada. Revisa esa carpeta "
+                + "en Archivos y reintenta."
+        }
         let detallePrevio = detalleEntradasPorTrabajo[titleID]
         do {
             try Data(textoEntradas.utf8).write(
@@ -1350,8 +1451,8 @@ extension ConstructorJuego {
         // guardada y verificar los candidatos, y el kit se
         // encolaba con ese nivel aunque el feed se
         // rechazara después y la confianza se restaurara.
-        KitsPnk.cerrojoConfianza.lock()
-        defer { KitsPnk.cerrojoConfianza.unlock() }
+        KitsPnk.tomarCerrojoConfianza()
+        defer { KitsPnk.soltarCerrojoConfianza() }
         if !candidatos.isEmpty {
             do {
                 let aplicada = try FeedKits.aplicarConfianzaGuardada()

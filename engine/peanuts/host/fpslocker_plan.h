@@ -2,10 +2,22 @@
 // only before code is sealed.
 #ifndef DM_FPSLOCKER_PLAN_H
 #define DM_FPSLOCKER_PLAN_H
+/* r190 (04-6): autosuficiente con -std=c11 estricto (pread/O_CLOEXEC/
+ * strnlen/strtok_r no se declaran sin feature macros; el build real ya
+ * las define, esto solo cubre inclusion standalone/primera). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r197: si string.h entro antes sin feature macros */
+#endif
 #define FPW_PLAN_ROWS 512   // NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS 1.70 frame-skip plan = 283 rows
 #define FPW_PLAN_TEXT 65536   // 512 rows of about 60 characters
 #define FPW_AUX_PAGE 0x4000u
@@ -50,14 +62,32 @@ static inline int fpw_plan_parse(const char *spec, const char *build,
   char buf[FPW_PLAN_TEXT];
   if (!out)
     return -1;
-  if (!spec || !*spec) {
+  *out = plan;   /* r229 (04-3): un parse rechazado dejaba el plan anterior en out */
+  if (!spec) {
     *out = plan;
     return 0;
   }
-  if (strlen(spec) >= sizeof buf || spec[0] == ';' ||
-      spec[strlen(spec) - 1] == ';' || strstr(spec, ";;"))
+  /* r142 (04-1): espacios/CRLF de env.txt alrededor del spec lo
+   * hacian malformado entero (die en el loader); recorte exterior,
+   * como el resto de lectores. Solo-espacios = no puesto. */
+  if (strnlen(spec, FPW_PLAN_TEXT + 257) > FPW_PLAN_TEXT + 256) return -1;   /* r197 (04-4): el recorte de cabeza escaneaba un spec enorme de espacios antes del strnlen de r194 (como aspect r195) */
+  while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;   /* r154 (04-5): CRLF inicial */
+  size_t sl = strnlen(spec, sizeof buf);   /* r194 (04-3): strlen escaneaba un spec enorme entero antes del tope de 64 KiB */
+  if (sl == sizeof buf) return -1;   /* r194 (04-3): pasado el tope no se mira la cola: un junk tras 64 KiB de espacios no se acepta en silencio */
+  while (sl && (spec[sl - 1] == ' ' || spec[sl - 1] == '\t' ||
+                spec[sl - 1] == '\r' || spec[sl - 1] == '\n')) sl--;
+  if (!sl) {
+    *out = plan;
+    return 0;
+  }
+  if (build) {   /* r229 (04-2): build no-32hex-minuscula casaba cero filas en silencio (gemelo de aspect r193) */
+    if (strnlen(build, 33) != 32) return -1;
+    for (unsigned i = 0; i < 32; i++) if (!strchr("0123456789abcdef", build[i])) return -1;
+  }
+  if (sl >= sizeof buf || spec[0] == ';' || spec[sl - 1] == ';')
     return -1;   // r30: strtok_r silently skipped empty rows
-  strcpy(buf, spec);
+  memcpy(buf, spec, sl); buf[sl] = 0;
+  if (strstr(buf, ";;")) return -1;
   char *save = NULL;
   for (char *line = strtok_r(buf, ";", &save); line;
        line = strtok_r(NULL, ";", &save)) {
@@ -156,26 +186,27 @@ static inline int fpw_plan_apply(const struct fpw_plan *plan, uint8_t *image,
     if (r->where == 'c' || r->where == 'd') {
       uint64_t base = r->where == 'c' ? code_off : data_off;
       uint64_t other = r->where == 'c' ? data_off : code_off;
-      if (r->off > FPW_AUX_PAGE - 4 || base < original_size ||
+      /* r191 (04-7): other > UINT64_MAX-AUX envolvia other+AUX y
+       * la condicion de solape salia falsa: la pagina aux forjada
+       * pasaba. Y un off no alineado a mano escribia la palabra
+       * desalineada (el parser lo exige, apply no). */
+      if (r->off > FPW_AUX_PAGE - 4 || (r->off & 3) || base < original_size ||
           base > UINT64_MAX - FPW_AUX_PAGE || !other ||
-          (base < other + FPW_AUX_PAGE && other < base + FPW_AUX_PAGE &&
-           other <= UINT64_MAX - FPW_AUX_PAGE))
+          other > UINT64_MAX - FPW_AUX_PAGE ||
+          (base < other + FPW_AUX_PAGE && other < base + FPW_AUX_PAGE))
         return -1;
     }
     uint64_t off = r->where == 'c'   ? code_off + r->off
                    : r->where == 'd' ? data_off + r->off
                                      : r->off;
     if (r->where != 'c' && r->where != 'd' &&
-        (off > original_size || original_size - off < 4))
+        ((off & 3) || off > original_size || original_size - off < 4))   /* r191 (04-7) */
       return -1;
     for (unsigned k = 0; k < n; k++)
       if (offsets[k] < off + 4 && off < offsets[k] + 4)
         return -4;   // r30/r75: two words for one (or overlapping) site: last silently won
     uint32_t old;
     memcpy(&old, image + off, 4);
-    if (r->where != 'c' && r->where != 'd' && old != r->expected &&
-        !((r->where == 'r' || r->where == 'o') && old == r->word))
-      return -2;
     if ((r->op == 'p' && r->arg >= FPW_AUX_PAGE) ||
         ((r->op == 'b' || r->op == 'l') && r->arg >= FPW_AUX_PAGE) ||
         ((r->op == 'q' || r->op == 't' || r->op == 'u') &&
@@ -201,6 +232,14 @@ static inline int fpw_plan_apply(const struct fpw_plan *plan, uint8_t *image,
       word = (r->op == 'l' || r->op == 'u' ? 0x94000000u : 0x14000000u) |
              ((uint32_t)(delta / 4) & 0x3ffffff);
     }
+    /* r234 (04-1): reaplicar el plan (o reintentar tras una
+     * aplicacion a medias) daba -2 en las filas 'm' ya escritas y el
+     * loader moria, aunque la imagen ya estaba en el estado pedido;
+     * solo 'r'/'o' aceptaban la palabra ya puesta. La palabra final
+     * computada (tambien la de un salto) vale como la esperada en
+     * todo sitio con expected; otra palabra sigue dando -2. */
+    if (r->where != 'c' && r->where != 'd' && old != r->expected && old != word)
+      return -2;
     offsets[n] = off;
     words[n++] = word;
   }

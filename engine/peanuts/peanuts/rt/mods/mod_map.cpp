@@ -24,13 +24,28 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv> // r184 (05-1): std::to_chars below
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <atomic> // r127 (05-6): direct, not via transitive headers
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional> // r132 (05-1): std::nullopt below, not via transitive headers
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 #include "common/stb.h"
 
 #include <chrono> // PNRT: the map raster's timing counters (snapshot log line)
+#include <new>    // r115 (05-10): bad_alloc from the icon reserve
 #include <cstdlib>
+#include <stddef.h> // r131 (05-3): size_t below, not via transitive headers
+#include <cstddef> // r131 (05-3): std::ptrdiff_t below, not via transitive headers
 #include "common/logging.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
@@ -41,6 +56,53 @@
 #include "video_core/gpu.h"
 
 namespace Core::Mods {
+namespace {
+// r176 (05-1): src/geo/area del paquete iban enteros al log
+// (sin cota individual; claves de modulo acuñadas por revision
+// inundaban y los controles suplantaban lineas), como
+// BoundedForLog (mod_actions.cpp). Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
+// r147 (05-10): FillTriangle y sus gemelos recorren la caja
+// envolvente entera de cada triángulo; un blob geo artesanal
+// (hasta 64 MiB) con millones de triángulos de pantalla
+// completa multiplicaba triángulos por píxeles y colgaba el
+// raster. Presupuesto de píxeles de caja examinados por
+// construcción; pasado, la construcción se abandona (sin
+// raster/máscara/borde) en vez de colgar. Cota defensiva, no
+// verificada contra el paquete legítimo mayor.
+constexpr u64 kTriBoxBudget = u64{1} << 27;
+struct TriBudget {
+    u64 left = kTriBoxBudget;
+    // Cobra la caja [x0..x1]x[y0..y1] recortada a w x h.
+    bool Charge(s64 x0, s64 y0, s64 x1, s64 y1, s64 w, s64 h) {
+        const s64 cx0 = std::max<s64>(0, std::min(x0, x1));
+        const s64 cy0 = std::max<s64>(0, std::min(y0, y1));
+        const s64 cx1 = std::min(w - 1, std::max(x0, x1));
+        const s64 cy1 = std::min(h - 1, std::max(y0, y1));
+        if (cx1 < cx0 || cy1 < cy0) {
+            return true;
+        }
+        const u64 box = static_cast<u64>(cx1 - cx0 + 1) *
+                        static_cast<u64>(cy1 - cy0 + 1);
+        if (box > left) {
+            return false;
+        }
+        left -= box;
+        return true;
+    }
+};
+} // namespace
 
 void ModRuntime::MarkVisitedAt(const std::string& area, float wx, float wy) {
     // Guards map_visited (mutated below) and, via GeometryMask(), map_geometry. Recursive:
@@ -56,12 +118,14 @@ void ModRuntime::MarkVisitedAt(const std::string& area, float wx, float wy) {
     }
     const float span_x = a->second.max_x - a->second.min_x;
     const float span_y = a->second.max_y - a->second.min_y;
-    if (span_x <= 0.0f || span_y <= 0.0f) {
+    // r115 (05-1): NaN passes every range test below and the cast
+    // to int of NaN is UB; a non-finite position/area is off-map.
+    if (!std::isfinite(span_x) || !std::isfinite(span_y) || span_x <= 0.0f || span_y <= 0.0f) {
         return;
     }
     const float u = (wx - a->second.min_x) / span_x; // 0..1 left->right
     const float v = (wy - a->second.min_y) / span_y; // 0..1 bottom->top
-    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
+    if (!std::isfinite(u) || !std::isfinite(v) || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
         return; // player is not on this area's map (e.g. a transition)
     }
     auto& grid = map_visited[area];
@@ -91,6 +155,8 @@ void ModRuntime::MarkVisitedAt(const std::string& area, float wx, float wy) {
     };
     std::vector<int> step(static_cast<size_t>(Cols) * Rows, -1);
     std::vector<std::pair<int, int>> queue{{col, row}};
+    // r141 (05-1): a lo sumo el rombo de radio MaxSteps.
+    queue.reserve(1 + 2 * static_cast<size_t>(MaxSteps) * (MaxSteps + 1));
     step[idx(col, row)] = 0;
     reveal(col, row); // the player's own cell, even at a doorway/edge
     for (size_t qi = 0; qi < queue.size(); ++qi) {
@@ -149,14 +215,28 @@ const std::vector<u8>& ModRuntime::GeometryMask(const std::string& area) {
                     return static_cast<s32>((VisitedGrid::Rows - 1) -
                                             static_cast<s64>(t) * (VisitedGrid::Rows - 1) / 65535);
                 };
+                TriBudget budget; // r147 (05-10)
+                bool over = false;
                 for (u32 i = 0; i + 2 < ic; i += 3) {
                     const u32 x = is[i], y = is[i + 1], z = is[i + 2];
                     if (x >= vc || y >= vc || z >= vc) {
                         continue;
                     }
-                    c.FillTriangle(gx(vs[x * 2]), gy(vs[x * 2 + 1]), gx(vs[y * 2]),
-                                   gy(vs[y * 2 + 1]), gx(vs[z * 2]), gy(vs[z * 2 + 1]),
-                                   0xFFFFFFFFu);
+                    const s32 x0 = gx(vs[x * 2]), y0 = gy(vs[x * 2 + 1]);
+                    const s32 x1 = gx(vs[y * 2]), y1 = gy(vs[y * 2 + 1]);
+                    const s32 x2 = gx(vs[z * 2]), y2 = gy(vs[z * 2 + 1]);
+                    if (!budget.Charge(std::min({x0, x1, x2}), std::min({y0, y1, y2}),
+                                       std::max({x0, x1, x2}), std::max({y0, y1, y2}),
+                                       VisitedGrid::Cols, VisitedGrid::Rows)) {
+                        over = true;
+                        break;
+                    }
+                    c.FillTriangle(x0, y0, x1, y1, x2, y2, 0xFFFFFFFFu);
+                }
+                if (over) {
+                    // Sin máscara parcial: una geometría a medias
+                    // revelaría a través de paredes.
+                    return map_geometry.emplace(area, std::vector<u8>{}).first->second;
                 }
                 const auto& px = c.Pixels();
                 for (size_t k = 0; k < mask.size() && k < px.size(); ++k) {
@@ -175,8 +255,16 @@ void FillPolyIntoMask(std::vector<u8>& mask, const std::vector<float>& poly, flo
                       float min_y, float span_x, float span_y) {
     constexpr int Cols = VisitedGrid::Cols, Rows = VisitedGrid::Rows;
     const size_t n = poly.size() / 2;
-    if (n < 3 || span_x <= 0.0f || span_y <= 0.0f) {
+    // r115 (05-2): a non-finite vertex/span gave inf/NaN grid
+    // points whose floor/ceil cast to int is UB before the clamp.
+    if (n < 3 || !std::isfinite(span_x) || !std::isfinite(span_y) || span_x <= 0.0f ||
+        span_y <= 0.0f || !std::isfinite(min_x) || !std::isfinite(min_y)) {
         return;
+    }
+    for (size_t k = 0; k < n * 2; ++k) {
+        if (!std::isfinite(poly[k])) {
+            return; // the whole polygon, not one vertex of it
+        }
     }
     std::vector<std::pair<float, float>> gp(n);
     for (size_t k = 0; k < n; ++k) {
@@ -188,16 +276,25 @@ void FillPolyIntoMask(std::vector<u8>& mask, const std::vector<float>& poly, flo
         miny = std::min(miny, p.second);
         maxy = std::max(maxy, p.second);
     }
-    const int r0 = std::clamp(static_cast<int>(std::floor(miny)), 0, Rows - 1);
-    const int r1 = std::clamp(static_cast<int>(std::ceil(maxy)), 0, Rows - 1);
+    // Clamp in float: finite vertices over a tiny span still
+    // overflow to +-inf grid points (r115, 05-2).
+    const int r0 =
+        static_cast<int>(std::clamp(std::floor(miny), 0.0f, static_cast<float>(Rows - 1)));
+    const int r1 =
+        static_cast<int>(std::clamp(std::ceil(maxy), 0.0f, static_cast<float>(Rows - 1)));
     std::vector<float> xs;
+    xs.reserve(n); // r136 (05-5): a lo sumo un cruce por arista y fila
     for (int ry = r0; ry <= r1; ++ry) {
         const float yc = static_cast<float>(ry) + 0.5f;
         xs.clear();
         for (size_t a = 0, b = n - 1; a < n; b = a++) {
             const float ya = gp[a].second, yb = gp[b].second;
             if ((ya > yc) != (yb > yc)) {
-                xs.push_back(gp[a].first + (yc - ya) / (yb - ya) * (gp[b].first - gp[a].first));
+                const float x =
+                    gp[a].first + (yc - ya) / (yb - ya) * (gp[b].first - gp[a].first);
+                if (x == x) { // NaN (inf-inf) would also break the sort's ordering
+                    xs.push_back(x);
+                }
             }
         }
         std::sort(xs.begin(), xs.end());
@@ -205,8 +302,10 @@ void FillPolyIntoMask(std::vector<u8>& mask, const std::vector<float>& poly, flo
             if (xs[k + 1] < 0.5f || xs[k] > static_cast<float>(Cols) - 0.5f) {
                 continue; // wholly off-grid: both ends would clamp to one edge cell and paint it
             }
-            const int cx0 = std::clamp(static_cast<int>(std::ceil(xs[k] - 0.5f)), 0, Cols - 1);
-            const int cx1 = std::clamp(static_cast<int>(std::floor(xs[k + 1] - 0.5f)), 0, Cols - 1);
+            const int cx0 = static_cast<int>(
+                std::clamp(std::ceil(xs[k] - 0.5f), 0.0f, static_cast<float>(Cols - 1)));
+            const int cx1 = static_cast<int>(
+                std::clamp(std::floor(xs[k + 1] - 0.5f), 0.0f, static_cast<float>(Cols - 1)));
             for (int cx = cx0; cx <= cx1; ++cx) {
                 mask[static_cast<size_t>(ry) * Cols + cx] = 1;
             }
@@ -217,10 +316,18 @@ void FillPolyIntoMask(std::vector<u8>& mask, const std::vector<float>& poly, flo
 /// A tunable colour times the factor the game's area-map raster applies (x6 water/heat/cold at
 /// main+0xEA2778, x3 the roaming EMMI colour at 0xEA3874), clamped per channel.
 u32 ScaleColor(u32 argb, float k) {
+    // r115 (05-3): the gains feeding this are read unbounded, so
+    // 1e300 arrived as inf and lround(255 * inf) is UB -- the
+    // clamp stood after it. Non-finite gain = 1, and the product
+    // is clamped in float before lround.
+    if (!std::isfinite(k)) {
+        k = 1.0f;
+    }
     u32 out = argb & 0xFF000000u;
     for (int sh = 0; sh <= 16; sh += 8) {
-        const int v = static_cast<int>(std::lround(static_cast<float>((argb >> sh) & 0xFF) * k));
-        out |= static_cast<u32>(std::clamp(v, 0, 255)) << sh;
+        const float scaled = static_cast<float>((argb >> sh) & 0xFF) * k;
+        const int v = static_cast<int>(std::lround(std::clamp(scaled, 0.0f, 255.0f)));
+        out |= static_cast<u32>(v) << sh;
     }
     return out;
 }
@@ -271,6 +378,8 @@ bool BuildBorderCoverage(const std::vector<u8>& blob, int width, int height,
     const auto to_sy = [&](u32 v) {
         return static_cast<s32>((height - 1) - static_cast<s64>(v) * (height - 1) / 65535) * S;
     };
+    TriBudget budget; // r147 (05-10)
+    bool over = false;
     const auto fill = [&](s32 x0, s32 y0, s32 x1, s32 y1, s32 x2, s32 y2, u8 value) {
         const s64 area =
             static_cast<s64>(x1 - x0) * (y2 - y0) - static_cast<s64>(y1 - y0) * (x2 - x0);
@@ -286,6 +395,11 @@ bool BuildBorderCoverage(const std::vector<u8>& blob, int width, int height,
         const s32 min_x = std::max(0, std::min({x0, x1, x2}));
         const s32 max_x = std::min(W - 1, std::max({x0, x1, x2}));
         if (min_y > max_y || min_x > max_x) {
+            return;
+        }
+        // r147 (05-10): presupuesto compartido geo+holes.
+        if (!budget.Charge(min_x, min_y, max_x, max_y, W, H)) {
+            over = true;
             return;
         }
         // Edge functions e_k = A_k * (y - y_k) - B_k * (x - x_k), stepped by -B_k along a row.
@@ -311,10 +425,16 @@ bool BuildBorderCoverage(const std::vector<u8>& blob, int width, int height,
         fill(to_sx(vs[a * 2]), to_sy(vs[a * 2 + 1]), to_sx(vs[b * 2]), to_sy(vs[b * 2 + 1]),
              to_sx(vs[c * 2]), to_sy(vs[c * 2 + 1]), 1);
     }
+    if (over) {
+        return false; // r147 (05-10): sin borde parcial
+    }
     // Holes: a living destructible's concealment polys / an undispelled vignette are walls as far
     // as the map is concerned -- cut them out of the silhouette so the outline runs around them.
     for (const auto& h : holes) {
         fill(to_sx(h[0]), to_sy(h[1]), to_sx(h[2]), to_sy(h[3]), to_sx(h[4]), to_sy(h[5]), 0);
+    }
+    if (over) {
+        return false; // r147 (05-10)
     }
     // Right/down dilation by S - 1 (see to_sx): a lattice-sampled pixel corner carries its pixel.
     for (int y = 0; y < H; ++y) {
@@ -368,11 +488,17 @@ bool BuildBorderCoverage(const std::vector<u8>& blob, int width, int height,
     }
     coverage.assign(static_cast<size_t>(width) * height, 0);
     weight.assign(static_cast<size_t>(width) * height, 0);
-    std::vector<u8> outline(static_cast<size_t>(W));
-    std::vector<u16> n_in(static_cast<size_t>(width)), n_out(static_cast<size_t>(width));
+    // r133 (05-7): sin inicializar; outline se sobrescribe
+    // entero por fila y n_in/n_out se ponen a cero por fila.
+    auto outline_buf = std::make_unique<u8[]>(static_cast<size_t>(W));
+    auto n_in_buf = std::make_unique<u16[]>(static_cast<size_t>(width));
+    auto n_out_buf = std::make_unique<u16[]>(static_cast<size_t>(width));
+    u8* const outline = outline_buf.get();
+    u16* const n_in = n_in_buf.get();
+    u16* const n_out = n_out_buf.get();
     for (int py = 0; py < height; ++py) {
-        std::fill(n_in.begin(), n_in.end(), u16{0});
-        std::fill(n_out.begin(), n_out.end(), u16{0});
+        std::fill(n_in, n_in + width, u16{0});
+        std::fill(n_out, n_out + width, u16{0});
         for (int j = 0; j < S; ++j) {
             const int y = py * S + j;
             const u8* const row = in.data() + static_cast<size_t>(y) * W;
@@ -430,20 +556,30 @@ const std::vector<u8>& ModRuntime::RoomCategoryMask(const std::string& area,
     // vertex-colour data) and scanline-filled by BuildRoomMask -- the fill ends exactly at each
     // room's own polygon (which extends to the doorway) and, since adjacent room polygons are
     // disjoint, cannot leak into a neighbour. Static per area+category -> cached.
-    const std::string key = area + "\x1f" + category_id;
+    // r185 (05-6): area+"\x1f"+category_id creaba dos temporales
+    // por llamada y emplace copiaba la clave otra vez; piezas
+    // con reserva y move al insertar, misma clave.
+    std::string key;
+    key.reserve(area.size() + 1 + category_id.size());
+    key += area;
+    key.push_back('\x1f');
+    key += category_id;
     if (const auto it = map_category.find(key); it != map_category.end()) {
         return it->second;
     }
-    std::vector<u8> mask(static_cast<size_t>(VisitedGrid::Cols) * VisitedGrid::Rows, 0);
+    // r133 (05-7): la máscara a cero se asignaba y ponía a cero
+    // entera antes de que BuildRoomMask la sustituyera por otra
+    // asignación cuando la categoría existe; a cero solo si no.
     if (const auto a = manifest.map_areas.find(area); a != manifest.map_areas.end()) {
         for (const auto& cat : a->second.room_categories) {
             if (cat.id == category_id) {
-                mask = BuildRoomMask(a->second, cat.polys);
-                break;
+                return map_category.emplace(std::move(key), BuildRoomMask(a->second, cat.polys)) // r185 (05-6)
+                    .first->second;
             }
         }
     }
-    return map_category.emplace(key, std::move(mask)).first->second;
+    std::vector<u8> mask(static_cast<size_t>(VisitedGrid::Cols) * VisitedGrid::Rows, 0);
+    return map_category.emplace(std::move(key), std::move(mask)).first->second; // r185 (05-6)
 }
 
 u64 ModRuntime::VisitedGen(const std::string& area) const {
@@ -468,12 +604,12 @@ bool ModRuntime::IsVisited(const std::string& area, float wx, float wy) const {
     }
     const float span_x = a->second.max_x - a->second.min_x;
     const float span_y = a->second.max_y - a->second.min_y;
-    if (span_x <= 0.0f || span_y <= 0.0f) {
-        return true;
+    if (!std::isfinite(span_x) || !std::isfinite(span_y) || span_x <= 0.0f || span_y <= 0.0f) {
+        return true; // r115 (05-1): as MarkVisitedAt, NaN is off-map, never cast
     }
     const float u = (wx - a->second.min_x) / span_x;
     const float v = (wy - a->second.min_y) / span_y;
-    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
+    if (!std::isfinite(u) || !std::isfinite(v) || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
         return false;
     }
     const int col = std::clamp(static_cast<int>(u * VisitedGrid::Cols), 0, VisitedGrid::Cols - 1);
@@ -492,17 +628,23 @@ bool ModRuntime::RoomExplored(const std::string& area, const std::array<float, 4
     }
     const float span_x = a->second.max_x - a->second.min_x;
     const float span_y = a->second.max_y - a->second.min_y;
-    if (span_x <= 0.0f || span_y <= 0.0f) {
+    // r115 (05-1): no range judgement stood before these casts at
+    // all; a NaN/inf rect or span cast to int is UB. Clamp in
+    // float first too: a huge finite rect over a tiny span
+    // overflows to inf before the cast.
+    if (!std::isfinite(span_x) || !std::isfinite(span_y) || span_x <= 0.0f || span_y <= 0.0f ||
+        !std::isfinite(rect[0]) || !std::isfinite(rect[1]) || !std::isfinite(rect[2]) ||
+        !std::isfinite(rect[3])) {
         return false;
     }
     const auto col_of = [&](float wx) {
-        return std::clamp(static_cast<int>((wx - a->second.min_x) / span_x * VisitedGrid::Cols), 0,
-                          VisitedGrid::Cols - 1);
+        return static_cast<int>(std::clamp((wx - a->second.min_x) / span_x * VisitedGrid::Cols,
+                                           0.0f, static_cast<float>(VisitedGrid::Cols - 1)));
     };
     const auto row_of = [&](float wy) {
-        return std::clamp(
-            static_cast<int>((1.0f - (wy - a->second.min_y) / span_y) * VisitedGrid::Rows), 0,
-            VisitedGrid::Rows - 1);
+        return static_cast<int>(
+            std::clamp((1.0f - (wy - a->second.min_y) / span_y) * VisitedGrid::Rows, 0.0f,
+                       static_cast<float>(VisitedGrid::Rows - 1)));
     };
     const int c0 = col_of(rect[0]), c1 = col_of(rect[2]);
     const int r0 = row_of(rect[3]), r1 = row_of(rect[1]);
@@ -560,6 +702,7 @@ void ModRuntime::MaskUnvisited(std::vector<u32>& pixels, const std::string& area
         s32 visited_gain;
         u32 visited_tint;
         int visited_amount;
+        u32 nv_color; // r188 (05-1): ScaleColor(cls, dim) por categoria, no por pixel
     };
     std::vector<ResolvedCategory> categories;
     if (map_area != manifest.map_areas.end()) {
@@ -569,11 +712,12 @@ void ModRuntime::MaskUnvisited(std::vector<u32>& pixels, const std::string& area
             // (a correction is solved against one state's colour -- see VisitedFor).
             const auto vc = cat.VisitedFor(cat.color_bind.empty() ? std::nullopt
                                                                   : LookupBoundInt(cat.color_bind));
+            const u32 cls_color = ScaleColor(
+                ResolveBoundColor(cat.color, cat.color_bind, cat.color_map), cat.class_gain);
             categories.push_back(
-                {&RoomCategoryMask(area, cat.id),
-                 ScaleColor(ResolveBoundColor(cat.color, cat.color_bind, cat.color_map),
-                            cat.class_gain),
-                 cat.reveal_before_unlock, vc.gain, vc.tint, vc.amount});
+                {&RoomCategoryMask(area, cat.id), cls_color, cat.reveal_before_unlock, vc.gain,
+                 vc.tint, vc.amount,
+                 ScaleColor(cls_color, manifest.map_style.category_dim_before_unlock)});
         }
     }
     const bool unlocked = map_unlocked;
@@ -590,11 +734,17 @@ void ModRuntime::MaskUnvisited(std::vector<u32>& pixels, const std::string& area
     // room-outline border is a fixed UI colour, not a room fill, so it is lerped in AFTER the
     // dim -- a consistent grey whether a room was only seen or fully walked, and a diagonal
     // outline stays a smooth shaded line rather than a stepped exact-colour one.
+    // r188 (05-1): el nv por defecto tambien una vez; appear
+    // pagaba ScaleColor (3 lround) por pixel aunque la celda
+    // caminada ni lo usa. Mismos colores.
+    const u32 default_nv = ScaleColor(
+        manifest.map_style.room_class_color.value_or(manifest.map_style.room_fill),
+        manifest.map_style.category_dim_before_unlock);
     const auto appear = [&](u32 base, u8 cat, u32 bw, size_t ci) -> u32 {
         const u32 a = base & 0xFF000000u;
         // Array order = precedence, highest first. Only cheap mask[ci] != 0 array reads happen
         // here per pixel; colour/gain were resolved once above.
-        u32 cls = manifest.map_style.room_class_color.value_or(manifest.map_style.room_fill);
+        u32 nv_scaled = default_nv;
         bool reveal_before_unlock = false;
         // The visited-correction triple to use below -- map.style's own (the uncategorized-room
         // default) unless a matched category below overrides it with its own.
@@ -603,7 +753,7 @@ void ModRuntime::MaskUnvisited(std::vector<u32>& pixels, const std::string& area
         int va = manifest.map_style.visited_amount;
         for (const auto& rc : categories) {
             if (ci < rc.mask->size() && (*rc.mask)[ci] != 0) {
-                cls = rc.color;
+                nv_scaled = rc.nv_color;
                 reveal_before_unlock = rc.reveal_before_unlock;
                 vg = rc.visited_gain;
                 vt = rc.visited_tint;
@@ -615,8 +765,7 @@ void ModRuntime::MaskUnvisited(std::vector<u32>& pixels, const std::string& area
         // opts into reveal_before_unlock shows it as soon as it is visible even when locked (the
         // shader's second condition, e.g. Dread's station/transport rooms).
         const bool nv_on = unlocked || (reveal_before_unlock && cat != VisitedGrid::Unexplored);
-        const u32 nv =
-            nv_on ? ScaleColor(cls, manifest.map_style.category_dim_before_unlock) : 0xFF000000u;
+        const u32 nv = nv_on ? nv_scaled : 0xFF000000u;
         if (cat == VisitedGrid::Unexplored) {
             // Downloaded sections have their own authored geometry. Dimming the detailed
             // silhouette here would expose passage and platform shapes before exploration.
@@ -720,24 +869,85 @@ const ModRuntime::PixelCellTables& ModRuntime::CellTables(int width, int height)
     // pixel -> reveal-grid cell, the same floor mapping every grid->pixel loop used to recompute
     // with two divisions per pixel; one table per image size, rebuilt only when the size changes.
     if (cell_tables.width != width || cell_tables.height != height) {
-        cell_tables.width = width;
-        cell_tables.height = height;
-        cell_tables.col_of_px.resize(static_cast<size_t>(std::max(0, width)));
-        cell_tables.row_of_py.resize(static_cast<size_t>(std::max(0, height)));
+        // r133 (05-7): locales con reserva + push_back y
+        // publicación al final; resize ponía a cero lo
+        // sobrescrito y width/height iban antes que las tablas
+        // (un bad_alloc dejaba el tamaño nuevo sobre tablas viejas).
+        decltype(cell_tables.col_of_px) col_of_px;
+        decltype(cell_tables.row_of_py) row_of_py;
+        col_of_px.reserve(static_cast<size_t>(std::max(0, width)));
+        row_of_py.reserve(static_cast<size_t>(std::max(0, height)));
         for (int px = 0; px < width; ++px) {
-            cell_tables.col_of_px[static_cast<size_t>(px)] =
-                std::min(px * VisitedGrid::Cols / width, VisitedGrid::Cols - 1);
+            col_of_px.push_back(std::min(px * VisitedGrid::Cols / width, VisitedGrid::Cols - 1));
         }
         for (int py = 0; py < height; ++py) {
-            cell_tables.row_of_py[static_cast<size_t>(py)] =
-                std::min(py * VisitedGrid::Rows / height, VisitedGrid::Rows - 1);
+            row_of_py.push_back(std::min(py * VisitedGrid::Rows / height, VisitedGrid::Rows - 1));
         }
+        cell_tables.col_of_px = std::move(col_of_px);
+        cell_tables.row_of_py = std::move(row_of_py);
+        cell_tables.width = width;
+        cell_tables.height = height;
     }
     return cell_tables;
 }
 
 std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                                                   MapFadeEndpoint endpoint) {
+    // r224 (05-1): un area con image="map:<ella misma>@..."
+    // (o un ciclo A->B->A, o via pulse:) se pedia a si
+    // misma sin fin: la rama de area-imagen vuelve a
+    // GetImage y nada acotaba la recursion, asi que un
+    // manifiesto artesanal desbordaba la pila. La cadena
+    // legitima es corta (pulse -> map -> imagen del area);
+    // pasado el tope no hay imagen, como un src invalido.
+    static thread_local int get_image_depth = 0;
+    struct DepthGuard {
+        int& depth;
+        ~DepthGuard() { --depth; }
+    };
+    if (get_image_depth >= 8) {
+        return nullptr;
+    }
+    ++get_image_depth;
+    const DepthGuard depth_guard{get_image_depth};
+    // r228 (05-1): image_failed lo tocaban sin cerrojo el tick
+    // (PumpNxAssets/transiciones) y el redraw worker a la vez
+    // -- la ruta sincrona puede correr con el worker en marcha
+    // (mod_redraw.cpp) y dos GetImage con un asset ausente
+    // insertaban/consultaban el mismo contenedor sin
+    // sincronizar, como image_cache antes de sus ayudantes.
+    // Mismo cerrojo que image_cache, solo alrededor del toque.
+    const auto failed_contains = [this](const std::string& key) {
+        std::scoped_lock lock{asset_cache_mutex};
+        return image_failed.contains(key);
+    };
+    const auto failed_insert = [this](const std::string& key) {
+        std::scoped_lock lock{asset_cache_mutex};
+        // r232 (05-9): sin tope, un src ligado a texto del
+        // guest que acuñara nombres distintos retenia una
+        // entrada por fallo para toda la sesion (el gemelo
+        // de pending/missing_composites, r223). Como
+        // pattern_cache: pasado el tope se vacia y un
+        // fallo viejo solo se reintenta una vez.
+        if (image_failed.size() >= 4096) {
+            image_failed.clear();
+        }
+        image_failed.insert(key);
+    };
+    // r223 (05-1): las capas internas del raster del mapa
+    // viven en image_cache bajo prefijos propios
+    // (mapbase:/prefog:/magnet:/overview:, y watermask: en
+    // su mapa) y ningun src legitimo los usa: un texto
+    // ligado (src_bind/mask_bind/icon_src_bind de un
+    // overlay/marcador) que los nombrara recibia la capa
+    // tal cual de CacheFindImage -- el prefog es el mapa
+    // SIN niebla, el magnet sin su mascara de revelado.
+    // El espacio interno no se sirve como src.
+    if (src_in.starts_with("mapbase:") || src_in.starts_with("prefog:") ||
+        src_in.starts_with("magnet:") || src_in.starts_with("overview:") ||
+        src_in.starts_with("watermask:")) {
+        return nullptr;
+    }
     if (src_in.starts_with("module:")) {
         return GetModuleImage(src_in);
     }
@@ -751,7 +961,9 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
     // A "map:<area>@<w>x<h>" request is stamped with the area's fog-of-war generation, so the
     // cache entry is invalidated (re-rasterised) the moment a new cell is revealed. Callers do not
     // need to know the generation; it is appended here.
-    std::string src = src_in;
+    // r164 (05-3): src copiaba la clave entera por
+    // petición también en las ramas icon:/pulse: que
+    // vuelven sin usarla; la copia nace tras pulse:.
     const auto append_map_stamp = [&](std::string& key, const std::string& area) {
         MapStamp stamp = StampFor(area);
         if (endpoint != MapFadeEndpoint::Animated) {
@@ -764,12 +976,12 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             key += ".current";
         }
     };
-    if (src == "icon:") {
+    if (src_in == "icon:") {
         // The running title's own icon out of its control data (a JPEG), decoded once.
-        if (const auto cached = CacheFindImage(src)) {
+        if (const auto cached = CacheFindImage(src_in)) {
             return cached;
         }
-        if (image_failed.contains(src)) {
+        if (failed_contains(src_in)) {
             return nullptr;
         }
         std::vector<u8> jpeg;
@@ -785,40 +997,77 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             !sane ? nullptr
                   : stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &iw,
                                           &ih, &comps, 4);
-        if (rgba == nullptr || iw <= 0 || ih <= 0) {
+        // r115 (05-10): stbi_load overwrites iw/ih, so the caps
+        // judged on stbi_info are judged again on what it
+        // actually returned, before the reserve they bound.
+        if (rgba == nullptr || iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192 ||
+            static_cast<long long>(iw) * ih > 32LL * 1024 * 1024) {
             LOG_WARNING(Core, "DSMod: the title has no decodable icon ({} bytes)", jpeg.size());
-            image_failed.insert(src);
+            stbi_image_free(rgba);
+            failed_insert(src_in);
             return nullptr;
         }
         Image icon;
         icon.w = static_cast<u32>(iw);
         icon.h = static_cast<u32>(ih);
-        icon.pixels.resize(static_cast<size_t>(iw) * static_cast<size_t>(ih));
-        for (size_t k = 0; k < icon.pixels.size(); ++k) {
+        // r132 (05-7): reserva + push_back, sin ceros sobrescritos.
+        const size_t count = static_cast<size_t>(iw) * static_cast<size_t>(ih);
+        try {
+            icon.pixels.reserve(count);
+        } catch (const std::bad_alloc&) {
+            // Not left to escape (and retry on every request):
+            // a failed icon like any other in this branch.
+            LOG_WARNING(Core, "DSMod: no memory for the title icon ({}x{})", iw, ih);
+            stbi_image_free(rgba);
+            failed_insert(src_in);
+            return nullptr;
+        }
+        for (size_t k = 0; k < count; ++k) {
             const u8* const p = rgba + k * 4;
-            icon.pixels[k] = (u32(p[3]) << 24) | (u32(p[0]) << 16) | (u32(p[2 - 1]) << 8) | p[2];
+            icon.pixels.push_back((u32(p[3]) << 24) | (u32(p[0]) << 16) | (u32(p[2 - 1]) << 8) | p[2]);
         }
         stbi_image_free(rgba);
         LOG_INFO(Core, "DSMod: decoded the title icon ({}x{})", iw, ih);
-        return CachePutImage(src, std::move(icon));
+        return CachePutImage(src_in, std::move(icon));
     }
-    if (src.starts_with("pulse:")) {
+    if (src_in.starts_with("pulse:")) {
         // The item-room pulse companion of a map composite, built beside it: ask for the map
         // (which stamps the key and rasterises if needed), then look the companion up by the
         // same stamped key. Absent when no drawn room holds an item.
-        std::string mk = "map:" + src.substr(6);
+        // r155 (05-1): mk se construía (copia de la clave
+        // entera) antes del acierto del memo, que es el
+        // camino por fotograma animado, y el memo copiaba
+        // src.substr(6) dos veces para buscar y comparar.
+        // Vistas para el memo; mk solo si hay que pedirlo.
         if (endpoint == MapFadeEndpoint::Animated) {
             // PNRT: the pulse built with the area's newest composite. Re-stamping here landed on a
             // later fade step than the map lookup just made and rebuilt the whole map again. The
             // memo is kept per area name; its size_key ("<area>@<w>x<h>") says which size it holds.
             std::scoped_lock memo_lk{map_state_mutex};
-            const auto pulse_at = src.find('@', 6);
+            const auto pulse_at = src_in.find('@', 6);
+            const std::string_view resto{src_in.data() + 6, src_in.size() - 6};
             if (const auto mit = map_composite_memo.find(
-                    src.substr(6, pulse_at == std::string::npos ? pulse_at : pulse_at - 6));
-                mit != map_composite_memo.end() && mit->second.size_key == src.substr(6)) {
+                    std::string{resto.substr(
+                        0, pulse_at == std::string::npos ? pulse_at : pulse_at - 6)});
+                mit != map_composite_memo.end() && mit->second.size_key == resto) {
                 map_pulse_memo_hits.fetch_add(1, std::memory_order_relaxed);
                 return mit->second.pulse_key.empty() ? nullptr
                                                      : CacheFindImage(mit->second.pulse_key);
+            }
+        }
+        // r185 (05-9): "map:"+substr y "pulse:"+substr copiaban
+        // la cola en temporales; piezas con reserva, mismas claves.
+        std::string mk;
+        mk.reserve(src_in.size() - 2);
+        mk += "map:";
+        mk.append(src_in, 6, std::string::npos); // r155 (05-1)
+        // r222 (05-1): un sello forjado tras la altura
+        // («pulse:a@1x1#x») no es la clave del pulso que
+        // construye el mapa sellado de verdad; se corta
+        // como en la rama map: de abajo y se resella.
+        if (const auto at = mk.find('@'); at != std::string::npos) {
+            if (const auto hash = mk.find('#', at); hash != std::string::npos) {
+                mk.erase(hash);
             }
         }
         if (GetImage(mk, endpoint) == nullptr) {
@@ -829,24 +1078,54 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                 append_map_stamp(mk, mk.substr(4, at - 4));
             }
         }
-        return CacheFindImage("pulse:" + mk.substr(4));
+        std::string pulse_key;
+        pulse_key.reserve(mk.size() + 2);
+        pulse_key += "pulse:";
+        pulse_key.append(mk, 4, std::string::npos);
+        return CacheFindImage(pulse_key);
     }
-    if (src.starts_with("map:") && src.find('#') == std::string::npos) {
+    // r175 (05-9): src copiaba src_in entero por llamada/render
+    // aunque solo se muta al sellar un "map:" con '@';
+    // sin sello se lee src_in tal cual, misma clave final.
+    // r222 (05-1): un '#' tras la altura era un sello
+    // forjado: la clave entraba tal cual en la cache y
+    // el raster de ese momento se servia para siempre,
+    // sin re-sellar al revelarse celdas (un src ligado
+    // a texto del guest/modulo podia fijarlo). El sello
+    // lo pone solo esta funcion: se corta el ajeno y
+    // se sella con las generaciones vivas, como sin '#'.
+    std::string stamped;
+    // r223 (05-2): gemelo del sello forjado en el memo de
+    // fallos: image_failed se claveaba por src_in, asi que
+    // cada variante «map:a@1x1#<n>» esquivaba el memo,
+    // reintentaba leer la geometria y dejaba una entrada
+    // retenida mas, sin cota. La identidad del fallo es la
+    // clave canonica sin sello, como la del raster.
+    std::string map_failed_key;
+    const bool needs_stamp = src_in.starts_with("map:") &&
+                             src_in.find('@') != std::string::npos;
+    if (needs_stamp) {
+        const auto at = src_in.find('@');
+        stamped = src_in.substr(0, src_in.find('#', at));
+        map_failed_key = stamped;
+    }
+    const std::string& src = needs_stamp ? stamped : src_in;
+    if (needs_stamp) {
         const auto at = src.find('@');
-        if (at != std::string::npos) {
+        {
             const std::string area = src.substr(4, at - 4);
             // Stamp the reveal generation and the live-water generation so the map re-rasterises
             // when a new cell is revealed or a pool's level changes. While a reveal is still fading
             // in (recent last_reveal_tick), also stamp the tick so it re-rasterises every frame and
             // the fade animates; once the fade window passes it settles back to a stable cached
             // image.
-            append_map_stamp(src, area);
+            append_map_stamp(stamped, area);
         }
     }
     if (const auto cached = CacheFindImage(src)) {
         return cached;
     }
-    if (image_failed.contains(src_in)) {
+    if (failed_contains(needs_stamp ? map_failed_key : src_in)) { // r223 (05-2)
         return nullptr; // a missing asset / geometry is not re-read from disk on every publish
     }
     // "map:<area>@<w>x<h>" is drawn rather than loaded: an area's triangles are rasterised once
@@ -903,6 +1182,16 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         if (!area->second.image.empty()) {
             return GetImage(area->second.image);
         }
+        // r147 (05-1): cada lado cabía (<=8192) pero el
+        // producto no: raster_px=8192 en un área cuadrada
+        // pedía 8192x8192, Canvas::Resize lo rechazaba
+        // (tope 2^24 píxeles) y el raster seguía con el
+        // canvas vacío y w/h grandes, accediendo a píxeles
+        // que no existen (paint_rooms, agua, muros, magnet,
+        // pulse). Sin raster, como una clave inválida.
+        if (static_cast<s64>(width) * height > (s64{1} << 24)) {
+            return nullptr;
+        }
         Canvas target; // only used to build the base; sized lazily in the base-build branch below
         const auto to_x = [&](u32 v) {
             return static_cast<s32>(static_cast<s64>(v) * (width - 1) / 65535);
@@ -928,13 +1217,24 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             }
             const auto* vs = reinterpret_cast<const u16*>(blob.data() + 8);
             const auto* is = reinterpret_cast<const u32*>(blob.data() + 8 + vbytes);
+            TriBudget budget; // r147 (05-10)
             for (u32 i = 0; i + 2 < ic; i += 3) {
                 const u32 a = is[i], b = is[i + 1], c = is[i + 2];
                 if (a >= vc || b >= vc || c >= vc) {
                     continue;
                 }
-                tgt.FillTriangle(to_x(vs[a * 2]), to_y(vs[a * 2 + 1]), to_x(vs[b * 2]),
-                                 to_y(vs[b * 2 + 1]), to_x(vs[c * 2]), to_y(vs[c * 2 + 1]), color);
+                const s32 x0 = to_x(vs[a * 2]), y0 = to_y(vs[a * 2 + 1]);
+                const s32 x1 = to_x(vs[b * 2]), y1 = to_y(vs[b * 2 + 1]);
+                const s32 x2 = to_x(vs[c * 2]), y2 = to_y(vs[c * 2 + 1]);
+                if (!budget.Charge(std::min({x0, x1, x2}), std::min({y0, y1, y2}),
+                                   std::max({x0, x1, x2}), std::max({y0, y1, y2}),
+                                   tgt.Width(), tgt.Height())) {
+                    // Como geo ausente: la base no se construye
+                    // (y una capa queda sin pintar) en vez de
+                    // colgar el raster.
+                    return 0;
+                }
+                tgt.FillTriangle(x0, y0, x1, y1, x2, y2, color);
             }
             return ic / 3;
         };
@@ -948,20 +1248,59 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         const std::string border_key =
             std::format("{}@{}x{}#h{}", area_name, width, height, silhouette);
         const std::string base_family = std::format("mapbase:{}@{}x{}#", area_name, width, height);
-        const std::string active_base_family = base_family + "h" + silhouette + ".e";
+        // r184 (05-2): la concatenacion copiaba la familia
+        // entera dos veces por dibujo; una reserva y piezas.
+        std::string active_base_family;
+        active_base_family.reserve(base_family.size() + silhouette.size() + 3);
+        active_base_family += base_family;
+        active_base_family.push_back('h');
+        active_base_family += silhouette;
+        active_base_family += ".e";
         // Key off EVERY category that has a color_bind (not just one live category's state) -- a
         // second live-state category must not silently share a cache entry with the wrong state:
         // id:resolved_state, one per bound category, in declaration order.
         std::string state_suffix;
         if (area != manifest.map_areas.end()) {
+            // r184 (05-1): tres temporales por categoria
+            // enlazada (hasta 256) en cada dibujo del mapa;
+            // reserva acotada y piezas directas, misma clave.
+            state_suffix.reserve(std::min<size_t>(area->second.room_categories.size() * 16, 1024));
             for (const auto& cat : area->second.room_categories) {
                 if (!cat.color_bind.empty()) {
-                    state_suffix += "." + cat.id + ":" +
-                                    std::to_string(LookupBoundInt(cat.color_bind).value_or(-1));
+                    state_suffix.push_back('.');
+                    state_suffix += cat.id;
+                    state_suffix.push_back(':');
+                    char digits[24];
+                    const auto conv = std::to_chars(
+                        digits, digits + sizeof digits,
+                        LookupBoundInt(cat.color_bind).value_or(-1));
+                    state_suffix.append(digits, conv.ptr);
+                }
+            }
+            // r232 (05-1): las capas con color_bind propio
+            // tambien se hornean en la base (y en magnet)
+            // y no entraban en la clave: su color quedaba
+            // rancio hasta que otra generacion cambiara.
+            for (size_t li = 0; li < area->second.layers.size(); ++li) {
+                const auto& layer = area->second.layers[li];
+                if (!layer.color_bind.empty()) {
+                    state_suffix += ".L";
+                    char digits[24];
+                    const auto conv = std::to_chars(
+                        digits, digits + sizeof digits, li);
+                    state_suffix.append(digits, conv.ptr);
+                    state_suffix.push_back(':');
+                    const auto conv2 = std::to_chars(
+                        digits, digits + sizeof digits,
+                        LookupBoundInt(layer.color_bind).value_or(-1));
+                    state_suffix.append(digits, conv2.ptr);
                 }
             }
         }
-        const std::string base_key = active_base_family + state_suffix;
+        std::string base_key;
+        base_key.reserve(active_base_family.size() + state_suffix.size());
+        base_key += active_base_family;
+        base_key += state_suffix;
         // shared_ptr, not a raw pointer into image_cache -- see CacheFindImage's own comment.
         // `base_key`'s entry (found or freshly built) is used well past this point, so it must
         // stay valid even if something erases/rehashes image_cache meanwhile.
@@ -970,19 +1309,21 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             const auto base_started = std::chrono::steady_clock::now(); // PNRT: timed, see below
             static thread_local RuntimeStageStats base_stats;
             const RuntimeStageTimer base_timer{base_stats, "map-base-rebuild"};
-            // Keep only the current silhouette's active/inactive zone variants for this raster.
+            // Keep only the newest variant for this raster (r232 05-1: within one
+            // silhouette every distinct bound-state combination kept its own full
+            // raster for the session, unlike prefog/overview/composite below).
             // Unrelated areas and sizes remain cached; old progress states cannot grow forever.
             // (still under asset_cache_mutex via CacheEraseImagesIf's own lock, not map_state_mutex
             // -- the two are independent; this loop only ever touches image_cache.)
             CacheEraseImagesIf([&](const std::string& key) {
-                return key.starts_with(base_family) && !key.starts_with(active_base_family);
+                return key.starts_with(base_family) && key != base_key;
             });
             target.Resize(static_cast<u32>(width), static_cast<u32>(height));
             target.Clear(0x00000000);
             const u32 base_tris = draw_blob(target, area->second.geo, manifest.map_style.room_fill);
             if (base_tris == 0) {
-                LOG_WARNING(Core, "DSMod: map geometry '{}' missing", area->second.geo);
-                image_failed.insert(src_in);
+                LOG_WARNING(Core, "DSMod: map geometry '{}' missing", BoundedForLog(area->second.geo));
+                failed_insert(map_failed_key); // r223 (05-2): canonica, no la variante pedida
                 return nullptr;
             }
             Image b;
@@ -1110,6 +1451,7 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                         const auto& hdead = map_occ_dead[area_name];
                         const auto& hdisp = map_vig_dispelled[area_name];
                         const auto add = [&](const std::vector<std::array<float, 6>>& tris) {
+                            holes.reserve(holes.size() + tris.size()); // r137 (05-3)
                             for (const auto& t : tris) {
                                 holes.push_back({hnx(t[0]), hny(t[1]), hnx(t[2]), hny(t[3]),
                                                  hnx(t[4]), hny(t[5])});
@@ -1155,15 +1497,20 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                                      .count()),
                 std::memory_order_relaxed);
             map_base_rasters.fetch_add(1, std::memory_order_relaxed);
-            LOG_INFO(Core, "DSMod: rasterised base '{}' at {}x{} ({} ms)", area_name, width, height,
+            LOG_INFO(Core, "DSMod: rasterised base '{}' at {}x{} ({} ms)", BoundedForLog(area_name), width,
+                     height,
                      map_base_last_ms.load(std::memory_order_relaxed));
             base = CachePutImage(base_key, std::move(b));
         }
         // PRE-FOG (cached per water+wall state): base + live water + intact walls, NO fog. During a
         // reveal only fade_stamp / VisitedGen change, so this image is reused and the hot fade path
         // becomes copy + MaskUnvisited -- no water alloc/raster, no water loop, no wall loop.
-        const std::string prefog_key = std::format("prefog:{}@{}x{}#{}.{}.e{}", area_name, width,
-                                                   height, water_gen, wall_gen, zone_gen);
+        // r232 (05-1): el prefog copia la base, cuyo color
+        // ligado va en state_suffix; sin el, un cambio de
+        // estado reusaba el prefog de la base anterior.
+        const std::string prefog_key =
+            std::format("prefog:{}@{}x{}#{}.{}.e{}{}", area_name, width, height, water_gen,
+                        wall_gen, zone_gen, state_suffix);
         std::shared_ptr<const Image> prefog;
         if (const auto pc = CacheFindImage(prefog_key)) {
             prefog = pc;
@@ -1177,6 +1524,7 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             std::vector<u8> solid_water;
             std::vector<std::array<float, 4>> boxes;
             if (manifest.map_style.water_clip_live) {
+                boxes.reserve(water_boxes.size()); // r137 (05-4)
                 for (const auto& bx : water_boxes) {
                     // A drained pool collapses to a line; native degenerate triangles cover
                     // no pixels. Reject it before the inclusive per-pixel containment test.
@@ -1195,10 +1543,14 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             auto water_it = map_water_pixels.find(water_key);
             if (water_it == map_water_pixels.end()) {
                 std::vector<WaterPixel> pixels;
+                // r139 (05-5): un solo scratch para todas las capas
+                // live_clip; Resize al mismo tamaño no reasigna y
+                // Clear(0) deja el mismo lienzo que uno nuevo
+                // (draw_blob no toca clip ni opacidad).
+                Canvas scratch;
                 for (const auto& layer : area->second.layers) {
                     if (!layer.live_clip)
                         continue;
-                    Canvas scratch;
                     scratch.Resize(static_cast<u32>(width), static_cast<u32>(height));
                     scratch.Clear(0);
                     draw_blob(scratch, layer.geo, layer.color);
@@ -1224,6 +1576,12 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             if (manifest.map_style.water_full_visible && !water_it->second.empty()) {
                 solid_water.resize(pf.pixels.size());
             }
+            // r188 (05-2): ScaleColor (3 lround) por pixel mojado;
+            // los de una capa comparten color seguido. Ultimo
+            // color/escalado, mismo pixel final.
+            u32 water_last_color = 0;
+            u32 water_last_scaled = 0;
+            bool water_have_scaled = false;
             for (const auto& pixel : water_it->second) {
                 bool wet = !manifest.map_style.water_clip_live;
                 if (!wet) {
@@ -1237,9 +1595,14 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                 if (!solid_water.empty())
                     solid_water[pixel.index] = 1;
                 // vWaterColor x 6.0 (the raster's factor, 0xEA2778) as the zone fill.
+                if (!water_have_scaled || pixel.color != water_last_color) {
+                    water_last_color = pixel.color;
+                    water_last_scaled =
+                        ScaleColor(pixel.color, manifest.map_style.water_gain) & 0x00FFFFFFu;
+                    water_have_scaled = true;
+                }
                 pf.pixels[pixel.index] =
-                    (pf.pixels[pixel.index] & 0xFF000000u) |
-                    (ScaleColor(pixel.color, manifest.map_style.water_gain) & 0x00FFFFFFu);
+                    (pf.pixels[pixel.index] & 0xFF000000u) | water_last_scaled;
             }
             if (const auto wit = map_walls.find(area_name); wit != map_walls.end()) {
                 // Dynamic map structure: each INTACT breakable tile is painted as its exact
@@ -1301,6 +1664,7 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                     return static_cast<int>((height - 1) - qv * (height - 1) / 65535);
                 };
                 const auto& dispelled = map_vig_dispelled[area_name];
+                TriBudget tris_budget; // r147 (05-10): occluders+vignettes
                 const auto paint_tris = [&](const std::vector<std::array<float, 6>>& tris) {
                     for (const auto& tr : tris) {
                         const int x0 = oqc(tr[0]), y0 = oqr(tr[1]);
@@ -1316,6 +1680,9 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                         const int by1 = std::min(height - 1, std::max({y0, y1, y2}));
                         const int bx0 = std::max(0, std::min({x0, x1, x2}));
                         const int bx1 = std::min(width - 1, std::max({x0, x1, x2}));
+                        if (!tris_budget.Charge(bx0, by0, bx1, by1, width, height)) {
+                            return; // r147 (05-10): no se pinta más
+                        }
                         for (int py = by0; py <= by1; ++py) {
                             const size_t rowbase = static_cast<size_t>(py) * width;
                             for (int px = bx0; px <= bx1; ++px) {
@@ -1379,19 +1746,30 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         const PixelCellTables& cell_map = CellTables(width, height);
         // The cells still inside their fade window (what MaskUnvisited blends): their box.
         std::array<int, 4> fading_now{0, 0, -1, -1};
-        if (const auto fvit = map_visited.find(area_name); fvit != map_visited.end()) {
+        // r187 (05-6): map_visited.find(area_name) hasheaba
+        // el área aquí y otra vez en el juicio incremental
+        // de abajo, sin mutación entre medias; un iterador.
+        const auto vit = map_visited.find(area_name);
+        if (vit != map_visited.end()) {
             const u64 fade_len = std::max<u64>(1, manifest.map_style.fade_ticks);
-            const auto& g = fvit->second;
+            const auto& g = vit->second;
             int fc0 = VisitedGrid::Cols, fc1 = -1, fr0 = VisitedGrid::Rows, fr1 = -1;
+            // r187 (05-7): i % Cols e i / Cols por celda de
+            // la rejilla entera, aquí y en el bucle de
+            // celdas cambiadas; columna/fila llevadas, mismas
+            // celdas y misma caja.
+            int fc = 0, fr = 0;
             for (size_t i = 0; i < g.cells.size() && i < g.change_tick.size(); ++i) {
                 const u32 ct = g.change_tick[i];
                 if (ct != 0 && tick_count - ct < fade_len) {
-                    const int c = static_cast<int>(i % VisitedGrid::Cols);
-                    const int r = static_cast<int>(i / VisitedGrid::Cols);
-                    fc0 = std::min(fc0, c);
-                    fc1 = std::max(fc1, c);
-                    fr0 = std::min(fr0, r);
-                    fr1 = std::max(fr1, r);
+                    fc0 = std::min(fc0, fc);
+                    fc1 = std::max(fc1, fc);
+                    fr0 = std::min(fr0, fr);
+                    fr1 = std::max(fr1, fr);
+                }
+                if (++fc == VisitedGrid::Cols) {
+                    fc = 0;
+                    ++fr;
                 }
             }
             if (fc1 >= fc0 && fr1 >= fr0) {
@@ -1401,7 +1779,6 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         }
         if (endpoint == MapFadeEndpoint::Animated) {
             const auto mit = map_composite_memo.find(area_name);
-            const auto vit = map_visited.find(area_name);
             if (mit != map_composite_memo.end() && vit != map_visited.end()) {
                 const MapCompositeMemo& m = mit->second;
                 const auto& cells = vit->second.cells;
@@ -1410,14 +1787,17 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                     m.unlocked == map_unlocked && m.image && m.cells.size() == cells.size() &&
                     m.image->pixels.size() == prefog->pixels.size()) {
                     int c0 = VisitedGrid::Cols, c1 = -1, r0 = VisitedGrid::Rows, r1 = -1;
+                    int cc = 0, rr = 0; // r187 (05-7), como arriba
                     for (size_t i = 0; i < cells.size(); ++i) {
                         if (cells[i] != m.cells[i]) {
-                            const int c = static_cast<int>(i % VisitedGrid::Cols);
-                            const int r = static_cast<int>(i / VisitedGrid::Cols);
-                            c0 = std::min(c0, c);
-                            c1 = std::max(c1, c);
-                            r0 = std::min(r0, r);
-                            r1 = std::max(r1, r);
+                            c0 = std::min(c0, cc);
+                            c1 = std::max(c1, cc);
+                            r0 = std::min(r0, rr);
+                            r1 = std::max(r1, rr);
+                        }
+                        if (++cc == VisitedGrid::Cols) {
+                            cc = 0;
+                            ++rr;
                         }
                     }
                     // Cells that were fading in the last build settle or step on now.
@@ -1534,9 +1914,20 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         // explored rooms and never floats in unexplored void. The magnet raster is cached per
         // area@size; the per-composite work is one table lookup per magnet pixel.
         if (const auto ma = manifest.map_areas.find(area_name); ma != manifest.map_areas.end()) {
-            const std::string mkey = std::format("magnet:{}@{}x{}", area_name, width, height);
+            // r232 (05-1): las capas post_fog resuelven su
+            // color_bind al construir el magnet y la clave
+            // no lo llevaba: color rancio y, al corregirlo,
+            // variantes viejas sin expulsar.
+            const std::string mkey =
+                std::format("magnet:{}@{}x{}#{}", area_name, width, height, state_suffix);
             std::shared_ptr<const Image> magnet = CacheFindImage(mkey);
             if (!magnet) {
+                const std::string mprefix =
+                    std::format("magnet:{}@{}x{}", area_name, width, height);
+                CacheEraseImagesIf([&](const std::string& key) {
+                    return key != mkey && key.starts_with(mprefix) &&
+                           (key.size() == mprefix.size() || key[mprefix.size()] == '#');
+                });
                 Image m;
                 m.w = static_cast<u32>(width);
                 m.h = static_cast<u32>(height);
@@ -1593,11 +1984,18 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         if (endpoint != MapFadeEndpoint::Previous) {
             const std::string pprefix = std::format("pulse:{}@{}x{}#", area_name, width, height);
             CacheEraseImagesIf([&](const std::string& key) {
-                const bool candidate = key.starts_with(pprefix);
-                const bool endpoint_key = key.ends_with(".prev") || key.ends_with(".current");
-                const bool same_family =
-                    endpoint == MapFadeEndpoint::Animated ? !endpoint_key : endpoint_key;
-                return candidate && same_family;
+                // r162 (05-4): el sufijo se juzgaba con dos
+                // ends_with por clave de la caché aunque no
+                // fuera candidata; candidata primero y la
+                // última letra (v/t) deja un solo sufijo.
+                if (!key.starts_with(pprefix)) {
+                    return false;
+                }
+                const bool endpoint_key =
+                    !key.empty() && (key.back() == 'v' ? key.ends_with(".prev")
+                                                       : key.back() == 't' &&
+                                                             key.ends_with(".current"));
+                return endpoint == MapFadeEndpoint::Animated ? !endpoint_key : endpoint_key;
             });
             Image pulse;
             pulse.w = image.w;
@@ -1627,6 +2025,10 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                 // An item's tile is usually inside a wall or a breakable block, i.e. outside
                 // the drawn room shape, so the box is painted whole (the game draws its
                 // highlight over the tile the same way); a room fallback keeps to room pixels.
+                // r188 (05-3): ganancia/color del pulso se leian de
+                // manifest por pixel; una vez, mismos pixeles.
+                const float pulse_gain = manifest.map_style.marker_pulse_gain;
+                const u32 pulse_color = manifest.map_style.marker_pulse_color;
                 const auto paint = [&](const std::array<float, 4>& box, bool whole) {
                     const int px0 = std::clamp(to_x(nx(box[0])), 0, width - 1);
                     const int px1 = std::clamp(to_x(nx(box[2])), 0, width - 1);
@@ -1640,20 +2042,25 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                             // A living occluder / undispelled vignette is painted near-black
                             // over the room (a sealed gate, a hidden room): the pulse must not
                             // lift it to grey, or the wall reads as an open passage.
-                            const u32 lum = ((p >> 16) & 0xFF) + ((p >> 8) & 0xFF) + (p & 0xFF);
-                            if (opaque && lum < 24) {
+                            // r188 (05-3): lum se sumaba tambien en
+                            // transparentes; solo manda si opaco.
+                            if (opaque &&
+                                ((p >> 16) & 0xFF) + ((p >> 8) & 0xFF) + (p & 0xFF) < 24) {
                                 continue;
                             }
                             if (whole || opaque) {
-                                if (manifest.map_style.marker_pulse_gain > 0.0f) {
+                                if (pulse_gain > 0.0f) {
                                     // Both renderers alpha-composite this pulse over the same map
                                     // image. A gained copy therefore blinks toward a brighter form
                                     // of the underlying colour while retaining its hue.
                                     const auto brighten = [&](u32 shift) {
-                                        return static_cast<u32>(std::clamp(
-                                            std::lround(static_cast<float>((p >> shift) & 0xFF) *
-                                                        manifest.map_style.marker_pulse_gain),
-                                            0l, 255l));
+                                        // r124 (05-2): gain has no upper bound at parse
+                                        // (1e30 is finite); clamp before lround, as
+                                        // ScaleColor does -- lround past long is UB and
+                                        // the clamp after it never got to run.
+                                        return static_cast<u32>(std::lround(std::clamp(
+                                            static_cast<float>((p >> shift) & 0xFF) * pulse_gain,
+                                            0.0f, 255.0f)));
                                     };
                                     pulse.pixels[i] = (p & 0xFF000000u) | (brighten(16) << 16) |
                                                       (brighten(8) << 8) | brighten(0);
@@ -1672,17 +2079,28 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                                     // dark, desaturated navy can never reach a bright, saturated
                                     // result. Blending toward the game's own fixed highlight
                                     // colour can.
-                                    pulse.pixels[i] = manifest.map_style.marker_pulse_color;
+                                    pulse.pixels[i] = pulse_color;
                                     any = true;
                                 }
                             }
                         }
                     }
                 };
+                // r150 (05-5): markers x camera_rects (16384 each at
+                // parse, r147) per pulse rebuild. Pair budget: past
+                // it the remaining items get no pulse (partial,
+                // declared) instead of 268M comparisons. Defensive
+                // bound, not verified against the largest legitimate
+                // area.
+                size_t pulse_pair_budget = size_t{1} << 20;
                 for (const auto& mk : A.markers) {
                     if (mk.kind != "Items" || !mk.veiled || mk.collected) {
                         continue;
                     }
+                    if (pulse_pair_budget < A.camera_rects.size()) {
+                        break; // r150 (05-5)
+                    }
+                    pulse_pair_budget -= A.camera_rects.size();
                     // the smallest camera holding the item is its room; it must have been walked
                     const std::array<float, 4>* room = nullptr;
                     float best = 3.4e38f;
@@ -1698,7 +2116,8 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                     if (room == nullptr || !RoomExplored(area_name, *room, true)) {
                         continue;
                     }
-                    LOG_DEBUG(Core, "DSMod pulse '{}': item {} box={}", area_name, mk.name,
+                    LOG_DEBUG(Core, "DSMod pulse '{}': item {} box={}", BoundedForLog(area_name),
+                              BoundedForLog(mk.name),
                               mk.has_pulse_box);
                     // The game's own hint rectangle wins: the room pixels inside it pulse (a
                     // box clipped to the room, as on the top screen). Without one, the item's
@@ -1743,6 +2162,16 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
                 std::format("overview:{}@{}x{}#{}", area_name, width, height, state_suffix);
             std::shared_ptr<const Image> overview = CacheFindImage(overview_key);
             if (!overview) {
+                // r130 (05-10): the key carries the bound categories'
+                // live states, and old states were never pruned --
+                // each new state kept a whole overview raster for
+                // the life of the runtime, unlike base/pre-fog/
+                // pulse/composite above. Keep only the newest.
+                const std::string overview_prefix =
+                    std::format("overview:{}@{}x{}#", area_name, width, height);
+                CacheEraseImagesIf([&](const std::string& key) {
+                    return key != overview_key && key.starts_with(overview_prefix);
+                });
                 overview = CachePutImage(overview_key,
                                          RasterizeMapOverview(area->second, manifest.map_style,
                                                               width, height, overview_colors));
@@ -1751,18 +2180,30 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         }
         // Keep only the newest composite per area+size (never evicts the base/pre-fog).
         const std::string prefix = std::format("map:{}@{}x{}#", area_name, width, height);
+        // r185 (05-8): substr+concat copiaba la clave entera en
+        // un temporal y otra vez al anexar; piezas, misma clave.
         std::string sibling;
         if (endpoint == MapFadeEndpoint::Previous) {
-            sibling = src.substr(0, src.size() - std::string_view{".prev"}.size()) + ".current";
+            sibling.reserve(src.size() + 3);
+            sibling.append(src, 0, src.size() - std::string_view{".prev"}.size());
+            sibling += ".current";
         } else if (endpoint == MapFadeEndpoint::Current) {
-            sibling = src.substr(0, src.size() - std::string_view{".current"}.size()) + ".prev";
+            sibling.reserve(src.size());
+            sibling.append(src, 0, src.size() - std::string_view{".current"}.size());
+            sibling += ".prev";
         }
         CacheEraseImagesIf([&](const std::string& key) {
-            const bool candidate = key.starts_with(prefix);
-            const bool endpoint_key = key.ends_with(".prev") || key.ends_with(".current");
+            // r162 (05-4): gemelo del pulse de arriba.
+            if (!key.starts_with(prefix)) {
+                return false;
+            }
+            const bool endpoint_key =
+                !key.empty() && (key.back() == 'v' ? key.ends_with(".prev")
+                                                   : key.back() == 't' &&
+                                                         key.ends_with(".current"));
             const bool same_family =
                 endpoint == MapFadeEndpoint::Animated ? !endpoint_key : endpoint_key;
-            return candidate && same_family && key != src && key != sibling;
+            return same_family && key != src && key != sibling;
         });
         // PNRT: the finished composite is remembered with what it was built from (the memo the
         // incremental build above starts from), and counted and timed for the snapshot log line.
@@ -1794,14 +2235,14 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
             std::memory_order_relaxed);
         return built;
     }
-    if (image_failed.contains(src)) {
+    if (failed_contains(src)) {
         return nullptr;
     }
 
     const auto bytes = ReadAssetBytes(src);
     if (bytes.empty()) {
-        LOG_WARNING(Core, "DSMod: asset '{}' not found", src);
-        image_failed.insert(src);
+        LOG_WARNING(Core, "DSMod: asset '{}' not found", BoundedForLog(src));
+        failed_insert(src);
         return nullptr;
     }
     // The game's own textures, read straight out of its filesystem. A package that names one of
@@ -1809,44 +2250,49 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
     if (bytes.size() > 4 && std::memcmp(bytes.data(), "BNTX", 4) == 0) {
         Image texture;
         if (!DecodeBntx(bytes, texture)) {
-            LOG_WARNING(Core, "DSMod: '{}' is a BNTX this build cannot decode", src);
-            image_failed.insert(src);
+            LOG_WARNING(Core, "DSMod: '{}' is a BNTX this build cannot decode", BoundedForLog(src));
+            failed_insert(src);
             return nullptr;
         }
-        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem", src, texture.w,
+        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem",
+                     BoundedForLog(src), texture.w,
                  texture.h);
         return CachePutImage(src, std::move(texture));
     }
     if (bytes.size() > 4 && std::memcmp(bytes.data(), "DDS ", 4) == 0) {
         Image texture;
         if (!DecodeDds(bytes, texture)) {
-            LOG_WARNING(Core, "DSMod: '{}' is a DDS this build cannot decode", src);
-            image_failed.insert(src);
+            LOG_WARNING(Core, "DSMod: '{}' is a DDS this build cannot decode", BoundedForLog(src));
+            failed_insert(src);
             return nullptr;
         }
-        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem", src, texture.w,
+        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem",
+                     BoundedForLog(src), texture.w,
                  texture.h);
         return CachePutImage(src, std::move(texture));
     }
     if (bytes.size() > 8 && std::memcmp(bytes.data(), "DFvN", 4) == 0) {
         Image texture;
         if (!DecodeSosXtx(bytes, texture)) {
-            LOG_WARNING(Core, "DSMod: '{}' is an XTX this build cannot decode", src);
-            image_failed.insert(src);
+            LOG_WARNING(Core, "DSMod: '{}' is an XTX this build cannot decode", BoundedForLog(src));
+            failed_insert(src);
             return nullptr;
         }
-        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem", src, texture.w,
+        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem",
+                     BoundedForLog(src), texture.w,
                  texture.h);
         return CachePutImage(src, std::move(texture));
     }
     if (bytes.size() > 4 && std::memcmp(bytes.data(), "MTXT", 4) == 0) {
         Image texture;
         if (!DecodeBctex(bytes, texture)) {
-            LOG_WARNING(Core, "DSMod: '{}' is a Mercury texture this build cannot decode", src);
-            image_failed.insert(src);
+            LOG_WARNING(Core, "DSMod: '{}' is a Mercury texture this build cannot decode",
+                        BoundedForLog(src));
+            failed_insert(src);
             return nullptr;
         }
-        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem", src, texture.w,
+        LOG_INFO(Core, "DSMod: decoded '{}' ({}x{}) from the game's own filesystem",
+                     BoundedForLog(src), texture.w,
                  texture.h);
         return CachePutImage(src, std::move(texture));
     }
@@ -1861,24 +2307,41 @@ std::shared_ptr<const Image> ModRuntime::GetImage(const std::string& src_in,
         !sane ? nullptr
               : stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width,
                                       &height, &channels, 4);
-    if (decoded == nullptr || width <= 0 || height <= 0) {
-        LOG_WARNING(Core, "DSMod: asset '{}' is {} bytes but does not decode as an image", src,
+    // r124 (05-10): as the icon/font sites (r115/r116) --
+    // stbi_load overwrites width/height, so the caps judged
+    // on stbi_info are judged again on what it returned,
+    // and the resize's bad_alloc fails the asset instead of
+    // escaping GetImage.
+    if (decoded == nullptr || width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+        static_cast<long long>(width) * height > 32LL * 1024 * 1024) {
+        LOG_WARNING(Core, "DSMod: asset '{}' is {} bytes but does not decode as an image",
+                    BoundedForLog(src),
                     bytes.size());
-        image_failed.insert(src);
+        failed_insert(src);
         stbi_image_free(decoded);
         return nullptr;
     }
     Image image;
     image.w = static_cast<u32>(width);
     image.h = static_cast<u32>(height);
-    image.pixels.resize(static_cast<size_t>(width) * height);
-    for (size_t i = 0; i < image.pixels.size(); ++i) {
+    // r132 (05-7): reserva + push_back, sin ceros sobrescritos.
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    try {
+        image.pixels.reserve(count);
+    } catch (const std::bad_alloc&) {
+        LOG_WARNING(Core, "DSMod: no memory for asset '{}' ({}x{})", BoundedForLog(src), width,
+                        height);
+        failed_insert(src);
+        stbi_image_free(decoded);
+        return nullptr;
+    }
+    for (size_t i = 0; i < count; ++i) {
         const stbi_uc* const px = decoded + i * 4;
-        image.pixels[i] = (static_cast<u32>(px[3]) << 24) | (static_cast<u32>(px[0]) << 16) |
-                          (static_cast<u32>(px[1]) << 8) | static_cast<u32>(px[2]);
+        image.pixels.push_back((static_cast<u32>(px[3]) << 24) | (static_cast<u32>(px[0]) << 16) |
+                               (static_cast<u32>(px[1]) << 8) | static_cast<u32>(px[2]));
     }
     stbi_image_free(decoded);
-    LOG_INFO(Core, "DSMod: loaded asset '{}' ({}x{})", src, image.w, image.h);
+    LOG_INFO(Core, "DSMod: loaded asset '{}' ({}x{})", BoundedForLog(src), image.w, image.h);
     return CachePutImage(src, std::move(image));
 }
 
@@ -1986,7 +2449,40 @@ ModRuntime::MapStamp ModRuntime::StampFor(const std::string& area) const {
                                        std::max<u64>(1, manifest.map_style.fade_ticks)) {
         fade = tick_count / 4;
     }
-    return {VisitedGen(area), water_gen, fade, wall_gen, zone_gen};
+    // r232 (05-1): el composite hornea los colores ligados
+    // de categorias y capas, pero el sello solo llevaba
+    // generaciones: un cambio de estado sin revelar celda
+    // ni mover agua/muros/zona servia el raster anterior
+    // (y PublishGpuComposite ni re-subia los extremos).
+    // La identidad ligada se pliega en el termino de zona
+    // -- MapStamp vive en la cabecera externa y no gana un
+    // campo desde aqui --; sin binds es 0 y el sello es el
+    // de antes. LookupBoundInt lee la misma foto que la
+    // base, bajo el mismo cerrojo.
+    u64 bound = 0;
+    if (const auto it = manifest.map_areas.find(area); it != manifest.map_areas.end()) {
+        const auto fold = [&bound](const std::string& bind, s64 value) {
+            u64 h = bound ^ static_cast<u64>(value) ^ 0x9E3779B97F4A7C15ULL;
+            for (const unsigned char c : bind) {
+                h = (h ^ c) * 0x100000001B3ULL;
+            }
+            h ^= h >> 33;
+            h *= 0xFF51AFD7ED558CCDULL;
+            h ^= h >> 33;
+            bound = h;
+        };
+        for (const auto& cat : it->second.room_categories) {
+            if (!cat.color_bind.empty()) {
+                fold(cat.color_bind, LookupBoundInt(cat.color_bind).value_or(-1));
+            }
+        }
+        for (const auto& layer : it->second.layers) {
+            if (!layer.color_bind.empty()) {
+                fold(layer.color_bind, LookupBoundInt(layer.color_bind).value_or(-1));
+            }
+        }
+    }
+    return {VisitedGen(area), water_gen, fade, wall_gen, zone_gen ^ bound};
 }
 
 std::string ModRuntime::StampKey(const MapStamp& s) {
@@ -2010,19 +2506,30 @@ void ModRuntime::UpdateHiddenMarkers(const std::string& area) {
     if (ma == manifest.map_areas.end()) {
         return;
     }
-    const auto& dead = map_occ_dead[area];
-    const auto& dispelled = map_vig_dispelled[area];
-    const auto& opened = map_door_open[area];
-    const auto& picked = map_item_picked[area];
-    const auto& unveiled = map_item_unveiled[area];
-    const auto& veiled = map_item_veiled[area];
+    // r185 (05-4): operator[] insertaba seis conjuntos vacios
+    // (y hasheaba el area seis veces) aunque no hubiera
+    // marcadores; find sin insertar, mismo juicio (ausente =
+    // conjunto vacio).
+    const auto set_of = [](const auto& values, const std::string& key) {
+        const auto it = values.find(key);
+        return it == values.end() ? nullptr : &it->second;
+    };
+    const auto* dead = set_of(map_occ_dead, area);
+    const auto* dispelled = set_of(map_vig_dispelled, area);
+    const auto* opened = set_of(map_door_open, area);
+    const auto* picked = set_of(map_item_picked, area);
+    const auto* unveiled = set_of(map_item_unveiled, area);
+    const auto* veiled = set_of(map_item_veiled, area);
+    const auto has = [](const auto* values, const std::string& name) {
+        return values != nullptr && values->contains(name);
+    };
     for (auto& mk : ma->second.markers) {
-        mk.hidden = (!mk.name.empty() && dead.contains(mk.name)) ||
-                    (!mk.vignette.empty() && !dispelled.contains(mk.vignette));
-        mk.opened = !mk.name.empty() && opened.contains(mk.name);
-        mk.collected = !mk.name.empty() && picked.contains(mk.name);
-        mk.unveiled = !mk.name.empty() && unveiled.contains(mk.name);
-        mk.veiled = !mk.name.empty() && veiled.contains(mk.name);
+        mk.hidden = (!mk.name.empty() && has(dead, mk.name)) ||
+                    (!mk.vignette.empty() && !has(dispelled, mk.vignette));
+        mk.opened = !mk.name.empty() && has(opened, mk.name);
+        mk.collected = !mk.name.empty() && has(picked, mk.name);
+        mk.unveiled = !mk.name.empty() && has(unveiled, mk.name);
+        mk.veiled = !mk.name.empty() && has(veiled, mk.name);
     }
     ++marker_gen; // markers only: the UI signature redraws, the raster is untouched
 }

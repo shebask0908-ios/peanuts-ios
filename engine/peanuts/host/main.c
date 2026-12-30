@@ -7,16 +7,20 @@
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <unistd.h>
-void probe_install(void); void hid_keys_init(void); void stubs_report(void); void crash_install(void); void guest_thread_init(void); void guest_gate_stack(int own_stack); uint32_t svc_thread_main_init(void);
+void probe_install(void); void hid_keys_init(void); void stubs_report(void); void crash_install(void); void guest_thread_init(void); void guest_gate_stack(int own_stack, int reserved); uint32_t svc_thread_main_init(void);
 typedef void (*fn0)(void); typedef void (*fn2)(uint64_t, uint64_t); typedef void (*fnp)(void *);
 static void *req(const char *n){ void *p=guest_sym(n); if(!p) die("missing symbol %s", n); return p; }
 
 // Game arguments: argv[0] is fixed to "game", and whatever follows "--" is appended as is (else the profile's game_args), then DM_GAME_ARGS_ADD's words (on a real device nn::init takes them from the process argument area and hands them to the SDK through SetHostArgc/Argv)
 static char *g_argv[64] = {"game"}; static int g_argc = 1;
+/* r170 (04-9): palabras de una lista de argumentos (los mismos
+ * delimitadores que game_args_add), para decir cuantas caen por
+ * el tope de 63 en vez de perderlas en silencio. */
+static int game_args_words(const char *s) { int n = 0, in = 0; for (; s && *s; s++) { int d = *s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'; if (!d && !in) n++; in = !d; } return n; }
 
 static void guest_main(void) {
     guest_thread_init();
-    guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
+    guest_gate_stack(0, 0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
     // Copy Start step by step: _init_libc1 = __nnmusl_init_locks (initializes the stdio etc. locks as recursive locks; skipping it self-deadlocks on nested locking in putc) + __init_ssp.
@@ -48,7 +52,15 @@ uint64_t g_t0_ns;
  * catálogo/env.txt para apagar un diagnóstico que el perfil o
  * fastboot encendió; por presencia, apagarlo lo encendía (log por
  * SVC/archivo/import, con su coste en cada frame). */
-static int env_on(const char *k) { const char *e = getenv(k); return e && *e && strcmp(e, "0"); }
+static int env_on(const char *k) {
+    /* r152 (04-4): "0\r\n"/" 0"/"false" encendian el diagnostico
+     * que =0 debe apagar. Recorte y apagado exacto. */
+    const char *e = getenv(k);
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+    size_t n = e ? strlen(e) : 0;
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    return n && !(n == 1 && e[0] == '0') && !(n == 5 && !strncmp(e, "false", 5)) && !(n == 3 && !strncmp(e, "off", 3));
+}
 static void flags_init(void) {
     g_flag.thr = env_on("DM_THR"); g_flag.svc = env_on("DM_SVC"); g_flag.fs = env_on("DM_FS");
     g_flag.dbg = env_on("DM_DBG"); g_flag.imports = env_on("DM_IMPORTS");
@@ -58,7 +70,10 @@ static void flags_init(void) {
 // Zero point of the boot timeline = process creation time (p_starttime from sysctl KERN_PROC_PID, wall clock) converted to the now_ns monotonic time base; same definition on Mac / iOS
 static uint64_t proc_start_mono_ns(void) {
     uint64_t mono = now_ns(); int64_t age = plat_process_age_ns();
-    return age > 0 ? mono - (uint64_t)age : mono;
+    /* r170 (04-6): una edad mayor que el reloj monotonico (bases
+     * distintas) envolvia a un g_t0 futuro enorme y los instantes
+     * relativos al arranque no llegaban nunca. Saturar al origen. */
+    return age > 0 ? ((uint64_t)age < mono ? mono - (uint64_t)age : 0) : mono;
 }
 
 // Host loading (independent of UIKit / Metal): read the NSO, relocate, forced take-over, probes / tick gate / keys, start prefetch. By default it runs synchronously in main;
@@ -69,14 +84,25 @@ static void *keyrace_thread(void *unused);
 // DM_FASTBOOT=1 (test runs): sets the profile's fastboot_env switches (KEY=VALUE, separated by spaces), the scripted input and markers that take a run to its test scene as fast as the
 // game allows, without overriding a switch the environment (or env.txt) already sets. One line in env.txt instead of a list of presses each agent copies
 static void fastboot_apply(void) {
-    const char *e = getenv("DM_FASTBOOT"); if (!e || !*e || !strcmp(e, "0")) return;   /* r95: vacío encendía fastboot */
+    const char *e = getenv("DM_FASTBOOT");   /* r95: vacío encendía fastboot */
+    /* r153 (04-10): strcmp crudo: "0\r\n" no apagaba y " 1" de
+     * env.txt encendia igual que basura. Recorte; solo-espacios y
+     * "0" apagan. */
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+    size_t en = e ? strlen(e) : 0;
+    while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+    if (!en || (en == 1 && e[0] == '0')) return;
     if (!*DM_GAME_FASTBOOT_ENV) { LOG("[RED] DM_FASTBOOT: the game profile has no fastboot_env"); return; }
-    char *s = strdup(DM_GAME_FASTBOOT_ENV), *save = NULL; if (!s) return;
+    char *s = strdup(DM_GAME_FASTBOOT_ENV), *save = NULL;
+    /* r170 (04-7): strdup fallido, token sin '=' y setenv fallido
+     * se callaban y el log decia que el interruptor estaba puesto. */
+    if (!s) { LOG("[RED] DM_FASTBOOT: no memory for fastboot_env; not applied"); return; }
     for (char *kv = strtok_r(s, " ", &save); kv; kv = strtok_r(NULL, " ", &save)) {
-        char *eq = strchr(kv, '='); if (!eq) continue; *eq = 0;
+        char *eq = strchr(kv, '='); if (!eq) { LOG("[RED] DM_FASTBOOT: token without '=' in fastboot_env, skipped"); continue; } *eq = 0;
         if (!strncmp(kv, "PN_ONLINE", 9) || !strncmp(kv, "PN_NEXTENDO_", 12)) { LOG("[RED] DM_FASTBOOT: %s: online play's keys are the launcher's, not taken", kv); continue; }   // (dev.peanuts.online.OnlineEnv)
-        int had = getenv(kv) != NULL; if (!had) setenv(kv, eq + 1, 0);
-        LOG("DM_FASTBOOT: %s=%s%s", kv, had ? getenv(kv) : eq + 1, had ? " (set by the environment, kept)" : "");
+        int had = getenv(kv) != NULL; int set_ok = had || !setenv(kv, eq + 1, 0);
+        if (set_ok) LOG("DM_FASTBOOT: %s=%s%s", kv, had ? getenv(kv) : eq + 1, had ? " (set by the environment, kept)" : "");
+        else LOG("[RED] DM_FASTBOOT: %s could not be set", kv);
     }
     free(s);
 }
@@ -112,12 +138,24 @@ static void host_preload(int argc, char **argv) {
         LOG("build: commit %s, shader chain %s, profile %s", cs, DMSH_CHAIN, DM_GAME_ID);
     }
     const char *race = getenv("DM_TEST_KEYRACE");
-    if (race && *race) {
-        g_race_want = (unsigned)strtoul(race, NULL, 10);
-        if (g_race_want > 512) g_race_want = 512;
-        pthread_t th;
-        if (pthread_create(&th, NULL, keyrace_thread, NULL)) die("DM_TEST_KEYRACE cannot start its thread");
-        pthread_detach(th);
+    /* r152 (04-4): sin recorte y con eco crudo en el [RED]. */
+    if (race) { while (*race == ' ' || *race == '\t' || *race == '\r' || *race == '\n') race++; }
+    size_t racen = race ? strlen(race) : 0;
+    while (racen && (race[racen - 1] == ' ' || race[racen - 1] == '\t' || race[racen - 1] == '\r' || race[racen - 1] == '\n')) racen--;
+    if (racen) {
+        /* r122 (04-10): strtoul sin endptr, truncado a unsigned antes
+         * de acotar y negativo envolvia a 512: el test arrancaba con
+         * otro valor. Exacto 0..512; basura no arranca dicho. */
+        char *end = NULL; errno = 0;
+        unsigned long v = strtoul(race, &end, 10);
+        if (errno || end == race || end != race + racen || race[0] == '-' || race[0] == '+' || v > 512)
+            LOG("[RED] DM_TEST_KEYRACE: want a decimal count 0..512: not started");   /* r152 (04-4) */
+        else {
+            g_race_want = (unsigned)v;
+            pthread_t th;
+            if (pthread_create(&th, NULL, keyrace_thread, NULL)) die("DM_TEST_KEYRACE cannot start its thread");
+            pthread_detach(th);
+        }
     }
     { void dm_term_install(void); dm_term_install(); }   // SIGTERM graceful exit (hle_lifecycle.c)
     { void crash_set_dump_hook(void (*)(void)); void svc_thread_dump(void); crash_set_dump_hook(svc_thread_dump); }   // Dump guest thread state on a crash
@@ -125,15 +163,29 @@ static void host_preload(int argc, char **argv) {
     const char *names[argc + DM_GAME_NMOD]; int n = 0;
     int i = 2;
     for (; i < argc && strcmp(argv[i], "--"); i++) names[n++] = argv[i];
-    if (i < argc && !strcmp(argv[i], "--")) for (i++; i < argc && g_argc < 63; i++) g_argv[g_argc++] = argv[i];
+    if (i < argc && !strcmp(argv[i], "--")) { int dropped = 0; for (i++; i < argc; i++) { if (g_argc < 63) g_argv[g_argc++] = argv[i]; else dropped++; }
+        if (dropped) LOG("[RED] game arguments: %d past the 63 limit dropped", dropped); }   /* r170 (04-9) */
     else if (*DM_GAME_ARGS) {   // no "--" on the command line (the iOS app, the NSP script's Mac runs): the game profile's game_args, split at spaces
         char *s = strdup(DM_GAME_ARGS);
         if (!s) die("game arguments allocation failed");   /* r37: strtok(NULL) */
-        for (char *t = strtok(s, " "); t && g_argc < 63; t = strtok(NULL, " ")) g_argv[g_argc++] = t;
+        /* r170 (04-9): strtok solo por espacios dejaba tab/CRLF
+         * pegados a la palabra (game_args_add ya los separa) y las
+         * palabras pasadas de 63 caian sin decirlo. */
+        int antes = g_argc, words = game_args_words(s);
+        g_argc = game_args_add(g_argv, g_argc, 63, s);
         LOG("game arguments from the game profile: %s", DM_GAME_ARGS);
+        if (antes + words > g_argc) LOG("[RED] game arguments: %d from the game profile past the 63 limit dropped", antes + words - g_argc);
     }
     const char *add = getenv("DM_GAME_ARGS_ADD");   // run-time arguments after those (the Android launcher's engine settings, profile key scene_arg; game_args.h)
-    if (add && *add) { g_argc = game_args_add(g_argv, g_argc, 63, strdup(add)); LOG("game arguments added: %s", add); }
+    /* r197 (04-9): un valor enorme se duplicaba y game_args_words/
+     * game_args_add lo escaneaban entero por 63 palabras como
+     * mucho; pasado 8192 no se anade nada, dicho. */
+    { size_t al = 0; if (add) while (al <= 8192 && add[al]) al++;
+      if (al > 8192) { LOG("[RED] DM_GAME_ARGS_ADD: too long; no arguments added"); add = NULL; } }
+    if (add && *add) { char *dup = strdup(add);   /* r137 (04-10): sin copia, game_args_add no anadia nada y el log decia que si; y el valor se ecoaba entero */
+        if (dup) { int antes = g_argc, words = game_args_words(dup); g_argc = game_args_add(g_argv, g_argc, 63, dup); LOG("game arguments added: %d (DM_GAME_ARGS_ADD)", g_argc - antes);
+            if (antes + words > g_argc) LOG("[RED] game arguments: %d from DM_GAME_ARGS_ADD past the 63 limit dropped", antes + words - g_argc); }   /* r170 (04-9) */
+        else LOG("[RED] DM_GAME_ARGS_ADD: out of memory; no arguments added"); }
     static char pm[512];   // an Android pack names the modules it was made with (pack.tsv "modules"): a game whose registered builds have different module sets loads those of its dump's build
     if (!n) n = pack_modules(argv[1], pm, sizeof pm, names, DM_GAME_NMOD);
 #ifdef DM_RUNTIME_PROFILE   // the generic host reads the profile's own module list instead of a static const initialized from the macro

@@ -1,6 +1,9 @@
 // Crash state: prints the faulting address, pc, lr (converted to module-relative offsets) and the registers; dispatches page fault hooks.
 // Only signal handling itself lives here: diagnostic features (probes / UI messages / sampling) are in diag.c, and this file does not depend on them (the graphics unit tests link only this file).
 #include "dm.h"
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r198 (04-1): -std=c11 estricto no la declara sin feature macros */
+#endif
 #include <signal.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -160,7 +163,11 @@ static struct sigaction crash_prev[NSIG];   // the handlers before ours (crash_i
 int dm_host_has_pac(void) { return 1; }   // arm64e de Apple (A12+): PAC presente; el iPhone objetivo es A19
 #else
 #include <sys/auxv.h>
-int dm_host_has_pac(void) { static int v = -1; if (v < 0) v = (getauxval(AT_HWCAP) & (1ul << 30)) != 0; return v; }   // HWCAP_PACA
+/* r176 (04-9): cache plano leido/escrito tambien desde el handler
+ * de senal (crash.c:207): dos hilos (o un fault en el primero)
+ * corrian getauxval a la vez sobre el mismo int. Atomico; el valor
+ * es el mismo, solo se publica una vez. */
+int dm_host_has_pac(void) { static _Atomic int v = -1; int c = atomic_load_explicit(&v, memory_order_relaxed); if (c < 0) { c = (getauxval(AT_HWCAP) & (1ul << 30)) != 0; int exp = -1; if (!atomic_compare_exchange_strong_explicit(&v, &exp, c, memory_order_relaxed, memory_order_relaxed)) c = exp; } return c; }   // HWCAP_PACA
 #endif
 
 // What the faulting address was, for SIGSEGV / SIGBUS: the kernel's code (unmapped or no permission), whether the access was a write, and the mappings of
@@ -250,7 +257,10 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
             n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
         n += snprintf(b + n, sizeof b - n, "\n");
-        if (write(2, b, (size_t)n) < 0) {}
+        /* r201 (04-9): write parcial o EINTR dejaba la unica linea
+         * del crash cortada; completar en el handler (write es
+         * async-signal-safe) y salir igual si no se puede. */
+        for (int put = 0; put < n;) { ssize_t k = write(2, b + put, (size_t)(n - put)); if (k < 0 && errno == EINTR) continue; if (k <= 0) break; put += (int)k; }
         _exit(128 + sig);
     }
     // r23: keep the stderr lock for the whole dump. Releasing it here (the old
@@ -318,23 +328,60 @@ static void altstack_key_init(void) { if (pthread_key_create(&g_altstack_key, al
 void crash_thread_init(void) {
     pthread_once(&g_altstack_once, altstack_key_init);
     if (pthread_getspecific(g_altstack_key)) return;                 // Repeated calls on the same thread do not allocate again
-    stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536}; if (!ss.ss_sp) die("crash alternate stack allocation"); sigaltstack(&ss, 0);
-    pthread_setspecific(g_altstack_key, ss.ss_sp);
+    /* r150 (04-8): sin memoria para el altstack de diagnostico el
+     * host abortaba al crear un hilo guest; y sigaltstack/
+     * setspecific sin comprobar fugaban el bloque y reintentaban
+     * malloc en cada llamada. Degradar sin altstack, dicho una vez:
+     * el hilo sigue, solo el dump de un stack overflow se resiente. */
+    stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536};
+    /* r151 (04-2): si sigaltstack entraba y setspecific fallaba, se
+     * liberaba el bloque con el altstack aun apuntando a el: el
+     * handler de un stack overflow corria sobre memoria liberada.
+     * Desactivar antes de liberar. */
+    int installed = ss.ss_sp && !sigaltstack(&ss, 0);
+    if (!installed || pthread_setspecific(g_altstack_key, ss.ss_sp)) {
+        static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] crash: no alternate stack for a thread; crash dumps on stack overflow may be lost");
+        if (installed) { stack_t off = {.ss_flags = SS_DISABLE}; sigaltstack(&off, 0); }
+        free(ss.ss_sp); return;
+    }
 }
 void crash_install(void) {
     crash_thread_init();
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
-    sigaction(SIGALRM, &sa, 0);
+    /* r200 (04-4): sigaction sin comprobar: sin handler de SIGALRM,
+     * el alarm() del watchdog mata el proceso sin dump; y sin los
+     * de crash no hay dump ni tombstone encadenado, en silencio. */
+    int alrm_ok = !sigaction(SIGALRM, &sa, 0);
+    if (!alrm_ok) LOG("[RED] crash: cannot install the SIGALRM handler; watchdogs off");
     // Both watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
     // Found by reading the code: iOS main.m did setenv DM_WATCH=30 by default → the player's launch was killed by SIGALRM at 30 s; the no-progress watchdog defaulted to 15 s → the pause menu (ticks stopped) was killed at 15 s
     const char *watch = getenv("DM_WATCH"), *stall = getenv("DM_WATCH_STALL");
+    if (watch && strnlen(watch, 257) > 256) watch = "largo";   /* r198 (04-1): recorte/strlen/bucle de digitos escaneaban un env enorme entero por unos segundos cortos; invalido = apagado, como la basura */
+    if (stall && strnlen(stall, 257) > 256) stall = "largo";   /* r198 (04-1) */
     /* r95: "=0" encendía el watchdog de stall (15 s) en vez de apagarlo,
-     * y atoi de un valor enorme era UB. Solo segundos positivos, acotados. */
-    long ws = watch ? strtol(watch, NULL, 10) : 0, ss = stall ? strtol(stall, NULL, 10) : 0;
+     * y atoi de un valor enorme era UB. Solo segundos positivos, acotados.
+     * r120 (04-9): strtol sin endptr aceptaba "30junk"/"+30"/" 30"
+     * y un desbordado saturaba a 86400: el watchdog mataba el proceso
+     * por un valor que nadie pidio. Digitos exactos o apagado. */
+    long ws = 0, ss = 0;
+    { const char *vals[2] = {watch, stall}; long *outs[2] = {&ws, &ss};
+      for (int i = 0; i < 2; i++) { const char *e = vals[i]; long v = 0;
+        if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }   /* r151 (04-3): "30\r\n" de env.txt apagaba el watchdog */
+        size_t en = e ? strlen(e) : 0;
+        while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+        int ok = en > 0;
+        if (ok) for (size_t k = 0; k < en; k++) { if (e[k] < '0' || e[k] > '9') { ok = 0; break; } if (v <= 86400) v = v * 10 + (e[k] - '0'); }
+        *outs[i] = ok ? v : 0; } }
+    if (!alrm_ok) { ws = 0; ss = 0; }   /* r200 (04-4): sin handler no se arma el alarm ni el watchdog */
     if (ws > 0) alarm((unsigned)(ws > 86400 ? 86400 : ws));
     // DM_STALL_DUMP
     const char *sdump = getenv("DM_STALL_DUMP");
-    long ds = sdump ? strtol(sdump, NULL, 10) : 0;
+    if (sdump && strnlen(sdump, 257) > 256) sdump = "largo";   /* r198 (04-1): idem */
+    long ds = 0;   /* r120 (04-9): idem, digitos exactos */
+    if (sdump) { while (*sdump == ' ' || *sdump == '\t' || *sdump == '\r' || *sdump == '\n') sdump++; }   /* r151 (04-3) */
+    { size_t en = sdump ? strlen(sdump) : 0;
+      while (en && (sdump[en - 1] == ' ' || sdump[en - 1] == '\t' || sdump[en - 1] == '\r' || sdump[en - 1] == '\n')) en--;
+      if (en) { long v = 0; int ok = 1; for (size_t k = 0; k < en; k++) { if (sdump[k] < '0' || sdump[k] > '9') { ok = 0; break; } if (v <= 86400) v = v * 10 + (sdump[k] - '0'); } ds = ok ? v : 0; } }
     if (ds > 0) g_watch_dump_s = (unsigned)(ds > 86400 ? 86400 : ds);
     if (ws > 0 || ss > 0 || g_watch_dump_s) {
         g_watch_stall = stall ? (ss > 0 ? (unsigned)(ss > 86400 ? 86400 : ss) : 0) : ws > 0 ? 15 : 0;
@@ -345,6 +392,9 @@ void crash_install(void) {
     // In an app these calls reach ART's libsigchain, which keeps its own handler in front: a SIGSEGV or SIGBUS goes to ART's fault manager first (implicit null checks, stack
     // overflow and the userfaultfd GC, all for ART's own threads and code) and comes here when ART declines it, with SA_ONSTACK kept. Guest threads are plain pthreads that ART
     // never attaches, so it declines every guest fault. What was installed before (debuggerd's handler) is kept for on_crash to hand on to
-    sigaction(SIGSEGV, &sa, &crash_prev[SIGSEGV]); sigaction(SIGBUS, &sa, &crash_prev[SIGBUS]); sigaction(SIGILL, &sa, &crash_prev[SIGILL]); sigaction(SIGTRAP, &sa, &crash_prev[SIGTRAP]);
-    sigaction(SIGABRT, &sa, &crash_prev[SIGABRT]);
+    { int bad = 0;   /* r200 (04-4) */
+      bad |= sigaction(SIGSEGV, &sa, &crash_prev[SIGSEGV]) != 0; bad |= sigaction(SIGBUS, &sa, &crash_prev[SIGBUS]) != 0;
+      bad |= sigaction(SIGILL, &sa, &crash_prev[SIGILL]) != 0; bad |= sigaction(SIGTRAP, &sa, &crash_prev[SIGTRAP]) != 0;
+      bad |= sigaction(SIGABRT, &sa, &crash_prev[SIGABRT]) != 0;
+      if (bad) LOG("[RED] crash: a crash signal handler could not be installed; dumps for it are lost"); }
 }

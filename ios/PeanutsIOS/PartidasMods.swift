@@ -1,7 +1,84 @@
 import CryptoKit
 import Darwin
+import Foundation // r126 (06-3): URL/Data/FileManager below, not via SwiftUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+/// r172 (06-9): Data(utf8) copiaba el texto entero
+/// (nombre guardado de megas, código de 256 KiB por
+/// truco) solo para hashearlo; sobre el almacenamiento
+/// contiguo, misma huella.
+private func huellaSHA256Hex(_ texto: String) -> String {
+    var texto = texto
+    var contexto = SHA256()
+    texto.withUTF8 { bytes in
+        contexto.update(
+            bufferPointer: UnsafeRawBufferPointer(bytes))
+    }
+    return ModKits.hexMinusculas(contexto.finalize())
+}
+
+/// r174 (06-4): trozosFisicos materializaba el array
+/// de todas las líneas (manifiesto de hasta 200.000,
+/// pack.tsv de 1 MiB, archivo de trucos) antes de
+/// recorrerlas; corte a corte por bytes, con los
+/// mismos cortes CRLF/CR/LF y vacías que el split
+/// tras normalizar (incluida la vacía final).
+private struct TrozosFisicosPerezosos:
+    Sequence, IteratorProtocol {
+    private var resto: Substring?
+    init(_ texto: String) { resto = texto[...] }
+    mutating func next() -> Substring? {
+        guard let actual = resto else { return nil }
+        let bytes = actual.utf8
+        // r200 (06-1): bytes.endIndex se pedia por
+        // byte de la linea al partir el texto.
+        let finBytes = bytes.endIndex
+        var i = bytes.startIndex
+        while i < finBytes {
+            let byte = bytes[i]
+            if byte == 0x0D || byte == 0x0A {
+                var j = bytes.index(after: i)
+                if byte == 0x0D, j < finBytes,
+                   bytes[j] == 0x0A {
+                    j = bytes.index(after: j)
+                }
+                resto = actual[j...]
+                return actual[..<i]
+            }
+            i = bytes.index(after: i)
+        }
+        resto = nil
+        return actual
+    }
+}
+
+/// Tiempo extra en segundo plano para una operación
+/// larga de archivos (r103, 06-2): sin él, bloquear la
+/// pantalla o salir de la app suspendía la operación a
+/// mitad y, si iOS mataba el proceso suspendido, lo ya
+/// copiado quedaba sin registrar y sin aviso. Solo se
+/// usa en el hilo principal (empezar/terminar y el
+/// vencimiento, que iOS llama también ahí); terminar
+/// dos veces no hace nada.
+final class TareaFondoOperacion {
+    private var identificador: UIBackgroundTaskIdentifier = .invalid
+
+    func empezar(nombre: String) {
+        terminar()
+        identificador = UIApplication.shared
+            .beginBackgroundTask(withName: nombre) { [weak self] in
+                self?.terminar()
+            }
+    }
+
+    func terminar() {
+        guard identificador != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identificador)
+        identificador = .invalid
+    }
+}
 
 /// Partidas por juego y por usuario, traducción de `app/Save*` del
 /// original: copia de seguridad con fecha, restaurar, importar, copiar a
@@ -27,63 +104,234 @@ struct PartidasJuegoView: View {
     @State private var aviso: String?
     @State private var confirmarBorrar: CopiaPartida?
     @State private var confirmarRestaurar: CopiaPartida?
+    @State private var operando = false
+    /// Carpeta de partidas en la nube elegida
+    /// (CloudSaves.m): ruta que el bookmark resuelve
+    /// hoy, o nil sin elegir / sin resolver.
+    @State private var eligiendoNube = false
+    @State private var carpetaNube: String?
+    // r195 (06-10): nombre seguro de la carpeta de la nube,
+    // calculado al refrescar y no en cada render.
+    @State private var nombreCarpetaNubeSeguro: String?
+    @State private var nubePorReelegir = false
+    /// Una operación de partidas en curso en toda la app
+    /// (r102, 06-1): copiar/restaurar/importar/borrar ya
+    /// no van en el hilo principal —hasta 100 partidas de
+    /// 4 GiB lo congelaban sin progreso ni salida—, pero
+    /// siguen siendo de una en una, como cuando el hilo
+    /// principal las serializaba: dos a la vez se pisaban
+    /// el barrido de huérfanos, la viva y device/. Solo
+    /// se toca en el hilo principal (acciones y el
+    /// MainActor.run que aplica el resultado);
+    /// ArranqueJuego.preparar lo mira para no arrancar
+    /// el juego encima de la operación.
+    nonisolated(unsafe) static var operacionEnCurso = false
+    /// De qué juego es la operación en curso (r104,
+    /// 06-3): quitar ese juego de la biblioteca a
+    /// mitad borraba sus registros y la operación
+    /// registraba los suyos de nuevo al terminar.
+    /// Solo se toca en el hilo principal, como la
+    /// bandera de arriba.
+    nonisolated(unsafe) static var
+        juegoOperacionEnCursoID: String?
+
+    /// Foto del estado que la operación necesita, tomada
+    /// en el hilo principal: el trabajo de archivos va
+    /// fuera con esta foto (Tienda es @MainActor y su
+    /// estado no se toca desde otro hilo) y los cambios
+    /// de registro se recogen aquí para aplicarlos en el
+    /// principal al terminar, sin pisar lo que cambiara
+    /// en pantalla mientras tanto.
+    private struct TrabajoPartidas {
+        var usuarios: [Usuario]
+        var copias: [CopiaPartida]
+        var nombreJuego: String?
+        var nuevas: [CopiaPartida] = []
+        var borrada: CopiaPartida?
+        var restaurada: CopiaPartida?
+        // r117 (06-9): una lista, no uno: localizar() se llama
+        // por cada previa automática probada (hasta 64) y cada
+        // marcador caducado pisaba el anterior, así que solo
+        // el último refresco se guardaba y los demás volvían
+        // a caducar hasta dejar de resolver.
+        var marcadoresRefrescados: [CopiaPartida] = []
+    }
 
     private var juego: JuegoBiblioteca? {
-        tienda.biblioteca.first { $0.id == juegoID }
+        // r193 (06-2): escaneo de la biblioteca (hasta
+        // 10.000) en cada render de Partidas; el indice
+        // cacheado da la primera coincidencia, como first.
+        tienda.juego(id: juegoID)
     }
     private var usuario: Usuario? {
         tienda.superficie.usuarioActivo(paraJuego: juegoID)
     }
-    private var indicesCopias: [Int] {
+    private func indicesCopias(usuarioID: String?) -> [Int] { // r190 (06-4)
         // Índices, no copias (r94): filter+sorted
         // copiaba las hasta 10.000 CopiaPartida en
         // cada render. Orden por fecha descendente
         // y, a igual fecha, el orden guardado,
         // como el sorted estable de antes.
-        let usuarioID = usuario?.id
         let todas = tienda.superficie.copiasPartida
         var indices: [Int] = []
+        // r176 (06-5): reserva para las 10.000 aunque
+        // solo entren las de este juego/usuario, y
+        // sorted copiaba el array por render; reserva
+        // acotada y orden en el sitio, mismo orden.
+        indices.reserveCapacity(min(todas.count, 1024))
         for (i, copia) in todas.enumerated()
         where copia.juegoID == juegoID
             && copia.usuarioID == usuarioID {
             indices.append(i)
         }
-        return indices.sorted {
-            todas[$0].fecha != todas[$1].fecha
-                ? todas[$0].fecha > todas[$1].fecha
-                : $0 < $1
+        // r194 (06-6): el comparador releia la fecha de
+        // las dos copias en cada comparacion del sort
+        // (hasta 10.000); fechas ligadas una vez, mismo
+        // orden (fecha descendente, luego el guardado).
+        // r195 (06-1): orden y su map eran dos arrays mas
+        // por render (hasta 10.000); pares fecha/indice
+        // ordenados en el sitio y volcados sobre indices.
+        // r197 (06-1): con cero o una copia el map de
+        // pares y su orden nacian igual por render.
+        guard indices.count > 1 else { return indices }
+        var pares = indices.map { (fecha: todas[$0].fecha, indice: $0) }
+        pares.sort {
+            $0.fecha != $1.fecha ? $0.fecha > $1.fecha
+                : $0.indice < $1.indice
         }
+        for i in indices.indices { indices[i] = pares[i].indice }
+        return indices
     }
 
     var body: some View {
         // Una vez por render (r92): isEmpty y el
         // ForEach filtraban y ordenaban las hasta
         // 10.000 copias dos veces.
-        let copiasActuales = indicesCopias
+        // r190 (06-3/4): usuario/juego se buscaban en cada
+        // acceso del body (y usuario otra vez dentro de
+        // indicesCopias), y filaCopia recorria los
+        // usuarios por fila y render para saber si hay
+        // otro: una vez cada uno. Las copias listadas son
+        // del usuario actual, asi que hayOtro vale igual.
+        let usuarioActual = usuario
+        let juegoActual = juego
+        let copiasActuales = indicesCopias(
+            usuarioID: usuarioActual?.id)
+        // r201 (06-2): tienda.superficie.copiasPartida
+        // se releia por fila del ForEach y render
+        // para indexarla; la lista una vez (CoW),
+        // mismas copias en el mismo orden.
+        let copiasPartidaActuales =
+            tienda.superficie.copiasPartida
+        // r197 (06-2): hayOtro, los nombres seguros, el
+        // indice del usuario y el del global eran tres
+        // recorridos de usuarios mas un textoSeguro del
+        // global ya calculado en la lista, por render;
+        // una pasada, mismos textos y veredictos
+        // (usuarioActivo: primera coincidencia de id o
+        // el primero; sin usuarios, «Jugador 1»).
+        var hayOtroUsuario = false
+        var indiceUsuarioActual: Int?
+        var indiceUsuarioGlobal: Int?
+        let idUsuarioGlobal =
+            tienda.superficie.usuarioActivoID
+        // r191 (06-6): el nombre seguro de cada usuario se
+        // calculaba por fila y render en el submenu de
+        // copiar (hasta 10.000 copias x usuarios) y otra
+        // vez en el Picker; una vez por render, mismos
+        // textos y orden.
+        var nombresUsuariosSeguros: [String] = []
+        // r201 (06-1): tienda.superficie.usuarios se
+        // releia en la reserva, el recorrido y el
+        // Picker (indices y fila) por render; la
+        // lista una vez (CoW), mismos usuarios.
+        let usuariosActuales = tienda.superficie.usuarios
+        nombresUsuariosSeguros.reserveCapacity(
+            usuariosActuales.count)
+        // r200 (06-2): usuario.id y usuarioActual?.id
+        // se releian en los tres juicios por usuario
+        // y render; id actual una vez e id por fila.
+        let idUsuarioActual = usuarioActual?.id
+        for (indice, usuario) in usuariosActuales
+            .enumerated() { // r201 (06-1)
+            nombresUsuariosSeguros.append(
+                textoSeguroAcotado(usuario.nombre,
+                                   maximo: 128))
+            let idUsuario = usuario.id
+            if idUsuario != idUsuarioActual {
+                hayOtroUsuario = true
+            }
+            if indiceUsuarioActual == nil,
+               idUsuario == idUsuarioActual {
+                indiceUsuarioActual = indice
+            }
+            if indiceUsuarioGlobal == nil,
+               idUsuario == idUsuarioGlobal {
+                indiceUsuarioGlobal = indice
+            }
+        }
+        let nombreGlobalSeguro =
+            (indiceUsuarioGlobal
+             ?? (nombresUsuariosSeguros.isEmpty
+                 ? nil : 0))
+            .map { nombresUsuariosSeguros[$0] }
+            ?? "Jugador 1"
+        // r194 (06-2): el nombre seguro del usuario y el
+        // title ID se recalculaban en el texto de vacio,
+        // la carpeta y el dialogo de restaurar por render.
+        // r196 (06-2): el nombre seguro del usuario se
+        // recalculaba aunque ya estaba en
+        // nombresUsuariosSeguros (usuarioActivo da la
+        // primera coincidencia de id o el primero).
+        let nombreUsuarioSeguro = indiceUsuarioActual
+            .map { nombresUsuariosSeguros[$0] }
+            ?? "este usuario" // r197 (06-2)
+        let titleIDSeguro = juegoActual?.catalogo.titleID
+            ?? "…"
         return Form {
+            if operando {
+                // Fuera del hilo principal la pantalla ya
+                // no se congela, pero sin esto parecía que
+                // no pasaba nada (como companion, r88).
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Trabajando con las partidas… "
+                             + "espera a que termine.")
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "Trabajando con las partidas")
+                }
+            }
             Section("Usuario de este juego") {
                 Picker("Usuario", selection: Binding(
                     get: { tienda.superficie.usuarioPorJuego[juegoID] ?? "" },
                     set: { tienda.superficie.usuarioPorJuego[juegoID] =
                         $0.isEmpty ? nil : $0 })) {
-                    Text("El global (\(tienda.superficie.usuarioActivo()?.nombre ?? "Jugador 1"))")
+                    Text("El global (\(nombreGlobalSeguro))") // r121 (06-1), r191 (06-6)
                         .tag("")
                     // Identidad por posición: con id
                     // repetido en datos viejos SwiftUI
                     // reutilizaba la fila de otro usuario.
-                    ForEach(Array(
-                        tienda.superficie.usuarios.enumerated()),
-                        id: \.offset) { _, u in
-                        Text(u.nombre).tag(u.id)
+                    // r179 (06-4): Array(enumerated()) copiaba
+                    // los usuarios por render; indices.
+                    ForEach(usuariosActuales.indices,
+                            id: \.self) { indiceUsuario in
+                        let u = usuariosActuales[indiceUsuario]
+                        Text(nombresUsuariosSeguros[indiceUsuario])
+                            .tag(u.id) // r121 (06-1), r191 (06-6)
                     }
                 }
+                .disabled(operando)
                 NavigationLink("Usuarios y Miis") { UsuariosView() }
+                    .disabled(operando)
                 Text("Partidas separadas por usuario, como en el original.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Copias de seguridad") {
                 if copiasActuales.isEmpty {
-                    Text("Sin copias todavía para \(usuario?.nombre ?? "este usuario"). "
+                    Text("Sin copias todavía para \(nombreUsuarioSeguro). "
                          + "Crea una de la partida viva o importa la tuya.")
                         .foregroundStyle(.secondary)
                 }
@@ -97,17 +345,22 @@ struct PartidasJuegoView: View {
                 ForEach(copiasActuales,
                         id: \.self) { i in
                     filaCopia(
-                        tienda.superficie.copiasPartida[i])
+                        copiasPartidaActuales[i], // r201 (06-2)
+                        hayOtroUsuario: hayOtroUsuario,
+                        nombresUsuariosSeguros:
+                            nombresUsuariosSeguros)
                 }
             }
             Section {
                 Button("Copia de seguridad de la partida") {
                     crearCopiaSeguridad()
                 }
+                .disabled(operando)
                 Button("Importar partida (archivo, zip o carpeta)") {
-                    usuarioImportarID = usuario?.id
+                    usuarioImportarID = usuarioActual?.id
                     importando = true
                 }
+                .disabled(operando)
                 Text("La copia se hace de verdad, archivo a archivo, a "
                      + "importadas/ fuera de la carpeta viva. También valen "
                      + "partidas de emuladores: se copian tal cual y se "
@@ -120,18 +373,133 @@ struct PartidasJuegoView: View {
                 LabeledContent("Dónde viven",
                                value: "Archivos › Peanuts › saves")
                 Text("La partida viva de este juego es saves/"
-                     + "\(juego?.catalogo.titleID ?? "…")_user_<uid> "
+                     + "\(titleIDSeguro)_user_<uid> "
                      + "(hermana de DM_SAVE, una por usuario), visible en Archivos "
                      + "como en el original. "
                      + "Las copias e importadas van a importadas/"
-                     + "\(juego?.catalogo.titleID ?? "…"), fuera de "
+                     + "\(titleIDSeguro), fuera de "
                      + "DM_SAVE, para que el motor no las monte como "
                      + "parte de la partida. Elegir otra carpeta externa "
-                     + "con selector aún no está: la ruta del motor es esta.")
+                     + "para la partida viva con selector aún no está: "
+                     + "la ruta del motor es esta.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Partidas en la nube") {
+                LabeledContent(
+                    "Carpeta",
+                    value: nombreCarpetaNubeSeguro
+                        ?? (nubePorReelegir
+                          ? "Hay que elegirla de nuevo"
+                          : "Sin elegir"))
+                Button(carpetaNube == nil && !nubePorReelegir
+                       ? "Elegir carpeta de la nube…"
+                       : "Cambiar carpeta de la nube…") {
+                    eligiendoNube = true
+                }
+                .disabled(operando
+                          || ArranqueJuego.juegoEnMarchaID != nil)
+                // En el botón, no en el Form: dos
+                // fileImporter en la misma vista se
+                // pisaban y uno de los dos selectores
+                // no salía.
+                .fileImporter(isPresented: $eligiendoNube,
+                              allowedContentTypes: [.folder],
+                              allowsMultipleSelection: false) {
+                    resultado in
+                    switch resultado {
+                    case .success(let urls):
+                        guard let url = urls.first else {
+                            aviso = "El selector no devolvió "
+                                + "ninguna carpeta. "
+                                + "Inténtalo de nuevo."
+                            return
+                        }
+                        // La propia carpeta visible (o
+                        // dentro de ella) no es una
+                        // carpeta de nube (r104, 06-2):
+                        // el motor escribiría
+                        // <elegida>/<title ID>/save.dmsync
+                        // dentro de la propia partida y
+                        // el siguiente envío lo
+                        // empaquetaría dentro de sí
+                        // mismo. dm_store_cloud_saves lo
+                        // rechaza también; aquí se dice
+                        // por qué, en vez del aviso
+                        // genérico.
+                        if esCarpetaPropiaNube(url) {
+                            aviso = "Esa carpeta es la de "
+                                + "Peanuts en Archivos, o "
+                                + "está dentro de ella: la "
+                                + "sincronización se "
+                                + "guardaría dentro de la "
+                                + "propia partida. Elige una "
+                                + "carpeta de fuera, por "
+                                + "ejemplo de iCloud Drive."
+                        } else if dm_store_cloud_saves(url) {
+                            refrescarNube()
+                            aviso = "Carpeta de partidas en "
+                                + "la nube guardada: «"
+                                + textoSeguroAcotado(
+                                    url.lastPathComponent,
+                                    maximo: 128) // r119 (06-10)
+                                + "». Se usará al arrancar el juego."
+                        } else {
+                            aviso = "Esa carpeta no se pudo "
+                                + "guardar para las partidas "
+                                + "en la nube. Elige una "
+                                + "carpeta de verdad, por "
+                                + "ejemplo de iCloud Drive."
+                        }
+                    case .failure(let error):
+                        aviso = mensajeErrorSelector(
+                            error,
+                            que: "la carpeta de la nube")
+                    }
+                }
+                if carpetaNube != nil || nubePorReelegir {
+                    Button("Quitar carpeta de la nube",
+                           role: .destructive) {
+                        dm_clear_cloud_saves()
+                        refrescarNube()
+                        // r244 (06-2): dm_clear_cloud_saves
+                        // no devuelve nada y el éxito se
+                        // decía siempre: si el bookmark
+                        // seguía guardado, la pantalla lo
+                        // volvía a enseñar como elegido
+                        // bajo un aviso de «quitada». El
+                        // refresco manda.
+                        aviso = carpetaNube == nil
+                            && !nubePorReelegir
+                            ? "Carpeta de partidas en la "
+                                + "nube quitada: la partida ya no "
+                                + "se sincronizará. Lo que haya "
+                                + "en esa carpeta no se borra."
+                            : "No se pudo quitar la carpeta de "
+                                + "partidas en la nube: sigue "
+                                + "guardada y se usará al arrancar "
+                                + "el juego. Vuelve a intentarlo."
+                    }
+                    .disabled(operando
+                              || ArranqueJuego.juegoEnMarchaID != nil)
+                }
+                Text("Elige una carpeta, por ejemplo de iCloud "
+                     + "Drive: dentro, el motor guarda la partida "
+                     + "del primer usuario en una subcarpeta con "
+                     + "el ID del juego. Al arrancar trae la copia "
+                     + "de la nube si es la que cambió (la de este "
+                     + "iPhone queda guardada en sus copias de "
+                     + "sincronización) y tras guardar en el juego "
+                     + "la envía de vuelta. Sin carpeta elegida "
+                     + "no se sincroniza nada. Cámbiala o quítala "
+                     + "antes de arrancar el juego.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.temaFormulario()
+        .onAppear { refrescarNube() }
         .navigationTitle("Partidas")
+        // Como companion (r88): salir a mitad dejaba la
+        // operación sin pantalla donde avisar.
+        .navigationBarBackButtonHidden(operando)
         .fileImporter(isPresented: $importando,
                       allowedContentTypes: [.item, .folder, .zip],
                       allowsMultipleSelection: true) { resultado in
@@ -157,78 +525,10 @@ struct PartidasJuegoView: View {
                     + "archivo. Inténtalo de nuevo."
                 return
             }
-            var copiadas = 0
-            var fallos: [String] = []
-            // Tope por selección: miles de archivos se
-            // copiaban en el hilo principal sin decir nada.
-            if let carpeta = carpetaImportadas(
-                usuarioID: usuario.id) {
-                barrerHuerfanos(
-                    en: carpeta, prefijo: ".parcial-",
-                    proteger: nombresRegistrados(
-                        usuarioID: usuario.id))
+            ejecutarOperacion { vista, trabajo in
+                vista.importarPartidas(urls, usuario: usuario,
+                                       trabajo: &trabajo)
             }
-            let omitidas = max(0, urls.count - 100)
-            for url in urls.prefix(100) {
-                // Tope del estado guardado (10.000 filas al
-                // decodificar): importar más las enseñaba
-                // hoy y al reabrir se perdían en silencio.
-                guard tienda.superficie.copiasPartida.count < 10_000
-                else {
-                    fallos.append("ya hay 10.000 copias guardadas, "
-                                  + "el tope del estado")
-                    break
-                }
-                let accediendo = url.startAccessingSecurityScopedResource()
-                // Copia real a Documents/Peanuts/importadas/<title ID>/
-                // <usuario>/, fuera de DM_SAVE (saves/<title ID> es la
-                // partida viva que monta el motor), sin pisar una
-                // anterior del mismo nombre. Solo se registra lo que
-                // se copió de verdad.
-                if let carpeta = carpetaImportadas(usuarioID: usuario.id) {
-                    do {
-                        try validarImportada(url)
-                        try FileManager.default.createDirectory(
-                            at: carpeta, withIntermediateDirectories: true)
-                        let (destino, bytesCopia) = try copiarAtomico(
-                            url, en: carpeta,
-                            nombre: url.lastPathComponent)
-                        copiadas += 1
-                        tienda.superficie.copiasPartida.append(CopiaPartida(
-                            juegoID: juegoID, usuarioID: usuario.id,
-                            nombre: esCarpeta(url)
-                                ? url.lastPathComponent
-                                : url.deletingPathExtension()
-                                    .lastPathComponent,
-                            origen: "Importada",
-                            nombreArchivo: destino.lastPathComponent,
-                            bookmark: tienda.bookmark(de: destino),
-                            tamanoBytes: bytesCopia))
-                    } catch {
-                        fallos.append("\(url.lastPathComponent): "
-                                      + motivoErrorArchivo(error))
-                    }
-                } else {
-                    fallos.append("\(url.lastPathComponent): "
-                                  + "sin carpeta de documentos")
-                }
-                if accediendo { url.stopAccessingSecurityScopedResource() }
-            }
-            aviso = (fallos.isEmpty
-                ? "Partida importada a Archivos › Peanuts › importadas › "
-                    + "\(juegoID), fuera de la carpeta viva, y registrada "
-                    + "con fecha de hoy. Para jugarla, Restaurar."
-                : "Copiadas \(copiadas) de \(min(urls.count, 100)). "
-                    + "No se pudo copiar: "
-                    + fallos.prefix(20).joined(separator: "; ")
-                    + (fallos.count > 20
-                       ? "; y \(fallos.count - 20) más" : "")
-                    + ". Lo no copiado no se ha registrado.")
-                + (omitidas > 0
-                   ? " \(omitidas) archivo(s) de la selección no "
-                       + "se han procesado (máximo 100 por vez); "
-                       + "vuelve a elegirlos."
-                   : "")
         }
         .alert("Partidas", isPresented: Binding(
                     get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
@@ -259,17 +559,568 @@ struct PartidasJuegoView: View {
             }
         } message: {
             Text("Sustituye la partida viva de "
-                 + "\(usuario?.nombre ?? "este usuario") por «"
-                 + "\(confirmarRestaurar?.nombre ?? "")». Antes se guarda "
+                 + "\(nombreUsuarioSeguro) por «"
+                 + "\(textoSeguroAcotado(confirmarRestaurar?.nombre ?? "", maximo: 128))». Antes se guarda " // r121 (06-1)
                  + "una copia automática de la viva, por si quieres volver.")
         }
     }
 
-    private func filaCopia(_ copia: CopiaPartida) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    /// La carpeta de la nube tal como el bookmark la
+    /// resuelve hoy (CloudSaves.m abre su alcance y lo
+    /// mantiene, como al arrancar el juego). Bookmark
+    /// guardado que ya no resuelve —firma distinta,
+    /// carpeta borrada o sustituida por un archivo— se
+    /// dice «hay que elegirla de nuevo», no «sin
+    /// elegir»: la sincronización está apagada hasta
+    /// reelegirla, como avisa el motor en su registro.
+    private func refrescarNube() {
+        // r193 (06-4): los dos @State se reasignaban en
+        // cada onAppear aunque no cambiaran, y el bookmark
+        // de UserDefaults se leia tambien con carpeta
+        // resuelta (donde el && ya daba false); mismos
+        // valores, asignacion solo si difieren.
+        let carpeta = dm_cloud_saves_path(nil)
+        // r196 (06-1): el nombre seguro (URL + texto
+        // acotado) se recalculaba en cada onAppear
+        // aunque la carpeta no hubiera cambiado.
+        if carpeta != carpetaNube {
+            carpetaNube = carpeta
+            nombreCarpetaNubeSeguro = carpeta.map {
+                textoSeguroAcotado(
+                    URL(fileURLWithPath: $0).lastPathComponent,
+                    maximo: 128) // r121 (06-1)
+            }
+        }
+        let reelegir = carpeta == nil
+            && !(UserDefaults.standard
+                .data(forKey: "cloudSavesBookmark")?
+                .isEmpty ?? true)
+        if reelegir != nubePorReelegir {
+            nubePorReelegir = reelegir
+        }
+    }
+
+    /// ¿La carpeta elegida para la nube es la raíz
+    /// visible de Peanuts o está dentro de ella
+    /// (saves/, la viva, importadas/, packs/)? Se
+    /// resuelven los enlaces antes de comparar y se
+    /// casa por claveAPFS, como el resto del frente:
+    /// un enlace externo apuntando a saves/ o la
+    /// misma carpeta en otra caja/forma Unicode es
+    /// la misma carpeta en APFS (r104, 06-2).
+    private func esCarpetaPropiaNube(_ url: URL) -> Bool {
+        // r125 (06-8, sospecha): sin raíz visible con la que
+        // comparar se leía «no es la propia» y la elección
+        // pasaba, como en CloudSaves.m. Cerrado.
+        guard let visible = RutasJuego.visible else {
+            return true
+        }
+        let accediendo = url
+            .startAccessingSecurityScopedResource()
+        defer {
+            if accediendo {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let elegida = ModKits.claveAPFS(
+            url.resolvingSymlinksInPath()
+                .standardizedFileURL.path)
+        let raiz = ModKits.claveAPFS(
+            visible.resolvingSymlinksInPath()
+                .standardizedFileURL.path)
+        // r198 (06-4): raiz + «/» creaba el temporal
+        // entero solo para el prefijo.
+        return elegida == raiz
+            || (elegida.hasPrefix(raiz)
+                && elegida.dropFirst(raiz.count)
+                    .first == "/")
+    }
+
+    /// Lanza la operación fuera del hilo principal con
+    /// una foto del estado y aplica sus cambios de
+    /// registro al volver, en el principal. Mismos
+    /// topes, orden, textos y veredictos que cuando iba
+    /// síncrona; solo cambia que la pantalla responde y
+    /// enseña que está trabajando (r102, 06-1).
+    private func ejecutarOperacion(
+        _ operacion: @escaping (PartidasJuegoView,
+                                inout TrabajoPartidas) -> String) {
+        guard !Self.operacionEnCurso else {
+            aviso = "Ya hay una operación con las partidas "
+                + "en marcha; espera a que termine."
+            return
+        }
+        Self.operacionEnCurso = true
+        Self.juegoOperacionEnCursoID = juegoID
+        operando = true
+        // Que Usuarios se entere (r103, 06-1): borrar o
+        // crear un usuario a mitad dejaba la previa
+        // automática huérfana y un aviso sobre alguien
+        // que ya no está.
+        tienda.operacionPartidasEnCurso = true
+        // Sin suspensión a mitad (r103, 06-2): tarea en
+        // segundo plano mientras dura y pantalla
+        // despierta, como construyendo/escaneando; al
+        // aplicar se cierra y el autobloqueo vuelve a
+        // lo que manda la app.
+        let tareaFondo = TareaFondoOperacion()
+        tareaFondo.empezar(nombre: "Partidas")
+        UIApplication.shared.isIdleTimerDisabled = true
+        var trabajo = TrabajoPartidas(
+            usuarios: tienda.superficie.usuarios,
+            copias: tienda.superficie.copiasPartida,
+            nombreJuego: juego?.catalogo.nombre)
+        let vista = self
+        Task.detached(priority: .userInitiated) {
+            let mensaje = operacion(vista, &trabajo)
+            await MainActor.run {
+                Self.operacionEnCurso = false
+                Self.juegoOperacionEnCursoID = nil
+                vista.operando = false
+                vista.tienda.operacionPartidasEnCurso = false
+                // Aplicar y guardar el estado ANTES de
+                // cerrar la tarea en segundo plano
+                // (r104, 06-8): aplicar muta la
+                // superficie, cuyo didSet solo programa
+                // el guardado con 400 ms de pausa en
+                // una cola asíncrona, y si el jugador
+                // salió de la app durante la operación
+                // —justo el caso que la tarea protege—
+                // iOS podía matar el proceso en esa
+                // ventana con la restauración hecha y
+                // la copia en importadas/ pero sin su
+                // registro en el JSON al reabrir.
+                let avisoFinal = vista.aplicar(
+                    trabajo, mensaje: mensaje)
+                vista.tienda.guardarEstadoAhora()
+                tareaFondo.terminar()
+                UIApplication.shared.isIdleTimerDisabled =
+                    vista.tienda.ajustes
+                        .pantallaEncendidaPreparando
+                    && (vista.tienda.escaneando
+                        || vista.tienda.biblioteca.contains(
+                            where: { $0.estado == .construyendo }))
+                    || ArranqueJuego.juegoEnMarchaID != nil
+                vista.aviso = avisoFinal
+            }
+        }
+    }
+
+    /// Aplica en el hilo principal los cambios de
+    /// registro recogidos fuera. No se vuelca la foto
+    /// entera: lo que cambiara en pantalla mientras
+    /// tanto (un usuario borrado en otra ventana) no se
+    /// resucita, y una copia nueva de un usuario que ya
+    /// no existe no se registra en ninguna lista (su
+    /// archivo queda en importadas/, como los demás
+    /// archivos de un usuario borrado) y se dice.
+    // r205 (06-2): solo lo llama el MainActor.run de
+    // ejecutarOperacion y toca Tienda/@State.
+    @MainActor
+    private func aplicar(_ trabajo: TrabajoPartidas,
+                         mensaje: String) -> String {
+        // r191 (06-2): cada borrado/alta/restaurada/
+        // marcador publicaba la superficie entera y
+        // rearmaba el guardado (hasta 100 altas y 64
+        // marcadores por operacion, en el hilo
+        // principal); se aplica en local y entra de una
+        // vez, mismos registros y orden.
+        var superficieLocal = tienda.superficie
+        var huboCambio = false
+        if let borrada = trabajo.borrada {
+            // r189 (06-2): dos firstIndex sobre las hasta
+            // 10.000 copias en el hilo principal (el segundo
+            // entero si no habia exacto); una pasada que
+            // guarda la primera reserva y para en el primer
+            // exacto, que sigue mandando sobre la reserva.
+            var indiceExacto: Int?
+            var indiceReserva: Int?
+            // r201 (06-4): id/juego/usuario de la
+            // borrada se releian por copia recorrida
+            // (hasta 10.000) en el hilo principal;
+            // ligados una vez, misma reserva.
+            let idBorrada = borrada.id
+            let juegoBorrada = borrada.juegoID
+            let usuarioBorrada = borrada.usuarioID
+            for (i, copia) in superficieLocal.copiasPartida
+                .enumerated()
+            where copia.id == idBorrada {
+                if copia == borrada {
+                    indiceExacto = i
+                    break
+                }
+                if indiceReserva == nil,
+                   copia.juegoID == juegoBorrada,
+                   copia.usuarioID == usuarioBorrada {
+                    indiceReserva = i
+                }
+            }
+            if let indice = indiceExacto ?? indiceReserva {
+                superficieLocal.copiasPartida.remove(at: indice)
+                huboCambio = true
+            }
+        }
+        var sinRegistrar = 0
+        // r148 (06-9): contains lineal por copia nueva
+        // contra usuarios/biblioteca; conjuntos una vez,
+        // mismo veredicto.
+        // r170 (06-1): los conjuntos se construían (map+Set de
+        // usuarios y biblioteca) también sin copias nuevas.
+        // r178 (06-6): map copiaba los id a un array antes
+        // del conjunto; lazy, mismo conjunto.
+        // r182 (06-6): con pocas copias nuevas, busqueda
+        // lineal; los conjuntos enteros solo pasado el umbral.
+        // r194 (06-9): con el tope de copias lleno los
+        // conjuntos de ids se construian igual para
+        // rechazar todas las nuevas por el tope.
+        // r201 (06-3): nuevas.count y
+        // copiasPartida.count se releian en el
+        // juicio de indexar, la reserva y la cuenta
+        // inicial del tope; una vez cada cuenta
+        // (la reserva no cambia la cuenta).
+        let cuentaNuevas = trabajo.nuevas.count
+        let cuentaCopiasInicial =
+            superficieLocal.copiasPartida.count
+        let indexarIDs = cuentaNuevas > 4
+            && cuentaCopiasInicial < 10_000
+        let idsUsuarios = indexarIDs
+            ? Set(superficieLocal.usuarios.lazy.map(\.id))
+            : Set<String>()
+        let idsBiblioteca = indexarIDs
+            ? Set(tienda.biblioteca.lazy.map(\.id))
+            : Set<String>()
+        // r196 (06-4): append recopaba las hasta 10.000
+        // copias al crecer sin reserva para el lote.
+        if cuentaNuevas > 0 { // r201 (06-3)
+            superficieLocal.copiasPartida.reserveCapacity(
+                min(10_000,
+                    cuentaCopiasInicial + cuentaNuevas))
+        }
+        // r198 (06-3): copiasPartida.count se releia
+        // por nueva (hasta 100) para el tope; cuenta
+        // local que sube con cada alta, mismo tope.
+        var cuentaCopias = cuentaCopiasInicial // r201 (06-3)
+        for nueva in trabajo.nuevas {
+            // Ni de un juego que ya no está en la
+            // biblioteca (r104, 06-3): quitarlo durante
+            // la operación ya se bloquea, pero si salió
+            // por otra vía su copia nueva no resucita
+            // en una lista que el aviso de quitar
+            // prometió sin registro.
+            // r195 (06-2): alcanzado el tope a mitad del
+            // lote, cada nueva restante pagaba las dos
+            // busquedas de id para rechazarse por el tope.
+            if cuentaCopias < 10_000,
+               (indexarIDs
+                    ? idsUsuarios.contains(nueva.usuarioID)
+                    : superficieLocal.usuarios.contains {
+                        $0.id == nueva.usuarioID
+                    }),
+               (indexarIDs
+                    ? idsBiblioteca.contains(nueva.juegoID)
+                    : tienda.biblioteca.contains {
+                        $0.id == nueva.juegoID
+                    }) {
+                superficieLocal.copiasPartida.append(nueva)
+                cuentaCopias += 1
+                huboCambio = true
+            } else {
+                sinRegistrar += 1
+            }
+        }
+        if let restaurada = trabajo.restaurada {
+            // r201 (06-5): id/juego/usuario de la
+            // restaurada se releian por copia del
+            // firstIndex (hasta 10.000) y su fecha dos
+            // veces; ligados una vez, misma copia.
+            let idRestaurada = restaurada.id
+            let juegoRestaurada = restaurada.juegoID
+            let usuarioRestaurada = restaurada.usuarioID
+            let fechaRestaurada = restaurada.restauradaEl
+            if let i = superficieLocal.copiasPartida
+               .firstIndex(where: {
+                   $0.id == idRestaurada
+                       && $0.juegoID == juegoRestaurada
+                       && $0.usuarioID == usuarioRestaurada
+               }) {
+            // r196 (06-3): asignar el mismo valor marcaba
+            // huboCambio y republicaba/guardaba la
+            // superficie entera sin cambio.
+            if superficieLocal.copiasPartida[i]
+                .restauradaEl != fechaRestaurada {
+                superficieLocal.copiasPartida[i]
+                    .restauradaEl = fechaRestaurada
+                huboCambio = true
+            }
+            }
+        }
+        // r146 (06-1): cada marcador refrescado buscaba su
+        // copia con firstIndex sobre hasta 10.000 copias:
+        // decenas de marcadores por operación eran
+        // O(marcadores x copias) comparando ids guardados
+        // (sin acotar al decodificar) en el hilo principal.
+        // Índice por id una vez; dentro de cada id se
+        // conserva la primera coincidencia exacta, como
+        // firstIndex.
+        if !trabajo.marcadoresRefrescados.isEmpty {
+            // r179 (06-2): se indexaban las hasta 10.000
+            // copias aunque los marcadores refrescados
+            // fueran un punado; solo sus ids, mismo orden.
+            let idsRefrescados = Set(
+                trabajo.marcadoresRefrescados.lazy.map(\.id))
+            var indicesPorID: [String: [Int]] = [:]
+            indicesPorID.reserveCapacity(
+                min(idsRefrescados.count, 1024))
+            for (i, copia) in superficieLocal.copiasPartida
+                .enumerated()
+            where idsRefrescados.contains(copia.id) {
+                indicesPorID[copia.id, default: []].append(i)
+            }
+            for refrescada in trabajo.marcadoresRefrescados {
+                // r201 (06-6): id/juego/usuario/
+                // bookmark de la refrescada se releian
+                // en el indice, por candidata y en el
+                // juicio/asignacion; ligados una vez.
+                let idRefrescada = refrescada.id
+                let juegoRefrescada = refrescada.juegoID
+                let usuarioRefrescada = refrescada.usuarioID
+                let bookmarkRefrescada = refrescada.bookmark
+                if let i = indicesPorID[idRefrescada]?
+                    .first(where: { indice in
+                        // r197 (06-5): copiasPartida[indice]
+                        // se reindexaba dos veces por
+                        // candidata; ligada una vez.
+                        let candidata = superficieLocal
+                            .copiasPartida[indice]
+                        // r192 (06-1): el indice es de la
+                        // lista local (tras borrados y
+                        // altas de esta pasada) y el
+                        // usuario se juzgaba en la
+                        // publicada: otra copia, o fuera
+                        // de rango si la local crecio.
+                        return candidata.juegoID
+                            == juegoRefrescada
+                            && candidata.usuarioID
+                                == usuarioRefrescada
+                    }) {
+                    if superficieLocal.copiasPartida[i]
+                        .bookmark != bookmarkRefrescada {
+                        superficieLocal.copiasPartida[i]
+                            .bookmark = bookmarkRefrescada
+                        huboCambio = true
+                    }
+                }
+            }
+        }
+        if huboCambio {
+            tienda.superficie = superficieLocal
+        }
+        guard sinRegistrar > 0 else { return mensaje }
+        return mensaje + " "
+            + textoCantidad(sinRegistrar, "copia", "copias")
+            + (sinRegistrar == 1
+               ? " no quedó registrada: su usuario o su "
+               : " no quedaron registradas: su usuario o su ")
+            + "juego ya no existe o se llegó al tope de "
+            + "10.000 copias; el archivo queda en "
+            + "importadas/."
+    }
+
+    /// Marcador de una copia, como Tienda.bookmark pero
+    /// sin tocar Tienda (@MainActor) desde la operación.
+    private static func marcador(de url: URL) -> Data? {
+        let accediendo = url.startAccessingSecurityScopedResource()
+        defer {
+            if accediendo {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        return try? url.bookmarkData(options: .minimalBookmark,
+                                     includingResourceValuesForKeys: nil,
+                                     relativeTo: nil)
+    }
+
+    /// Importar la selección del selector, fuera del
+    /// hilo principal: mismo bucle, topes y aviso que
+    /// cuando iba en el closure del fileImporter.
+    private func importarPartidas(_ urls: [URL],
+                                  usuario: Usuario,
+                                  trabajo: inout TrabajoPartidas)
+        -> String {
+        var copiadas = 0
+        // r181 (06-5): solo se ensenan los primeros 20
+        // fallos y el conteo del resto; guardar solo
+        // esos (sin ni construir el texto de los demas)
+        // y contar aparte. Mismo aviso.
+        var fallos: [String] = []
+        var fallosTotal = 0
+        // r201 (06-8): urls.count se releia en la
+        // reserva de fallos, el lote y las omitidas
+        // por importacion; una vez.
+        let cuentaURLs = urls.count
+        fallos.reserveCapacity(min(20, cuentaURLs))
+        func anotaFallo(_ texto: @autoclosure () -> String) {
+            fallosTotal += 1
+            if fallos.count < 20 { fallos.append(texto()) }
+        }
+        // Tope por selección: miles de archivos se
+        // copiaban sin decir nada.
+        // r193 (06-3): carpetaImportadas (preparar carpetas
+        // visibles + enlaces) se recalculaba por archivo
+        // del lote (hasta 100) para el mismo usuario; una
+        // vez, y abajo se rejudgan solo los enlaces por
+        // archivo, como antes.
+        // r201 (06-7): usuario.id se releia en la
+        // carpeta, los nombres protegidos y cada
+        // copia registrada del lote (hasta 100);
+        // ligado una vez, mismo usuario.
+        let idUsuarioImportar = usuario.id
+        let carpetaBase = carpetaImportadas(
+            usuarioID: idUsuarioImportar)
+        if let carpeta = carpetaBase {
+            do {
+                try barrerHuerfanos(
+                    en: carpeta, prefijo: ".parcial-",
+                    proteger: nombresRegistrados(
+                        usuarioID: idUsuarioImportar,
+                        trabajo: trabajo))
+            } catch {
+                return error.localizedDescription
+                    + ": no se ha importado nada."
+            }
+        }
+        // r198 (06-2): min(urls.count, 100) se
+        // recalculaba en reservas, bucle y aviso.
+        let lote = min(cuentaURLs, 100) // r201 (06-8)
+        let omitidas = max(0, cuentaURLs - 100)
+        // r196 (06-5): createDirectory de la misma
+        // carpeta en cada archivo del lote (hasta 100);
+        // una vez creada, los enlaces se rejudgan por
+        // archivo como antes (sinEnlaces arriba).
+        var carpetaCreada = false
+        // r197 (06-3): append de hasta 100 nuevas sobre
+        // las hasta 10.000 copias sin reserva recopaba
+        // la lista al crecer, y nuevas igual.
+        // r201 (06-9): trabajo.copias.count se
+        // releia en la reserva y en la guarda del
+        // tope por archivo del lote; cuenta local
+        // que sube con cada alta, mismo tope.
+        var cuentaCopiasTrabajo = trabajo.copias.count
+        trabajo.copias.reserveCapacity(min(
+            10_000, cuentaCopiasTrabajo + lote))
+        trabajo.nuevas.reserveCapacity(
+            trabajo.nuevas.count + lote)
+        for url in urls.prefix(lote) {
+            // Tope del estado guardado (10.000 filas al
+            // decodificar): importar más las enseñaba
+            // hoy y al reabrir se perdían en silencio.
+            guard cuentaCopiasTrabajo < 10_000 else {
+                anotaFallo("ya hay 10.000 copias guardadas, "
+                           + "el tope del estado")
+                break
+            }
+            let accediendo = url.startAccessingSecurityScopedResource()
+            // Copia real a Documents/Peanuts/importadas/<title ID>/
+            // <usuario>/, fuera de DM_SAVE (saves/<title ID> es la
+            // partida viva que monta el motor), sin pisar una
+            // anterior del mismo nombre. Solo se registra lo que
+            // se copió de verdad.
+            // r188 (06-3): lastPathComponent tambien en el
+            // catch y en el else por importada; una vez (en
+            // todo camino se pedia), mismos textos.
+            let nombreURL = url.lastPathComponent
+            if let carpeta = carpetaBase,
+               sinEnlaces(carpeta, niveles: 4) {
+                do {
+                    try validarImportada(url)
+                    if !carpetaCreada {
+                        try FileManager.default
+                            .createDirectory(
+                                at: carpeta,
+                                withIntermediateDirectories: true)
+                        carpetaCreada = true
+                    }
+                    let (destino, bytesCopia) = try copiarAtomico(
+                        url, en: carpeta,
+                        nombre: nombreURL)
+                    copiadas += 1
+                    // r121 (06-5): «.sav» sin extensión que
+                    // quitar dejaba nombre vacío en lista y
+                    // diálogos; el nombre entero si no queda.
+                    let nombreImportada = esCarpeta(url)
+                        ? nombreURL
+                        : url.deletingPathExtension()
+                            .lastPathComponent
+                    let nueva = CopiaPartida(
+                        juegoID: juegoID,
+                        usuarioID: idUsuarioImportar, // r201 (06-7)
+                        nombre: nombreImportada.isEmpty
+                            ? nombreURL
+                            : nombreImportada,
+                        origen: "Importada",
+                        nombreArchivo: destino.lastPathComponent,
+                        bookmark: Self.marcador(de: destino),
+                        tamanoBytes: bytesCopia)
+                    trabajo.copias.append(nueva)
+                    cuentaCopiasTrabajo += 1 // r201 (06-9)
+                    trabajo.nuevas.append(nueva)
+                } catch {
+                    carpetaCreada = false // r196 (06-5)
+                    // r122 (06-1): «, nil» tras el texto --
+                    // Array.append no acepta un segundo
+                    // argumento; no compilaba.
+                    anotaFallo(textoSeguroAcotado(
+                                   nombreURL,
+                                   maximo: 128) // r119 (06-10)
+                               + ": " + motivoErrorArchivo(error))
+                }
+            } else {
+                anotaFallo(textoSeguroAcotado(
+                               nombreURL, maximo: 128)
+                           + ": sin carpeta de documentos")
+            }
+            if accediendo { url.stopAccessingSecurityScopedResource() }
+        }
+        // r125 (06-10): el juegoID entero, con controles si los
+        // trae, en el aviso, como los nombres vecinos acotados.
+        return (fallosTotal == 0
+            ? "Partida importada a Archivos › Peanuts › importadas › "
+                + "\(textoSeguroAcotado(juegoID, maximo: 128)), fuera de la carpeta viva, y registrada "
+                + "con fecha de hoy. Para jugarla, Restaurar."
+            : "Copiadas \(copiadas) de \(lote). "
+                + "No se pudo copiar: "
+                + fallos.joined(separator: "; ")
+                + (fallosTotal > 20
+                   ? "; y \(fallosTotal - 20) más" : "")
+                + ". Lo no copiado no se ha registrado.")
+            + (omitidas > 0
+               ? " " + textoCantidad(omitidas,
+                                      "archivo", "archivos")
+                   + (omitidas == 1
+                      ? " de la selección no se ha procesado"
+                      : " de la selección no se han procesado")
+                   + " (máximo 100 por vez); "
+                   + "vuelve a elegirlos."
+               : "")
+    }
+
+    private func filaCopia(_ copia: CopiaPartida,
+                           hayOtroUsuario: Bool,
+                           nombresUsuariosSeguros: [String])
+        -> some View { // r190 (06-3), r191 (06-6)
+        // r185 (06-1): el nombre seguro se calculaba dos veces
+        // por fila y render (titulo y accesibilidad); una vez.
+        let nombreSeguro = textoSeguroAcotado(copia.nombre, maximo: 128)
+        // r201 (06-10): la lista de usuarios y el
+        // usuario de la copia se releian por fila,
+        // por otro usuario y render en el submenu;
+        // ligados una vez en la fila (CoW).
+        let usuariosFila = tienda.superficie.usuarios
+        let idUsuarioCopia = copia.usuarioID
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(copia.nombre).font(.subheadline.bold())
+                    Text(nombreSeguro).font(.subheadline.bold())
                     Text(detalle(copia)).font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -279,14 +1130,18 @@ struct PartidasJuegoView: View {
                     // Sin otro usuario el submenú salía
                     // vacío y tocarlo no hacía nada
                     // (r94): solo sale si hay destino.
-                    if tienda.superficie.usuarios.contains(
-                        where: { $0.id != copia.usuarioID }) {
+                    if hayOtroUsuario { // r190 (06-3)
                         Menu("Copiar a otro usuario") {
-                            ForEach(Array(tienda.superficie.usuarios
-                                .filter { $0.id != copia.usuarioID }
-                                .enumerated()),
-                                id: \.offset) { _, otro in
-                                Button(otro.nombre) { copiar(copia, a: otro) }
+                            // r179 (06-3): filter+Array copiaba
+                            // los usuarios por fila y render;
+                            // indices, mismos botones y orden.
+                            ForEach(usuariosFila.indices,
+                                    id: \.self) { indiceOtro in
+                                let otro =
+                                    usuariosFila[indiceOtro]
+                                if otro.id != idUsuarioCopia {
+                                    Button(nombresUsuariosSeguros[indiceOtro]) { copiar(copia, a: otro) }
+                                }
                             }
                         }
                     }
@@ -300,8 +1155,9 @@ struct PartidasJuegoView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                         .accessibilityLabel(
-                            "Opciones de la copia \(copia.nombre)")
+                            "Opciones de la copia \(nombreSeguro)")
                 }
+                .disabled(operando)
             }
             if let restaurada = copia.restauradaEl {
                 Label("Restaurada el \(fecha(restaurada))",
@@ -313,32 +1169,84 @@ struct PartidasJuegoView: View {
     }
 
     private func detalle(_ copia: CopiaPartida) -> String {
-        var partes = [fecha(copia.fecha), copia.origen]
-        if let archivo = copia.nombreArchivo { partes.append(archivo) }
-        if let tamano = copia.tamanoBytes {
+        // r119 (06-10): origen/nombreArchivo come from a
+        // stored record; whole, with controls, in the row,
+        // where neighbours bound names to 128 (r117 06-6).
+        // r184 (06-1): array de partes + joined por fila
+        // en cada render; directo con reserva, mismo texto.
+        var salida = fecha(copia.fecha)
+        // r191 (06-7): reserva de 320 por fila y render
+        // tambien sin archivo ni tamano que pegar (la
+        // fecha y el origen caben de sobra); solo cuando
+        // algo mas se pega, mismo texto.
+        // r197 (06-4): 320 fijos aunque las partes
+        // seguras sumaran mucho menos; partes ligadas
+        // una vez y reserva a su tamaño, mismo texto.
+        let origenSeguro = textoSeguroAcotado(
+            copia.origen, maximo: 128)
+        let archivoSeguro = copia.nombreArchivo.map {
+            textoSeguroAcotado($0, maximo: 128)
+        }
+        // r198 (06-1): tamanoBytes se desempaquetaba
+        // dos veces por fila y render.
+        let tamanoSeguro = copia.tamanoBytes.flatMap {
+            $0 >= 0 ? textoTamanoArchivo(Int64($0)) : nil
+        }
+        salida.reserveCapacity(
+            salida.count + 3 + origenSeguro.count
+                + (archivoSeguro.map { 3 + $0.count } ?? 0)
+                + (tamanoSeguro.map { 3 + $0.count } ?? 0))
+        salida += " · "
+        salida += origenSeguro
+        if let archivoSeguro {
+            salida += " · "
+            salida += archivoSeguro
+        }
+        // r118 (06-10): a stored size can be negative
+        // (tolerant decode of an old/touched record) and
+        // the row showed "-5 bytes".
+        if let tamanoSeguro { // r197 (06-4)
             // En español fijo, como la fecha vecina y el
             // resto de la UI (r57): ByteCountFormatter
             // seguía el idioma del teléfono y con el
             // iPhone en inglés salía «1.5 MB» aquí.
-            partes.append(textoTamanoArchivo(Int64(tamano)))
+            salida += " · "
+            salida += tamanoSeguro
         }
-        return partes.joined(separator: " · ")
+        return salida
     }
 
     // Formateadores una vez: crearlos por fila y render
     // con miles de copias congelaba la lista.
+    // r198 (06-5): el conjunto de claves se
+    // construia en el enumerador y otra vez por
+    // entrada (hasta 100.000) al revisar el arbol.
+    private static let clavesArbolPartida: Set<URLResourceKey> = [
+        .isSymbolicLinkKey, .isRegularFileKey,
+        .isDirectoryKey, .fileSizeKey]
     private static let formateadorFecha: DateFormatter = {
         let f = DateFormatter()
         // Gregoriano (r59): heredaba el del iPhone y con
         // el budista la copia salía del año 2569.
         f.calendar = Calendar(identifier: .gregorian)
         f.locale = Locale(identifier: "es_ES")
+        // r195 (06-3): sin zona autoactualizable, viajar
+        // dejaba las fechas de las copias en la zona de
+        // cuando nacio el formateador compartido.
+        f.timeZone = TimeZone.autoupdatingCurrent
         f.dateStyle = .medium
         f.timeStyle = .short
         return f
     }()
+    // r205 (06-3): fecha() tambien corre fuera del
+    // principal (hacerCopiaSeguridad en la operacion
+    // separada) y el formateador compartido se usaba
+    // sin cerrojo, contra marcaFecha (r142).
+    private static let cerrojoFecha = NSLock()
     private func fecha(_ fecha: Date) -> String {
-        Self.formateadorFecha.string(from: fecha)
+        Self.cerrojoFecha.lock()
+        defer { Self.cerrojoFecha.unlock() }
+        return Self.formateadorFecha.string(from: fecha)
     }
 
     // MARK: Rutas y copia real de archivos
@@ -352,8 +1260,10 @@ struct PartidasJuegoView: View {
     /// y al borrar (el prefijo léxico lo dejaba pasar).
     /// «^[A-Za-z]:» por bytes (r93).
     static func esLetraUnidad(_ nombre: String) -> Bool {
+        // r170 (06-2): utf8.count recorría el nombre entero
+        // para mirar dos bytes; prefijo acotado, mismo juicio.
         let b = nombre.utf8
-        guard b.count >= 2 else { return false }
+        guard b.prefix(2).count == 2 else { return false }
         let primero = b[b.startIndex]
         let segundo = b[b.index(after: b.startIndex)]
         return segundo == 58
@@ -367,12 +1277,32 @@ struct PartidasJuegoView: View {
         // grafemas con marcas combinantes de sobra) no
         // puede existir en disco y cada operación fallaba
         // con el error genérico del sistema.
-        !texto.isEmpty && texto.utf8.count <= 255
-            && texto != "." && texto != ".."
-            && !texto.contains("/") && !texto.contains("\\")
-            && texto.unicodeScalars.allSatisfy {
-                !CharacterSet.controlCharacters.contains($0)
+        // r159 (06-8): cuatro pasadas (cuenta UTF-8,
+        // contains «/», contains «\\» y escalares de
+        // control) sobre ids/nombres guardados, que
+        // pueden ser de megas; una pasada por bytes.
+        // ControlCharacters es Cc: U+0000-001F,
+        // U+007F-009F (este último C2 80-9F en UTF-8).
+        var cuenta = 0
+        var soloPuntos = true
+        var trasC2 = false
+        for byte in texto.utf8 {
+            cuenta += 1
+            if cuenta > 255 { return false }
+            if trasC2 {
+                trasC2 = false
+                if byte >= 0x80 && byte <= 0x9F {
+                    return false
+                }
             }
+            if byte == 0xC2 { trasC2 = true }
+            if byte == 0x2F || byte == 0x5C
+                || byte < 0x20 || byte == 0x7F {
+                return false
+            }
+            if byte != 0x2E { soloPuntos = false }
+        }
+        return cuenta > 0 && !(soloPuntos && cuenta <= 2)
     }
 
     private func carpetaImportadas(usuarioID: String) -> URL? {
@@ -413,37 +1343,102 @@ struct PartidasJuegoView: View {
     /// operación la borrara como huérfana, con su registro
     /// apuntando a un archivo que ya no está (y restaurar
     /// creaba antes la previa, que barría su propia fuente).
-    private func esNombreReservadoCopia(_ nombre: String) -> Bool {
-        // Plegado una vez (r91), no por prefijo.
-        let plegado = ModKits.plegadoAPFS(nombre)
-        for prefijo in [".parcial-", ".restaurar-"]
-        where plegado.hasPrefix(prefijo) {
-            return UUID(uuidString: String(
-                nombre.dropFirst(prefijo.count))) != nil
+    /// Patrón escenificado exacto «<prefijo><uuid>» juzgado
+    /// por el sufijo (r123, 06-5): el prefijo se comprobaba
+    /// plegado pero el UUID se extraía del nombre sin plegar
+    /// con dropFirst(prefijo.count) -- una ligadura que pliega
+    /// a dos letras del prefijo («.re\u{FB06}aurar-<uuid>»,
+    /// \u{FB06} -> "st") acortaba el nombre un carácter, el
+    /// corte comía el primer dígito del UUID y ni el barrido
+    /// lo retiraba ni el nombre se reservaba al importar. El
+    /// UUID final va exacto en ASCII, como lo crea la app, y
+    /// lo de delante pliega al prefijo entero.
+    private func esPatronHuerfano(_ nombre: String,
+                                  prefijo: String) -> Bool {
+        // r167 (06-5): count contaba los grafemas del
+        // nombre entero (registrado, de megas) para
+        // juzgar >36; los primeros 37 bastan.
+        // r172 (06-1): sin cota superior, un nombre de
+        // megas se copiaba en dropLast y se plegaba entero
+        // para no casar; el plegado no borra escalares, así
+        // que la cabeza no pasa del prefijo y el total no
+        // pasa de prefijo + 36, mismo veredicto.
+        // r184 (06-6): prefijo.utf8.count tres veces por
+        // nombre juzgado en el barrido.
+        let bytesPrefijo = prefijo.utf8.count
+        // r185 (06-10): String(nombre.suffix(36)) copiaba la
+        // cola y UUID la parseaba por nombre del barrido
+        // (hasta 100.000); la forma UUID (8-4-4-4-12 hex con
+        // guiones) se juzga por bytes sin copiar, mismo
+        // veredicto: si los ultimos 36 caracteres casan esa
+        // forma son ASCII y son los ultimos 36 bytes, y al
+        // reves igual.
+        // r193 (06-6): la cola UUID se juzgaba antes que
+        // la longitud; en el barrido (hasta 100.000
+        // nombres, casi todos cortos y sin patron) el
+        // suffix+loop corria igual. Longitud primero,
+        // mismo veredicto.
+        guard nombre.prefix(37).count > 36,
+              nombre.unicodeScalars
+                  .prefix(bytesPrefijo + 37).count
+                  <= bytesPrefijo + 36
+        else { return false }
+        var colaUUID = true
+        var posCola = 0
+        for byte in nombre.utf8.suffix(36) {
+            let guion = posCola == 8 || posCola == 13
+                || posCola == 18 || posCola == 23
+            let hex = (48...57).contains(byte)
+                || (65...70).contains(byte)
+                || (97...102).contains(byte)
+            if guion ? byte != 45 : !hex {
+                colaUUID = false
+                break
+            }
+            posCola += 1
         }
-        return false
+        guard colaUUID else { return false } // r193 (06-6)
+        return ModKits.plegadoAPFS(
+            String(nombre.dropLast(36))) == prefijo
+    }
+
+    private func esNombreReservadoCopia(_ nombre: String) -> Bool {
+        // r185 (06-6): array literal por llamada; dos juicios
+        // directos en el mismo orden, mismo veredicto.
+        esPatronHuerfano(nombre, prefijo: ".parcial-")
+            || esPatronHuerfano(nombre, prefijo: ".restaurar-")
     }
 
     /// Nombres registrados en importadas/ de este juego y
     /// usuario: el barrido no los toca aunque casen con el
     /// patrón reservado (copias de antes de renombrarlas).
-    private func nombresRegistrados(usuarioID: String)
+    private func nombresRegistrados(usuarioID: String,
+                                    trabajo: TrabajoPartidas)
         -> Set<String> {
-        Set(tienda.superficie.copiasPartida
-            .filter { $0.juegoID == juegoID
-                && $0.usuarioID == usuarioID }
+        // r142 (06-1): una pasada, sin los arrays
+        // intermedios de filter+compactMap sobre las
+        // hasta 10.000 copias en cada operación.
+        var nombres: Set<String> = []
+        // r183 (06-10): sin reserva el conjunto rehasheaba
+        // al crecer en cada operación; acotada, mismo conjunto.
+        nombres.reserveCapacity(min(trabajo.copias.count, 1024))
+        for copia in trabajo.copias
+        where copia.juegoID == juegoID
+            && copia.usuarioID == usuarioID {
             // Precompuesto: el nombre registrado
             // descompuesto y el de disco compuesto son
             // el mismo archivo en APFS y el barrido lo
             // borraba como huérfano «.parcial-<uuid>».
-            .compactMap {
-                // Resumida (r91): un nombreArchivo
-                // guardado de megas se plegaba entero
-                // y quedaba retenido en el conjunto
-                // en cada operación.
-                $0.nombreArchivo.map(
-                    ModKits.claveAPFSResumida)
-            })
+            // Resumida (r91): un nombreArchivo
+            // guardado de megas se plegaba entero
+            // y quedaba retenido en el conjunto
+            // en cada operación.
+            if let nombre = copia.nombreArchivo {
+                nombres.insert(
+                    ModKits.claveAPFSResumida(nombre))
+            }
+        }
+        return nombres
     }
 
     /// Barre escenificados huérfanos «<prefijo><uuid>» de
@@ -454,53 +1449,172 @@ struct PartidasJuegoView: View {
     /// exacto que esta app crea; un «.antes-» no se toca
     /// (puede ser la viva apartada) y el contenido de un
     /// «.parcial-»/«.restaurar-» siempre tiene su fuente
-    /// registrada. Se llama al empezar una operación, en
-    /// el hilo principal: no puede haber otro en curso.
+    /// registrada. Se llama al empezar una operación:
+    /// la guarda de una en curso (operacionEnCurso)
+    /// asegura que no hay otra barriendo a la vez.
     /// `proteger` son los nombres de copias registradas de
     /// esa carpeta: una importada llamada como el patrón
     /// no es un huérfano.
     private func barrerHuerfanos(en carpeta: URL,
                                  prefijo: String,
-                                 proteger: Set<String> = []) {
+                                 proteger: Set<String> = []) throws {
+        // r124 (06-1): fallo() solo existía como función
+        // local de revisarArbolPartida/validarImportada/
+        // filasManifiesto -- aquí no resolvía y el archivo
+        // no compilaba desde r121 (06-10). La misma forma
+        // que las vecinas.
+        func fallo(_ texto: String) -> NSError {
+            NSError(domain: "Partidas", code: 14, userInfo: [
+                NSLocalizedDescriptionKey: texto])
+        }
+        // r121 (06-10): enumeración y borrados se tragaban --
+        // una carpeta ilegible no barría nada y un huérfano
+        // de hasta 4 GiB que no se dejaba borrar quedaba
+        // para siempre sin decirlo. Carpeta aún ausente no
+        // es fallo (importar la crea después); presente e
+        // ilegible, o huérfano que no se retira, sí.
+        var esDirectorio: ObjCBool = false
+        guard FileManager.default.fileExists(
+                  atPath: carpeta.path,
+                  isDirectory: &esDirectorio)
+        else { return }
+        // r122 (06-6): esDirectorio solo se usaba para la
+        // existencia -- una carpeta enlace se enumeraba a
+        // través de él y los huérfanos se borraban en la
+        // carpeta apuntada; un archivo caía en el
+        // enumerador nil. Presente y no carpeta real es
+        // fallo, como ilegible.
+        guard esDirectorio.boolValue, !Self.esEnlace(carpeta)
+        else {
+            throw fallo("no se pudo revisar «"
+                        + textoSeguroAcotado(
+                            carpeta.lastPathComponent,
+                            maximo: 128)
+                        + "» para retirar restos de una "
+                        + "operación cortada")
+        }
+        var falloEnumeracion: Error?
         let enumerador = FileManager.default.enumerator(
-            at: carpeta, includingPropertiesForKeys: nil)
-        var examinados = 0
+            at: carpeta, includingPropertiesForKeys: nil,
+            options: [],
+            errorHandler: { _, error in
+                falloEnumeracion = error
+                return false
+            })
+        // Recoger antes de borrar (r110, 06-1): borrar dentro
+        // de la enumeración puede saltar hijos, como ya se
+        // corrigió en el staging de mods (r105) y en la
+        // limpieza de trucos (r106); un huérfano quedaba para
+        // otra pasada sin decirlo.
+        // Solo candidatos al patrón (r112, 06-8): recoger los
+        // primeros 100.000 hijos dejaba un huérfano tras
+        // 100.000 nombres ajenos sin barrer nunca, porque
+        // cada pasada cortaba en el mismo sitio. Se recorre
+        // todo y se retienen solo los que casan el patrón
+        // (con el mismo tope de retenidos).
+        var hijos: [(url: URL, nombre: String)] = [] // r170 (06-3)
+        var examinadosBarrido = 0
+        // r153 (06-2): la cota y el plegado entero del
+        // nombre se pagaban por hijo examinado (hasta
+        // 1.000.000 en cada operación) para mirar un
+        // prefijo de 9-11 bytes. Cota una vez y
+        // prefijoPlegadoAPFS, que solo pliega la cabeza
+        // que puede formar el prefijo, con el mismo
+        // veredicto que plegadoAPFS(nombre).hasPrefix.
+        let maximoNombreHuerfano =
+            4 * prefijo.utf8.count + 36
         while let hijo = enumerador?.nextObject() as? URL {
             enumerador?.skipDescendants()
-            examinados += 1
-            if examinados > 100_000 { break }
+            // r147 (06-8): la enumeración no tenía tope de
+            // examinados (solo de retenidos): una carpeta
+            // con millones de hijos se recorría entera en
+            // cada operación. Pasado el tope se barre lo
+            // encontrado y el resto queda para otra pasada,
+            // como un huérfano tras el tope de retenidos.
+            examinadosBarrido += 1
+            if examinadosBarrido > 1_000_000 { break }
             let nombre = hijo.lastPathComponent
+            // r186 (06-1): utf8.count recorría el
+            // nombre entero por hijo del barrido
+            // (hasta 1.000.000) para juzgar la cota;
+            // prefijo acotado, mismo veredicto.
+            guard nombre.utf8
+                      .prefix(maximoNombreHuerfano + 1)
+                      .count <= maximoNombreHuerfano,
+                  ModKits.prefijoPlegadoAPFS(
+                      nombre, prefijo)
+            else { continue }
+            hijos.append((hijo, nombre))
+            if hijos.count >= 100_000 { break }
+        }
+        if enumerador == nil || falloEnumeracion != nil {
+            throw fallo("no se pudo revisar «"
+                        + textoSeguroAcotado(
+                            carpeta.lastPathComponent,
+                            maximo: 128)
+                        + "» para retirar restos de una "
+                        + "operación cortada")
+        }
+        var noRetirados = 0
+        for (hijo, nombre) in hijos {
             // Prefiltro por bytes (r91): el patrón es
             // prefijo + UUID (36 ASCII) y se plegaban
             // los hasta 100.000 hijos enteros; más de
             // 4 bytes por escalar del prefijo más el
             // UUID nunca casa.
-            guard nombre.utf8.count
-                      <= 4 * prefijo.utf8.count + 36,
-                  ModKits.plegadoAPFS(nombre)
-                      .hasPrefix(prefijo),
-                  !proteger.contains(
-                      ModKits.claveAPFS(nombre)),
-                  UUID(uuidString: String(
-                      nombre.dropFirst(prefijo.count))) != nil
+            // r170 (06-3): el tope de bytes ya se juzgó al
+            // recoger (nombre guardado, sin recomputar
+            // lastPathComponent ni recountar) y claveAPFS se
+            // calculaba también sin nada que proteger.
+            guard esPatronHuerfano(nombre, prefijo: prefijo),
+                  proteger.isEmpty
+                      || !proteger.contains(
+                          ModKits.claveAPFS(nombre))
             else { continue }
-            try? FileManager.default.removeItem(at: hijo)
+            do {
+                try FileManager.default.removeItem(at: hijo)
+            } catch {
+                noRetirados += 1
+            }
+        }
+        if noRetirados > 0 {
+            throw fallo("no se pudieron retirar "
+                        + "\(noRetirados) resto(s) de una "
+                        + "operación cortada en «"
+                        + textoSeguroAcotado(
+                            carpeta.lastPathComponent,
+                            maximo: 128) + "»")
         }
     }
 
     /// Reutiliza la misma recuperación que el arranque. Un error
     /// al recuperar impide crear o sustituir una partida encima.
-    private func recuperarPartidas(_ usuario: Usuario, destino: URL) -> Bool {
-        guard RutasJuego.recuperarApartada(destino) else { return false }
-        if !esPrimero(usuario) { return true }
+    private func recuperarPartidas(_ usuario: Usuario, destino: URL,
+                                   trabajo: TrabajoPartidas) -> Bool {
+        // Diario de una restauración cortada primero
+        // (r102, 06-2): completar o revertir antes de
+        // copiar o restaurar encima de la mezcla.
+        guard RutasJuego.recuperarDiariosRestauracion(
+                  en: destino.deletingLastPathComponent(),
+                  destinoPrincipal: destino.lastPathComponent),
+              RutasJuego.recuperarApartada(destino)
+        else { return false }
+        if !esPrimero(usuario, trabajo: trabajo) { return true }
         guard let dispositivo = carpetaDispositivo() else { return false }
         return RutasJuego.recuperarApartada(dispositivo)
     }
 
     /// ¿Es un enlace simbólico (sin seguirlo)?
     static func esEnlace(_ url: URL) -> Bool {
-        (try? url.resourceValues(
-            forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+        // r113 (06-9): resourceValues failing (permission, I/O)
+        // read as «not a link», so sinEnlaces let a folder it could
+        // not judge through. lstat, and only «not there» is not a
+        // link; any other failure counts as one (fail closed).
+        var st = Darwin.stat() // r128 (06-10): qualified type, as Darwin.statfs above
+        if Darwin.lstat(url.path, &st) == 0 { // r127 (06-7): qualified, as Darwin.open below
+            return (st.st_mode & S_IFMT) == S_IFLNK
+        }
+        return Darwin.errno != ENOENT
     }
 
     private func esCarpeta(_ url: URL) -> Bool {
@@ -508,6 +1622,22 @@ struct PartidasJuegoView: View {
         return FileManager.default.fileExists(atPath: url.path,
                                               isDirectory: &carpeta)
             && carpeta.boolValue
+    }
+
+    /// «main»/«device» en minúsculas o «» (r162, 06-1):
+    /// los tres sitios que lo juzgaban contaban utf8 dos
+    /// veces (4 y 6) y bajaban el nombre entero por hijo
+    /// (hasta 100.000). Lo que baja a esas palabras ASCII
+    /// con 4/6 bytes es ASCII en cualquier caja (r153);
+    /// por bytes y devolviendo el literal, mismo «bajo»
+    /// también en el aviso.
+    static func bajoMainDevice(_ nombre: String) -> String {
+        let n = nombre.utf8.prefix(7).count // r170 (06-2): solo 4/6 casan
+        guard n == 4 || n == 6 else { return "" }
+        let palabra = n == 4 ? "main" : "device"
+        let casa = zip(nombre.utf8, palabra.utf8)
+            .allSatisfy { ($0 | 32) == $1 }
+        return casa ? palabra : ""
     }
 
     /// Nombre de carpeta de usuario (UUID o su hex de 32):
@@ -522,49 +1652,85 @@ struct PartidasJuegoView: View {
         // Bytes primero (r91): Array(nombre)
         // copiaba en grafemas un id guardado de
         // megas; el válido es ASCII de 32/36 bytes.
-        guard nombre.utf8.count == 32
-                || nombre.utf8.count == 36
-        else { return false }
-        let caracteres = Array(nombre)
-        if caracteres.count == 32 {
-            return caracteres.allSatisfy {
-                $0.isASCII && $0.isHexDigit
-            }
+        // r162 (06-2): utf8.count dos veces y Array en
+        // grafemas por hijo; bytes una vez. Un byte no
+        // ASCII no es hex ni guion, así que el conteo de
+        // grafemas que se exigía sale del mismo juicio.
+        // r170 (06-2): Array copiaba el nombre entero (megas
+        // artesanales) antes de juzgar 32/36; prefijo de 37.
+        // r198 (06-6): Array(prefix(37)) asignaba por
+        // nombre juzgado (hasta 100.000 hijos); una
+        // pasada por bytes con posicion, mismo juicio
+        // (32 hex, o 36 con guiones en 8/13/18/23).
+        var cuenta = 0
+        var hex32 = true
+        var uuid36 = true
+        for b in nombre.utf8.prefix(37) {
+            let esHex = (b >= 48 && b <= 57)
+                || (b >= 65 && b <= 70)
+                || (b >= 97 && b <= 102)
+            if !esHex { hex32 = false }
+            let guion = cuenta == 8 || cuenta == 13
+                || cuenta == 18 || cuenta == 23
+            if guion ? b != 45 : !esHex { uuid36 = false }
+            cuenta += 1
         }
-        guard caracteres.count == 36 else { return false }
-        return caracteres.enumerated().allSatisfy { i, c in
-            [8, 13, 18, 23].contains(i)
-                ? c == "-"
-                : c.isASCII && c.isHexDigit
-        }
+        return (cuenta == 32 && hex32)
+            || (cuenta == 36 && uuid36)
     }
 
     /// La misma selección para detectar y para copiar la raíz antigua
     /// que usa prepararSaves al migrarla. Una carpeta con 32 dígitos
     /// hex puede ser un dato legítimo en una partida ya separada.
-    private func excluirDeRaizAntigua(_ hijo: URL) -> Bool {
+    // r167 (06-1): el id de cada usuario se plegaba
+    // por hijo examinado (hasta 100.000); el conjunto
+    // plegado se construye una vez por barrido, con
+    // la misma cota de escalares (r91: el plegado no
+    // borra escalares y el nombre de disco tiene
+    // ≤255; un id con más nunca casa).
+    private func idsUsuariosPlegados(
+        _ trabajo: TrabajoPartidas) -> Set<String> {
+        var ids: Set<String> = []
+        ids.reserveCapacity(min(trabajo.usuarios.count, 1024)) // r180 (06-5): solo cortos distintos
+        for usuario in trabajo.usuarios
+        where usuario.id.unicodeScalars.prefix(256).count
+            <= 255 {
+            ids.insert(ModKits.plegadoAPFS(usuario.id))
+        }
+        return ids
+    }
+
+    private func excluirDeRaizAntigua(
+        _ hijo: URL, idsPlegados: Set<String>,
+        maximoIDPlegado: Int) -> Bool {
         let nombre = hijo.lastPathComponent
         // Plegado APFS: «importadaſ» ES importadas/ en
         // disco y contaba como dato de la raíz antigua
         // (se copiaba a la viva al migrar, r55).
-        let minusculas = ModKits.plegadoAPFS(nombre)
-        return minusculas == "importadas"
-            || minusculas.hasPrefix(".antes-")
-            || minusculas.hasPrefix(".restaurar-")
-            || tienda.superficie.usuarios.contains {
-                // Sin plegar megas por hijo (r91): el
-                // plegado no borra escalares y el
-                // nombre de disco tiene ≤255; un id
-                // con más escalares nunca casa.
-                $0.id.unicodeScalars.prefix(256).count
-                    <= 255
-                    && ModKits.plegadoAPFS($0.id)
-                        == minusculas
+        // r172 (06-2): se plegaba el nombre entero por hijo
+        // (hasta 100.000) para dos prefijos y dos igualdades;
+        // prefijo por la cabeza y plegado entero solo si
+        // puede casar (el plegado no borra escalares: más
+        // de 4 bytes por byte plegado nunca casa), mismo
+        // veredicto.
+        if ModKits.prefijoPlegadoAPFS(nombre, ".antes-")
+            || ModKits.prefijoPlegadoAPFS(
+                nombre, ".restaurar-") {
+            return true
+        }
+        let limite = max(40, 4 * maximoIDPlegado)
+        if nombre.utf8.prefix(limite + 1).count <= limite {
+            let minusculas = ModKits.plegadoAPFS(nombre)
+            if minusculas == "importadas"
+                || idsPlegados.contains(minusculas) {
+                return true
             }
-            || (Self.esNombreUsuario(nombre) && esCarpeta(hijo))
+        }
+        return Self.esNombreUsuario(nombre) && esCarpeta(hijo)
     }
 
-    private func tieneArchivos(_ url: URL) -> Bool {
+    private func tieneArchivos(_ url: URL,
+                               trabajo: TrabajoPartidas) -> Bool {
         guard esCarpeta(url) else {
             return FileManager.default.fileExists(atPath: url.path)
         }
@@ -579,18 +1745,39 @@ struct PartidasJuegoView: View {
         // sabido cuenta como que hay archivos; quien copia
         // o restaura ya revisa el árbol entero y falla ahí.
         var lecturaIncompleta = false
+        let idsRaiz = esRaiz
+            ? idsUsuariosPlegados(trabajo) : [] // r167 (06-1)
+        let maximoIDRaiz = idsRaiz.reduce(0) {
+            max($0, $1.utf8.count) // r172 (06-2)
+        }
         let enumerador = FileManager.default.enumerator(
             at: url, includingPropertiesForKeys: nil,
             errorHandler: { _, _ in
                 lecturaIncompleta = true
                 return false
             })
-        var examinados = 0
+        // r122 (06-5): enumerador nil (carpeta ilegible) no
+        // entraba en el bucle y lecturaIncompleta quedaba
+        // false: «vacía» sin haberla leído, contra el
+        // comentario de arriba. Nil es lectura incompleta.
+        if enumerador == nil { lecturaIncompleta = true }
+        var vistos = 0
         while let hijo = enumerador?.nextObject() as? URL {
             enumerador?.skipDescendants()
-            examinados += 1
-            if examinados > 4096 { return true }
-            if esRaiz, excluirDeRaizAntigua(hijo) { continue }
+            vistos += 1
+            // Tope de trabajo total (el de árbol de partida):
+            // pasado él, lo no sabido cuenta como que hay
+            // archivos, como la lectura incompleta.
+            if vistos > 100_000 { return true }
+            // r116 (06-10): la exclusión de la raíz antigua va
+            // antes del tope: con más de 4096 hijos excluidos
+            // (importadas/, carpetas de usuarios, .antes-) y
+            // ninguna partida, el tope devolvía «hay archivos»
+            // y se creaba previa e intentaba copiar una viva
+            // que al saltar los excluidos quedaba vacía.
+            if esRaiz, excluirDeRaizAntigua(
+                hijo, idsPlegados: idsRaiz,
+                maximoIDPlegado: maximoIDRaiz) { continue }
             return true
         }
         return lecturaIncompleta
@@ -613,21 +1800,45 @@ struct PartidasJuegoView: View {
         var archivos = 0
         var bytes = 0
         var lecturaIncompleta = false
+        // r113 (06-10): the root itself was not judged -- the
+        // enumerator follows it, so a linked folder passed as a
+        // partida tree and the copy read through the link; and a
+        // regular file whose size came back nil counted 0 bytes
+        // against the 4 GiB cap (below).
+        guard !esEnlace(url) else {
+            throw fallo("eso es un enlace simbólico, no una "
+                        + "partida: elige la carpeta de verdad")
+        }
         guard let enumerador = FileManager.default.enumerator(
-            at: url, includingPropertiesForKeys: [
-                .isSymbolicLinkKey, .isRegularFileKey,
-                .isDirectoryKey, .fileSizeKey],
+            at: url,
+            includingPropertiesForKeys:
+                Array(clavesArbolPartida),
             errorHandler: { _, _ in
                 lecturaIncompleta = true
                 return false
             }) else { throw fallo("no se pudo leer la carpeta de partida") }
+        // r155 (06-1): url.path + «/» se reconstruía y su
+        // utf8.count se recontaba por hijo (100.000), y el
+        // relativo entero se copiaba a String solo para
+        // mirar su primer componente. Prefijo una vez y
+        // primer componente por bytes, sin copiar el resto.
+        let prefijoArbol = url.path + "/"
+        let bytesPrefijoArbol = prefijoArbol.utf8.count
         while let hijo = enumerador.nextObject() as? URL {
             if !saltar.isEmpty {
-                let relativo = hijo.path.hasPrefix(url.path + "/")
-                    ? String(hijo.path.dropFirst(url.path.count + 1))
-                    : hijo.lastPathComponent
-                let primero = relativo.split(separator: "/")
-                    .first.map(String.init) ?? relativo
+                let rutaHijo = hijo.path
+                let primero: String
+                if rutaHijo.hasPrefix(prefijoArbol) {
+                    let resto = rutaHijo.utf8
+                        .dropFirst(bytesPrefijoArbol)
+                    let finPrimero = resto.firstIndex(of: 0x2F)
+                        ?? resto.endIndex
+                    primero = String(
+                        decoding: resto[..<finPrimero],
+                        as: UTF8.self)
+                } else {
+                    primero = hijo.lastPathComponent
+                }
                 if saltar.contains(primero) {
                     enumerador.skipDescendants()
                     continue
@@ -638,25 +1849,34 @@ struct PartidasJuegoView: View {
                 throw fallo("esa carpeta trae más de 100.000 "
                             + "entradas: no es una partida")
             }
-            let v = try? hijo.resourceValues(forKeys: [
-                .isSymbolicLinkKey, .isRegularFileKey,
-                .isDirectoryKey, .fileSizeKey])
+            let v = try? hijo.resourceValues(
+                forKeys: clavesArbolPartida)
+            // r188 (06-2): isRegularFile se releia en el guard
+            // y otra vez abajo por entrada (100.000); una vez.
+            let esRegular = v?.isRegularFile == true
             guard v?.isSymbolicLink != true,
-                  v?.isRegularFile == true
+                  esRegular
                       || v?.isDirectory == true else {
+                // r122 (06-7): el nombre entero, con
+                // controles/salto si los trae, en el aviso.
                 throw fallo("la carpeta trae un enlace o un "
                             + "archivo especial ("
-                            + hijo.lastPathComponent
+                            + textoSeguroAcotado(
+                                hijo.lastPathComponent,
+                                maximo: 128)
                             + "): no es una partida de consola")
             }
-            if v?.isRegularFile == true {
+            if esRegular {
                 archivos += 1
                 // Sin recortar el tamaño de cada archivo al
                 // tope: uno sparse de 100 GiB contaba como
                 // 4 GiB, pasaba la revisión y la copia lo
                 // materializaba entero hasta llenar el disco.
                 // Saturar solo la suma, que ya se rechaza.
-                let tamano = max(v?.fileSize ?? 0, 0)
+                guard let tamanoCrudo = v?.fileSize else {
+                    throw fallo("no se pudo leer la partida completa")
+                }
+                let tamano = max(tamanoCrudo, 0)
                 bytes = tamano > (4 << 30) - bytes
                     ? (4 << 30) + 1 : bytes + tamano
                 guard bytes <= 4 << 30 else {
@@ -688,6 +1908,7 @@ struct PartidasJuegoView: View {
                 lecturaIncompleta = true
                 return false
             })
+        if enumerador == nil { lecturaIncompleta = true } // r122 (06-5)
         var examinados = 0
         while let hijo = enumerador?.nextObject() as? URL {
             examinados += 1
@@ -704,7 +1925,8 @@ struct PartidasJuegoView: View {
     /// saves/<title ID>_user_<uid>. Solo para el primer
     /// usuario se acepta además la raíz saves/<title ID> antigua, de
     /// antes de separar por usuario y aún sin migrar al arrancar.
-    private func carpetaVivaExistente(_ usuario: Usuario) -> URL? {
+    private func carpetaVivaExistente(_ usuario: Usuario,
+                                      trabajo: TrabajoPartidas) -> URL? {
         guard let propia = RutasJuego.saves(titleID: juegoID,
                                             usuarioID: usuario.id)
         else { return nil }
@@ -713,19 +1935,23 @@ struct PartidasJuegoView: View {
         // visible, la copia se copiaba a sí misma dentro de
         // importadas/ hasta llenar el disco.
         let propiaValida = sinEnlaces(propia, niveles: 3)
-        if propiaValida, esCarpeta(propia),
-           tieneArchivos(propia) || FileManager.default.fileExists(
+        // r187 (06-3): esCarpeta(propia) (stat) se juzgaba
+        // aquí y otra vez en el retorno final; una vez y
+        // solo si propiaValida, mismo veredicto.
+        let propiaEsCarpeta = propiaValida && esCarpeta(propia)
+        if propiaEsCarpeta,
+           tieneArchivos(propia, trabajo: trabajo) || FileManager.default.fileExists(
                atPath: propia.path + ".migracion-ok") {
             return propia
         }
-        let esPrimero = tienda.superficie.usuarios.first?.id == usuario.id
+        let esPrimero = trabajo.usuarios.first?.id == usuario.id
         if esPrimero,
            let raiz = RutasJuego.saves(titleID: juegoID),
            sinEnlaces(raiz, niveles: 3),
-           esCarpeta(raiz), tieneArchivos(raiz) {
+           esCarpeta(raiz), tieneArchivos(raiz, trabajo: trabajo) {
             return raiz
         }
-        return propiaValida && esCarpeta(propia) ? propia : nil
+        return propiaEsCarpeta ? propia : nil
     }
 
     /// Dónde se restaura: saves/<title ID>_user_<uid>, que es
@@ -750,8 +1976,9 @@ struct PartidasJuegoView: View {
         return carpeta
     }
 
-    private func esPrimero(_ usuario: Usuario) -> Bool {
-        tienda.superficie.usuarios.first?.id == usuario.id
+    private func esPrimero(_ usuario: Usuario,
+                           trabajo: TrabajoPartidas) -> Bool {
+        trabajo.usuarios.first?.id == usuario.id
     }
 
     /// Antes de registrar una importada: carpeta con archivos,
@@ -784,20 +2011,28 @@ struct PartidasJuegoView: View {
             }
             return
         }
-        guard (try? url.resourceValues(
-                forKeys: [.isRegularFileKey]))?.isRegularFile
-                == true else {
+        // r189 (06-10): dos resourceValues seguidos sobre
+        // el mismo archivo; uno con ambas claves, mismos
+        // juicios y mismos avisos en el mismo orden.
+        let valoresArchivo = try? url.resourceValues(
+            forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard valoresArchivo?.isRegularFile == true else {
             throw fallo("eso no es un archivo de partida")
         }
-        let tamano = (try? url.resourceValues(
-            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        // r121 (06-6): tamaño nil no es 0 -- se decía «vacío»
+        // de un archivo cuyo tamaño no se pudo leer, como
+        // copiarAtomico ya distingue (r114 06-8).
+        guard let tamano = valoresArchivo?.fileSize else {
+            throw fallo("no se pudo leer el tamaño de ese "
+                        + "archivo: no es una partida")
+        }
         guard tamano > 0 else {
             throw fallo("ese archivo está vacío: no es una partida")
         }
         guard tamano <= 4 << 30 else {
             throw fallo("ese archivo pasa de 4 GiB: no es una partida")
         }
-        if url.pathExtension.lowercased() == "zip" {
+        if ModsYTrucosAplicados.esExtensionZip(url) {
             // Solo el directorio central, leído por trozos:
             // cargar y descomprimir un zip de gigas para
             // validarlo mataba la app en LiveContainer.
@@ -838,29 +2073,49 @@ struct PartidasJuegoView: View {
     /// sistema de archivos sigue siendo el
     /// juez exacto al escribir en temporal.
     private static func huellasRutaClave(
-        _ partes: [Substring]
+        _ sinBarra: String
     ) -> (ancestros: [UInt64], ruta: UInt64) {
+        // r174 (06-1): el split materializaba el array
+        // de componentes por entrada del zip (100.000,
+        // al validar y al restaurar) solo para
+        // recorrerlos aquí; corte a corte sobre la
+        // ruta ya juzgada, mismas huellas.
         var contexto = SHA256()
-        let barra = Data([0x2F])
+        var barra: UInt8 = 0x2F // r170 (06-5): sin Data por entrada
         var ancestros: [UInt64] = []
-        ancestros.reserveCapacity(
-            max(0, partes.count - 1))
-        for (i, parte) in partes.enumerated() {
-            if i > 0 { contexto.update(data: barra) }
-            contexto.update(data: Data(
-                ModKits.claveAPFS(String(parte)).utf8))
+        ancestros.reserveCapacity(8)
+        var resto = sinBarra[...]
+        var i = 0
+        while true {
+            let corte = resto.firstIndex(of: "/")
+            let parte = corte.map { resto[..<$0] }
+                ?? resto[...]
+            if i > 0 {
+                withUnsafeBytes(of: &barra) {
+                    contexto.update(bufferPointer: $0)
+                }
+            }
+            // r158 (06-5): la clave plegada se copiaba a
+            // Data por componente y entrada del zip
+            // (100.000 x hasta 64); update por puntero
+            // sobre sus bytes, como r154 (06-9).
+            var clave = ModKits.claveAPFS(String(parte))
+            clave.withUTF8 { bytes in
+                contexto.update(
+                    bufferPointer: UnsafeRawBufferPointer(bytes))
+            }
             var copia = contexto
             var huella: UInt64 = 0
             for byte in copia.finalize().prefix(8) {
                 huella = huella << 8 | UInt64(byte)
             }
-            if i < partes.count - 1 {
-                ancestros.append(huella)
-            } else {
+            guard let corte else {
                 return (ancestros, huella)
             }
+            ancestros.append(huella)
+            resto = resto[resto.index(after: corte)...]
+            i += 1
         }
-        return ([], 0)
     }
 
     /// ¿El zip trae algún archivo? Lee la cola (fin del
@@ -881,15 +2136,19 @@ struct PartidasJuegoView: View {
                   datos.count == cuanto else { return nil }
             return datos
         }
+        // r200 (06-3): b.startIndex se pedia dos/
+        // cuatro veces por u16/u32 del zip juzgado.
         func u16(_ b: Data, _ en: Int) -> Int {
-            Int(b[b.startIndex + en])
-                | Int(b[b.startIndex + en + 1]) << 8
+            let inicio = b.startIndex + en
+            return Int(b[inicio])
+                | Int(b[inicio + 1]) << 8
         }
         func u32(_ b: Data, _ en: Int) -> Int {
-            Int(b[b.startIndex + en])
-                | Int(b[b.startIndex + en + 1]) << 8
-                | Int(b[b.startIndex + en + 2]) << 16
-                | Int(b[b.startIndex + en + 3]) << 24
+            let inicio = b.startIndex + en
+            return Int(b[inicio])
+                | Int(b[inicio + 1]) << 8
+                | Int(b[inicio + 2]) << 16
+                | Int(b[inicio + 3]) << 24
         }
         let cola = Int(min(tamano, UInt64(22 + 65535)))
         guard let fin = leer(tamano - UInt64(cola), cola) else {
@@ -932,73 +2191,154 @@ struct PartidasJuegoView: View {
                           metodo: Int, crc: Int, comprimido: Int,
                           descomprimido: Int,
                           desplazamiento: Int)] = []
+        // r136 (06-2): un registro central ocupa al menos 46
+        // bytes; la reserva acotada por el central real evita
+        // duplicar hasta 100.000 tuplas y conjuntos al crecer.
+        let reservaCentral = min(entradas,
+                                 centralBytes / 46 + 1)
+        // r178 (06-5): cuatro reservas de hasta 100.000
+        // antes de validar la primera entrada (rutasArchivo
+        // y rutasCarpeta son subconjuntos disjuntos); acotadas.
+        let reservaInicial = min(reservaCentral, 8192)
+        centrales.reserveCapacity(reservaInicial)
+        vistas.reserveCapacity(reservaInicial)
+        rutasArchivo.reserveCapacity(reservaInicial)
+        rutasCarpeta.reserveCapacity(reservaInicial)
+        // r204 (06-1): central.count/startIndex se
+        // releian en las guardas y el corte del nombre
+        // por entrada del zip (100.000); una vez.
+        let cuentaCentral = central.count
+        let inicioCentral = central.startIndex
         for _ in 0..<entradas {
-            guard en + 46 <= central.count,
+            // r203 (06-1): en + 46 y el inicio del
+            // nombre se recalculaban en las guardas
+            // y los dos extremos del corte, por
+            // entrada del zip (100.000); una vez.
+            let trasCentral = en + 46
+            guard trasCentral <= cuentaCentral, // r204 (06-1)
                   u32(central, en) == 0x0201_4B50 else { return false }
+            // r187 (06-1): método/banderas/comprimido/
+            // descomprimido se releían de los bytes hasta
+            // cinco/cuatro veces por entrada (100.000);
+            // una vez tras la cota de 46, mismos juicios.
+            let metodoCentral = u16(central, en + 10)
+            let banderasCentral = u16(central, en + 8)
+            let comprimidoCentral = u32(central, en + 20)
+            let descomprimidoCentral = u32(central, en + 24)
             let nombreLargo = u16(central, en + 28)
             let extraLargo = u16(central, en + 30)
             let comentarioLargo = u16(central, en + 32)
-            guard en + 46 + nombreLargo <= central.count,
+            let inicioNombreCentral =
+                inicioCentral + trasCentral // r203 (06-1), r204 (06-1)
+            guard trasCentral + nombreLargo <= cuentaCentral,
                   // Método que el lector no lee (solo stored
                   // y deflate) o entrada cifrada: se
                   // registraba como partida válida y solo
                   // fallaba al restaurar. Y nombre que no es
                   // UTF-8: al restaurar salía con caracteres
                   // de reemplazo, otro archivo para el juego.
-                  [0, 8].contains(u16(central, en + 10)),
-                  u16(central, en + 8) & 0x01 == 0,
+                  (metodoCentral == 0 || metodoCentral == 8), // r170 (06-4): sin array por entrada
+                  banderasCentral & 0x01 == 0,
                   let nombre = String(
                       bytes: central[
-                          (central.startIndex + en + 46)
-                          ..<(central.startIndex + en + 46
+                          inicioNombreCentral
+                          ..<(inicioNombreCentral
                               + nombreLargo)],
                       encoding: .utf8)
             else { return false }
             // Las mismas rutas que restaurar rechaza: un zip
             // con «../» o duplicadas se registraba como
             // partida y solo fallaba al restaurarla.
-            let sinBarra = nombre.hasSuffix("/")
-                ? String(nombre.dropLast()) : nombre
-            let partes = sinBarra.split(
-                separator: "/", omittingEmptySubsequences: false)
-            // Ruta de miles de componentes o de megas: los
-            // ancestros al restaurar se unían todos
-            // (cuadrático) y ningún sistema de archivos la
-            // admite (PATH_MAX ~1 KiB, componente 255).
-            guard nombre.utf8.count <= 1024, partes.count <= 64,
-                  partes.allSatisfy({ $0.utf8.count <= 255 }),
-                  !sinBarra.isEmpty, !nombre.contains("\\"),
-                  !nombre.hasPrefix("/"),
-                  // Letra de unidad, como al restaurar:
-                  // «C:/x» se registraba como partida
-                  // válida y solo fallaba al restaurarla.
-                  // Letra de unidad por bytes (r93):
-                  // la regex se compilaba por entrada
-                  // del zip (hasta 200.000).
-                  !esLetraUnidad(nombre),
-                  nombre.unicodeScalars.allSatisfy({
-                      !CharacterSet.controlCharacters.contains($0)
-                  }),
-                  partes.allSatisfy({
-                      !$0.isEmpty && $0 != "." && $0 != ".."
-                  })
-            else { return false }
+            // r125 (06-3): dropLast() por grafemas se llevaba
+            // «a\u{200D}/» entero y una carpeta válida se
+            // rechazaba; la barra es un byte ASCII.
+            // r160 (06-8): hasSuffix("/") se pedía tres/cuatro
+            // veces por entrada zip (100.000, gemelos de
+            // validar y extraer); el último byte manda
+            // (la barra ASCII no es parte de un multibyte).
+            let esDirectorio = nombre.utf8.last == 0x2F
+            let sinBarra = esDirectorio
+                ? String(decoding: nombre.utf8.dropLast(),
+                         as: UTF8.self) : nombre
+            // r154 (06-1): el split materializaba los componentes
+            // antes de la cota de 1.024 bytes (un nombre de
+            // 64 KiB se partía entero para rechazarse) y tres
+            // pasadas más re-recorrían partes y escalares por
+            // entrada. Una pasada por bytes con los mismos
+            // veredictos (componentes de sinBarra sin vacíos
+            // ni «.»/«..», <=64 y <=255, sin barra inicial ni
+            // invertida, controles U+0000-001F/U+007F-009F por
+            // su UTF-8); el split solo queda para la ruta ya
+            // válida que huellasRutaClave necesita.
+            let rutaValida: Bool = {
+                if Self.esLetraUnidad(nombre) { return false }
+                var total = esDirectorio ? 1 : 0
+                var componentes = 1
+                var largo = 0
+                var puntos = 0
+                var anterior: UInt8 = 0
+                for byte in sinBarra.utf8 {
+                    total += 1
+                    if total > 1024 { return false }
+                    if byte < 0x20 || byte == 0x7F || byte == 0x5C
+                        || (anterior == 0xC2
+                            && (0x80...0x9F).contains(byte)) {
+                        return false
+                    }
+                    if byte == 0x2F {
+                        if largo == 0 || largo > 255
+                            || (largo <= 2 && puntos == largo) {
+                            return false
+                        }
+                        componentes += 1
+                        if componentes > 64 { return false }
+                        largo = 0
+                        puntos = 0
+                    } else {
+                        largo += 1
+                        if byte == 0x2E { puntos += 1 }
+                    }
+                    anterior = byte
+                }
+                return largo > 0 && largo <= 255
+                    && !(largo <= 2 && puntos == largo)
+            }()
+            guard rutaValida else { return false }
             // Conflicto archivo/carpeta y carpeta con
             // datos, como al restaurar: «a» + «a/b» (también
             // por caja o forma Unicode) y «a/» con bytes se
             // registraban válidos y solo fallaban después.
             // La clave, una vez: se plegaba dos veces por
             // entrada (vistas y claveRuta, r64).
-            let esDirectorio = nombre.hasSuffix("/")
             let claveRuta = ModKits.claveAPFS(sinBarra)
             guard vistas.insert(claveRuta).inserted
             else { return false }
-            let huellas = huellasRutaClave(partes)
+            let huellas = huellasRutaClave(sinBarra) // r174 (06-1)
             guard !huellas.ancestros.contains(where: {
                       rutasArchivo.contains($0) }),
                   esDirectorio
                       || !rutasCarpeta.contains(huellas.ruta),
-                  !esDirectorio || u32(central, en + 24) == 0
+                  !esDirectorio || descomprimidoCentral == 0
+            else { return false }
+            // Atributos externos Unix (r114, 06-9): una
+            // entrada enlace/FIFO/especial se registraba como
+            // archivo y al restaurar salía como archivo con
+            // el destino del enlace por contenido, no la
+            // partida; y una carpeta con bytes comprimidos
+            // (descomprimido 0 ya se juzgaba) igual. Solo
+            // cuando el creador es Unix (byte alto de
+            // «version made by» = 3) el modo significa algo.
+            if central[central.startIndex + en + 5] == 3 {
+                let modo = u32(central, en + 38) >> 16
+                let tipo = modo & 0o170000
+                guard tipo == 0 || tipo == 0o100000
+                          || tipo == 0o040000,
+                      tipo == 0
+                          || (tipo == 0o040000) == esDirectorio
+                else { return false }
+            }
+            guard !esDirectorio
+                      || comprimidoCentral == 0
             else { return false }
             rutasCarpeta.formUnion(huellas.ancestros)
             if esDirectorio {
@@ -1006,14 +2346,29 @@ struct PartidasJuegoView: View {
             } else {
                 rutasArchivo.insert(huellas.ruta)
             }
-            totalDescomprimido += u32(central, en + 24)
+            // Como al restaurar (r110, 06-5): almacenado con
+            // tamaños distintos y entrada de otro disco se
+            // registraban válidos y solo fallaban al
+            // restaurarlos (extraerEnFlujo los rechaza).
+            guard u16(central, en + 34) == 0,
+                  metodoCentral != 0
+                      || comprimidoCentral
+                          == descomprimidoCentral,
+                  // Deflate sin bytes (r111, 06-4): ni el
+                  // flujo vacío cabe en menos de 2, y se
+                  // registraba válido para fallar al
+                  // restaurar inflándolo.
+                  metodoCentral != 8
+                      || comprimidoCentral >= 2
+            else { return false }
+            totalDescomprimido += descomprimidoCentral
             guard totalDescomprimido <= 512 << 20 else { return false }
-            if !nombre.hasSuffix("/") { archivos += 1 }
-            centrales.append((nombre, u16(central, en + 8),
-                              u16(central, en + 10),
+            if !esDirectorio { archivos += 1 }
+            centrales.append((nombre, banderasCentral,
+                              metodoCentral,
                               u32(central, en + 16),
-                              u32(central, en + 20),
-                              u32(central, en + 24),
+                              comprimidoCentral,
+                              descomprimidoCentral,
                               u32(central, en + 42)))
             en += 46 + nombreLargo + extraLargo + comentarioLargo
         }
@@ -1025,25 +2380,47 @@ struct PartidasJuegoView: View {
               UInt64(centralEn + centralBytes)
                   == tamano - UInt64(cola) + UInt64(eocd)
         else { return false }
-        var cursorLocal = 0
+        var cursorLocal = 0 // r170 (06-4)
         // En sitio, sin copia ordenada (r95):
         // hasta 100.000 tuplas con su nombre.
-        centrales.sort {
-            $0.desplazamiento < $1.desplazamiento
+        // r170 (06-4): el directorio central ya viene en orden
+        // de desplazamiento en un zip normal; sort era
+        // O(n log n) sobre hasta 100.000 entradas igual.
+        var yaOrdenadas = true
+        for i in centrales.indices.dropFirst()
+        where centrales[i].desplazamiento
+            < centrales[i - 1].desplazamiento {
+            yaOrdenadas = false
+            break
+        }
+        if !yaOrdenadas {
+            centrales.sort {
+                $0.desplazamiento < $1.desplazamiento
+            }
         }
         for central in centrales {
+            // r202 (06-1): cursorLocal + 30 se calculaba
+            // en la guarda, el inicio de datos y la
+            // lectura del nombre, por entrada del zip
+            // (100.000); una vez, misma cabecera.
+            let trasCabecera = cursorLocal + 30
             guard cursorLocal == central.desplazamiento,
-                  cursorLocal + 30 <= centralEn,
-                  let cabecera = leer(UInt64(cursorLocal), 30),
-                  u32(cabecera, 0) == 0x0403_4B50,
-                  (u16(cabecera, 6) & 0x08)
+                  trasCabecera <= centralEn,
+                  let cabecera = leer(UInt64(cursorLocal), 30)
+            else { return false }
+            // r187 (06-2): las banderas locales se releían
+            // dos veces por entrada (100.000); una vez tras
+            // leer la cabecera, mismos juicios y orden.
+            let banderasLocales = u16(cabecera, 6)
+            guard u32(cabecera, 0) == 0x0403_4B50,
+                  (banderasLocales & 0x08)
                       == (central.banderas & 0x08),
-                  u16(cabecera, 6) & 0x01 == 0,
+                  banderasLocales & 0x01 == 0,
                   u16(cabecera, 8) == central.metodo
             else { return false }
             let nombreLargo = u16(cabecera, 26)
             let extraLargo = u16(cabecera, 28)
-            let inicioDatos = cursorLocal + 30 + nombreLargo + extraLargo
+            let inicioDatos = trasCabecera + nombreLargo + extraLargo // r202 (06-1)
             // Largo primero (r95): un nombre
             // local de 64 KiB se leía y copiaba
             // entero por entrada para compararlo
@@ -1052,19 +2429,29 @@ struct PartidasJuegoView: View {
                   nombreLargo
                       == central.nombre.utf8.count,
                   let nombreLocal = leer(
-                      UInt64(cursorLocal + 30), nombreLargo),
+                      UInt64(trasCabecera), nombreLargo), // r202 (06-1)
                   nombreLocal.elementsEqual(
                       central.nombre.utf8)
             else { return false }
-            if central.banderas & 0x08 == 0 {
-                guard u32(cabecera, 14) == central.crc,
-                      u32(cabecera, 18) == central.comprimido,
-                      u32(cabecera, 22) == central.descomprimido
+            // r199 (06-1): crc/comprimido/descomprimido
+            // centrales en cabecera, cursor y
+            // descriptor, por entrada del zip.
+            let crcCentral = central.crc
+            let comprimidoCentral = central.comprimido
+            let descomprimidoCentral = central.descomprimido
+            // r204 (06-2): central.banderas se releia
+            // en los dos juicios de descriptor por
+            // entrada del zip; una vez.
+            let banderasLocal = central.banderas
+            if banderasLocal & 0x08 == 0 {
+                guard u32(cabecera, 14) == crcCentral,
+                      u32(cabecera, 18) == comprimidoCentral,
+                      u32(cabecera, 22) == descomprimidoCentral
                 else { return false }
             }
-            cursorLocal = inicioDatos + central.comprimido
+            cursorLocal = inicioDatos + comprimidoCentral
             guard cursorLocal <= centralEn else { return false }
-            if central.banderas & 0x08 != 0 {
+            if banderasLocal & 0x08 != 0 { // r204 (06-2)
                 if cursorLocal + 4 <= centralEn,
                    let firma = leer(UInt64(cursorLocal), 4),
                    u32(firma, 0) == 0x0807_4B50 {
@@ -1072,9 +2459,9 @@ struct PartidasJuegoView: View {
                 }
                 guard cursorLocal + 12 <= centralEn,
                       let descriptor = leer(UInt64(cursorLocal), 12),
-                      u32(descriptor, 0) == central.crc,
-                      u32(descriptor, 4) == central.comprimido,
-                      u32(descriptor, 8) == central.descomprimido
+                      u32(descriptor, 0) == crcCentral,
+                      u32(descriptor, 4) == comprimidoCentral,
+                      u32(descriptor, 8) == descomprimidoCentral
                 else { return false }
                 cursorLocal += 12
             }
@@ -1086,8 +2473,23 @@ struct PartidasJuegoView: View {
     /// Si el archivo ya no está, el registro se va igual y se
     /// dice; el original del jugador nunca se toca.
     private func borrarCopia(_ copia: CopiaPartida) {
+        ejecutarOperacion { vista, trabajo in
+            vista.borrarCopia(copia, trabajo: &trabajo)
+        }
+    }
+
+    private func borrarCopia(_ copia: CopiaPartida,
+                             trabajo: inout TrabajoPartidas)
+        -> String {
         var borrado = false
-        if let fuente = localizar(copia) {
+        var manifiestoQueda = false
+        // r220 (06-1): si retirar el archivo (o su manifiesto)
+        // fallaba, el registro se borraba igual y ya no había
+        // desde dónde reintentar: el archivo quedaba huérfano
+        // en importadas/ para siempre. Con un fallo reintentable
+        // el registro se queda y borrar se repite entero.
+        var reintentable = false
+        if let fuente = localizar(copia, trabajo: &trabajo) {
             // Las dos carpetas donde una copia vive de verdad:
             // la de hoy y la vieja dentro de saves/<title ID>/.
             // Solo se miraba la de hoy: una copia vieja se
@@ -1096,17 +2498,21 @@ struct PartidasJuegoView: View {
             // dentro de la zona viva y el aviso decía que ya
             // no estaba.
             var carpetas: [URL] = []
+            carpetas.reserveCapacity(2) // r140 (06-1): hoy y la vieja
+            // r199 (06-2): usuario de la copia tres
+            // veces (carpeta, juicio y ruta vieja).
+            let usuarioCopia = copia.usuarioID
             if let carpeta = carpetaImportadas(
-                usuarioID: copia.usuarioID) {
+                usuarioID: usuarioCopia) {
                 carpetas.append(carpeta)
             }
             if Self.componenteSeguro(juegoID),
-               Self.componenteSeguro(copia.usuarioID),
+               Self.componenteSeguro(usuarioCopia),
                let saves = RutasJuego.saves(titleID: juegoID) {
                 carpetas.append(saves
                     .appendingPathComponent("importadas",
                                             isDirectory: true)
-                    .appendingPathComponent(copia.usuarioID,
+                    .appendingPathComponent(usuarioCopia,
                                             isDirectory: true))
             }
             // Resuelto, no solo estandarizado: un enlace
@@ -1139,27 +2545,48 @@ struct PartidasJuegoView: View {
             // —posible de megas— por cada registro.
             let claveCopia = copia.nombreArchivo.map(
                 ModKits.claveAPFSResumida)
-            let coincidencias = tienda.superficie.copiasPartida
-                .filter { otra in
-                    otra.juegoID == copia.juegoID
-                        && otra.usuarioID == copia.usuarioID
-                        // Precompuesto: dos registros que
-                        // solo difieren en la forma Unicode
-                        // del nombre comparten archivo en
-                        // APFS; sin esto, borrar uno
-                        // borraba el archivo del otro.
-                        && ((otra.nombreArchivo != nil
-                             && otra.nombreArchivo.map(
-                                 ModKits.claveAPFSResumida)
-                                == claveCopia)
-                            || (otra.bookmark != nil
-                                && otra.bookmark
-                                    == copia.bookmark))
-                }.count
+            // r142 (06-2): contar y saber si esta copia
+            // sigue en la lista en la misma pasada, sin
+            // copiar las coincidentes (filter) ni
+            // reescanear con contains; con dos
+            // coincidencias ya es compartida y se corta.
+            var coincidencias = 0
+            var presente = false
+            // r204 (06-3): copia.bookmark se releia por
+            // copia comparada (hasta 10.000) y
+            // otra.bookmark dos veces en su juicio.
+            let bookmarkCopia = copia.bookmark
+            for otra in trabajo.copias {
+                // r150 (06-4): id primero, como en aplicar: el ==
+                // entero comparaba el bookmark contra cada copia.
+                if otra.id == copia.id, otra == copia {
+                    presente = true
+                }
+                let bookmarkOtra = otra.bookmark // r204 (06-3)
+                guard otra.juegoID == copia.juegoID,
+                      otra.usuarioID == copia.usuarioID,
+                      // Precompuesto: dos registros que
+                      // solo difieren en la forma Unicode
+                      // del nombre comparten archivo en
+                      // APFS; sin esto, borrar uno
+                      // borraba el archivo del otro.
+                      // r197 (06-6): sin nombreArchivo en
+                      // esta copia la clave de cada otra
+                      // (hasta 10.000) se plegaba igual
+                      // para compararla con nil.
+                      (claveCopia != nil
+                       && otra.nombreArchivo.map(
+                           ModKits.claveAPFSResumida)
+                          == claveCopia)
+                      || (bookmarkOtra != nil
+                          && bookmarkOtra
+                              == bookmarkCopia) // r204 (06-3)
+                else { continue }
+                coincidencias += 1
+                if coincidencias > 1 { break }
+            }
             let compartida = coincidencias > 1
-                || (coincidencias == 1
-                    && !tienda.superficie.copiasPartida
-                        .contains(copia))
+                || (coincidencias == 1 && !presente)
             if !compartida,
                esRutaCopiaPropia(fuente, copia: copia)
                 || carpetas.contains(where: {
@@ -1169,30 +2596,173 @@ struct PartidasJuegoView: View {
             }) {
                 borrado = (try? FileManager.default.removeItem(
                     at: fuente)) != nil
+                if !borrado,
+                   FileManager.default.fileExists(
+                       atPath: fuente.path)
+                       || Self.esEnlace(fuente) {
+                    reintentable = true // r220 (06-1)
+                }
             }
+            // Su manifiesto hermano se va con ella
+            // (r104, 06-1): huérfano en importadas/
+            // ocupaba el nombre de la siguiente copia
+            // y parecía el par de una copia que ya no
+            // está. Solo si la carpeta se borró de
+            // verdad —compartida, el manifiesto es
+            // también del otro registro— y solo el
+            // archivo o el enlace con ese nombre: una
+            // carpeta «.manifest.tsv» no se borra
+            // recursiva.
+            if borrado, esCopiaPropia(copia) {
+                let manifiesto = manifiestoHermano(
+                    de: fuente)
+                // r188 (06-4): esEnlace(manifiesto) (lstat) en
+                // la condicion y otra vez dentro; perezoso
+                // cacheado, mismo veredicto.
+                var manifiestoEsEnlace: Bool?
+                func esEnlaceManifiesto() -> Bool {
+                    if let manifiestoEsEnlace {
+                        return manifiestoEsEnlace
+                    }
+                    let valor = Self.esEnlace(manifiesto)
+                    manifiestoEsEnlace = valor
+                    return valor
+                }
+                if FileManager.default.fileExists(
+                       atPath: manifiesto.path)
+                    || esEnlaceManifiesto() {
+                    if esCarpeta(manifiesto),
+                       !esEnlaceManifiesto() {
+                        manifiestoQueda = true
+                    } else if (try? FileManager.default
+                                   .removeItem(
+                                       at: manifiesto))
+                                  == nil {
+                        manifiestoQueda = true
+                        // r220 (06-1): archivo/enlace que no se
+                        // pudo retirar (una carpeta con ese
+                        // nombre no se reintenta: se quita en
+                        // Archivos y el registro se va como
+                        // antes). El reintento entra por la
+                        // rama del huérfano y lo retira.
+                        reintentable = true
+                    }
+                }
+            }
+        } else if esCopiaPropia(copia),
+                  let nombreArchivo = copia.nombreArchivo,
+                  Self.componenteSeguro(nombreArchivo),
+                  let carpeta = carpetaImportadas(
+                      usuarioID: copia.usuarioID) {
+            // r206 (06-2): borrado cortado tras retirar la
+            // carpeta y antes del manifiesto/registro: al
+            // relanzar el registro seguía, la carpeta ya no
+            // se localizaba y volver a borrar no retiraba
+            // el manifiesto huérfano, que ocupaba el nombre
+            // de la siguiente copia para siempre. Si la
+            // carpeta esperada no está y ningún otro
+            // registro comparte el nombre, su manifiesto
+            // hermano se retira aquí (solo archivo o
+            // enlace, como arriba).
+            let claveNombre = ModKits.claveAPFSResumida(
+                nombreArchivo)
+            var coincidencias = 0
+            var presente = false
+            for otra in trabajo.copias
+            where otra.juegoID == copia.juegoID
+                && otra.usuarioID == copia.usuarioID {
+                if otra == copia { presente = true }
+                if otra.nombreArchivo.map(
+                       ModKits.claveAPFSResumida)
+                    == claveNombre {
+                    coincidencias += 1
+                }
+            }
+            let compartida = coincidencias > 1
+                || (coincidencias == 1 && !presente)
+            let esperada = carpeta.appendingPathComponent(
+                nombreArchivo)
+            if !compartida,
+               !FileManager.default.fileExists(
+                   atPath: esperada.path),
+               !Self.esEnlace(esperada) {
+                let manifiesto = manifiestoHermano(
+                    de: esperada)
+                if (FileManager.default.fileExists(
+                        atPath: manifiesto.path)
+                    || Self.esEnlace(manifiesto)),
+                   !esCarpeta(manifiesto)
+                       || Self.esEnlace(manifiesto) {
+                    borrado = (try? FileManager.default
+                        .removeItem(at: manifiesto)) != nil
+                    manifiestoQueda = !borrado
+                    if manifiestoQueda { reintentable = true } // r220 (06-1)
+                }
+            }
+        }
+        if reintentable {
+            return borrado
+                ? "La copia se borró de importadas/, pero su "
+                    + "manifiesto no se pudo borrar: sigue en "
+                    + "la lista para reintentar el borrado."
+                : "No se pudo borrar «"
+                    + textoSeguroAcotado(copia.nombre, maximo: 128)
+                    + "» de importadas/: sigue en la lista, "
+                    + "vuelve a intentarlo."
         }
         // Una sola fila: con un id repetido en datos
         // viejos, removeAll borraba también el registro
         // de la otra copia y su archivo quedaba huérfano
         // sin forma de restaurarla desde la lista.
-        if let indice = tienda.superficie.copiasPartida
-            .firstIndex(of: copia)
-            ?? tienda.superficie.copiasPartida
-            .firstIndex(where: {
-                $0.id == copia.id
-                    && $0.juegoID == copia.juegoID
-                    && $0.usuarioID == copia.usuarioID
-            }) {
-            tienda.superficie.copiasPartida.remove(at: indice)
+        // r189 (06-1): firstIndex(of:) comparaba la fila
+        // entera (bookmark incluido) contra las hasta
+        // 10.000 copias y, sin exacto, la reserva las
+        // reescaneaba; una pasada con el id primero, como
+        // en aplicar. El primer exacto manda sobre la
+        // primera reserva, igual que antes.
+        var indiceExacto: Int?
+        var indiceReserva: Int?
+        for (i, otra) in trabajo.copias.enumerated()
+        where otra.id == copia.id {
+            if otra == copia {
+                indiceExacto = i
+                break
+            }
+            if indiceReserva == nil,
+               otra.juegoID == copia.juegoID,
+               otra.usuarioID == copia.usuarioID {
+                indiceReserva = i
+            }
         }
-        aviso = borrado
+        if let indice = indiceExacto ?? indiceReserva {
+            trabajo.copias.remove(at: indice)
+        }
+        trabajo.borrada = copia
+        return borrado
             ? "Copia borrada de importadas/ y de la lista."
+                + (manifiestoQueda
+                   ? " Su manifiesto no se pudo borrar y "
+                       + "queda en importadas/."
+                   : "")
             : "Registro borrado. El archivo se queda en "
                 + "importadas/ (lo comparte otra copia de la "
                 + "lista, ya no estaba o no se pudo borrar)."
     }
 
-    private func destinoLibre(en carpeta: URL, nombre: String) -> URL {
+    private func destinoLibre(en carpeta: URL, nombre: String,
+                              desde: Int = 2) throws -> URL {
+        try destinoLibreNumero(en: carpeta, nombre: nombre,
+                               desde: desde).url
+    }
+
+    // r170 (06-6): destinoLibreConManifiesto probaba desde
+    // n=2,3,4... y cada llamada reescaneaba los sufijos
+    // ocupados hasta el mismo candidato: cuadrático en stat
+    // con el manifiesto ocupado. Devolver el número probado
+    // permite seguir desde el siguiente, mismo destino.
+    private func destinoLibreNumero(
+        en carpeta: URL, nombre: String,
+        desde: Int = 2) throws -> (url: URL, numero: Int?) {
         // Un enlace roto también ocupa el nombre:
         // fileExists lo sigue y lo daba por libre, y el
         // moveItem de la copia fallaba entero (r62).
@@ -1201,7 +2771,14 @@ struct PartidasJuegoView: View {
                 || Self.esEnlace(url)
         }
         var candidato = carpeta.appendingPathComponent(nombre)
-        guard ocupado(candidato) else { return candidato }
+        // r125 (06-4): con `desde` se buscan sufijos desde ahí;
+        // el nombre a secas ya se probó (su manifiesto estaba
+        // ocupado) y devolverlo otra vez giraba el bucle.
+        if desde <= 2 {
+            guard ocupado(candidato) else {
+                return (candidato, 1)
+            }
+        }
         let base = (nombre as NSString).deletingPathExtension
         let ext = (nombre as NSString).pathExtension
         // El sufijo tiene que caber en los 255 bytes del
@@ -1213,54 +2790,123 @@ struct PartidasJuegoView: View {
             // Una extensión que ya ocupa casi todo el
             // componente no deja sitio al sufijo: se queda
             // el sufijo, que es lo que distingue la copia.
-            var cola = sufijo + (ext.isEmpty ? "" : ".\(ext)")
-            if cola.utf8.count > 240 { cola = sufijo }
+            // r167 (06-6): cola copiaba la extensión
+            // entera (un nombre guardado de megas) por
+            // candidato para juzgar >240 y su count se
+            // pagaba dos veces. La extensión se mide
+            // acotada y la cola solo se construye si
+            // cabe; mismo veredicto y mismos bytes.
+            let bytesSufijo = sufijo.utf8.count
+            let bytesExt = ext.utf8.prefix(241).count
+            let bytesColaEntera = bytesSufijo
+                + (ext.isEmpty ? 0 : 1 + bytesExt)
+            let cola = bytesColaEntera > 240
+                ? sufijo
+                : sufijo + (ext.isEmpty ? "" : ".\(ext)")
+            let bytesCola = bytesColaEntera > 240
+                ? bytesSufijo : bytesColaEntera
             var recortada = ""
             var bytes = 0
             for escalar in base.unicodeScalars {
-                let n = String(escalar).utf8.count
-                if bytes + n + cola.utf8.count > 255 { break }
+                // r200 (06-4): escalar.value se releia
+                // en los tres cortes por escalar.
+                let valorEscalar = escalar.value
+                let n = valorEscalar < 0x80 ? 1
+                    : valorEscalar < 0x800 ? 2
+                    : valorEscalar < 0x10000 ? 3 : 4
+                if bytes + n + bytesCola > 255 { break }
                 recortada.unicodeScalars.append(escalar)
                 bytes += n
             }
             if recortada.isEmpty { recortada = "copia" }
             return carpeta.appendingPathComponent(recortada + cola)
         }
-        var n = 2
+        var n = max(2, desde)
         // Con miles de copias del mismo nombre, probar
         // desde el 2 en cada importación era miles de
         // stat por archivo; pasado esto, un sufijo único.
         while n <= 1000 {
             candidato = conSufijo(" (\(n))")
             if !ocupado(candidato) {
-                return candidato
+                return (candidato, n)
             }
             n += 1
         }
-        return conSufijo(" (\(UUID().uuidString.prefix(8)))")
+        // El sufijo único también se comprueba: una colisión
+        // plantada con ese nombre perdía la copia entera.
+        for _ in 0..<100 {
+            candidato = conSufijo(" (\(UUID().uuidString.prefix(8)))")
+            if !ocupado(candidato) {
+                return (candidato, nil)
+            }
+        }
+        // r115 (06-8): el último candidato también se
+        // comprueba; antes volvía sin pasar por ocupado y una
+        // colisión (o el truncado a 255 bytes haciendo
+        // coincidir dos UUID) hacía fallar el moveItem de la
+        // copia entera. Si ni con UUID entero hay sitio, se
+        // falla aquí, antes de copiar, con el motivo.
+        for _ in 0..<100 {
+            candidato = conSufijo(" (\(UUID().uuidString))")
+            if !ocupado(candidato) {
+                return (candidato, nil)
+            }
+        }
+        throw NSError(domain: "Partidas", code: 14, userInfo: [
+            NSLocalizedDescriptionKey:
+                "no hay un nombre libre para esa copia en "
+                + textoSeguroAcotado(carpeta.lastPathComponent,
+                                     maximo: 128)]) // r121 (06-1)
     }
 
     /// Espacio libre antes de materializar bytes nuevos en
     /// `carpeta`: importar una partida de hasta 4 GiB (o
     /// descomprimir su zip al restaurar) llenaba el disco a
     /// mitad de copia. Sin dato del sistema no se bloquea.
-    /// Si el origen ya vive en el mismo volumen, APFS clona
-    /// al copiar y no se exige el tamaño entero otra vez.
+    /// Si el origen ya vive en el mismo volumen APFS, la
+    /// copia clona y no se exige el tamaño entero otra
+    /// vez; mismo volumen sin APFS no clona (r102,
+    /// sospecha 06-8: un proveedor de archivos o el
+    /// contenedor anfitrión podían llenar el disco a
+    /// mitad pese al preflight) y se exige como siempre,
+    /// con el mismo aviso.
     private func comprobarEspacio(bytes: Int, en carpeta: URL,
                                   origen: URL? = nil) throws {
+        var ancestro = carpeta
+        // r190 (06-7): pathComponents materializaba el
+        // array entero por ancestro examinado; la cuenta
+        // baja de uno en uno, mismo ancestro elegido.
+        var componentes = ancestro.pathComponents.count
+        while componentes > 1,
+              !FileManager.default.fileExists(
+                atPath: ancestro.path) {
+            ancestro = ancestro.deletingLastPathComponent()
+            componentes -= 1
+        }
         if let origen,
            let volumenOrigen = (try? origen.resourceValues(
                forKeys: [.volumeIdentifierKey]))?.volumeIdentifier,
-           let volumenDestino = (try? carpeta.resourceValues(
+           let volumenDestino = (try? ancestro.resourceValues(
                forKeys: [.volumeIdentifierKey]))?.volumeIdentifier,
-           volumenOrigen.isEqual(volumenDestino) {
+           volumenOrigen.isEqual(volumenDestino),
+           Self.esVolumenAPFS(ancestro) {
+            // r116 (06-5, sospecha): mismo volumen APFS no
+            // garantiza clon (proveedor de archivos, placeholder
+            // materializándose, contenido que se expande): no se
+            // exige el tamaño entero, pero sí el margen que el
+            // resto del preflight deja, para no llenar el disco
+            // a mitad de una copia que no clone. Sin dato del
+            // sistema no se bloquea, como abajo.
+            if let libre = (try? ancestro.resourceValues(
+                    forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                    .volumeAvailableCapacityForImportantUsage,
+               libre < (16 << 20) {
+                throw NSError(domain: "Partidas", code: 12, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "no hay espacio libre para esa partida; "
+                        + "libera espacio y vuelve a intentarlo"])
+            }
             return
-        }
-        var ancestro = carpeta
-        while !FileManager.default.fileExists(
-                atPath: ancestro.path),
-              ancestro.pathComponents.count > 1 {
-            ancestro = ancestro.deletingLastPathComponent()
         }
         if let libre = (try? ancestro.resourceValues(
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
@@ -1272,6 +2918,20 @@ struct PartidasJuegoView: View {
                     + "(necesita unos \(bytes / (1 << 20)) MiB); "
                     + "libera espacio y vuelve a intentarlo"])
         }
+    }
+
+    /// ¿El volumen de `url` es APFS (donde copiar clona)?
+    /// statfs f_fstypename; si el sistema no lo dice, no
+    /// se supone clon y comprobarEspacio exige espacio.
+    private static func esVolumenAPFS(_ url: URL) -> Bool {
+        var info = Darwin.statfs()
+        guard Darwin.statfs(url.path, &info) == 0 else { return false }
+        let bytes = withUnsafeBytes(of: info.f_fstypename) {
+            Array($0)
+        }
+        let nombre = String(
+            decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        return nombre == "apfs"
     }
 
     /// Copia a un escenificado «.parcial-<uuid>» en la misma
@@ -1297,8 +2957,12 @@ struct PartidasJuegoView: View {
         // venga de donde venga (importar, copiar a otro
         // usuario): copiar el enlace dejaba la copia
         // apuntando a la viva o fuera, y un FIFO bloquea.
+        // r185 (06-7): esCarpeta(origen) tres veces seguidas
+        // (fileExists+path por llamada) antes de copiar; una
+        // vez, mismo juicio (las de despues de copiar quedan).
+        let origenEsCarpeta = esCarpeta(origen)
         guard !Self.esEnlace(origen),
-              esCarpeta(origen)
+              origenEsCarpeta
                   || (try? origen.resourceValues(
                       forKeys: [.isRegularFileKey]))?
                       .isRegularFile == true else {
@@ -1309,7 +2973,7 @@ struct PartidasJuegoView: View {
         }
         // El propio contenedor de importadas/ se puede elegir en
         // Archivos. No iniciar una copia recursiva dentro del origen.
-        if esCarpeta(origen) {
+        if origenEsCarpeta {
             let base = origen.resolvingSymlinksInPath().standardizedFileURL.path
             let salida = carpeta.resolvingSymlinksInPath().standardizedFileURL.path
             if salida == base || salida.hasPrefix(base + "/") {
@@ -1324,12 +2988,16 @@ struct PartidasJuegoView: View {
         // el enlace interior tal cual (la copia nueva
         // apuntaba fuera) o se colgaba con un FIFO.
         let bytesOrigen: Int
-        if esCarpeta(origen) {
+        if origenEsCarpeta {
             bytesOrigen = try Self.revisarArbolPartida(origen).bytes
         } else {
-            let tamano = (try? origen.resourceValues(
-                forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            guard tamano <= 4 << 30 else {
+            // Tamaño nil no es 0 (r114, 06-8): pasaba el tope
+            // y el preflight de espacio como archivo vacío y
+            // la copia materializaba lo que hubiera, como el
+            // árbol de r113 (06-10).
+            guard let tamano = (try? origen.resourceValues(
+                      forKeys: [.fileSizeKey]))?.fileSize,
+                  tamano >= 0, tamano <= 4 << 30 else {
                 throw NSError(domain: "Partidas", code: 11,
                               userInfo: [
                     NSLocalizedDescriptionKey:
@@ -1351,13 +3019,17 @@ struct PartidasJuegoView: View {
         // en carpeta el nombre de fuera no es de la partida.
         let nombreDestino = esNombreReservadoCopia(nombre)
             ? "copia-" + String(nombre.dropFirst()) : nombre
+        // r123 (06-7): el catch borraba lo aparecido en el
+        // path del parcial tras moverlo dentro del envoltorio
+        // (el patrón r122 06-4, en el otro sitio).
+        var parcialMovido = false
         do {
-            let destino = destinoLibre(
+            var destino = try destinoLibre(
                 en: carpeta, nombre: nombreDestino)
             // Una segunda importación de «datos.sav» puede quedar
             // guardada como «datos (2).sav». El juego necesita el
             // nombre original, también al copiarla a otra cuenta.
-            if !esCarpeta(origen), origen.pathExtension.lowercased() != "zip",
+            if !esCarpeta(origen), !ModsYTrucosAplicados.esExtensionZip(origen),
                destino.lastPathComponent != nombre {
                 let main = parcial.appendingPathComponent(
                     "main", isDirectory: true)
@@ -1366,10 +3038,53 @@ struct PartidasJuegoView: View {
             } else {
                 try fm.copyItem(at: origen, to: parcial)
             }
+            // r117 (06-8): el destino se eligió antes de
+            // copiar y la copia puede tardar; si ese nombre
+            // apareció en Archivos mientras tanto, el move
+            // fallaba y se tiraba la copia entera ya hecha.
+            // Se reelige destino libre (envolviendo en
+            // main/<nombre> si el nuevo nombre lo exige y el
+            // parcial aún es el archivo suelto) en vez de
+            // perderla o pisar lo aparecido.
+            if fm.fileExists(atPath: destino.path)
+                || Self.esEnlace(destino) {
+                destino = try destinoLibre(
+                    en: carpeta, nombre: nombreDestino)
+                if !esCarpeta(origen),
+                   !ModsYTrucosAplicados.esExtensionZip(origen),
+                   destino.lastPathComponent != nombre,
+                   !esCarpeta(parcial) {
+                    let envoltorio = carpeta.appendingPathComponent(
+                        ".parcial-\(UUID().uuidString)")
+                    // r122 (06-4): el defer borraba lo que
+                    // hubiera aparecido en el path del
+                    // escenificado tras moverlo a destino.
+                    var envoltorioMovido = false
+                    defer {
+                        if !envoltorioMovido {
+                            try? fm.removeItem(at: envoltorio)
+                        }
+                    }
+                    let main = envoltorio.appendingPathComponent(
+                        "main", isDirectory: true)
+                    try fm.createDirectory(
+                        at: main, withIntermediateDirectories: true)
+                    try fm.moveItem(
+                        at: parcial,
+                        to: main.appendingPathComponent(nombre))
+                    parcialMovido = true
+                    try fm.moveItem(at: envoltorio, to: destino)
+                    envoltorioMovido = true
+                    return (destino, bytesOrigen)
+                }
+            }
             try fm.moveItem(at: parcial, to: destino)
+            parcialMovido = true
             return (destino, bytesOrigen)
         } catch {
-            try? fm.removeItem(at: parcial)
+            if !parcialMovido {
+                try? fm.removeItem(at: parcial)
+            }
             throw error
         }
     }
@@ -1414,52 +3129,76 @@ struct PartidasJuegoView: View {
             at: destino, withIntermediateDirectories: true)
         let hijos = try hijosPartida(origen)
         for hijo in hijos {
-            if saltar.contains(hijo.lastPathComponent) {
+            // r155 (06-2): lastPathComponent dos veces por
+            // hijo (hasta 100.000); nombre una vez.
+            let nombreHijo = hijo.lastPathComponent
+            if saltar.contains(nombreHijo) {
                 continue
             }
             try FileManager.default.copyItem(
                 at: hijo,
-                to: destino.appendingPathComponent(hijo.lastPathComponent))
+                to: destino.appendingPathComponent(nombreHijo))
         }
         return bytes
     }
 
-    private func marcaFecha(_ fecha: Date) -> String {
+    // r142 (06-10): formateador una vez con cerrojo,
+    // como el de AmiiboBase: se creaba por copia y
+    // hacerCopiaSeguridad corre fuera del hilo
+    // principal, así que compartirlo sin cerrojo
+    // no sería seguro entre hilos.
+    private static let cerrojoMarcaFecha = NSLock()
+    private static let formateadorMarcaFecha: DateFormatter = {
         let f = DateFormatter()
         // Gregoriano (r59): la carpeta copia-<fecha>
         // nacía con año budista/japonés según el iPhone.
         f.calendar = Calendar(identifier: .gregorian)
         f.locale = Locale(identifier: "en_US_POSIX")
+        // r207 (06-1): sin zona autoactualizable, como
+        // formateadorFecha antes de r195, viajar o
+        // cambiar la zona con la app viva dejaba la
+        // marca copia-<fecha> en la zona de cuando
+        // nació este formateador compartido.
+        f.timeZone = TimeZone.autoupdatingCurrent
         f.dateFormat = "yyyy-MM-dd-HHmmss"
-        return f.string(from: fecha)
+        return f
+    }()
+
+    private func marcaFecha(_ fecha: Date) -> String {
+        Self.cerrojoMarcaFecha.lock()
+        defer { Self.cerrojoMarcaFecha.unlock() }
+        return Self.formateadorMarcaFecha.string(from: fecha)
     }
 
     /// Copia de seguridad real de la viva a
     /// importadas/<title ID>/<usuario>/copia-<fecha> y su registro.
     /// Devuelve la copia registrada o el motivo de no hacerla.
-    private func hacerCopiaSeguridad(usuario: Usuario, origen: String)
-        -> (copia: CopiaPartida?, error: String?) {
-        guard tienda.superficie.copiasPartida.count < 10_000 else {
+    private func hacerCopiaSeguridad(usuario: Usuario, origen: String,
+                                     trabajo: inout TrabajoPartidas)
+        -> (copia: CopiaPartida?, error: String?,
+            nota: String?) {
+        guard trabajo.copias.count < 10_000 else {
             return (nil, "Ya hay 10.000 copias guardadas, el tope "
-                + "del estado: borra alguna antes de copiar.")
+                + "del estado: borra alguna antes de copiar.", nil)
         }
         // Con el juego preparado en este proceso el motor
         // escribe la viva cuando quiere: copiarla ahora da
         // una foto a medias (archivos de dos momentos) que
         // luego se restaura como entera.
         guard ArranqueJuego.juegoEnMarchaID != juegoID else {
-            return (nil, "«\(juego?.catalogo.nombre ?? "Este juego")» "
+            return (nil, "«\(textoSeguroAcotado(trabajo.nombreJuego ?? "Este juego", maximo: 128))» "
                 + "está en marcha en este proceso y su partida "
                 + "puede estar escribiéndose: cierra Peanuts, "
-                + "ábrelo de nuevo y haz la copia antes de jugar.")
+                + "ábrelo de nuevo y haz la copia antes de jugar.", nil)
         }
         guard let destinoVivo = carpetaVivaDestino(usuario),
-              recuperarPartidas(usuario, destino: destinoVivo) else {
+              recuperarPartidas(usuario, destino: destinoVivo,
+                                trabajo: trabajo) else {
             return (nil, "No se pudo recuperar la partida previa. "
-                    + "Revisa las carpetas de partidas en Archivos.")
+                    + "Revisa las carpetas de partidas en Archivos.", nil)
         }
-        let viva = carpetaVivaExistente(usuario)
-        let dispositivoPrevio = esPrimero(usuario)
+        let viva = carpetaVivaExistente(usuario, trabajo: trabajo)
+        let dispositivoPrevio = esPrimero(usuario, trabajo: trabajo)
             ? carpetaDispositivo() : nil
         let hayDispositivo = dispositivoPrevio.map {
             esCarpeta($0) && tieneArchivosReales($0)
@@ -1470,31 +3209,42 @@ struct PartidasJuegoView: View {
         // main/ esté vacío). Exigir main/ hacía imposible
         // respaldarla y, al restaurar, la previa nunca se
         // creaba y device/ quedaba bloqueado para siempre.
-        guard (viva.map { tieneArchivos($0) } ?? false)
+        guard (viva.map { tieneArchivos($0, trabajo: trabajo) } ?? false)
                 || hayDispositivo
         else {
             return (nil, "Todavía no hay partida viva de "
-                + "«\(juego?.catalogo.nombre ?? "este juego")» para "
-                + "\(usuario.nombre) en este iPhone: juega una vez o "
-                + "importa tu partida y restaura.")
+                + "«\(textoSeguroAcotado(trabajo.nombreJuego ?? "este juego", maximo: 128))» para "
+                + "\(textoSeguroAcotado(usuario.nombre, maximo: 128)) en este iPhone: juega una vez o "
+                + "importa tu partida y restaura.", nil)
         }
         guard let carpeta = carpetaImportadas(usuarioID: usuario.id) else {
-            return (nil, "Sin carpeta de documentos: no se pudo copiar.")
+            return (nil, "Sin carpeta de documentos: no se pudo copiar.", nil)
         }
         let ahora = Date()
         do {
             try FileManager.default.createDirectory(
                 at: carpeta, withIntermediateDirectories: true)
-            barrerHuerfanos(
+            try barrerHuerfanos(
                 en: carpeta, prefijo: ".parcial-",
                 proteger: nombresRegistrados(
-                    usuarioID: usuario.id))
+                    usuarioID: usuario.id, trabajo: trabajo))
             let parcial = carpeta.appendingPathComponent(
                 ".parcial-\(UUID().uuidString)", isDirectory: true)
             // Si algo falla a mitad, el parcial se tira: no
             // queda una copia incompleta con nombre bueno.
-            defer { try? FileManager.default.removeItem(at: parcial) }
-            let destino = destinoLibre(
+            // r122 (06-4): tras moverlo a destino, el defer
+            // borraba lo aparecido después en su path.
+            var parcialMovido = false
+            defer {
+                if !parcialMovido {
+                    try? FileManager.default.removeItem(at: parcial)
+                }
+            }
+            // Con su manifiesto hermano libre (r104,
+            // 06-1): la copia propia nace con el
+            // manifiesto del original, para exportarla
+            // tal cual y verificarla al restaurar.
+            var destino = try destinoLibreConManifiesto(
                 en: carpeta, nombre: "copia-\(marcaFecha(ahora))")
             let esRaiz = viva.map {
                 RutasJuego.saves(titleID: juegoID)?.path == $0.path
@@ -1505,7 +3255,20 @@ struct PartidasJuegoView: View {
             // primero (y al restaurarla, en su viva).
             var saltar: Set<String> = []
             if esRaiz, let viva {
-                for hijo in try hijosPartida(viva) where excluirDeRaizAntigua(hijo) {
+                let hijosViva = try hijosPartida(viva)
+                // r176 (06-9): reserva por todos los hijos
+                // (hasta 100.000) para los pocos excluidos.
+                saltar.reserveCapacity(min(hijosViva.count, 1024))
+                let idsRaiz = idsUsuariosPlegados(trabajo) // r167 (06-1)
+                // r176 (06-1): faltaba maximoIDPlegado
+                // (r172): no compilaba.
+                let maximoIDRaiz = idsRaiz.reduce(0) {
+                    max($0, $1.utf8.count)
+                }
+                for hijo in hijosViva
+                where excluirDeRaizAntigua(
+                    hijo, idsPlegados: idsRaiz,
+                    maximoIDPlegado: maximoIDRaiz) {
                     saltar.insert(hijo.lastPathComponent)
                 }
             }
@@ -1524,10 +3287,10 @@ struct PartidasJuegoView: View {
                     at: main, withIntermediateDirectories: true)
             }
             guard tieneArchivosReales(main) || hayDispositivo else {
-                return (nil, "La partida no contiene archivos que copiar.")
+                return (nil, "La partida no contiene archivos que copiar.", nil)
             }
             if let dispositivo, esCarpeta(dispositivo),
-               tieneArchivos(dispositivo) {
+               tieneArchivos(dispositivo, trabajo: trabajo) {
                 bytesCopia += try copiarCarpeta(
                     dispositivo,
                     a: parcial.appendingPathComponent(
@@ -1537,18 +3300,84 @@ struct PartidasJuegoView: View {
             // quepa por separado, la copia completa también tiene
             // que cumplir los límites de entradas y bytes.
             _ = try Self.revisarArbolPartida(parcial)
-            try FileManager.default.moveItem(at: parcial, to: destino)
+            // El manifiesto se calcula sobre el parcial,
+            // antes de mover: si no se puede ni leer lo
+            // copiado, no queda copia con nombre bueno.
+            // Nil es ruta que el formato no representa
+            // (ver filasManifiesto): la copia queda sin
+            // manifiesto, como las de antes, y se
+            // restaura igual.
+            let manifiesto = try textoManifiesto(
+                carpeta: parcial)
+            // r117 (06-8): como en copiarAtomico, si el
+            // destino (o su manifiesto) apareció mientras se
+            // copiaba y se calculaba el manifiesto, se
+            // reelige destino libre con manifiesto libre en
+            // vez de tirar la copia ya hecha o pisar lo
+            // aparecido.
+            if FileManager.default.fileExists(atPath: destino.path)
+                || Self.esEnlace(destino)
+                || !manifiestoLibre(destino) {
+                destino = try destinoLibreConManifiesto(
+                    en: carpeta, nombre: "copia-\(marcaFecha(ahora))")
+            }
+            // r206 (06-3): el manifiesto hermano va ANTES
+            // de mover el parcial a su nombre bueno. Al
+            // revés, morir entre el movimiento y el
+            // manifiesto dejaba una copia completa sin
+            // manifiesto ni registro, indistinguible de
+            // una de antes de los manifiestos y ocupando
+            // su nombre para siempre. Así, si el destino
+            // existe su manifiesto ya estaba; un corte
+            // antes deja solo el manifiesto (pequeño, y el
+            // nombre se salta con sufijo) y el parcial, que
+            // el barrido retira en la próxima operación.
+            var manifiestoPuesto = false
+            if let manifiesto {
+                try ponerManifiestoHermano(
+                    carpeta: destino, texto: manifiesto)
+                manifiestoPuesto = true
+            }
+            do {
+                try FileManager.default.moveItem(at: parcial, to: destino)
+            } catch {
+                // Sin destino no queda manifiesto nuestro
+                // ocupando el nombre: solo se retira el que
+                // puso esta copia (sin pisar al ponerlo).
+                if manifiestoPuesto {
+                    let hermano = manifiestoHermano(de: destino)
+                    if !esCarpeta(hermano)
+                        || Self.esEnlace(hermano) {
+                        try? FileManager.default.removeItem(
+                            at: hermano)
+                    }
+                }
+                throw error
+            }
+            parcialMovido = true
             let copia = CopiaPartida(
                 juegoID: juegoID, usuarioID: usuario.id, fecha: ahora,
                 nombre: "Copia \(fecha(ahora))", origen: origen,
                 nombreArchivo: destino.lastPathComponent,
-                bookmark: tienda.bookmark(de: destino),
+                bookmark: Self.marcador(de: destino),
                 tamanoBytes: bytesCopia)
-            tienda.superficie.copiasPartida.append(copia)
-            return (copia, nil)
+            trabajo.copias.append(copia)
+            trabajo.nuevas.append(copia)
+            // Sin manifiesto se dice (r109, 06-7):
+            // la copia se registraba como propia y
+            // al restaurar no se verificaba contra
+            // nada, sin que nadie lo supiera.
+            return (copia, nil, manifiesto == nil
+                ? "Quedó sin manifiesto (algún nombre "
+                    + "no cabe en su formato), así que "
+                    + "al restaurarla no se verificará "
+                    + "contra su huella."
+                : nil)
         } catch {
+            // r122 (06-3): faltaba el tercer elemento
+            // (nota) de la tupla de retorno; no compilaba.
             return (nil, "No se pudo copiar la partida: "
-                + motivoErrorArchivo(error))
+                + motivoErrorArchivo(error), nil)
         }
     }
 
@@ -1557,11 +3386,16 @@ struct PartidasJuegoView: View {
             aviso = "No hay usuario activo para este juego."
             return
         }
-        let resultado = hacerCopiaSeguridad(usuario: usuario,
-                                            origen: "Copia de seguridad")
-        aviso = resultado.error
-            ?? "Copia guardada en importadas/\(juegoID), fuera de la "
-                + "carpeta viva, y registrada con fecha de hoy."
+        ejecutarOperacion { vista, trabajo in
+            let resultado = vista.hacerCopiaSeguridad(
+                usuario: usuario, origen: "Copia de seguridad",
+                trabajo: &trabajo)
+            return resultado.error
+                ?? ("Copia guardada en importadas/\(vista.juegoID), "
+                    + "fuera de la carpeta viva, y registrada "
+                    + "con fecha de hoy."
+                    + (resultado.nota.map { " " + $0 } ?? ""))
+        }
     }
 
     /// ¿La ruta es la de ESTA copia: importadas/<juego>/
@@ -1583,8 +3417,27 @@ struct PartidasJuegoView: View {
         let ruta = url.standardizedFileURL.path
         let raiz = visible.standardizedFileURL.path
         guard ruta.hasPrefix(raiz + "/") else { return false }
-        let partes = ruta.dropFirst(raiz.count + 1)
-            .split(separator: "/").map(String.init)
+        // r148 (06-7): relativo por bytes UTF-8, como
+        // filasManifiesto (r125); dropFirst de grafemas se
+        // comía parte del relativo si la raíz acababa en
+        // un grafema compuesto.
+        // r155 (06-8): split+map materializaba todos los
+        // componentes de una ruta artesanal profunda y
+        // Array(dropFirst) copiaba el resto, cuando solo
+        // mandan los cinco primeros y que no haya más
+        // (resto ha de ser exactamente 2). maxSplits deja
+        // el sexto trozo como «hay más»; mismos veredictos.
+        // r173 (06-9): el relativo se copiaba entero
+        // a String y map copiaba cada componente por
+        // copia localizada; trozos de la propia ruta
+        // (el corte por bytes de r148, vía el índice
+        // utf8) y copia solo al plegar, mismos
+        // veredictos.
+        let indiceRelativo = ruta.utf8.index(
+            ruta.utf8.startIndex,
+            offsetBy: raiz.utf8.count + 1)
+        let partes = ruta[indiceRelativo...]
+            .split(separator: "/", maxSplits: 5)
         // En la carpeta de hoy (este juego y su usuario)
         // vale también renombrada en Archivos; con carpeta
         // de otro id solo vale el de antes de migrar
@@ -1597,22 +3450,28 @@ struct PartidasJuegoView: View {
         // como esta, y al borrarla se borraba aquella;
         // y sin nombre registrado no hay nada que la
         // distinga de cualquier copia de ese usuario.
-        let usuarioYArchivo: (String, [String]) -> Bool = {
+        let usuarioYArchivo: (Substring, [Substring]) -> Bool = {
             juego, resto in
             // Hijo directo siempre: una ruta anidada dentro
             // de otra copia (usuario/otra/main/…) también
             // pasaba en la carpeta de hoy y su marcador se
             // restauraba como esta o se borraba al borrar
             // esta, aunque renombrada sigue siendo directa.
+            // Usuario plegado como el juego (r105, 06-8):
+            // renombrar su carpeta solo en caja en
+            // Archivos es la misma carpeta en APFS y el
+            // marcador se rechazaba como de otro usuario.
             guard resto.count == 2,
-                  resto[0] == copia.usuarioID else { return false }
+                  ModKits.claveAPFSResumida(String(resto[0]))
+                      == ModKits.claveAPFSResumida(
+                          copia.usuarioID) else { return false }
             // Plegados una vez y juegoID acotado
             // (r91): se plegaba el juego de la ruta
             // dos veces y un juegoID guardado de
             // megas entero, por copia localizada; el
             // componente de la ruta tiene ≤255 bytes
             // y el plegado no borra escalares.
-            let juegoPlegado = ModKits.plegadoAPFS(juego)
+            let juegoPlegado = ModKits.plegadoAPFS(String(juego))
             if juegoID.unicodeScalars.prefix(512).count
                    <= 511,
                juegoPlegado
@@ -1622,18 +3481,33 @@ struct PartidasJuegoView: View {
             guard juegoPlegado.hasPrefix("sinid-"),
                   let nombre = copia.nombreArchivo
             else { return false }
-            return resto[1] == nombre
+            // Plegado como la carpeta de hoy (r103,
+            // 06-8): el nombre registrado compuesto y
+            // el de disco descompuesto son el mismo
+            // archivo en APFS y la copia SINID no se
+            // reconocía. Resumida: un nombre guardado
+            // de megas no se pliega entero.
+            return ModKits.claveAPFSResumida(String(resto[1]))
+                == ModKits.claveAPFSResumida(nombre)
         }
         // «importadaſ»/«ſaves» en la ruta del marcador
         // son la misma carpeta en APFS (r55).
-        if partes.count >= 4,
-           ModKits.plegadoAPFS(partes[0]) == "importadas" {
+        // r188 (06-6): el primer componente se copiaba y
+        // plegaba para «importadas» y otra vez para «saves»;
+        // una vez y solo con 4+ partes, mismo veredicto.
+        // r200 (06-5): partes.count se releia en
+        // los tres juicios de forma de la ruta.
+        let cuentaPartes = partes.count
+        let primeroPlegado = cuentaPartes >= 4
+            ? ModKits.plegadoAPFS(String(partes[0])) : nil
+        if cuentaPartes >= 4,
+           primeroPlegado == "importadas" {
             return usuarioYArchivo(
-                partes[1], Array(partes.dropFirst(2)))
+                partes[1], Array(partes.dropFirst(2))) // r155 (06-8): a lo sumo 4 trozos ya
         }
-        if partes.count >= 5,
-           ModKits.plegadoAPFS(partes[0]) == "saves",
-           ModKits.plegadoAPFS(partes[2]) == "importadas" {
+        if cuentaPartes >= 5,
+           primeroPlegado == "saves",
+           ModKits.plegadoAPFS(String(partes[2])) == "importadas" {
             return usuarioYArchivo(
                 partes[1], Array(partes.dropFirst(3)))
         }
@@ -1644,34 +3518,92 @@ struct PartidasJuegoView: View {
     /// app la deja hoy, luego donde la dejaban versiones anteriores
     /// (saves/<title ID>/importadas/<usuario>/, dentro de DM_SAVE) y
     /// por último su bookmark.
-    private func localizar(_ copia: CopiaPartida) -> URL? {
+    private func localizar(_ copia: CopiaPartida,
+                           trabajo: inout TrabajoPartidas) -> URL? {
+        var candidataVacia: URL?
         if let nombre = copia.nombreArchivo,
            Self.componenteSeguro(nombre) {
             var candidatas: [URL] = []
-            if let carpeta = carpetaImportadas(usuarioID: copia.usuarioID) {
+            candidatas.reserveCapacity(2) // r140 (06-1): hoy y la vieja
+            // r200 (06-6): copia.usuarioID se releia
+            // en carpeta, juicio y ruta vieja al
+            // localizar la copia.
+            let usuarioCopia = copia.usuarioID
+            if let carpeta = carpetaImportadas(usuarioID: usuarioCopia) {
                 candidatas.append(carpeta.appendingPathComponent(nombre))
             }
-            if Self.componenteSeguro(copia.usuarioID),
+            if Self.componenteSeguro(usuarioCopia),
                let saves = RutasJuego.saves(titleID: juegoID) {
                 candidatas.append(saves
                     .appendingPathComponent("importadas",
                                             isDirectory: true)
-                    .appendingPathComponent(copia.usuarioID,
+                    .appendingPathComponent(usuarioCopia,
                                             isDirectory: true)
                     .appendingPathComponent(nombre))
             }
-            for candidata in candidatas
-            where FileManager.default.fileExists(atPath: candidata.path) {
+            // Una candidata vacía no tapa el marcador
+            // (r107, 06-8): una carpeta vacía plantada
+            // en Archivos con el nombre registrado (o
+            // el resto de una copia borrada a medias)
+            // se devolvía tal cual, restaurar fallaba
+            // por «no trae archivos» y borrar borraba
+            // esa carpeta, sin probar el bookmark a
+            // la copia de verdad movida/renombrada.
+            // Se siguen probando candidatas y luego
+            // el marcador; la vacía solo vuelve si
+            // nada más resuelve.
+            // r186 (06-10): pathComponents de la
+            // raíz visible se materializaba por
+            // candidata; su cuenta, una vez.
+            let componentesVisible =
+                RutasJuego.visible?.pathComponents.count ?? 0
+            for candidata in candidatas {
+                // r188 (06-7): candidata.path en el where y
+                // otra vez en el lstat; una vez por candidata.
+                let rutaCandidata = candidata.path
+                guard FileManager.default.fileExists(
+                    atPath: rutaCandidata) else { continue }
                 // La candidata vieja (saves/<title ID>/
                 // importadas/…) no pasaba por el guarda de
                 // enlaces de carpetaImportadas: un enlace en
                 // ese camino hacía restaurar/borrar lo
                 // apuntado. Niveles hasta la raíz visible.
                 let niveles = candidata.pathComponents.count
-                    - (RutasJuego.visible?.pathComponents.count ?? 0)
+                    - componentesVisible
                     + 1
                 if niveles >= 1,
                    sinEnlaces(candidata, niveles: niveles) {
+                    if esCarpeta(candidata),
+                       !tieneArchivosReales(candidata) {
+                        if candidataVacia == nil {
+                            candidataVacia = candidata
+                        }
+                        continue
+                    }
+                    // r115 (06-5): lo mismo con un archivo de
+                    // 0 bytes o un especial plantado con el
+                    // nombre registrado: se devolvía tal cual,
+                    // restaurar fallaba (o borrar lo borraba)
+                    // sin probar el bookmark a la copia movida
+                    // de verdad. Último recurso, como la
+                    // carpeta vacía. lstat: sinEnlaces ya juzgó
+                    // que no es enlace.
+                    var estado = Darwin.stat() // r128 (06-10): qualified type, as Darwin.statfs above
+                    // r199 (06-3): tipo (st_mode & S_IFMT)
+                    // tres veces por candidata localizada.
+                    let tipoCandidata = Darwin.lstat(
+                        rutaCandidata, &estado) == 0
+                        ? estado.st_mode & S_IFMT : nil
+                    if tipoCandidata == nil
+                        || (tipoCandidata != S_IFREG
+                            && tipoCandidata != S_IFDIR)
+                        || (tipoCandidata == S_IFREG
+                            && estado.st_size == 0) {
+                        if candidataVacia == nil {
+                            candidataVacia = candidata
+                        }
+                        continue
+                    }
                     return candidata
                 }
             }
@@ -1691,8 +3623,23 @@ struct PartidasJuegoView: View {
                 // de otro juego se restauraba como esta.
                 let ruta = url.standardizedFileURL.path
                 let raiz = visible.standardizedFileURL.path
-                let niveles = ruta.dropFirst(raiz.count)
-                    .split(separator: "/").count + 1
+                // r157 (06-8): split materializaba todos
+                // los componentes para contarlos; tramos
+                // sin «/» por bytes, mismo conteo (r148).
+                let niveles = {
+                    var componentes = 0
+                    var enComponente = false
+                    for byte in ruta.utf8
+                        .dropFirst(raiz.utf8.count) {
+                        if byte == 47 {
+                            enComponente = false
+                        } else if !enComponente {
+                            componentes += 1
+                            enComponente = true
+                        }
+                    }
+                    return componentes
+                }() + 1
                 if esRutaCopiaPropia(url, copia: copia),
                    sinEnlaces(url, niveles: niveles),
                    FileManager.default.fileExists(atPath: url.path) {
@@ -1700,22 +3647,21 @@ struct PartidasJuegoView: View {
                     // si no, la copia movida en Archivos se
                     // localiza hoy y un día ya no.
                     if caducado,
-                       let nuevo = tienda.bookmark(de: url),
-                       let i = tienda.superficie.copiasPartida
-                           .firstIndex(where: {
-                               $0.id == copia.id
-                                   && $0.juegoID == copia.juegoID
-                                   && $0.usuarioID
-                                       == copia.usuarioID
-                           }) {
-                        tienda.superficie.copiasPartida[i]
-                            .bookmark = nuevo
+                       let nuevo = Self.marcador(de: url),
+                       trabajo.copias.contains(where: {
+                           $0.id == copia.id
+                               && $0.juegoID == copia.juegoID
+                               && $0.usuarioID == copia.usuarioID
+                       }) {
+                        var refrescada = copia
+                        refrescada.bookmark = nuevo
+                        trabajo.marcadoresRefrescados.append(refrescada) // r117 (06-9)
                     }
                     return url
                 }
             }
         }
-        return nil
+        return candidataVacia
     }
 
     /// Restauración real: copia previa automática de la viva y
@@ -1724,48 +3670,51 @@ struct PartidasJuegoView: View {
     /// Si algo falla a mitad, la viva anterior sigue en su copia
     /// automática y se dice.
     private func restaurar(_ copia: CopiaPartida) {
-        guard let usuario = tienda.superficie.usuarios
-            .first(where: { $0.id == copia.usuarioID }) else {
-            aviso = "Esa copia es de un usuario que ya no existe."
-            return
+        ejecutarOperacion { vista, trabajo in
+            vista.restaurar(copia, trabajo: &trabajo)
         }
-        guard let fuente = localizar(copia) else {
-            aviso = "No se encuentra el archivo de «\(copia.nombre)» "
+    }
+
+    private func restaurar(_ copia: CopiaPartida,
+                           trabajo: inout TrabajoPartidas)
+        -> String {
+        guard let usuario = trabajo.usuarios
+            .first(where: { $0.id == copia.usuarioID }) else {
+            return "Esa copia es de un usuario que ya no existe."
+        }
+        guard let fuente = localizar(copia, trabajo: &trabajo) else {
+            return "No se encuentra el archivo de «\(textoSeguroAcotado(copia.nombre, maximo: 128))» "
                 + "en importadas/ ni por su marcador: no se ha tocado "
                 + "la partida viva."
-            return
         }
         // La copia guardada es un enlace: restaurar seguiría
         // el enlace y metería en la viva lo que haya al otro
         // lado (otra partida, otra carpeta), no la copia.
         guard !Self.esEnlace(fuente) else {
-            aviso = "«\(copia.nombre)» en importadas/ es un "
+            return "«\(textoSeguroAcotado(copia.nombre, maximo: 128))» en importadas/ es un "
                 + "enlace simbólico, no la copia: no se ha tocado "
                 + "la partida viva."
-            return
         }
         let accediendo = fuente.startAccessingSecurityScopedResource()
         defer { if accediendo { fuente.stopAccessingSecurityScopedResource() } }
         guard let destino = carpetaVivaDestino(usuario) else {
-            aviso = "Sin carpeta de documentos, o la carpeta de la "
+            return "Sin carpeta de documentos, o la carpeta de la "
                 + "partida viva es un enlace simbólico: no se "
                 + "pudo restaurar."
-            return
         }
         // Restaurar sobre la viva del juego en marcha: el
         // motor la tiene montada y al guardar pisa lo
         // restaurado (o lee la carpeta cambiada a mitad).
         guard ArranqueJuego.juegoEnMarchaID != juegoID else {
-            aviso = "«\(juego?.catalogo.nombre ?? "Este juego")» "
+            return "«\(textoSeguroAcotado(trabajo.nombreJuego ?? "Este juego", maximo: 128))» "
                 + "está en marcha en este proceso: no se ha "
                 + "restaurado nada. Cierra Peanuts, ábrelo de "
                 + "nuevo y restaura antes de jugar."
-            return
         }
-        guard recuperarPartidas(usuario, destino: destino) else {
-            aviso = "No se pudo recuperar la partida previa. "
+        guard recuperarPartidas(usuario, destino: destino,
+                                trabajo: trabajo) else {
+            return "No se pudo recuperar la partida previa. "
                 + "Revisa las carpetas de partidas en Archivos."
-            return
         }
         // Escenificados de una restauración cortada junto
         // a la viva: su fuente sigue registrada, no son la
@@ -1776,10 +3725,16 @@ struct PartidasJuegoView: View {
         // la viva ni en la previa. El parcial de una
         // migración cortada sale con la viva apartada al
         // intercambiar, sin tocarlo antes.
-        barrerHuerfanos(
-            en: destino.deletingLastPathComponent(),
-            prefijo: ".restaurar-")
+        do {
+            try barrerHuerfanos(
+                en: destino.deletingLastPathComponent(),
+                prefijo: ".restaurar-")
+        } catch {
+            return error.localizedDescription
+                + ": no se ha tocado la partida viva."
+        }
         var previa: CopiaPartida?
+        var notaPrevia = ""
         do {
             // Primero a temporal: si la fuente vive dentro de
             // la viva (importadas/ viejo) o el zip está mal, la
@@ -1799,35 +3754,97 @@ struct PartidasJuegoView: View {
             // copia propia antigua sin main/ copiada a otro
             // usuario se desenvolvía como importada y su
             // única subcarpeta subía a la raíz.
-            let propia = copia.origen == "Copia de seguridad"
-                || copia.origen == "Automática antes de restaurar"
-                || copia.origen
-                    == "Copiada de otro usuario (copia de seguridad)"
-            try prepararContenido(fuente: fuente, en: temporal, propia: propia)
+            let propia = esCopiaPropia(copia)
+            // Su manifiesto hermano, si lo tiene, manda
+            // también en una copia propia (r104, 06-1):
+            // manipulada o truncada en Archivos, se
+            // restauraba sin la comprobación que una
+            // importada del original sí pasa. Sin
+            // manifiesto —las copias de antes— se
+            // restaura como hasta ahora.
+            var manifiestoPropio: URL?
+            if propia, esCarpeta(fuente) {
+                let hermano = manifiestoHermano(de: fuente)
+                if FileManager.default.fileExists(
+                       atPath: hermano.path)
+                    || Self.esEnlace(hermano) {
+                    manifiestoPropio = hermano
+                }
+            }
+            try prepararContenido(
+                fuente: fuente, en: temporal,
+                propia: propia,
+                manifiestoHermano: manifiestoPropio,
+                trabajo: trabajo)
             let fm = FileManager.default
             var partes: [(nueva: URL, destino: URL)] = []
+            partes.reserveCapacity(2) // r139 (06-3): main y device
             let hijosTemporal = try hijosPartida(temporal)
+            // r152 (06-2): hasta 100.000 hijos y el nombre se
+            // bajaba cuatro veces por hijo (main, device,
+            // layout y el Set de duplicados) y esCarpeta
+            // repetía el stat. Una pasada: bajos y carpetas
+            // una vez, mismos veredictos.
             // «Main»/«DEVICE» también es el layout: en el
             // sistema de archivos no se distingue y tratarlo
             // como partida normal metía las carpetas dentro.
-            let mainTemporal = hijosTemporal.first {
-                $0.lastPathComponent.lowercased() == "main"
-            } ?? temporal.appendingPathComponent(
-                "main", isDirectory: true)
-            let deviceTemporal = hijosTemporal.first {
-                $0.lastPathComponent.lowercased() == "device"
-            } ?? temporal.appendingPathComponent(
-                "device", isDirectory: true)
+            var bajosTemporal: [String] = []
+            // r177 (06-2): reservaba para los 100.000 hijos y
+            // solo se usa si todo es layout (2 carpetas).
+            bajosTemporal.reserveCapacity(
+                min(hijosTemporal.count, 1024))
+            var mainTemporal: URL?
+            var deviceTemporal: URL?
+            var todoLayout = !hijosTemporal.isEmpty
+            for hijo in hijosTemporal {
+                // r157 (06-7): bajosTemporal solo se usa si
+                // todo es layout; roto eso, cada nombre se
+                // seguía bajando entero (100.000 hijos) y
+                // reteniendo. Roto el layout, main/device
+                // solo puede salir de 4/6 bytes (r153).
+                let nombreHijo = hijo.lastPathComponent
+                // r190 (06-6): lowercased() entero por hijo
+                // mientras el layout vivia, y esCarpeta
+                // (stat) tambien si el nombre no podia ser
+                // main/device. bajoMainDevice da el mismo
+                // «bajo» en todo lo que puede ser layout
+                // (lo que baja a main/device es ASCII), y
+                // el stat solo si el nombre casa.
+                let bajo = Self.bajoMainDevice(nombreHijo)
+                if todoLayout {
+                    bajosTemporal.append(bajo)
+                }
+                if bajo == "main", mainTemporal == nil {
+                    mainTemporal = hijo
+                }
+                if bajo == "device", deviceTemporal == nil {
+                    deviceTemporal = hijo
+                }
+                if todoLayout,
+                   !((bajo == "main" || bajo == "device")
+                     && esCarpeta(hijo)) {
+                    todoLayout = false
+                    bajosTemporal.removeAll() // r177 (06-2): sin retener la reserva
+                }
+            }
+            let mainParte = mainTemporal
+                ?? temporal.appendingPathComponent(
+                    "main", isDirectory: true)
+            let deviceParte = deviceTemporal
+                ?? temporal.appendingPathComponent(
+                    "device", isDirectory: true)
             // Solo device/ también es layout (una copia
             // de solo partida de dispositivo): exigir
             // main/ metía device/ dentro de la viva.
-            let esLayout = (esCarpeta(mainTemporal)
-                                || esCarpeta(deviceTemporal))
-                && !hijosTemporal.isEmpty
-                && hijosTemporal.allSatisfy {
-                    esCarpeta($0) && ["main", "device"].contains(
-                        $0.lastPathComponent.lowercased())
-                }
+            // r187 (06-4): esCarpeta(main/device) (stat) se
+            // rejuzgaba dentro de esLayout; una vez cada
+            // una (device solo si todoLayout, que es cuando
+            // su veredicto se usa), mismo layout.
+            let mainEsCarpeta = esCarpeta(mainParte)
+            let deviceEsCarpeta = todoLayout
+                && esCarpeta(deviceParte)
+            let esLayout = (mainEsCarpeta || deviceEsCarpeta)
+                && todoLayout
             // Dos carpetas que solo difieren en caja
             // («Main» y «main» de una carpeta importada o
             // de un manifiesto layout ≥2: en el zip ya se
@@ -1837,9 +3854,7 @@ struct PartidasJuegoView: View {
             // «restaurada» y la otra se perdía. Ambiguo,
             // como las dos carpetas de un manifiesto.
             if esLayout,
-               Set(hijosTemporal.map {
-                   $0.lastPathComponent.lowercased()
-               }).count != hijosTemporal.count {
+               Set(bajosTemporal).count != hijosTemporal.count {
                 throw NSError(domain: "Partidas", code: 7, userInfo: [
                     NSLocalizedDescriptionKey:
                         "esa copia trae dos carpetas main/ o "
@@ -1850,8 +3865,8 @@ struct PartidasJuegoView: View {
             var notaDevice = ""
             var deviceEntra = false
             if esLayout {
-                if esCarpeta(mainTemporal) {
-                    partes.append((mainTemporal, destino))
+                if mainEsCarpeta {
+                    partes.append((mainParte, destino))
                 }
                 // device/ vacío (un zip con la carpeta sin
                 // archivos) no es una partida de dispositivo:
@@ -1859,11 +3874,11 @@ struct PartidasJuegoView: View {
                 // «nada vacío» de abajo rechazaba la copia
                 // entera aunque main/ fuera válido. Se queda
                 // la de ahora y se dice.
-                if esCarpeta(deviceTemporal),
-                   tieneArchivosReales(deviceTemporal) {
-                    if esPrimero(usuario),
+                if deviceEsCarpeta,
+                   tieneArchivosReales(deviceParte) {
+                    if esPrimero(usuario, trabajo: trabajo),
                        let dispositivo = carpetaDispositivo() {
-                        partes.append((deviceTemporal, dispositivo))
+                        partes.append((deviceParte, dispositivo))
                         deviceEntra = true
                     } else {
                         notaDevice = " Su partida de dispositivo "
@@ -1871,10 +3886,10 @@ struct PartidasJuegoView: View {
                             + "todos los usuarios y solo entra con "
                             + "la copia del primer usuario."
                     }
-                } else if esPrimero(usuario),
+                } else if esPrimero(usuario, trabajo: trabajo),
                           let dispositivo = carpetaDispositivo(),
                           esCarpeta(dispositivo),
-                          tieneArchivos(dispositivo) {
+                          tieneArchivos(dispositivo, trabajo: trabajo) {
                     notaDevice = " La copia no trae partida de "
                         + "dispositivo: la de ahora se queda."
                 }
@@ -1901,7 +3916,7 @@ struct PartidasJuegoView: View {
             // copia sí trae partida, la de dispositivo.
             for parte in partes where !tieneArchivosReales(parte.nueva)
                 && !(deviceEntra
-                     && parte.nueva.path == mainTemporal.path) {
+                     && parte.nueva.path == mainParte.path) {
                 throw NSError(domain: "Partidas", code: 7, userInfo: [
                     NSLocalizedDescriptionKey:
                         "esa copia no trae archivos de partida: "
@@ -1911,28 +3926,42 @@ struct PartidasJuegoView: View {
             // revisarlos después creaba una previa nueva en
             // cada intento que abortaba aquí, contra la
             // intención de validar antes de respaldar.
+            // r188 (06-10): la ruta de la marca se construia
+            // para la URL y otra vez con .path; una vez.
+            let rutaMarca = destino.path + ".migracion-ok"
             let marcaMigracion = URL(
-                fileURLWithPath: destino.path + ".migracion-ok")
-            if fm.fileExists(atPath: marcaMigracion.path),
+                fileURLWithPath: rutaMarca)
+            if fm.fileExists(atPath: rutaMarca),
                Self.esEnlace(marcaMigracion)
                 || (try? marcaMigracion.resourceValues(
                         forKeys: [.isRegularFileKey]))?
                     .isRegularFile != true {
-                aviso = "La marca de migración de la partida "
+                return "La marca de migración de la partida "
                     + "no es un archivo regular: no se ha "
                     + "restaurado nada. Revisa las carpetas "
                     + "de partidas en Archivos."
-                return
             }
             var hayDestinoConArchivos = false
-            for parte in partes
-            where fm.fileExists(atPath: parte.destino.path) {
+            for parte in partes {
+                // Un enlace roto también ocupa el destino
+                // (r111, 06-3): fileExists lo sigue y lo daba
+                // por ausente, el intercambio moría al mover
+                // la escena encima con el error genérico.
+                // r186 (06-4): esEnlace (lstat) y
+                // destino.path se repetían entre el
+                // where, el guard y el juicio de raíz;
+                // una vez, mismo veredicto y orden.
+                let rutaDestino = parte.destino.path
+                let destinoEsEnlace =
+                    Self.esEnlace(parte.destino)
+                guard fm.fileExists(atPath: rutaDestino)
+                        || destinoEsEnlace
+                else { continue }
                 guard esCarpeta(parte.destino),
-                      !Self.esEnlace(parte.destino) else {
-                    aviso = "Hay un archivo o un enlace donde "
+                      !destinoEsEnlace else {
+                    return "Hay un archivo o un enlace donde "
                         + "debería estar la carpeta de partida. "
                         + "No se ha sustituido."
-                    return
                 }
                 // En la raíz antigua, importadas/, las
                 // carpetas de otros usuarios y los apartados
@@ -1943,10 +3972,20 @@ struct PartidasJuegoView: View {
                 // y un enlace dentro de ellos abortaba tras
                 // crear la previa.
                 var saltar: Set<String> = []
-                if parte.destino.path
+                if rutaDestino
                     == RutasJuego.saves(titleID: juegoID)?.path {
-                    for hijo in try hijosPartida(parte.destino)
-                    where excluirDeRaizAntigua(hijo) {
+                    let hijosDestino = try hijosPartida(parte.destino)
+                    // r176 (06-9): como arriba.
+                    saltar.reserveCapacity(
+                        min(hijosDestino.count, 1024))
+                    let idsRaiz = idsUsuariosPlegados(trabajo) // r167 (06-1)
+                    let maximoIDRaiz = idsRaiz.reduce(0) { // r176 (06-1)
+                        max($0, $1.utf8.count)
+                    }
+                    for hijo in hijosDestino
+                    where excluirDeRaizAntigua(
+                        hijo, idsPlegados: idsRaiz,
+                        maximoIDPlegado: maximoIDRaiz) {
                         saltar.insert(hijo.lastPathComponent)
                     }
                 }
@@ -1963,116 +4002,310 @@ struct PartidasJuegoView: View {
             // archivos: también device/ sin main/, que
             // antes nunca la disparaba y quedaba bloqueado.
             if hayDestinoConArchivos {
-                let resultado = hacerCopiaSeguridad(
-                    usuario: usuario, origen: "Automática antes de restaurar")
-                if let error = resultado.error {
-                    aviso = "No se restauró: la copia previa de la viva "
-                        + "falló. " + error
-                    return
+                // Si la última previa automática ya es
+                // esta viva, es la previa (r104, 06-7):
+                // reintentar tras un fallo posterior a
+                // crearla dejaba otra idéntica cada vez.
+                if let identica = previaAutomaticaIdentica(
+                    usuario: usuario, trabajo: &trabajo) {
+                    previa = identica
+                } else {
+                    let resultado = hacerCopiaSeguridad(
+                        usuario: usuario,
+                        origen: "Automática antes de restaurar",
+                        trabajo: &trabajo)
+                    if let error = resultado.error {
+                        return "No se restauró: la copia previa de la viva "
+                            + "falló. " + error
+                    }
+                    previa = resultado.copia
+                    if let nota = resultado.nota {
+                        notaPrevia = " La copia previa " + nota
+                    }
                 }
-                previa = resultado.copia
                 guard previa != nil else {
-                    aviso = "La partida actual no quedó respaldada. "
+                    return "La partida actual no quedó respaldada. "
                         + "No se ha sustituido ningún archivo."
-                    return
                 }
             }
             // Escenificar cada parte junto a su destino (misma
             // carpeta, renombrado atómico) antes de tocar nada.
             var escenificadas: [(nueva: URL, destino: URL)] = []
+            escenificadas.reserveCapacity(partes.count) // r139 (06-3)
+            // r122 (06-4): tras el intercambio, las escenas
+            // ya son el destino; el defer borraba lo que
+            // hubiera aparecido en sus paths.
+            var intercambioHecho = false
             defer {
-                for parte in escenificadas {
-                    try? fm.removeItem(at: parte.nueva)
+                if !intercambioHecho {
+                    for parte in escenificadas {
+                        try? fm.removeItem(at: parte.nueva)
+                    }
                 }
             }
             for parte in partes {
+                // r204 (06-4): parte.destino se releia
+                // en el padre, la escena, el juicio de
+                // raiz y esCarpeta por parte; una vez.
+                let destinoParte = parte.destino
+                // r187 (06-9): el padre del destino se
+                // reconstruía para crear y para la escena;
+                // una vez por parte, misma escena.
+                let padreParte = destinoParte
+                    .deletingLastPathComponent()
                 try fm.createDirectory(
-                    at: parte.destino.deletingLastPathComponent(),
+                    at: padreParte,
                     withIntermediateDirectories: true)
-                let escena = parte.destino.deletingLastPathComponent()
+                let escena = padreParte
                     .appendingPathComponent(
                         ".restaurar-\(UUID().uuidString)",
                         isDirectory: true)
-                escenificadas.append((escena, parte.destino))
+                escenificadas.append((escena, destinoParte)) // r204 (06-4)
                 try copiarCarpeta(parte.nueva, a: escena)
                 // El UID fijo guarda en la raíz antigua. Sus carpetas
                 // de importación y de otras cuentas no forman parte
                 // de la copia que se restaura. Conservarlas al cambiar
                 // la carpeta completa o abortar antes del intercambio.
-                if parte.destino.path == RutasJuego.saves(titleID: juegoID)?.path,
-                   esCarpeta(parte.destino) {
+                if destinoParte.path == RutasJuego.saves(titleID: juegoID)?.path,
+                   esCarpeta(destinoParte) { // r204 (06-4)
+                    let idsRaiz = idsUsuariosPlegados(trabajo) // r167 (06-1)
+                    let maximoIDRaiz = idsRaiz.reduce(0) { // r176 (06-1)
+                        max($0, $1.utf8.count)
+                    }
                     for hijo in try hijosPartida(parte.destino)
-                    where excluirDeRaizAntigua(hijo) {
-                        try fm.copyItem(at: hijo, to: escena.appendingPathComponent(
-                            hijo.lastPathComponent))
+                    where excluirDeRaizAntigua(
+                        hijo, idsPlegados: idsRaiz,
+                        maximoIDPlegado: maximoIDRaiz) {
+                        // Su tipo no se juzgaba (r110, 06-6):
+                        // la revisión del destino salta los
+                        // excluidos y copiar un FIFO/socket/
+                        // dispositivo con nombre excluido
+                        // podía bloquear la restauración o
+                        // fallar con el error genérico. Un
+                        // enlace se conserva como hasta ahora.
+                        let valores = try? hijo.resourceValues(
+                            forKeys: [.isSymbolicLinkKey,
+                                      .isRegularFileKey,
+                                      .isDirectoryKey])
+                        guard valores?.isSymbolicLink == true
+                                || valores?.isRegularFile == true
+                                || valores?.isDirectory == true
+                        else {
+                            throw NSError(
+                                domain: "Partidas", code: 13,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "«\(textoSeguroAcotado(hijo.lastPathComponent, maximo: 128))» " // r121 (06-1)
+                                        + "de la raíz antigua no es "
+                                        + "un archivo ni una carpeta: "
+                                        + "no se ha restaurado nada."])
+                        }
+                        // Si la copia ya trae ese nombre
+                        // (importadas/ dentro de la
+                        // partida), manda lo vivo excluido:
+                        // se retira lo de la copia en la
+                        // escena y no se falla con el
+                        // error genérico (r109, 06-8).
+                        let destinoExcluido = escena
+                            .appendingPathComponent(
+                                hijo.lastPathComponent)
+                        if fm.fileExists(
+                               atPath: destinoExcluido.path)
+                            || Self.esEnlace(destinoExcluido) {
+                            try fm.removeItem(
+                                at: destinoExcluido)
+                        }
+                        try fm.copyItem(at: hijo,
+                                        to: destinoExcluido)
                     }
                 }
             }
+            // Diario antes de mover nada (r102, 06-2):
+            // nombres de apartada decididos ya y escritos
+            // en el diario, para que si la app muere entre
+            // main/ y device/ la recuperación complete o
+            // revierta el intercambio entero en vez de
+            // dejar la partida mezclada.
+            let marca = URL(fileURLWithPath: destino.path + ".migracion-ok")
+            let plan: [(nueva: URL, destino: URL, vieja: URL,
+                        habiaDestino: Bool)] =
+                escenificadas.map { parte in
+                    // r200 (06-7): parte.destino se
+                    // releia cinco veces por parte del
+                    // plan de restauracion.
+                    let destinoParte = parte.destino
+                    return (nueva: parte.nueva, destino: destinoParte,
+                     vieja: destinoParte
+                         .deletingLastPathComponent()
+                         .appendingPathComponent(
+                             ".antes-"
+                                 + destinoParte
+                                     .lastPathComponent
+                                 + "-\(UUID().uuidString)",
+                             isDirectory: true),
+                     habiaDestino: fm.fileExists(
+                         atPath: destinoParte.path)
+                         || Self.esEnlace(destinoParte))
+                }
+            let diario = try RutasJuego
+                .escribirDiarioRestauracion(
+                    destinoPrincipal: destino, marca: marca,
+                    partes: plan)
             var apartadas: [(vieja: URL, destino: URL)] = []
+            // r242 (06-1): marcador de pull que no se dejó
+            // retirar tras el intercambio (abajo).
+            var marcadorPullQueda = false
+            apartadas.reserveCapacity(plan.count) // r139 (06-3)
             // Destinos donde lo nuevo entró de verdad: si
             // apartar la viva fallaba, su destino seguía
             // siendo la viva y la vuelta atrás anterior lo
             // borraba creyendo que era lo nuevo.
             var entraron: [URL] = []
+            entraron.reserveCapacity(plan.count) // r139 (06-3)
             do {
-                for parte in escenificadas {
-                    if fm.fileExists(atPath: parte.destino.path) {
+                for parte in plan {
+                    // r204 (06-5): destino/vieja/nueva de
+                    // la parte se releian en los traslados
+                    // y en entraron por parte; una vez.
+                    let destinoPlan = parte.destino
+                    let viejaPlan = parte.vieja
+                    let nuevaPlan = parte.nueva
+                    if parte.habiaDestino {
                         // Con su destino en el nombre: si
                         // la app muere aquí, la recuperación
                         // sabe de qué viva es sin adoptar
                         // la de otro usuario o juego.
-                        let apartada = parte.destino
-                            .deletingLastPathComponent()
-                            .appendingPathComponent(
-                                ".antes-"
-                                    + parte.destino
-                                        .lastPathComponent
-                                    + "-\(UUID().uuidString)",
-                                isDirectory: true)
-                        try fm.moveItem(at: parte.destino, to: apartada)
-                        apartadas.append((apartada, parte.destino))
+                        try fm.moveItem(at: destinoPlan,
+                                        to: viejaPlan)
+                        apartadas.append((viejaPlan,
+                                          destinoPlan))
                     }
-                    try fm.moveItem(at: parte.nueva, to: parte.destino)
-                    entraron.append(parte.destino)
+                    try fm.moveItem(at: nuevaPlan,
+                                    to: destinoPlan)
+                    entraron.append(destinoPlan) // r204 (06-5)
                 }
                 // prepararSaves debe respetar lo restaurado incluso
                 // antes del primer arranque: sin la marca mezclaría
                 // los archivos ausentes de la raíz antigua con esta
                 // partida. Si la marca falla, revertir el intercambio.
-                let marca = URL(fileURLWithPath: destino.path + ".migracion-ok")
                 if !fm.fileExists(atPath: marca.path) {
                     try Data().write(to: marca, options: .atomic)
                 }
+                intercambioHecho = true
+                // r241 (06-10): restaurar es la decisión
+                // explícita del jugador sobre la viva y
+                // supersede un pull de nube cortado a
+                // medias (save_sync.c r239 deja el
+                // marcador <DM_SAVE>.sync-pull y el
+                // próximo mount baja la nube entera): sin
+                // retirar el marcador aquí, jugar tras
+                // restaurar pisaba lo restaurado con la
+                // nube (con respaldo, pero contra lo que
+                // el jugador acababa de pedir). Solo la
+                // partida que sincroniza (la raíz
+                // saves/<titleID>, DM_SAVE); la de otro
+                // usuario no toca el marcador. La base
+                // .sync queda: ss_decide empuja lo
+                // restaurado si la nube no cambió.
+                if destino.path
+                    == RutasJuego.saves(
+                        titleID: juegoID)?.path {
+                    let marcadorPull = URL(
+                        fileURLWithPath:
+                            destino.path + ".sync-pull")
+                    // Solo el marcador (archivo o enlace,
+                    // que removeItem retira sin seguir):
+                    // una carpeta con ese nombre en
+                    // saves/ no se borra recursiva.
+                    let valoresMarcador = try?
+                        marcadorPull.resourceValues(
+                            forKeys: [.isRegularFileKey,
+                                      .isSymbolicLinkKey])
+                    if valoresMarcador?.isRegularFile
+                        == true
+                        || valoresMarcador?
+                            .isSymbolicLink == true {
+                        try? fm.removeItem(
+                            at: marcadorPull)
+                        // r242 (06-1): si no se dejó retirar,
+                        // no se finge supersedido: el diario
+                        // se queda (limpieza incompleta) para
+                        // que la recuperación lo reintente
+                        // antes de jugar, y se dice.
+                        marcadorPullQueda =
+                            fm.fileExists(
+                                atPath: marcadorPull.path)
+                            || Self.esEnlace(marcadorPull)
+                    }
+                }
             } catch {
+                // Diario a «revirtiendo» antes de la vuelta
+                // atrás: morir a mitad de la vuelta no debe
+                // completar hacia delante al reabrir. Si ni
+                // eso se pudo escribir, fuera el diario y
+                // la vuelta sigue como antes de r102.
+                if !RutasJuego.marcarDiarioRevirtiendo(diario) {
+                    try? fm.removeItem(at: diario)
+                }
                 // Vuelta atrás: fuera solo lo nuevo que entró
                 // y de vuelta cada viva apartada.
+                var vueltaCompleta = true
                 for destino in entraron {
-                    try? fm.removeItem(at: destino)
+                    if (try? fm.removeItem(at: destino)) == nil {
+                        vueltaCompleta = false
+                    }
                 }
                 for apartada in apartadas {
-                    try? fm.moveItem(at: apartada.vieja,
-                                     to: apartada.destino)
+                    if (try? fm.moveItem(
+                            at: apartada.vieja,
+                            to: apartada.destino)) == nil {
+                        vueltaCompleta = false
+                    }
+                }
+                // Solo con la vuelta entera se tira el
+                // diario; si quedó a medias, la
+                // recuperación lo termina al reabrir.
+                if vueltaCompleta {
+                    try? fm.removeItem(at: diario)
                 }
                 throw error
             }
+            var limpiezaCompleta = !marcadorPullQueda
             for apartada in apartadas {
-                try? fm.removeItem(at: apartada.vieja)
+                if (try? fm.removeItem(at: apartada.vieja)) == nil {
+                    limpiezaCompleta = false
+                }
             }
-            if let i = tienda.superficie.copiasPartida
-                .firstIndex(where: {
-                    $0.id == copia.id
-                        && $0.juegoID == copia.juegoID
-                        && $0.usuarioID == copia.usuarioID
-                }) {
-                tienda.superficie.copiasPartida[i].restauradaEl = Date()
+            // El diario se tira el último: si la limpieza
+            // no acabó, la recuperación la termina (y si
+            // la app muere aquí, el diario dice que el
+            // intercambio ya entró entero).
+            if limpiezaCompleta {
+                try? fm.removeItem(at: diario)
             }
-            aviso = "«\(copia.nombre)» restaurada sobre la partida de "
-                + "\(usuario.nombre)."
+            if trabajo.copias.contains(where: {
+                $0.id == copia.id
+                    && $0.juegoID == copia.juegoID
+                    && $0.usuarioID == copia.usuarioID
+            }) {
+                var restaurada = copia
+                restaurada.restauradaEl = Date()
+                trabajo.restaurada = restaurada
+            }
+            return "«\(textoSeguroAcotado(copia.nombre, maximo: 128))» restaurada sobre la partida de "
+                + "\(textoSeguroAcotado(usuario.nombre, maximo: 128))."
                 + (previa == nil ? ""
                    : " La anterior quedó en su copia automática.")
-                + notaDevice
+                + notaPrevia + notaDevice
+                + (marcadorPullQueda
+                   ? " El marcador de la sincronización de "
+                       + "nube no se pudo retirar: se "
+                       + "reintenta antes de jugar y, si "
+                       + "sigue ahí, la nube puede pisar lo "
+                       + "restaurado."
+                   : "")
         } catch {
-            aviso = "No se pudo restaurar: \(motivoErrorArchivo(error))"
+            return "No se pudo restaurar: \(motivoErrorArchivo(error))"
                 + (previa == nil ? ""
                    : " La partida anterior está en su copia automática "
                      + "de la lista.")
@@ -2089,70 +4322,76 @@ struct PartidasJuegoView: View {
     /// partidas de otros juegos y ninguna de este se rechaza
     /// en vez de restaurar carpetas ajenas en la viva.
     private func prepararContenido(fuente: URL, en temporal: URL,
-                                    propia: Bool) throws {
+                                    propia: Bool,
+                                    manifiestoHermano: URL? = nil,
+                                    trabajo: TrabajoPartidas) throws {
         try FileManager.default.createDirectory(
             at: temporal, withIntermediateDirectories: true)
         if esCarpeta(fuente) {
             try copiarCarpeta(fuente, a: temporal)
-            try desenvolver(temporal, propia: propia)
+            if let manifiestoHermano {
+                // Copia propia con manifiesto (r104,
+                // 06-1): se verifica lo que va a entrar
+                // —la copia en temporal, no la fuente
+                // que Archivos puede tocar a mitad— y
+                // su layout manda, como en el par
+                // importado del original. Un manifiesto
+                // que es enlace o no es archivo no
+                // verifica nada: copia dañada.
+                guard !Self.esEnlace(manifiestoHermano),
+                      (try? manifiestoHermano.resourceValues(
+                          forKeys: [.isRegularFileKey]))?
+                          .isRegularFile == true
+                else {
+                    throw NSError(
+                        domain: "Partidas", code: 14,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "el manifiesto de esa copia "
+                                + "es un enlace o no es un "
+                                + "archivo: está dañada y no "
+                                + "se ha restaurado nada"])
+                }
+                let layout = try verificarManifiesto(
+                    carpeta: temporal,
+                    manifiesto: manifiestoHermano)
+                try aplicarLayoutManifiesto(
+                    temporal, layout: layout)
+                return
+            }
+            try desenvolver(temporal, propia: propia,
+                            trabajo: trabajo)
             return
         }
-        if fuente.pathExtension.lowercased() == "zip" {
-            // El lector carga el zip y descomprime en memoria:
-            // por encima de esto, en LiveContainer la app muere
-            // sin decir nada. Mejor rechazarlo con el motivo.
+        if ModsYTrucosAplicados.esExtensionZip(fuente) {
+            // En flujo entrada a entrada (r103, 06-4):
+            // antes el zip entero, su copia a bytes y
+            // todas las entradas descomprimidas vivían
+            // en memoria a la vez (~1,5 GiB en el tope
+            // de 512 MiB) y restaurar moría por jetsam
+            // sin aviso. Mismos topes y rechazos.
             let tamanoZip = (try? fuente.resourceValues(
                 forKeys: [.fileSizeKey]))?.fileSize ?? Int.max
             guard tamanoZip <= 512 << 20 else {
                 throw NSError(domain: "Partidas", code: 6, userInfo: [
                     NSLocalizedDescriptionKey:
-                        "ese zip pesa más de 512 MiB y restaurarlo "
-                        + "lo cargaría entero en memoria: impórtalo "
+                        "ese zip pesa más de 512 MiB: impórtalo "
                         + "descomprimido como carpeta"])
             }
             // importadas/ se puede modificar desde Archivos después
             // de registrarla. Revalidar las dos tablas del zip aquí.
             guard (try? fuente.resourceValues(
                       forKeys: [.isRegularFileKey]))?.isRegularFile == true,
-                  Self.zipConArchivos(fuente),
-                  let datos = fuente.datosSiNoPasaDe(512 << 20) else {
+                  Self.zipConArchivos(fuente) else {
                 throw NSError(domain: "Partidas", code: 6, userInfo: [
                     NSLocalizedDescriptionKey:
                         "ese zip no se pudo leer o pesa más de "
                         + "512 MiB: impórtalo descomprimido como carpeta"])
             }
-            // Total descomprimido según el directorio
-            // central, antes de inflar nada en memoria.
-            guard ModKits.totalDescomprimidoEnZip(
-                    datos, maximo: 512 << 20,
-                    maximoEntradas: 100_000) else {
-                throw NSError(domain: "Partidas", code: 6, userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "ese zip descomprime más de 512 MiB o no "
-                        + "se puede comprobar: impórtalo "
-                        + "descomprimido como carpeta"])
-            }
-            let entradas: [(nombre: String, datos: Data)]
-            do {
-                entradas = try ZipPnc.leer(
-                    datos, maximoTotal: 512 << 20,
-                    maximoEntradas: 100_000)
-            } catch {
-                throw NSError(domain: "Partidas", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "ese zip no se puede leer como partida "
-                        + "(¿demasiados archivos o método no soportado?)"])
-            }
             // Zip slip como SaveZip.safeName: nada absoluto, con
             // «..», «.», componentes vacíos, barra invertida ni
             // unidad; duplicados (también por mayúsculas, el
             // sistema de archivos no las distingue) fuera.
-            // Espacio para lo descomprimido antes de escribir
-            // la primera entrada: si no, el disco se llenaba
-            // a mitad de restaurar.
-            try comprobarEspacio(
-                bytes: entradas.reduce(0) { $0 + $1.datos.count },
-                en: temporal)
             var vistas: Set<String> = []
             var rutasArchivo: Set<UInt64> = []
             var rutasCarpeta: Set<UInt64> = []
@@ -2160,112 +4399,206 @@ struct PartidasJuegoView: View {
             var bytes = 0
             var bytesNombres = 0
             var carpetasCreadas: Set<String> = []
-            for entrada in entradas {
-                bytesNombres += entrada.nombre.utf8.count
-                guard bytesNombres <= 32 << 20 else {
-                    throw NSError(domain: "Partidas", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "el zip trae nombres que suman demasiado "
-                            + "para una partida"])
-                }
-                let nombre = entrada.nombre
-                let sinBarra = nombre.hasSuffix("/")
-                    ? String(nombre.dropLast()) : nombre
-                let partes = sinBarra.split(
-                    separator: "/", omittingEmptySubsequences: false)
-                    .map(String.init)
-                guard nombre.utf8.count <= 1024,
-                      partes.count <= 64,
-                      partes.allSatisfy({ $0.utf8.count <= 255 }),
-                      !sinBarra.isEmpty, !nombre.contains("\\"),
-                      !nombre.hasPrefix("/"),
-                      nombre.unicodeScalars.allSatisfy({
-                          !CharacterSet.controlCharacters
-                              .contains($0)
-                      }),
-                      !esLetraUnidad(nombre),
-                      partes.allSatisfy({
-                          !$0.isEmpty && $0 != "." && $0 != ".."
-                      })
-                else {
-                    throw NSError(domain: "Partidas", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "el zip trae una ruta insegura o "
-                            + "repetida: " + nombre])
-                }
-                let esDirectorio = nombre.hasSuffix("/")
-                // «a» archivo y «a/b» no pueden convivir: al
-                // escribir, uno pisaba o rompía al otro.
-                // Clave una vez y ancestros por prefijo,
-                // como al validar (r64).
-                let claveRuta = ModKits.claveAPFS(sinBarra)
-                guard vistas.insert(claveRuta).inserted else {
-                    throw NSError(domain: "Partidas", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "el zip trae una ruta insegura o "
-                            + "repetida: " + nombre])
-                }
-                let huellas = Self.huellasRutaClave(
-                    partes.map { Substring($0) })
-                // Con el conjunto de carpetas implícitas:
-                // buscar un descendiente recorriendo todos
-                // los archivos era cuadrático con 100k.
-                guard !huellas.ancestros.contains(where: {
-                          rutasArchivo.contains($0) }),
-                      esDirectorio
-                          || !rutasCarpeta.contains(
-                              huellas.ruta)
-                else {
-                    throw NSError(domain: "Partidas", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "el zip trae una ruta que es archivo y "
-                            + "carpeta a la vez: " + nombre])
-                }
-                rutasCarpeta.formUnion(huellas.ancestros)
-                let salida = partes.reduce(temporal) {
-                    $0.appendingPathComponent($1)
-                }
-                if esDirectorio {
-                    // El manifiesto de una copia también enumera
-                    // directorios vacíos. No descartarlos al extraer.
-                    guard entrada.datos.isEmpty else {
-                        throw NSError(domain: "Partidas", code: 1, userInfo: [
-                            NSLocalizedDescriptionKey:
-                                "el zip declara datos en una carpeta"])
-                    }
-                    rutasCarpeta.insert(huellas.ruta)
-                    if carpetasCreadas.insert(
-                        salida.path).inserted {
-                        try FileManager.default
-                            .createDirectory(
-                                at: salida,
-                                withIntermediateDirectories: true)
-                    }
-                    continue
-                }
-                rutasArchivo.insert(huellas.ruta)
-                archivos += 1
-                bytes += entrada.datos.count
-                guard archivos <= 100_000, bytes <= 4 << 30 else {
-                    throw NSError(domain: "Partidas", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "el zip trae demasiados archivos o "
-                            + "pesa demasiado para una partida"])
-                }
-                // Carpetas ya creadas en conjunto
-                // (r95), como al escenificar:
-                // createDirectory por archivo
-                // recorría la cadena 100.000 veces.
-                let carpetaSalida = salida
-                    .deletingLastPathComponent()
-                if carpetasCreadas.insert(
-                    carpetaSalida.path).inserted {
-                    try FileManager.default
-                        .createDirectory(
-                            at: carpetaSalida,
-                            withIntermediateDirectories: true)
-                }
-                try entrada.datos.write(to: salida, options: .atomic)
+            do {
+                try ZipPnc.extraerEnFlujo(
+                    fuente, maximoTotal: 512 << 20,
+                    maximoEntradas: 100_000,
+                    antesDeEscribir: { total in
+                        // Total descomprimido según el
+                        // central, antes de escribir la
+                        // primera entrada: si no, el disco
+                        // se llenaba a mitad de restaurar.
+                        try comprobarEspacio(
+                            bytes: total, en: temporal)
+                    },
+                    entrada: { nombre, descomprimido, escribir in
+                        // r168 (06-5): utf8.count recorría
+                        // el nombre entero (64 KiB) por
+                        // entrada (100.000) para la suma
+                        // con tope; prefijo hasta pasar el
+                        // tope, mismo veredicto.
+                        bytesNombres += nombre.utf8.prefix(
+                            (32 << 20) - bytesNombres + 1).count
+                        guard bytesNombres <= 32 << 20 else {
+                            throw NSError(
+                                domain: "Partidas", code: 1,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el zip trae nombres que suman demasiado "
+                                        + "para una partida"])
+                        }
+                        // r160 (06-8): hasSuffix("/") se pedía tres/cuatro
+                        // veces por entrada zip (100.000, gemelos de
+                        // validar y extraer); el último byte manda
+                        // (la barra ASCII no es parte de un multibyte).
+                        let esDirectorio = nombre.utf8.last == 0x2F
+                        let sinBarra = esDirectorio // r125 (06-3)
+                            ? String(decoding: nombre.utf8.dropLast(),
+                                     as: UTF8.self) : nombre
+                        // r154 (06-2): el split materializaba los componentes
+                        // antes de la cota de 1.024 bytes (un nombre de
+                        // 64 KiB se partía entero para rechazarse) y tres
+                        // pasadas más re-recorrían partes y escalares por
+                        // entrada. Una pasada por bytes con los mismos
+                        // veredictos (componentes de sinBarra sin vacíos
+                        // ni «.»/«..», <=64 y <=255, sin barra inicial ni
+                        // invertida, controles U+0000-001F/U+007F-009F por
+                        // su UTF-8); el split solo queda para la ruta ya
+                        // válida que huellasRutaClave necesita.
+                        let rutaValida: Bool = {
+                            if Self.esLetraUnidad(nombre) { return false }
+                            var total = esDirectorio ? 1 : 0
+                            var componentes = 1
+                            var largo = 0
+                            var puntos = 0
+                            var anterior: UInt8 = 0
+                            for byte in sinBarra.utf8 {
+                                total += 1
+                                if total > 1024 { return false }
+                                if byte < 0x20 || byte == 0x7F || byte == 0x5C
+                                    || (anterior == 0xC2
+                                        && (0x80...0x9F).contains(byte)) {
+                                    return false
+                                }
+                                if byte == 0x2F {
+                                    if largo == 0 || largo > 255
+                                        || (largo <= 2 && puntos == largo) {
+                                        return false
+                                    }
+                                    componentes += 1
+                                    if componentes > 64 { return false }
+                                    largo = 0
+                                    puntos = 0
+                                } else {
+                                    largo += 1
+                                    if byte == 0x2E { puntos += 1 }
+                                }
+                                anterior = byte
+                            }
+                            return largo > 0 && largo <= 255
+                                && !(largo <= 2 && puntos == largo)
+                        }()
+                        guard rutaValida else {
+                            throw NSError(
+                                domain: "Partidas", code: 1,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el zip trae una ruta insegura o "
+                                        + "repetida: "
+                                        + textoSeguroAcotado(
+                                            nombre, maximo: 128)])
+                        }
+                        // «a» archivo y «a/b» no pueden convivir: al
+                        // escribir, uno pisaba o rompía al otro.
+                        // Clave una vez y ancestros por prefijo,
+                        // como al validar (r64).
+                        let claveRuta = ModKits.claveAPFS(sinBarra)
+                        guard vistas.insert(claveRuta).inserted
+                        else {
+                            throw NSError(
+                                domain: "Partidas", code: 1,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el zip trae una ruta insegura o "
+                                        + "repetida: "
+                                        + textoSeguroAcotado(
+                                            nombre, maximo: 128)])
+                        }
+                        let huellas = Self.huellasRutaClave(
+                            sinBarra) // r174 (06-1)
+                        // Con el conjunto de carpetas implícitas:
+                        // buscar un descendiente recorriendo todos
+                        // los archivos era cuadrático con 100k.
+                        guard !huellas.ancestros.contains(where: {
+                                  rutasArchivo.contains($0)
+                              }),
+                              esDirectorio
+                                  || !rutasCarpeta.contains(
+                                      huellas.ruta)
+                        else {
+                            throw NSError(
+                                domain: "Partidas", code: 1,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el zip trae una ruta que es archivo y "
+                                        + "carpeta a la vez: "
+                                        + textoSeguroAcotado(
+                                            nombre, maximo: 128)]) // r117 (06-6)
+                        }
+                        rutasCarpeta.formUnion(huellas.ancestros)
+                        // r149 (06-3): salida construida una
+                        // vez, no appendingPathComponent por
+                        // componente, como en el escenificado
+                        // (r148, 06-4) y la extracción
+                        // companion (r149, 05-5). sinBarra ya
+                        // está juzgada: sin barra inicial, sin
+                        // componentes vacíos ni «.»/«..», sin
+                        // invertida ni controles. Equivalencia
+                        // de la URL sin verificar en
+                        // dispositivo, como allí.
+                        let salida = URL(fileURLWithPath:
+                            temporal.path + "/" + sinBarra)
+                        if esDirectorio {
+                            // El manifiesto de una copia también enumera
+                            // directorios vacíos. No descartarlos al extraer.
+                            guard descomprimido == 0 else {
+                                throw NSError(
+                                    domain: "Partidas", code: 1,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey:
+                                            "el zip declara datos en una carpeta"])
+                            }
+                            rutasCarpeta.insert(huellas.ruta)
+                            if carpetasCreadas.insert(
+                                salida.path).inserted {
+                                try FileManager.default
+                                    .createDirectory(
+                                        at: salida,
+                                        withIntermediateDirectories: true)
+                            }
+                            return
+                        }
+                        rutasArchivo.insert(huellas.ruta)
+                        archivos += 1
+                        bytes += descomprimido
+                        guard archivos <= 100_000,
+                              bytes <= 4 << 30 else {
+                            throw NSError(
+                                domain: "Partidas", code: 1,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el zip trae demasiados archivos o "
+                                        + "pesa demasiado para una partida"])
+                        }
+                        // Carpetas ya creadas en conjunto
+                        // (r95), como al escenificar:
+                        // createDirectory por archivo
+                        // recorría la cadena 100.000 veces.
+                        let carpetaSalida = salida
+                            .deletingLastPathComponent()
+                        if carpetasCreadas.insert(
+                            carpetaSalida.path).inserted {
+                            try FileManager.default
+                                .createDirectory(
+                                    at: carpetaSalida,
+                                    withIntermediateDirectories: true)
+                        }
+                        try escribir(salida)
+                    })
+            } catch let error as NSError
+                where error.domain == "Partidas" {
+                throw error
+            } catch FormatoPncV2.ErrorPnc.demasiadoGrande(_) {
+                throw NSError(domain: "Partidas", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "ese zip descomprime más de 512 MiB o no "
+                        + "se puede comprobar: impórtalo "
+                        + "descomprimido como carpeta"])
+            } catch {
+                throw NSError(domain: "Partidas", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "ese zip no se puede leer como partida "
+                        + "(¿demasiados archivos o método no soportado?)"])
             }
             guard archivos > 0 else {
                 throw NSError(domain: "Partidas", code: 2, userInfo: [
@@ -2274,7 +4607,8 @@ struct PartidasJuegoView: View {
             // Como la rama de carpeta: una copia propia en
             // zip sin main/ ya es la raíz viva y su única
             // subcarpeta no es un envoltorio.
-            try desenvolver(temporal, propia: propia)
+            try desenvolver(temporal, propia: propia,
+                            trabajo: trabajo)
             return
         }
         // Archivo suelto regular de verdad: la copia guardada
@@ -2305,6 +4639,854 @@ struct PartidasJuegoView: View {
             to: temporal.appendingPathComponent(fuente.lastPathComponent))
     }
 
+    /// ¿Copia propia (manual, automática o copiada a
+    /// otro usuario conservando la marca)? Los únicos
+    /// orígenes que hacerCopiaSeguridad y copiar()
+    /// registran para una copia de la viva.
+    private func esCopiaPropia(_ copia: CopiaPartida) -> Bool {
+        copia.origen == "Copia de seguridad"
+            || copia.origen == "Automática antes de restaurar"
+            || copia.origen
+                == "Copiada de otro usuario (copia de seguridad)"
+    }
+
+    /// El manifiesto hermano de una copia en carpeta:
+    /// «copia-<fecha>.manifest.tsv» junto a
+    /// «copia-<fecha>/», como el par del original.
+    private func manifiestoHermano(de carpeta: URL) -> URL {
+        URL(fileURLWithPath: carpeta.path + ".manifest.tsv")
+    }
+
+    /// Filas del manifiesto de un árbol, en el formato
+    /// exacto que verificarManifiesto exige (r104,
+    /// 06-1): «d\t<ruta>» por carpeta y
+    /// «f\t<sha256>\t<bytes>\t<ruta>» por archivo, ruta
+    /// relativa con «/». Con `prefijo`, las rutas van
+    /// bajo él (la viva virtual main/ + device/ de la
+    /// deduplicación de previas); `saltar` deja fuera
+    /// hijos directos dados (la raíz antigua). Nil si
+    /// alguna ruta no cabe en ese formato —tabulador,
+    /// salto de línea o barra invertida en un nombre,
+    /// o más de 1024 bytes: el lector la rechazaría
+    /// como dañada y escribirlo así convertiría una
+    /// copia buena en irrestaurable; esa copia queda
+    /// sin manifiesto, como las de antes—. Un enlace,
+    /// un especial o una lectura incompleta lanzan,
+    /// como al verificar.
+    private func filasManifiesto(
+        carpeta: URL, prefijo: String?,
+        saltar: Set<String> = []
+    ) throws -> [(ruta: String, cabecera: String)]? {
+        func fallo(_ texto: String) -> NSError {
+            NSError(domain: "Partidas", code: 14, userInfo: [
+                NSLocalizedDescriptionKey: texto])
+        }
+        // r176 (06-2): la fila guardaba la ruta otra vez
+        // dentro de su texto (100.000 rutas de hasta
+        // 1024 bytes, dos veces); solo la cabecera.
+        var filas: [(ruta: String, cabecera: String)] = []
+        // r161 (06-6): el prefijo se medía y juzgaba
+        // dentro de cada fila; una vez aquí.
+        let prefijoBytes = prefijo.map { $0.utf8.count + 1 } ?? 0
+        let prefijoMalo = prefijo?.utf8.contains(where: {
+            $0 == 0x09 || $0 == 0x0A || $0 == 0x0D || $0 == 0x5C
+        }) ?? false
+        var bytesTotales = 0
+        var lecturaIncompleta = false
+        guard let enumerador = FileManager.default.enumerator(
+            at: carpeta, includingPropertiesForKeys: [
+                .isSymbolicLinkKey, .isRegularFileKey,
+                .isDirectoryKey],
+            errorHandler: { _, _ in
+                lecturaIncompleta = true
+                return false
+            }) else {
+            throw fallo("no se pudo leer la carpeta de la copia")
+        }
+        // r125 (06-2): por bytes, no por grafemas -- una carpeta
+        // cuyo nombre acaba en ZWJ/combinante («copia\u{200D}»)
+        // fundía el grafema con la «/» del hijo y el relativo
+        // salía comido («ain/…»): manifiesto que no casa o
+        // copia buena rechazada dañada. Idem verificarManifiesto.
+        // r155 (06-3): carpeta.path dos veces para la base.
+        let rutaCarpeta = carpeta.path
+        let base = rutaCarpeta.utf8.count
+            + (rutaCarpeta.hasSuffix("/") ? 0 : 1)
+        while let hijo = enumerador.nextObject() as? URL {
+            let relativo = String(
+                decoding: hijo.path.utf8.dropFirst(base),
+                as: UTF8.self)
+            // r161 (06-6): contains("/") del relativo y
+            // utf8.count+contains de la ruta recorrían
+            // el relativo tres veces por fila (100.000);
+            // una pasada por bytes da barra, cuenta y
+            // controles (ASCII: byte si y solo si
+            // carácter, r155 06-3). Mismo veredicto y
+            // mismo salto antes del juicio.
+            var bytesRelativo = 0
+            var conBarra = false
+            var conControl = false
+            for byte in relativo.utf8 {
+                bytesRelativo += 1
+                if byte == 0x2F { conBarra = true }
+                if byte == 0x09 || byte == 0x0A
+                    || byte == 0x0D || byte == 0x5C {
+                    conControl = true
+                }
+            }
+            if !conBarra, saltar.contains(relativo) {
+                enumerador.skipDescendants()
+                continue
+            }
+            // r170 (06-7): ruta se construía (copia del
+            // relativo, prefijo incluido) antes de la guarda
+            // de 1024 que la tiraba; guarda primero.
+            guard prefijoBytes + bytesRelativo <= 1024,
+                  !prefijoMalo, !conControl
+            else { return nil }
+            let ruta = prefijo.map { $0 + "/" + relativo }
+                ?? relativo
+            let v = try? hijo.resourceValues(forKeys: [
+                .isSymbolicLinkKey, .isRegularFileKey,
+                .isDirectoryKey])
+            guard v?.isSymbolicLink != true else {
+                throw fallo(textoSeguroAcotado( // r117 (06-6)
+                    relativo, maximo: 128) + " es un enlace")
+            }
+            if v?.isDirectory == true {
+                filas.append((ruta, "d\t"))
+            } else if v?.isRegularFile == true {
+                guard let lector = ModKits.lectorRegular(
+                    hijo) else {
+                    throw fallo(textoSeguroAcotado( // r117 (06-6)
+                        relativo, maximo: 128) + " no se puede leer")
+                }
+                var huella = SHA256()
+                var bytes = 0
+                do {
+                    while let trozo = try lector.read(
+                        upToCount: 1 << 16), !trozo.isEmpty {
+                        huella.update(data: trozo)
+                        bytes += trozo.count
+                        // Tope de partida (r112, 06-6): sin
+                        // él, hashear una previa tocada con
+                        // un archivo enorme leía gigas en
+                        // cada restauración. Sin manifiesto,
+                        // como una ruta que no cabe.
+                        if bytes > (4 << 30) - bytesTotales {
+                            try? lector.close()
+                            return nil
+                        }
+                    }
+                } catch {
+                    try? lector.close()
+                    throw fallo(textoSeguroAcotado( // r117 (06-6)
+                        relativo, maximo: 128) + " no se puede leer")
+                }
+                bytesTotales += bytes
+                try? lector.close()
+                let sha = ModKits.hexMinusculas(
+                    huella.finalize())
+                filas.append(
+                    (ruta, "f\t\(sha)\t\(bytes)\t"))
+            } else {
+                throw fallo(textoSeguroAcotado( // r117 (06-6)
+                    relativo, maximo: 128)
+                    + " no es archivo ni carpeta")
+            }
+            guard filas.count <= 100_000 else { return nil }
+        }
+        guard !lecturaIncompleta else {
+            throw fallo("no se pudo leer la copia completa")
+        }
+        return filas
+    }
+
+    /// El manifiesto entero de una copia propia
+    /// (main/ + device/): cabecera y layout 2, que es
+    /// lo que el lector exige, y las filas ordenadas
+    /// por ruta. Nil si no cabe en el formato (ver
+    /// filasManifiesto) o pasa del tope que el lector
+    /// acepta (100.000 filas, 32 MiB).
+    // r182 (06-4): inout; los llamantes no reusan filas y
+    // ordenar en el sitio evita la copia COW entera.
+    private func textoManifiesto(
+        filas: inout [(ruta: String, cabecera: String)])
+        -> String? {
+        guard filas.count <= 100_000 else { return nil }
+        // r121 (06-7): el tope se juzgaba tras construir el
+        // texto entero -- 100.000 filas de ~1 KiB son ~110 MB
+        // retenidos para devolver nil. Sumar antes.
+        // r149 (06-2): y antes de ordenar -- se ordenaban
+        // 100.000 rutas con prefijo común largo (comparaciones
+        // caras) para devolver nil por un total que ya se
+        // sabía sin ordenar. Dentro del tope, ordenar esas
+        // rutas sigue pudiendo ser caro: residual declarado.
+        var total = 34
+        for fila in filas {
+            total += fila.cabecera.utf8.count
+                + fila.ruta.utf8.count + 1 // r176 (06-2)
+            guard total <= 32 << 20 else { return nil }
+        }
+        // r161 (06-7): sorted copiaba el array entero
+        // (100.000 filas) antes de ordenar; var+sort
+        // ordena en el sitio si el array es único
+        // (COW), mismo orden estable y mismos bytes.
+        filas.sort {
+            $0.ruta.utf8.lexicographicallyPrecedes(
+                $1.ruta.utf8)
+        }
+        var texto = "# nxnative save backup 1\nlayout\t2\n"
+        texto.reserveCapacity(total)
+        for fila in filas {
+            // r155 (06-4): fila + «\n» asignaba una cadena
+            // temporal por fila (100.000) antes de anexar;
+            // anexar en dos pasos, mismos bytes.
+            texto += fila.cabecera
+            texto += fila.ruta
+            texto += "\n"
+        }
+        return texto
+    }
+
+    private func textoManifiesto(carpeta: URL) throws
+        -> String? {
+        guard var filas = try filasManifiesto(
+            carpeta: carpeta, prefijo: nil)
+        else { return nil }
+        return textoManifiesto(filas: &filas)
+    }
+
+    /// Datos de un archivo regular sin seguir enlaces y con
+    /// tope, en un solo fd (r125, 06-7): datosSiNoPasaDe sigue
+    /// el enlace, y un manifiesto cambiado por un enlace en
+    /// Archivos entre el juicio y la lectura se leía de fuera
+    /// (en desenvolver ni se juzgaba el enlace del par).
+    private func datosSinEnlaceAcotado(_ url: URL,
+                                       maximo: Int) -> Data? {
+        let fd = Darwin.open(url.path,
+                             O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var estado = Darwin.stat() // r128 (06-10): qualified type, as Darwin.statfs above
+        guard Darwin.fstat(fd, &estado) == 0,
+              (estado.st_mode & S_IFMT) == S_IFREG
+        else { return nil }
+        // r199 (06-4): st_size en dos juicios y en
+        // la reserva, por manifiesto leido.
+        let tamanoEstado = estado.st_size
+        guard tamanoEstado >= 0,
+              // r126 (06-1): st_size is Int64 (off_t) and
+              // maximo is Int -- Swift has no heterogeneous
+              // integer comparison, this did not compile.
+              tamanoEstado <= Int64(maximo) else { return nil }
+        // r132 (06-6): capacidad del tamaño ya juzgado (append
+        // duplicaba y copiaba hasta 32 MiB) y trozo sin poner a
+        // cero (read rellena lo que se añade, por cuenta).
+        var datos = Data()
+        datos.reserveCapacity(Int(tamanoEstado))
+        var trozo = [UInt8](
+            unsafeUninitializedCapacity: 1 << 16
+        ) { _, inicializados in
+            inicializados = 1 << 16
+        }
+        while datos.count <= maximo {
+            let leidos = trozo.withUnsafeMutableBytes {
+                Darwin.read(fd, $0.baseAddress,
+                            min($0.count, maximo + 1 - datos.count))
+            }
+            if leidos < 0 {
+                if Darwin.errno == EINTR { continue }
+                return nil
+            }
+            if leidos == 0 { return datos }
+            datos.append(trozo, count: leidos)
+        }
+        return nil
+    }
+
+    /// El manifiesto que la viva de ahora tendría como
+    /// copia propia (main/ de la viva, con los saltos
+    /// de la raíz antigua, y device/ solo para el
+    /// primer usuario si entra en su copia, igual que
+    /// hacerCopiaSeguridad la construye): para no
+    /// crear otra previa automática idéntica a la
+    /// última (r104, 06-7).
+    private func textoManifiestoViva(
+        usuario: Usuario, trabajo: TrabajoPartidas)
+        throws -> String? {
+        var filas: [(ruta: String, cabecera: String)] =
+            [("main", "d\t")]
+        let viva = carpetaVivaExistente(
+            usuario, trabajo: trabajo)
+        if let viva, esCarpeta(viva) {
+            var saltar: Set<String> = []
+            if RutasJuego.saves(titleID: juegoID)?.path
+                   == viva.path {
+                let hijosViva = try hijosPartida(viva)
+                // r176 (06-9): como arriba.
+                saltar.reserveCapacity(min(hijosViva.count, 1024))
+                let idsRaiz = idsUsuariosPlegados(trabajo) // r167 (06-1)
+                let maximoIDRaiz = idsRaiz.reduce(0) { // r176 (06-1)
+                    max($0, $1.utf8.count)
+                }
+                for hijo in hijosViva
+                where excluirDeRaizAntigua(
+                    hijo, idsPlegados: idsRaiz,
+                    maximoIDPlegado: maximoIDRaiz) {
+                    saltar.insert(hijo.lastPathComponent)
+                }
+            }
+            guard let deMain = try filasManifiesto(
+                carpeta: viva, prefijo: "main",
+                saltar: saltar) else { return nil }
+            // r139 (06-5): sin duplicar el array al anexar.
+            filas.reserveCapacity(filas.count + deMain.count)
+            filas += deMain
+        }
+        if esPrimero(usuario, trabajo: trabajo),
+           let dispositivo = carpetaDispositivo(),
+           esCarpeta(dispositivo),
+           tieneArchivos(dispositivo, trabajo: trabajo) {
+            filas.append(("device", "d\t"))
+            guard let deDevice = try filasManifiesto(
+                carpeta: dispositivo, prefijo: "device")
+            else { return nil }
+            filas.reserveCapacity(filas.count + deDevice.count) // r139 (06-5)
+            filas += deDevice
+        }
+        return textoManifiesto(filas: &filas)
+    }
+
+    /// La última previa automática de este juego y
+    /// usuario si ya casa con la viva de ahora: su
+    /// manifiesto (o el de su árbol, en una previa de
+    /// antes de escribirlos) es el que la viva
+    /// tendría. Reintentar una restauración que
+    /// falló tras crear la previa dejaba otra previa
+    /// idéntica cada vez, sin poda ni deduplicación
+    /// (r104, 06-7). Solo la última, como se propuso;
+    /// las automáticas viejas no se podan: si el
+    /// original las conserva todas, podar sería
+    /// inventar gestión que no consta.
+    private func previaAutomaticaIdentica(
+        usuario: Usuario,
+        trabajo: inout TrabajoPartidas) -> CopiaPartida? {
+        // Todas las previas, de la más nueva a la más
+        // vieja (r105, 06-9): solo se probaba la última
+        // y si esa era de otra partida, una idéntica
+        // anterior no deduplicaba y nacía otra copia.
+        guard let esperado = (try? textoManifiestoViva(
+                  usuario: usuario, trabajo: trabajo)) ?? nil
+        else { return nil }
+        // r116 (06-1): probarlas todas sin tope hasheaba el
+        // árbol de cada previa que no casa (hasta 4 GiB por
+        // árbol, hasta 10.000 registros) en cada restauración.
+        // Se prueban las 64 más recientes -- una idéntica más
+        // vieja que eso no deduplica y nace otra previa, sin
+        // perder nada -- y antes de hashear un árbol se compara
+        // el tamaño registrado con el que el manifiesto
+        // esperado suma, si el registro lo trae.
+        // r154 (06-3): split de líneas materializaba el
+        // manifiesto entero (hasta 32 MiB) y split de campos
+        // cada línea, para sumar el tercer campo de las
+        // filas «f». Escaneo por bytes con la misma
+        // semántica de split (vacíos omitidos en líneas y
+        // campos; Int del tercer campo, signo incluido).
+        var bytesEsperados = 0
+        var bytesManifiestoEsperado = 0 // r170 (06-8)
+        var campo = 0
+        var enCampo = false
+        var esF = false
+        var valorCampo: UInt64 = 0
+        var digitosCampo = 0
+        var signoCampo = 1
+        var campoValido = true
+        func cerrarLinea() {
+            if campo >= 2, esF, campoValido, digitosCampo > 0 {
+                bytesEsperados += signoCampo < 0
+                    ? (valorCampo == UInt64(1) << 63
+                        ? Int.min : -Int(valorCampo))
+                    : Int(valorCampo)
+            }
+            campo = 0
+            enCampo = false
+            esF = false
+            valorCampo = 0
+            digitosCampo = 0
+            signoCampo = 1
+            campoValido = true
+        }
+        for byte in esperado.utf8 {
+            bytesManifiestoEsperado += 1
+            if byte == 0x0A {
+                cerrarLinea()
+            } else if byte == 0x09 {
+                if enCampo {
+                    campo += 1
+                    enCampo = false
+                }
+            } else {
+                if !enCampo {
+                    enCampo = true
+                    if campo == 0 {
+                        esF = byte == 0x66
+                    } else if campo == 2 {
+                        valorCampo = 0
+                        digitosCampo = 0
+                        signoCampo = 1
+                        campoValido = true
+                        if byte == 0x2B || byte == 0x2D {
+                            signoCampo = byte == 0x2D ? -1 : 1
+                            continue
+                        }
+                    }
+                    if campo == 0 {
+                        // «f» ha de ser el campo entero: un
+                        // segundo byte lo invalida abajo.
+                    }
+                } else if campo == 0 {
+                    esF = false
+                }
+                if campo == 2 {
+                    if byte >= 0x30, byte <= 0x39 {
+                        // Int(...) desborda a nil: un tercer
+                        // campo enorme no suma, como antes
+                        // (Int.min incluido, magnitud 2^63).
+                        let limite: UInt64 = signoCampo < 0
+                            ? UInt64(1) << 63
+                            : UInt64(Int.max)
+                        let digito = UInt64(byte - 0x30)
+                        if valorCampo > (limite - digito) / 10 {
+                            campoValido = false
+                        } else {
+                            valorCampo = valorCampo * 10 + digito
+                        }
+                        digitosCampo += 1
+                    } else {
+                        campoValido = false
+                    }
+                }
+            }
+        }
+        cerrarLinea()
+        // r150 (06-2): tamaño del manifiesto esperado una vez; un
+        // hermano de otro tamaño no puede ser igual y no se decodifica
+        // ni se compara entero (hasta 32 MiB por previa, 64 previas).
+        // r170 (06-8): utf8.count recontaba hasta 32 MiB ya
+        // recorridos arriba; contado en la misma pasada.
+        // r150 (06-3): verificar el árbol de cada previa cuyo
+        // manifiesto casa hashea hasta 4 GiB por previa y las 64
+        // podían casar en el papel con el árbol tocado al final.
+        // Presupuesto de verificaciones: pasado él no se deduplica
+        // y nace una previa nueva, sin perder nada (parcial
+        // declarado, como el tope de 64 de r116). Cota defensiva no
+        // verificada contra el uso legítimo mayor.
+        var verificacionesPrevia = 0
+        // r168 (06-2): filter+sorted copiaba las hasta
+        // 10.000 CopiaPartida para quedarse con 64;
+        // índices como en indicesCopias, mismo orden
+        // estable (a igual fecha, el guardado).
+        // r181 (06-1): seleccion de las 64 mas recientes
+        // con monton acotado (la peor arriba: fecha
+        // menor y, a igual fecha, indice mayor) en vez
+        // de ordenar todas las previas releyendo fecha
+        // por comparacion; mismas 64 y mismo orden de
+        // examen al ordenar solo esas.
+        typealias PreviaCandidata = (fecha: Date, indice: Int)
+        var montonPrevias: [PreviaCandidata] = []
+        montonPrevias.reserveCapacity(64)
+        func esPeorPrevia(_ a: PreviaCandidata,
+                          _ b: PreviaCandidata) -> Bool {
+            a.fecha != b.fecha ? a.fecha < b.fecha
+                : a.indice > b.indice
+        }
+        func subirPrevia(_ i0: Int) {
+            var i = i0
+            while i > 0 {
+                let padre = (i - 1) / 2
+                guard esPeorPrevia(montonPrevias[i],
+                                   montonPrevias[padre])
+                else { break }
+                montonPrevias.swapAt(i, padre)
+                i = padre
+            }
+        }
+        func bajarPrevia(_ i0: Int) {
+            // r204 (06-6): montonPrevias.count se
+            // releia en los dos juicios de hijo por
+            // nivel; la cuenta no cambia al bajar.
+            let cuentaPrevias = montonPrevias.count
+            var i = i0
+            while true {
+                var peor = i
+                let izq = 2 * i + 1
+                let der = izq + 1
+                if izq < cuentaPrevias,
+                   esPeorPrevia(montonPrevias[izq],
+                                montonPrevias[peor]) {
+                    peor = izq
+                }
+                if der < cuentaPrevias, // r204 (06-6)
+                   esPeorPrevia(montonPrevias[der],
+                                montonPrevias[peor]) {
+                    peor = der
+                }
+                guard peor != i else { break }
+                montonPrevias.swapAt(i, peor)
+                i = peor
+            }
+        }
+        for (i, copia) in trabajo.copias.enumerated()
+        where copia.juegoID == juegoID
+            && copia.usuarioID == usuario.id
+            && copia.origen
+                == "Automática antes de restaurar" {
+            let candidata: PreviaCandidata = (copia.fecha, i)
+            if montonPrevias.count < 64 {
+                montonPrevias.append(candidata)
+                subirPrevia(montonPrevias.count - 1)
+            } else if let peor = montonPrevias.first,
+                      esPeorPrevia(peor, candidata) {
+                montonPrevias[0] = candidata
+                bajarPrevia(0)
+            }
+        }
+        // r196 (06-6): sorted+map copiaban el monton
+        // (hasta 64) dos veces; orden en el sitio y
+        // recorrido directo, mismo orden.
+        montonPrevias.sort {
+            $0.fecha != $1.fecha ? $0.fecha > $1.fecha
+                : $0.indice < $1.indice
+        }
+        for previaCandidata in montonPrevias {
+            let indicePrevia = previaCandidata.indice
+            let previa = trabajo.copias[indicePrevia]
+            guard let fuente = localizar(
+                      previa, trabajo: &trabajo),
+                  esCarpeta(fuente), !Self.esEnlace(fuente)
+            else { continue }
+            let manifiesto = manifiestoHermano(de: fuente)
+            // r188 (06-5): gemelo de 06-4 en la previa;
+            // esEnlace(manifiesto) perezoso cacheado.
+            var manifiestoEsEnlace: Bool?
+            func esEnlaceManifiesto() -> Bool {
+                if let manifiestoEsEnlace {
+                    return manifiestoEsEnlace
+                }
+                let valor = Self.esEnlace(manifiesto)
+                manifiestoEsEnlace = valor
+                return valor
+            }
+            if FileManager.default.fileExists(
+                   atPath: manifiesto.path)
+                || esEnlaceManifiesto() {
+                var coincideHermano = false // r170 (06-8)
+                // r240 (06-2): el tamaño se juzga antes de
+                // leer: cada manifiesto de hasta 32 MiB se
+                // leía entero para descubrir después que no
+                // era el tamaño esperado, y son 64 previas
+                // por restauración. Sin tamaño conocido se
+                // lee como antes; el juicio final es el
+                // mismo (datos.count == esperado).
+                let valoresManifiesto = try? manifiesto
+                    .resourceValues(forKeys: [
+                        .isRegularFileKey, .fileSizeKey])
+                if !esEnlaceManifiesto(),
+                   valoresManifiesto?.isRegularFile == true,
+                   valoresManifiesto?.fileSize == nil
+                       || valoresManifiesto?.fileSize
+                           == bytesManifiestoEsperado,
+                   let datos = datosSinEnlaceAcotado(
+                       manifiesto, maximo: 32 << 20), // r125 (06-7)
+                   datos.count == bytesManifiestoEsperado {
+                    coincideHermano = datos.elementsEqual(esperado.utf8) // r170 (06-8): sin copiar 32 MiB a String
+                }
+                if coincideHermano {
+                    // El manifiesto casando no basta
+                    // (r108, 06-1): si los archivos de
+                    // la previa se borraron o tocaron
+                    // en Archivos, el manifiesto queda
+                    // igual y restaurar no hacía copia
+                    // nueva apoyándose en una dañada.
+                    // Se verifica su carpeta contra su
+                    // manifiesto, como una propia al
+                    // restaurar; si no casa, se sigue
+                    // buscando y, si ninguna vale, se
+                    // crea previa nueva.
+                    verificacionesPrevia += 1
+                    if verificacionesPrevia <= 4,
+                       (try? verificarManifiesto(
+                            carpeta: fuente,
+                            manifiesto: manifiesto)) != nil {
+                        return previa
+                    }
+                    continue
+                }
+                // r115 (06-9): el hermano no casa (tocado o
+                // viejo en Archivos, o ilegible/enlace) pero el
+                // árbol puede seguir idéntico a la viva: se
+                // prueba también su manifiesto, como cuando no
+                // hay hermano, en vez de descartarla y crear
+                // otra previa automática idéntica.
+            }
+            if let tamano = previa.tamanoBytes,
+               tamano != bytesEsperados { continue }
+            // r240 (06-2): textoManifiesto hashea el árbol
+            // entero (hasta 4 GiB) y no entraba en el
+            // presupuesto de verificaciones de r150: 64
+            // previas del tamaño esperado sin manifiesto
+            // hermano que case hasheaban 64 árboles en
+            // cada restauración. Mismo presupuesto: pasado
+            // él no se deduplica y nace una previa nueva,
+            // sin perder nada (parcial declarado, como el
+            // tope de 64 de r116).
+            verificacionesPrevia += 1
+            guard verificacionesPrevia <= 4,
+                  let textoPrevia = (try? textoManifiesto(
+                      carpeta: fuente)) ?? nil
+            else { continue }
+            if textoPrevia == esperado { return previa }
+        }
+        // r206 (06-4): previa cortada tras mover la copia
+        // y su manifiesto a importadas/ y antes de aplicar
+        // el registro: quedaba huérfana sin registrar, la
+        // deduplicación solo miraba registradas y cada
+        // reintento cortado dejaba otra copia entera. Una
+        // carpeta «copia-<fecha>» sin registrar cuyo
+        // manifiesto hermano casa byte a byte con la viva
+        // y cuyo árbol verifica contra él es esa previa:
+        // se adopta y se registra como automática, con su
+        // fecha de modificación. Sin manifiesto que case no se
+        // adopta nada puesto a mano en Archivos.
+        if trabajo.copias.count < 10_000,
+           let carpeta = carpetaImportadas(
+               usuarioID: usuario.id),
+           let listado = hijosSuperficiales(
+               carpeta, maximo: 100_000),
+           !listado.truncado {
+            let registrados = nombresRegistrados(
+                usuarioID: usuario.id, trabajo: trabajo)
+            // r240 (06-2): la adopción no tenía el
+            // presupuesto de las registradas: hasta
+            // 100.000 hijos «copia-» sin registrar, cada
+            // uno con su manifiesto leído entero (hasta
+            // 32 MiB) y, si casaba en el papel, su árbol
+            // verificado hasheando hasta 4 GiB, en cada
+            // restauración. El tamaño del manifiesto se
+            // juzga antes de leerlo y los intentos que
+            // llegan a leer/verificar comparten el
+            // presupuesto de 4: pasado él no se adopta y
+            // nace una previa nueva, sin perder nada
+            // (parcial declarado, como r150).
+            var intentosAdopcion = 0
+            for hijo in listado.hijos {
+                let nombre = hijo.lastPathComponent
+                guard nombre.hasPrefix("copia-"),
+                      !registrados.contains(
+                          ModKits.claveAPFSResumida(nombre)),
+                      esCarpeta(hijo),
+                      !Self.esEnlace(hijo)
+                else { continue }
+                let manifiesto = manifiestoHermano(de: hijo)
+                let valoresManifiesto = try? manifiesto
+                    .resourceValues(forKeys: [
+                        .isRegularFileKey, .fileSizeKey])
+                guard !Self.esEnlace(manifiesto),
+                      valoresManifiesto?.isRegularFile == true,
+                      valoresManifiesto?.fileSize
+                          == bytesManifiestoEsperado
+                else { continue }
+                intentosAdopcion += 1
+                guard intentosAdopcion <= 4,
+                      verificacionesPrevia < 4,
+                      let datos = datosSinEnlaceAcotado(
+                          manifiesto, maximo: 32 << 20),
+                      datos.count == bytesManifiestoEsperado,
+                      datos.elementsEqual(esperado.utf8)
+                else {
+                    if intentosAdopcion > 4 { break }
+                    continue
+                }
+                verificacionesPrevia += 1
+                guard (try? verificarManifiesto(
+                          carpeta: hijo,
+                          manifiesto: manifiesto)) != nil
+                else { continue }
+                let fechaAdoptada = (try? hijo.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? Date()
+                let adoptada = CopiaPartida(
+                    juegoID: juegoID,
+                    usuarioID: usuario.id,
+                    fecha: fechaAdoptada,
+                    nombre: "Copia \(fecha(fechaAdoptada))",
+                    origen: "Automática antes de restaurar",
+                    nombreArchivo: nombre,
+                    bookmark: Self.marcador(de: hijo),
+                    tamanoBytes: bytesEsperados)
+                trabajo.copias.append(adoptada)
+                trabajo.nuevas.append(adoptada)
+                return adoptada
+            }
+        }
+        return nil
+    }
+
+    /// Deja el manifiesto hermano de una copia ya en
+    /// su sitio, sin pisar lo que hubiera con ese
+    /// nombre: quien llama elige antes un destino con
+    /// el manifiesto libre.
+    private func ponerManifiestoHermano(
+        carpeta: URL, texto: String) throws {
+        let destino = manifiestoHermano(de: carpeta)
+        guard !FileManager.default.fileExists(
+                  atPath: destino.path),
+              !Self.esEnlace(destino)
+        else {
+            throw NSError(domain: "Partidas", code: 14,
+                          userInfo: [
+                NSLocalizedDescriptionKey:
+                    "ya hay un archivo con el nombre del "
+                    + "manifiesto de esa copia ("
+                    + textoSeguroAcotado(
+                        destino.lastPathComponent,
+                        maximo: 128) + ")"])
+        }
+        // r117 (06-7, sospecha): .atomic a secas renombra
+        // encima de lo que apareciera con ese nombre entre la
+        // comprobación de arriba y la escritura (Archivos es
+        // visible), contra el «sin pisar» de esta función.
+        // r173 (06-4): Data(utf8) copiaba el
+        // manifiesto entero para escribirlo; Data
+        // sin copia sobre los bytes contiguos
+        // mientras texto vive, mismos bytes.
+        var texto = texto
+        try texto.withUTF8 { bytes in
+            if let base = bytes.baseAddress, !bytes.isEmpty {
+                try Data(
+                    bytesNoCopy: UnsafeMutableRawPointer(
+                        mutating: base),
+                    count: bytes.count, deallocator: .none)
+                    .write(to: destino,
+                           options: [.atomic,
+                                     .withoutOverwriting])
+            } else {
+                try Data().write(
+                    to: destino,
+                    options: [.atomic, .withoutOverwriting])
+            }
+        }
+    }
+
+    private func manifiestoLibre(_ carpeta: URL) -> Bool {
+        let manifiesto = manifiestoHermano(de: carpeta)
+        return !FileManager.default.fileExists(
+                   atPath: manifiesto.path)
+            && !Self.esEnlace(manifiesto)
+    }
+
+    /// Destino libre para una copia nueva cuyo
+    /// manifiesto hermano también esté libre: con el
+    /// nombre a secas, un manifiesto huérfano de una
+    /// copia borrada en Archivos ocupaba el sitio y
+    /// la copia nueva nacía sin manifiesto o pisando
+    /// el ajeno.
+    private func destinoLibreConManifiesto(
+        en carpeta: URL, nombre: String) throws -> URL {
+        var (base, numero) = try destinoLibreNumero(
+            en: carpeta, nombre: nombre)
+        if manifiestoLibre(base) { return base }
+        var desde = numero.map { max(2, $0 + 1) } ?? 1001
+        for _ in 0..<1100 where desde <= 1001 {
+            (base, numero) = try destinoLibreNumero(
+                en: carpeta, nombre: nombre, desde: desde)
+            if manifiestoLibre(base) { return base }
+            desde = numero.map { max(2, $0 + 1) } ?? 1001
+        }
+        // r125 (06-4): destinoLibre(nombre (n)) reprobaba los
+        // sufijos desde el 2 en cada vuelta -- cuadrático con
+        // mil manifiestos huérfanos ocupando los nombres.
+        for _ in 0..<100 {
+            let candidato = try destinoLibre(
+                en: carpeta,
+                nombre: "\(nombre)-"
+                    + String(UUID().uuidString.prefix(8)))
+            if manifiestoLibre(candidato) {
+                return candidato
+            }
+        }
+        // r116 (06-2): el último candidato también pasa por
+        // manifiestoLibre, como r115 06-8 hizo en destinoLibre;
+        // si ni con UUID entero hay sitio, se falla aquí, antes
+        // de copiar, en vez de borrar la copia ya movida cuando
+        // ponerManifiestoHermano lanzaba.
+        for _ in 0..<100 {
+            let candidato = try destinoLibre(
+                en: carpeta,
+                nombre: "\(nombre)-\(UUID().uuidString)")
+            if manifiestoLibre(candidato) {
+                return candidato
+            }
+        }
+        throw NSError(domain: "Partidas", code: 14, userInfo: [
+            NSLocalizedDescriptionKey:
+                "no hay un nombre libre para esa copia "
+                + "y su manifiesto"])
+    }
+
+    /// La copia ya copiada, renombrada si su
+    /// manifiesto hermano está ocupado (copiar a otro
+    /// usuario: el destino lo eligió copiarAtomico
+    /// sin mirar el manifiesto).
+    private func destinoConManifiestoLibre(
+        destino: URL, en carpeta: URL) throws -> URL {
+        if manifiestoLibre(destino) { return destino }
+        let nombre = destino.lastPathComponent
+        var desde = 2 // r170 (06-6): sin reescanear sufijos
+        for _ in 0..<1100 where desde <= 1001 {
+            let (candidato, numero) = try destinoLibreNumero(
+                en: carpeta, nombre: nombre, desde: desde)
+            if manifiestoLibre(candidato) {
+                try FileManager.default.moveItem(
+                    at: destino, to: candidato)
+                return candidato
+            }
+            desde = numero.map { max(2, $0 + 1) } ?? 1001
+        }
+        for _ in 0..<100 {
+            let candidato = try destinoLibre(
+                en: carpeta,
+                nombre: "\(nombre)-"
+                    + String(UUID().uuidString.prefix(8)))
+            if manifiestoLibre(candidato) {
+                try FileManager.default.moveItem(
+                    at: destino, to: candidato)
+                return candidato
+            }
+        }
+        // r117 (06-5): el UUID entero también aquí, como
+        // r116 06-2 dejó en destinoLibreConManifiesto: sin él,
+        // 100 colisiones del sufijo corto (o el truncado a 255
+        // bytes haciendo coincidir dos) tiraban la copia ya
+        // hecha a otro usuario en vez de buscar otro nombre.
+        for _ in 0..<100 {
+            let candidato = try destinoLibre(
+                en: carpeta,
+                nombre: "\(nombre)-\(UUID().uuidString)")
+            if manifiestoLibre(candidato) {
+                try FileManager.default.moveItem(
+                    at: destino, to: candidato)
+                return candidato
+            }
+        }
+        throw NSError(domain: "Partidas", code: 14,
+                      userInfo: [
+            NSLocalizedDescriptionKey:
+                "no hay un nombre libre para esa copia "
+                + "y su manifiesto"])
+    }
+
     /// La copia del original contra su manifiesto
     /// (SaveStore.source/readManifest): cada archivo con su
     /// SHA-256 y tamaño y cada carpeta, por ruta relativa.
@@ -2326,7 +5508,8 @@ struct PartidasJuegoView: View {
                     + porque + "): está dañada y no se ha "
                     + "restaurado nada"])
         }
-        guard let datos = manifiesto.datosSiNoPasaDe(32 << 20),
+        guard let datos = datosSinEnlaceAcotado(
+                  manifiesto, maximo: 32 << 20), // r125 (06-7)
               let textoCrudo = String(data: datos, encoding: .utf8)
         else { throw danada("el manifiesto no se puede leer") }
         // Saltos contados sobre los bytes antes de partir:
@@ -2365,8 +5548,8 @@ struct PartidasJuegoView: View {
         // retenía una ruta de megas en el mapa antes
         // de juzgarla, y removeFirst desplazaba el
         // array de hasta 200.000 líneas.
-        let lineas = ModKits.trozosFisicos(texto)
-        guard lineas.first == "# nxnative save backup 1"
+        var lineas = TrozosFisicosPerezosos(texto) // r174 (06-4)
+        guard lineas.next() == "# nxnative save backup 1"
         else { throw danada("no es un manifiesto de copia") }
         // Ruta juzgada antes de insertarla: el bucle
         // posterior sobre quiere.keys ya no hace
@@ -2375,17 +5558,48 @@ struct PartidasJuegoView: View {
         // copia se rechaza igual.
         func rutaJuzgada(_ ruta: Substring) throws
             -> String {
-            guard ruta.utf8.count <= 1024 else {
-                throw danada("una ruta imposible")
+            // r144 (06-3): un componente de más de 255
+            // bytes o con controles (NUL incluido) no
+            // puede existir en disco; pasaba el juicio y
+            // la copia moría como «falta esa ruta» en vez
+            // de ruta imposible, como ya exigen la
+            // extracción companion y el validador ZIP.
+            // r154 (06-5): utf8.count, hasPrefix, contains,
+            // unicodeScalars y split re-recorrían la ruta
+            // (hasta 100.000 filas) y el split materializaba
+            // los componentes. Una pasada por bytes, mismos
+            // veredictos (controles solo <0x20 y 0x7F, como
+            // el juicio de escalares; U+0080-009F pasan) y
+            // mismo aviso sin el detalle si pasa de 1.024.
+            var total = 0
+            var largo = 0
+            var puntos = 0
+            var valida = true
+            for byte in ruta.utf8 {
+                total += 1
+                if total > 1024 {
+                    throw danada("una ruta imposible")
+                }
+                if byte < 0x20 || byte == 0x7F
+                    || byte == 0x5C {
+                    valida = false
+                    break
+                }
+                if byte == 0x2F {
+                    if largo == 0 || largo > 255
+                        || (largo <= 2 && puntos == largo) {
+                        valida = false
+                        break
+                    }
+                    largo = 0
+                    puntos = 0
+                } else {
+                    largo += 1
+                    if byte == 0x2E { puntos += 1 }
+                }
             }
-            guard !ruta.hasPrefix("/"),
-                  !ruta.contains("\\"),
-                  ruta.split(separator: "/",
-                             omittingEmptySubsequences: false)
-                      .allSatisfy({
-                          !$0.isEmpty && $0 != "."
-                              && $0 != ".."
-                      })
+            guard valida, largo > 0, largo <= 255,
+                  !(largo <= 2 && puntos == largo)
             else {
                 throw danada("una ruta imposible: "
                     + textoSeguroAcotado(String(ruta),
@@ -2394,9 +5608,23 @@ struct PartidasJuegoView: View {
             return String(ruta)
         }
         var layout = 1
-        // ruta -> «d» o «f <sha> <bytes>», como sus entries.
-        var quiere: [String: String] = [:]
-        for linea in lineas.dropFirst()
+        var layoutVisto = false
+        // claveAPFS(ruta) -> («d» o «f <sha> <bytes>»,
+        // ruta tal cual para el aviso), como sus
+        // entries. Por clave y no por cadena exacta
+        // (r103, 06-8): manifiesto compuesto y
+        // archivos descompuestos (zip de macOS, copia
+        // por Windows) son los mismos en APFS y la
+        // copia buena se rechazaba «falta café/…»; y
+        // dos filas que solo difieren en forma/caja
+        // ahora chocan como repetidas, no una falta.
+        var quiere: [String: (valor: String, ruta: String)] = [:]
+        // r139 (06-4): a lo sumo una entrada por línea del manifiesto.
+        // r177 (06-9): quiere/tiene reservaban para las
+        // 100.000 lineas aunque pocas sean filas validas o
+        // esten en disco.
+        quiere.reserveCapacity(min(saltos, 8192))
+        for linea in lineas
         where !linea.isEmpty {
             // maxSplits: la fila buena trae como mucho 4
             // campos; sin él, una línea artesanal de
@@ -2408,8 +5636,14 @@ struct PartidasJuegoView: View {
             let c = linea.split(separator: "\t", maxSplits: 4,
                                 omittingEmptySubsequences: false)
             if c[0] == "f" {
-                guard c.count == 4, c[1].utf8.count == 64,
-                      c[1].allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                // r154 (06-5): allSatisfy por grafemas
+                // segmentaba el sha de cada fila; por bytes.
+                guard c.count == 4, c[1].utf8.prefix(65).count == 64, // r164 (06-6)
+                      c[1].utf8.allSatisfy({
+                          ($0 >= 48 && $0 <= 57)
+                              || ($0 >= 65 && $0 <= 70)
+                              || ($0 >= 97 && $0 <= 102)
+                      }),
                       let bytes = Int(c[2]), bytes >= 0,
                       String(bytes) == c[2]
                 else { throw danada("una fila de archivo imposible") }
@@ -2417,14 +5651,29 @@ struct PartidasJuegoView: View {
                 // no la tapa la última fila: el manifiesto
                 // se contradice y la copia está dañada.
                 let ruta = try rutaJuzgada(c[3])
-                guard quiere[ruta] == nil else {
+                // r147 (06-3): la clave se plegaba dos veces
+                // por fila (buscar e insertar).
+                let claveRuta = ModKits.claveAPFS(ruta)
+                // r166 (06-6): buscar e insertar hasheaban la
+                // clave dos veces por fila (100.000); updateValue
+                // una, y si repetía se lanza igual (quiere se
+                // descarta con el throw).
+                guard quiere.updateValue(
+                    ("f \(c[1]) \(bytes)", ruta),
+                    forKey: claveRuta) == nil else {
                     throw danada("una ruta repetida en el manifiesto")
                 }
                 // Sin bajar a minúsculas: un SHA en
                 // mayúsculas difiere del calculado, como
                 // el diff del original (copia dañada).
-                quiere[ruta] = "f \(c[1]) \(bytes)"
-            } else if c[0] == "layout", c.count == 2 {
+            } else if c[0] == "layout" {
+                // Con campos de más o sin valor (r110, 06-4)
+                // caía en «fila desconocida que se salta» y la
+                // copia se aplicaba como layout 1: una de
+                // layout 2 acababa con main/ y device/ dentro
+                // de la viva en vez de repartidos.
+                guard c.count == 2
+                else { throw danada("una fila layout imposible") }
                 // Integer.parseInt del original: una fila
                 // layout mal formada no es una fila que se
                 // salta, es un manifiesto que no vale.
@@ -2432,19 +5681,26 @@ struct PartidasJuegoView: View {
                 // parseInt: con la regex ASCII un layout
                 // con dígitos arábigos valía allí y la
                 // copia salía dañada aquí (r53).
-                guard let valor = ModKits.enteroJava(
-                        c[1], bits: 32)
+                // Una sola fila y 1 o 2 (r109, 06-6):
+                // repetida ganaba la última y un 999 se
+                // aplicaba como layout 2.
+                guard !layoutVisto,
+                      let valor = ModKits.enteroJava(
+                        c[1], bits: 32),
+                      valor == 1 || valor == 2
                 else { throw danada("una fila layout imposible") }
+                layoutVisto = true
                 layout = Int(valor)
             } else if c[0] == "d" {
                 guard c.count == 2 else {
                     throw danada("una fila de carpeta imposible")
                 }
                 let ruta = try rutaJuzgada(c[1])
-                guard quiere[ruta] == nil else {
+                let claveRuta = ModKits.claveAPFS(ruta) // r147 (06-3)
+                guard quiere.updateValue(("d", ruta), // r166 (06-6)
+                                         forKey: claveRuta) == nil else {
                     throw danada("una ruta repetida en el manifiesto")
                 }
-                quiere[ruta] = "d"
             }
             // layout/source/user/files/bytes y filas de una
             // versión posterior se saltan, como readManifest.
@@ -2452,7 +5708,10 @@ struct PartidasJuegoView: View {
                 throw danada("demasiadas entradas")
             }
         }
-        var tiene: [String: String] = [:]
+        var tiene: [String: (valor: String, ruta: String)] = [:]
+        // r139 (06-4): se compara contra quiere; mismo orden de tamaño.
+        tiene.reserveCapacity(min(quiere.count, 8192)) // r177 (06-9)
+        var bytesVerificados = 0
         var lecturaIncompleta = false
         guard let enumerador = FileManager.default.enumerator(
             at: carpeta, includingPropertiesForKeys: [
@@ -2465,30 +5724,110 @@ struct PartidasJuegoView: View {
             throw danada("no se pudo leer la carpeta de la copia")
         }
         var examinados = 0
+        // r154 (06-5): el corte del relativo (utf8.count y
+        // hasSuffix de la carpeta) se recalculaba por hijo
+        // (hasta 100.000); una vez, mismo corte.
+        // r162 (06-5): carpeta.path se construía dos veces
+        // (count y hasSuffix); una, y la barra por el
+        // último byte. Gemelos en corteFirma/corteNombres.
+        let rutaCarpeta = carpeta.path
+        let corteRelativo = rutaCarpeta.utf8.count
+            + (rutaCarpeta.utf8.last == 47 ? 0 : 1)
         while let hijo = enumerador.nextObject() as? URL {
             examinados += 1
             guard examinados <= 100_000 else {
                 throw danada("demasiados archivos")
             }
-            let relativo = String(hijo.path.dropFirst(
-                carpeta.path.hasSuffix("/")
-                    ? carpeta.path.count
-                    : carpeta.path.count + 1))
+            let relativo = String( // r125 (06-2): por bytes
+                decoding: hijo.path.utf8.dropFirst(
+                    corteRelativo),
+                as: UTF8.self)
+            // r147 (06-3): un relativo de disco de más de
+            // 1024 bytes nunca casa con una ruta del
+            // manifiesto (juzgada a ese tope); se hasheaba
+            // el archivo entero y se retenía su clave
+            // plegada antes del veredicto «sobra». Mismo
+            // rechazo, antes de leer.
+            guard relativo.utf8.prefix(1025).count <= 1024 else { // r165 (06-9)
+                throw danada("sobra " + textoSeguroAcotado(
+                    relativo, maximo: 128))
+            }
+            let claveRelativo = ModKits.claveAPFS(relativo)
             let v = try? hijo.resourceValues(forKeys: [
                 .isSymbolicLinkKey, .isRegularFileKey,
                 .isDirectoryKey, .fileSizeKey])
             guard v?.isSymbolicLink != true else {
-                throw danada("\(relativo) es un enlace")
+                throw danada(textoSeguroAcotado(relativo, maximo: 128) + " es un enlace") // r117 (06-6)
             }
             if v?.isDirectory == true {
-                tiene[relativo] = "d"
+                // Dos en disco que pliegan a la misma
+                // clave son ambiguos, como en el
+                // manifiesto: no se queda uno.
+                guard tiene.updateValue(("d", relativo), // r166 (06-6)
+                                        forKey: claveRelativo) == nil
+                else {
+                    throw danada(
+                        textoSeguroAcotado(relativo, maximo: 128)
+                        + " está repetida en otra "
+                        + "forma Unicode o caja") // r117 (06-6)
+                }
             } else if v?.isRegularFile == true {
+                // r149 (06-1): lo que ya se sabe que sobra,
+                // difiere o está repetido no se lee ni se
+                // hashea entero antes del veredicto (hasta
+                // 4 GiB leídos para un rechazo sabido por
+                // nombre, tipo o tamaño; r147 solo adelantó
+                // el relativo imposible). Mismos mensajes;
+                // con varios defectos puede salir este aviso
+                // antes que otro, la copia se rechaza igual.
+                // Sin tamaño en disco se hashea como antes.
+                guard tiene[claveRelativo] == nil else {
+                    throw danada(
+                        textoSeguroAcotado(relativo, maximo: 128)
+                        + " está repetida en otra "
+                        + "forma Unicode o caja")
+                }
+                guard let esperado = quiere[claveRelativo]
+                else {
+                    throw danada("sobra "
+                        + textoSeguroAcotado(relativo,
+                                             maximo: 128))
+                }
+                // r199 (06-5): valor esperado en el
+                // juicio de carpeta, el corte y el
+                // subrango, por archivo del manifiesto.
+                let valorEsperado = esperado.valor
+                if valorEsperado == "d" {
+                    throw danada(textoSeguroAcotado(
+                        esperado.ruta, maximo: 128) + " difiere")
+                }
+                // r154 (06-5): split materializaba los
+                // campos del valor por archivo; el último
+                // campo es el tras el último espacio (el
+                // valor es «f <sha> <bytes>», sin espacios
+                // finales ni dobles que split omitiera).
+                if let tamanoDisco = v?.fileSize,
+                   let espacio = valorEsperado
+                       .lastIndex(of: " "),
+                   let bytesEsperados = Int(
+                       valorEsperado[
+                           valorEsperado.index(
+                               after: espacio)...]),
+                   tamanoDisco != bytesEsperados {
+                    throw danada(textoSeguroAcotado(
+                        esperado.ruta, maximo: 128) + " difiere")
+                }
                 // En flujo: un archivo de partida puede
                 // pesar cientos de MiB y cargarlo entero
                 // solo para su huella era memoria regalada.
                 guard let lector = ModKits.lectorRegular(
                     hijo) else {
-                    throw danada("\(relativo) no se puede leer")
+                    // r118 (06-7): as the r117 (06-6) sites
+                    // around it -- relativo whole, controls
+                    // and all, in the message.
+                    throw danada(
+                        textoSeguroAcotado(relativo, maximo: 128)
+                        + " no se puede leer")
                 }
                 var huella = SHA256()
                 var bytes = 0
@@ -2497,48 +5836,183 @@ struct PartidasJuegoView: View {
                         upToCount: 1 << 16), !trozo.isEmpty {
                         huella.update(data: trozo)
                         bytes += trozo.count
+                        // r112 (06-6): idem al verificar; una
+                        // copia pasa de 4 GiB no es partida.
+                        if bytes > (4 << 30) - bytesVerificados {
+                            try? lector.close()
+                            throw danada("pasa de 4 GiB")
+                        }
                     }
+                } catch let error as NSError
+                    where error.domain == "Partidas" {
+                    throw error
                 } catch {
                     try? lector.close()
-                    throw danada("\(relativo) no se puede leer")
+                    throw danada(
+                        textoSeguroAcotado(relativo, maximo: 128)
+                        + " no se puede leer")
                 }
+                bytesVerificados += bytes
                 try? lector.close()
                 let sha = ModKits.hexMinusculas(
                     huella.finalize())
-                tiene[relativo] = "f \(sha) \(bytes)"
+                // La repetida ya se juzgó antes de hashear
+                // (r149, 06-1).
+                tiene[claveRelativo] =
+                    ("f \(sha) \(bytes)", relativo)
             } else {
                 throw danada(
-                    "\(relativo) no es archivo ni carpeta")
+                    textoSeguroAcotado(relativo, maximo: 128)
+                    + " no es archivo ni carpeta")
             }
         }
         guard !lecturaIncompleta else {
             throw danada("no se pudo leer la copia completa")
         }
-        for ruta in quiere.keys.sorted() {
-            guard let valor = tiene[ruta] else {
-                throw danada("falta \(ruta)")
+        // r151 (06-2): ordenar las hasta 100.000 claves (prefijo
+        // común largo, comparaciones caras) solo para nombrar el
+        // primer defecto en orden. La menor clave que falla se
+        // halla en una pasada, con el mismo mensaje exacto.
+        // r188 (06-1): el mensaje seguro se construia por cada
+        // clave que fallaba (hasta 100.000) y solo sale el de
+        // la menor; se guarda ruta/tipo y se construye una vez.
+        var defecto: (clave: String, ruta: String,
+                      difiere: Bool)?
+        for (clave, esperado) in quiere {
+            let difiere: Bool?
+            if let valor = tiene[clave] {
+                difiere = valor.valor == esperado.valor
+                    ? nil : true
+            } else {
+                difiere = false
             }
-            guard valor == quiere[ruta] else {
-                throw danada("\(ruta) difiere")
+            if let difiere,
+               defecto == nil || clave < defecto!.clave {
+                defecto = (clave, esperado.ruta, difiere)
             }
         }
-        // Sin segunda ordenación si no puede sobrar
-        // (r92): quiere ya casó entero con tiene y
-        // con el mismo número de entradas no queda
-        // ninguna fuera; ordenar 100.000 claves dos
-        // veces era trabajo regalado en cada copia
-        // buena.
+        if let defecto {
+            throw danada(defecto.difiere
+                ? textoSeguroAcotado( // r117 (06-6)
+                    defecto.ruta, maximo: 128) + " difiere"
+                : "falta " // r117 (06-6)
+                    + textoSeguroAcotado(
+                        defecto.ruta, maximo: 128))
+        }
+        // Sin segunda pasada si no puede sobrar (r92): quiere ya
+        // casó entero con tiene y con el mismo número de
+        // entradas no queda ninguna fuera.
         if tiene.count != quiere.count {
-            for ruta in tiene.keys.sorted()
-            where quiere[ruta] == nil {
-                throw danada("sobra \(ruta)")
+            var sobra: (clave: String, ruta: String)?
+            for (clave, valor) in tiene where quiere[clave] == nil {
+                if sobra == nil || clave < sobra!.clave {
+                    sobra = (clave, valor.ruta)
+                }
+            }
+            if let sobra {
+                throw danada("sobra " + textoSeguroAcotado( // r117 (06-6)
+                    sobra.ruta, maximo: 128))
             }
         }
         return layout
     }
 
+    /// El layout del manifiesto manda, como
+    /// SaveStore.source: con ≥2 solo main/ y device/
+    /// son la partida (un extra/ verificado en el
+    /// manifiesto entraba en la viva aquí y allí se
+    /// queda fuera), y con <2 los archivos son la
+    /// raíz viva tal cual (una única carpeta main/ no
+    /// es el layout: desenvolverla dejaba la partida
+    /// un nivel más arriba que en el original). Lo
+    /// comparten el par importado y la copia propia
+    /// con manifiesto hermano (r104, 06-1).
+    private func aplicarLayoutManifiesto(
+        _ temporal: URL, layout: Int) throws {
+        let fm = FileManager.default
+        if layout >= 2 {
+            var hayParte = false
+            for hijo in try hijosPartida(temporal) {
+                // r153 (06-6): lowercased() entero por hijo
+                // (hasta 100.000) para casar «main»/
+                // «device»: lo que baja a esas palabras
+                // ASCII tiene 4 o 6 bytes UTF-8, y solo
+                // entonces se baja. Mismo veredicto y
+                // mismo «bajo» en el aviso. Gemelo en el
+                // layout main/device de abajo.
+                let nombre = hijo.lastPathComponent
+                let bajo = Self.bajoMainDevice(nombre) // r162 (06-1)
+                if bajo == "main" || bajo == "device" {
+                    guard esCarpeta(hijo) else {
+                        throw NSError(
+                            domain: "Partidas", code: 14,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "esa copia trae «\(bajo)» "
+                                    + "como archivo, no como "
+                                    + "carpeta de partida: no "
+                                    + "se ha restaurado nada"])
+                    }
+                    hayParte = true
+                } else {
+                    // Extra verificado fuera de
+                    // main/device (r108, 06-9): se
+                    // borraba del temporal en
+                    // silencio y lo restaurado no
+                    // era lo que el manifiesto
+                    // decía. Copia dañada, como el
+                    // resto del layout.
+                    throw NSError(
+                        domain: "Partidas", code: 14,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "esa copia trae «"
+                                + textoSeguroAcotado(
+                                    nombre, // r188 (06-8): ya pedido arriba
+                                    maximo: 128)
+                                + "» fuera de main/ y "
+                                + "device/: no se ha "
+                                + "restaurado nada"])
+                }
+            }
+            guard hayParte else {
+                throw NSError(domain: "Partidas", code: 14,
+                              userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "esa copia no trae main/ ni "
+                                    + "device/: no se ha "
+                                    + "restaurado nada"])
+            }
+        } else {
+            // Envuelto en main/ para que restaurar lo
+            // tome como la raíz viva que es.
+            let paso = temporal.appendingPathComponent(
+                ".envolver-\(UUID().uuidString)",
+                isDirectory: true)
+            try fm.createDirectory(
+                at: paso, withIntermediateDirectories: true)
+            // r167 (06-2): paso.lastPathComponent y el
+            // del hijo se pedían por hijo (100.000).
+            let nombrePaso = paso.lastPathComponent
+            for hijo in try hijosPartida(temporal) {
+                let nombreHijo = hijo.lastPathComponent
+                if nombreHijo != nombrePaso {
+                    try fm.moveItem(
+                        at: hijo,
+                        to: paso.appendingPathComponent(
+                            nombreHijo))
+                }
+            }
+            try fm.moveItem(
+                at: paso,
+                to: temporal.appendingPathComponent(
+                    "main", isDirectory: true))
+        }
+    }
+
     /// Deshace el envoltorio en `temporal` (ver arriba).
-    private func desenvolver(_ temporal: URL, propia: Bool = false) throws {
+    private func desenvolver(_ temporal: URL, propia: Bool = false,
+                             trabajo: TrabajoPartidas) throws {
         let fm = FileManager.default
         func subir(_ envoltorio: URL) throws {
             // Mover a un temporal hermano: subir en sitio
@@ -2546,8 +6020,10 @@ struct PartidasJuegoView: View {
             let paso = temporal.appendingPathComponent(
                 ".subir-\(UUID().uuidString)", isDirectory: true)
             try fm.moveItem(at: envoltorio, to: paso)
+            // r167 (06-2): gemelo en subir.
+            let nombrePaso = paso.lastPathComponent
             for hijo in try hijosPartida(temporal)
-            where hijo.lastPathComponent != paso.lastPathComponent {
+            where hijo.lastPathComponent != nombrePaso {
                 try fm.removeItem(at: hijo)
             }
             for hijo in try hijosPartida(paso) {
@@ -2559,6 +6035,46 @@ struct PartidasJuegoView: View {
             try fm.removeItem(at: paso)
         }
         let lista = try hijosPartida(temporal)
+        // r150 (06-6): la lista puede traer 100.000 hijos y
+        // esCarpeta (stat) y claveAPFS/plegadoAPFS se repetían por
+        // hijo en cada filtro de abajo (manifiestos, candidatas,
+        // buscar, main/device). El árbol no cambia hasta subir(),
+        // que ya devuelve: caché por ruta y por nombre en esta
+        // llamada, mismos veredictos.
+        var carpetaCache: [String: Bool] = [:]
+        // r177 (06-3): dos diccionarios reservaban para los
+        // 100.000 hijos antes de saber cuantos se consultan.
+        // r202 (06-2): min(lista.count, 1024) se
+        // recalculaba en las dos reservas de cache;
+        // una vez, mismas reservas.
+        let reservaLista = min(lista.count, 1024)
+        carpetaCache.reserveCapacity(reservaLista)
+        func esCarpetaCache(_ url: URL) -> Bool {
+            // r168 (06-1): el subscript con default de
+            // r167 NO inserta al leer: la caché quedaba
+            // vacía y esCarpeta (stat) se repetía por
+            // hijo y pasada (100.000). Insertar de
+            // verdad; mismo veredicto cacheado.
+            let ruta = url.path
+            if let guardado = carpetaCache[ruta] {
+                return guardado
+            }
+            let valor = esCarpeta(url)
+            carpetaCache[ruta] = valor
+            return valor
+        }
+        var claveCache: [String: String] = [:]
+        claveCache.reserveCapacity(reservaLista) // r177 (06-3), r202 (06-2)
+        func claveCacheada(_ nombre: String) -> String {
+            // r168 (06-1): gemelo; claveAPFS se repetía
+            // por nombre y pasada sin cachear nada.
+            if let guardada = claveCache[nombre] {
+                return guardada
+            }
+            let valor = ModKits.claveAPFS(nombre)
+            claveCache[nombre] = valor
+            return valor
+        }
         // Verificar la copia de Android antes de las heurísticas de
         // emulador. Si la carpeta se llama como el title ID, subirla
         // antes eliminaba el manifiesto sin llegar a comprobarlo.
@@ -2566,10 +6082,71 @@ struct PartidasJuegoView: View {
         // «.manifeſt.tsv» también: sin plegar, el
         // manifiesto no se veía y la copia se restauraba
         // SIN verificar (r55).
-        let manifiestos = lista.filter {
-            !esCarpeta($0)
-                && ModKits.plegadoAPFS($0.lastPathComponent)
-                    .hasSuffix(sufijo)
+        // r144 (06-4): una carpeta «copia.manifest.tsv»
+        // junto a «copia/» no contaba como manifiesto
+        // —se filtraban las carpetas— y el par se
+        // restauraba sin verificar, con la carpeta del
+        // manifiesto dentro de la viva. Con su carpeta
+        // base al lado es el par de copia y verificar
+        // lo rechaza dañado; sola, sigue siendo una
+        // carpeta de partida con nombre raro.
+        // r154 (06-4): clavesConBase stat-eaba y plegaba
+        // cada carpeta de la lista (hasta 100.000) y
+        // concatenaba clave+sufijo por carpeta, antes de
+        // saber si había manifiesto; y el filtro plegaba
+        // cada nombre entero para mirar el sufijo. Primero
+        // los candidatos por la cola plegada; el conjunto
+        // solo si algún candidato es carpeta (lo único que
+        // lo consulta), con los mismos veredictos.
+        // r168 (06-3): dos filter materializaban los
+        // candidatos y se juzgaba la lista entera
+        // (100.000) aunque el veredicto solo distingue
+        // cero/uno/varios manifiestos; una pasada que
+        // para en el segundo, mismo veredicto y mismo
+        // manifiesto cuando hay uno.
+        // r175 (06-1): filter+map+Set materializaba dos arrays de
+        // hasta 100.000 y concatenaba clave+sufijo por carpeta;
+        // basta el conjunto de claves base y recortar el sufijo
+        // del candidato (si clave(base)+sufijo == clave(candidato),
+        // esta termina en el sufijo y la base es el recorte).
+        var clavesBase: Set<String>?
+        var manifiestos: [URL] = []
+        // r186 (06-2): lastPathComponent se pedía
+        // en el where y otra vez para la clave del
+        // candidato carpeta; nombre una vez.
+        for hijo in lista {
+            let nombreHijo = hijo.lastPathComponent
+            guard ModKits.sufijoPlegadoAPFS(
+                nombreHijo, sufijo) else { continue }
+            let esManifiesto: Bool
+            if !esCarpetaCache(hijo) {
+                esManifiesto = true
+            } else {
+                if clavesBase == nil {
+                    var bases: Set<String> = []
+                    bases.reserveCapacity(
+                        min(lista.count, 1024)) // r182 (06-7)
+                    for otro in lista
+                    where esCarpetaCache(otro) {
+                        bases.insert(claveCacheada(
+                            otro.lastPathComponent))
+                    }
+                    clavesBase = bases
+                }
+                let claveCandidato = claveCacheada(
+                    nombreHijo)
+                esManifiesto = claveCandidato
+                        .hasSuffix(sufijo)
+                    && clavesBase!.contains(String(
+                        // r186 (06-6): sufijo.count
+                        // contaba grafemas por candidato;
+                        // «.manifest.tsv» son 13.
+                        claveCandidato.dropLast(13)))
+            }
+            if esManifiesto {
+                manifiestos.append(hijo)
+                if manifiestos.count > 1 { break }
+            }
         }
         if !manifiestos.isEmpty {
             guard manifiestos.count == 1, let manifiesto = manifiestos.first else {
@@ -2577,7 +6154,6 @@ struct PartidasJuegoView: View {
                     NSLocalizedDescriptionKey:
                         "hay varias copias con manifiesto: elige una sola"])
             }
-            let nombre = String(manifiesto.lastPathComponent.dropLast(sufijo.count))
             // Sin distinguir caja ni forma Unicode, como
             // el sufijo y como APFS: carpeta «café» con la
             // é descompuesta + «café.manifest.tsv» con la
@@ -2585,12 +6161,39 @@ struct PartidasJuegoView: View {
             // carpeta» siendo el mismo par (r44). Dos que
             // solo difieran en caja o forma (zip de Linux)
             // son ambiguas: no se elige una.
-            // Invariante una vez (r91), no por hija.
-            let claveNombre = ModKits.claveAPFS(nombre)
-            let candidatas = lista.filter {
-                ModKits.claveAPFS($0.lastPathComponent)
-                    == claveNombre
-                    && esCarpeta($0)
+            // r124 (06-2): el nombre no se corta del nombre
+            // sin plegar -- una ligadura que forma el sufijo
+            // («copia.maniﬀest.tsv», ﬀ = ff) tiene un grafema
+            // menos y dropLast(sufijo.count) se comía el
+            // último carácter de la base, así que su carpeta
+            // no casaba nunca. Se casa la clave entera:
+            // clave(carpeta) + sufijo == clave(manifiesto).
+            let claveManifiesto = claveCacheada(
+                manifiesto.lastPathComponent)
+            // r153 (06-8): la concatenación clave+sufijo
+            // asignaba una cadena por hijo de la lista
+            // (hasta 100.000) para comparar con la del
+            // manifiesto. Si la clave del manifiesto
+            // termina en el sufijo (el caso del par), la
+            // base es su corte y se compara sin asignar;
+            // si no, la comparación original intacta.
+            let baseManifiesto = claveManifiesto
+                .hasSuffix(sufijo)
+                ? String(claveManifiesto
+                    .dropLast(13)) : nil // r186 (06-6)
+            // r168 (06-4): gemelo; solo cero/una/varias
+            // carpetas para el manifiesto se distinguen
+            // y el filter plegaba los 100.000 nombres.
+            var candidatas: [URL] = []
+            for hijo in lista
+            where (baseManifiesto.map { base in
+                claveCacheada(hijo.lastPathComponent)
+                    == base
+            } ?? (claveCacheada(hijo.lastPathComponent)
+                + sufijo == claveManifiesto))
+                && esCarpetaCache(hijo) {
+                candidatas.append(hijo)
+                if candidatas.count > 1 { break }
             }
             guard candidatas.count == 1,
                   let carpeta = candidatas.first else {
@@ -2604,62 +6207,8 @@ struct PartidasJuegoView: View {
             let layout = try verificarManifiesto(
                 carpeta: carpeta, manifiesto: manifiesto)
             try subir(carpeta)
-            // El layout manda, como SaveStore.source: con
-            // ≥2 solo main/ y device/ son la partida (un
-            // extra/ verificado en el manifiesto entraba
-            // en la viva aquí y allí se queda fuera), y
-            // con <2 los archivos son la raíz viva tal
-            // cual (una única carpeta main/ no es el
-            // layout: desenvolverla dejaba la partida un
-            // nivel más arriba que en el original).
-            if layout >= 2 {
-                var hayParte = false
-                for hijo in try hijosPartida(temporal) {
-                    let bajo = hijo.lastPathComponent.lowercased()
-                    if ["main", "device"].contains(bajo) {
-                        guard esCarpeta(hijo) else {
-                            throw NSError(
-                                domain: "Partidas", code: 14,
-                                userInfo: [
-                                    NSLocalizedDescriptionKey:
-                                        "esa copia trae «\(bajo)» "
-                                        + "como archivo, no como "
-                                        + "carpeta de partida: no "
-                                        + "se ha restaurado nada"])
-                        }
-                        hayParte = true
-                    } else {
-                        try fm.removeItem(at: hijo)
-                    }
-                }
-                guard hayParte else {
-                    throw NSError(domain: "Partidas", code: 14,
-                                  userInfo: [
-                                    NSLocalizedDescriptionKey:
-                                        "esa copia no trae main/ ni "
-                                        + "device/: no se ha "
-                                        + "restaurado nada"])
-                }
-            } else {
-                // Envuelto en main/ para que restaurar lo
-                // tome como la raíz viva que es.
-                let paso = temporal.appendingPathComponent(
-                    ".envolver-\(UUID().uuidString)",
-                    isDirectory: true)
-                try fm.createDirectory(
-                    at: paso, withIntermediateDirectories: true)
-                for hijo in try hijosPartida(temporal)
-                where hijo.lastPathComponent != paso.lastPathComponent {
-                    try fm.moveItem(
-                        at: hijo,
-                        to: paso.appendingPathComponent(
-                            hijo.lastPathComponent))
-                }
-                try fm.moveItem(
-                    at: paso,
-                    to: temporal.appendingPathComponent(
-                        "main", isDirectory: true))
-            }
+            try aplicarLayoutManifiesto(
+                temporal, layout: layout)
             return
         }
         // Las copias locales anteriores, sin main/, ya contenían
@@ -2677,10 +6226,11 @@ struct PartidasJuegoView: View {
         // (≤255 bytes) y se interpola en avisos; un
         // juegoID guardado de megas se copiaba
         // entero y salía entero en el mensaje.
-        let titulo: String? = juegoID.utf8.count <= 255
+        let titulo: String? = juegoID.utf8.prefix(256).count <= 255 // r165 (06-2): juegoID guardado contado entero
             ? mayusculasASCII(juegoID) : nil
         let tituloTexto = titulo
             ?? textoAcotado(juegoID, maximo: 64)
+        let bytesTitulo = titulo?.utf8.count ?? -1 // r168 (06-10)
         // Por bytes y sin plegar de más (r93): dos
         // regex compiladas y un plegado APFS por
         // carpeta hija (la lista puede traer miles)
@@ -2707,25 +6257,45 @@ struct PartidasJuegoView: View {
                 || bajo == "save" || bajo == "saves"
         }
         var encontradas: [URL] = []
+        // r177 (06-4): reservaba para los 100.000 hijos aunque
+        // solo entren carpetas de este juego a profundidad <6.
+        encontradas.reserveCapacity(min(lista.count, 1024))
         var otrosJuegos = 0
         func buscar(_ hijos: [URL], _ profundidad: Int) throws {
             guard profundidad < 6 else { return }
-            for hijo in hijos where esCarpeta(hijo) {
+            for hijo in hijos where esCarpetaCache(hijo) {
                 // Solo ASCII antes de subir (r52):
                 // uppercased() expande «\u{FB00}» a «FF»
                 // y una carpeta con ligadura contaba
                 // como la partida de este juego (se
                 // restauraba sobre la viva) donde el
                 // original la ve otra carpeta.
-                if hijo.lastPathComponent.utf8.allSatisfy({
-                       $0 < 0x80
-                   }),
-                   hijo.lastPathComponent.uppercased()
-                       == titulo {
-                    if tieneArchivos(hijo) { encontradas.append(hijo) }
-                } else if esTitulo(hijo.lastPathComponent) {
+                // r153 (06-5): lastPathComponent se pedía
+                // hasta tres veces por carpeta y
+                // uppercased() se calculaba también sin
+                // título o con otro largo (un nombre ASCII
+                // en mayúsculas conserva su largo: con
+                // distinto largo nunca casa). Nombre una
+                // vez y mayúsculas solo si puede casar.
+                let nombre = hijo.lastPathComponent
+                // r163 (06-4): uppercased() copiaba el
+                // nombre por hijo; ya es ASCII y del
+                // mismo largo que el título, así que
+                // basta plegar a-z por bytes.
+                // r168 (06-10): sin título se escaneaba
+                // el nombre entero igual y titulo.utf8
+                // .count se recontaba por hijo; título
+                // primero y su cuenta una vez (arriba).
+                if let titulo,
+                   nombre.utf8.count == bytesTitulo,
+                   nombre.utf8.allSatisfy({ $0 < 0x80 }),
+                   nombre.utf8.lazy.map({
+                       $0 >= 97 && $0 <= 122 ? $0 - 32 : $0
+                   }).elementsEqual(titulo.utf8) {
+                    if tieneArchivos(hijo, trabajo: trabajo) { encontradas.append(hijo) }
+                } else if esTitulo(nombre) {
                     otrosJuegos += 1
-                } else if esCamino(hijo.lastPathComponent) {
+                } else if esCamino(nombre) {
                     try buscar(hijosPartida(hijo), profundidad + 1)
                 }
             }
@@ -2736,24 +6306,78 @@ struct PartidasJuegoView: View {
         // ASCII antes de subir, como en buscar: la
         // pareja con ligadura «\u{FB00}» no es la
         // pareja <title ID>/<title ID>_device.
-        let parejaTitulo = lista.count == 2 && lista.allSatisfy({ esCarpeta($0) })
-            && lista.allSatisfy({
-                $0.lastPathComponent.utf8.allSatisfy {
-                    $0 < 0x80
-                }
-            })
-            && titulo.map {
-                Set(lista.map {
-                    $0.lastPathComponent.uppercased()
-                }) == Set([$0, $0 + "_DEVICE"])
-            } == true
+        // r163 (06-5): lastPathComponent se pedía cuatro
+        // veces y uppercased() copiaba ambos nombres
+        // para un Set de dos; nombres una vez y plegado
+        // ASCII por bytes (ya juzgados ASCII), mismo
+        // veredicto en cualquier orden.
+        let parejaTitulo: Bool = {
+            // r198 (06-7): sin titulo se pagaban los
+            // dos stat de esCarpetaCache igual.
+            guard lista.count == 2, let titulo,
+                  lista.allSatisfy({ esCarpetaCache($0) })
+            else { return false }
+            let nombres = lista.map(\.lastPathComponent)
+            guard nombres.allSatisfy({
+                $0.utf8.allSatisfy { $0 < 0x80 }
+            }) else { return false }
+            func sube(_ nombre: String,
+                      igualA esperado: String) -> Bool {
+                // r197 (06-7): utf8.count recorria el
+                // nombre entero (artesanal, largo) antes
+                // de comparar; elementsEqual para en el
+                // primer byte distinto o al acabar el
+                // esperado, mismo juicio.
+                nombre.utf8.lazy.map({
+                    $0 >= 97 && $0 <= 122 ? $0 - 32 : $0
+                }).elementsEqual(esperado.utf8)
+            }
+            let dispositivo = titulo + "_DEVICE"
+            // r202 (06-3): nombres[0]/[1] se reindexaban
+            // en las dos orientaciones de la pareja;
+            // una vez cada uno, mismo veredicto.
+            let primerNombre = nombres[0]
+            let segundoNombre = nombres[1]
+            return (sube(primerNombre, igualA: titulo)
+                        && sube(segundoNombre,
+                                igualA: dispositivo))
+                || (sube(segundoNombre, igualA: titulo)
+                        && sube(primerNombre,
+                                igualA: dispositivo))
+        }()
         if !parejaTitulo { try buscar(lista, 0) }
         // La de dispositivo del emulador (usuario todo ceros)
         // no es la de un usuario: fuera de las candidatas
         // (EmulatorSave no la ofrece).
-        let candidatas = encontradas.filter {
-            $0.deletingLastPathComponent().lastPathComponent
-                != String(repeating: "0", count: 32)
+        // r163 (06-6): el literal de 32 ceros se
+        // construía por candidata; constante, mismo juicio.
+        // r167 (06-9): la carpeta padre se construía
+        // y su nombre se pedía en el filtro y otra
+        // vez en el conjunto de usuarios por
+        // candidata; una vez, mismo orden.
+        // r169 (06-2): filter+map y, abajo, otro filter
+        // sobre encontradas para los usuarios; una pasada
+        // con los índices, mismo orden.
+        // r177 (06-5): padres copiaba el nombre padre de cada
+        // encontrada y candidatas copiaba las URL; solo mandan
+        // los indices y el padre de las candidatas.
+        // r204 (06-7): min(encontradas.count, 1024)
+        // se recalculaba en las dos reservas de
+        // candidatas del emulador; una vez.
+        let reservaEncontradas = min(encontradas.count, 1024)
+        var indicesCandidatas: [Int] = []
+        indicesCandidatas.reserveCapacity(reservaEncontradas)
+        var padresCandidatas: [String] = []
+        padresCandidatas.reserveCapacity(reservaEncontradas)
+        for i in encontradas.indices {
+            let padre = encontradas[i]
+                .deletingLastPathComponent()
+                .lastPathComponent
+            if padre
+                != "00000000000000000000000000000000" {
+                indicesCandidatas.append(i)
+                padresCandidatas.append(padre)
+            }
         }
         // Con más de una candidata no se elige la tocada
         // más recientemente en silencio (el original las
@@ -2763,30 +6387,48 @@ struct PartidasJuegoView: View {
         // la fecha es la de copia/extracción, no la de
         // juego, y la otra se perdía diciendo solo
         // «restaurada». Que elija la carpeta <title ID>.
-        let usuariosEmulador = Set(candidatas.map {
-            $0.deletingLastPathComponent().lastPathComponent
-                .lowercased()
-        })
-        if candidatas.count > 1 {
+        // r151 (06-9): el conjunto de usuarios solo se usa con
+        // más de una candidata; se construía (URL padre y
+        // minúsculas por candidata) también con cero o una.
+        // r178 (06-9): map copiaba cada padre en minusculas
+        // a un array antes del conjunto; directo, mismo conteo.
+        var usuariosEmulador: Set<String> = []
+        // r203 (06-3): indicesCandidatas.count se
+        // releia en los dos juicios de mas de una
+        // candidata y en el aviso; una vez.
+        let cuentaCandidatas = indicesCandidatas.count
+        if cuentaCandidatas > 1 { // r177 (06-5)
+            usuariosEmulador.reserveCapacity(
+                min(padresCandidatas.count, 1024))
+            for padre in padresCandidatas {
+                usuariosEmulador.insert(padre.lowercased())
+            }
+        }
+        if cuentaCandidatas > 1 { // r177 (06-5), r203 (06-3)
+            // r203 (06-2): usuariosEmulador.count se
+            // leia en el juicio y en el plural del
+            // aviso; una vez, mismo texto.
+            let cuentaUsuariosEmulador = usuariosEmulador.count
             throw NSError(domain: "Partidas", code: 13, userInfo: [
                 NSLocalizedDescriptionKey:
-                    usuariosEmulador.count > 1
+                    cuentaUsuariosEmulador > 1
                     ? "esa carpeta trae la partida de "
-                        + "\(usuariosEmulador.count) usuarios del "
+                        + plural(cuentaUsuariosEmulador, "usuario", "usuarios")
+                        + " del "
                         + "emulador y no se elige una por ti: elige "
                         + "la carpeta \(tituloTexto) del usuario que "
                         + "jugó en el emulador"
-                    : "esa carpeta trae \(candidatas.count) copias "
+                    : "esa carpeta trae \(cuentaCandidatas) copias "
                         + "de la partida de este juego del mismo "
                         + "usuario del emulador y no se elige una "
                         + "por ti: elige la carpeta \(tituloTexto) que "
                         + "quieres restaurar"])
         }
-        if let primera = candidatas.first {
-            try subir(primera)
+        if let primera = indicesCandidatas.first {
+            try subir(encontradas[primera]) // r177 (06-5)
             return
         }
-        if !encontradas.isEmpty, candidatas.isEmpty {
+        if !encontradas.isEmpty, indicesCandidatas.isEmpty { // r177 (06-5)
             throw NSError(domain: "Partidas", code: 5, userInfo: [
                 NSLocalizedDescriptionKey:
                     "esa carpeta solo trae la partida de "
@@ -2795,7 +6437,7 @@ struct PartidasJuegoView: View {
                     + "carpeta \(tituloTexto) de tu usuario"])
         }
         if encontradas.isEmpty, otrosJuegos > 0,
-           lista.allSatisfy({ esCarpeta($0) }) {
+           lista.allSatisfy({ esCarpetaCache($0) }) {
             throw NSError(domain: "Partidas", code: 4, userInfo: [
                 NSLocalizedDescriptionKey:
                     "esa carpeta trae partidas de otros juegos "
@@ -2804,41 +6446,78 @@ struct PartidasJuegoView: View {
                     + "jugó en el emulador"])
         }
         // main/ (+device/) ya es el layout de copia: se queda.
-        if lista.contains(where: {
-            $0.lastPathComponent.lowercased() == "main" && esCarpeta($0)
-        }), lista.allSatisfy({
-            ["main", "device"].contains($0.lastPathComponent.lowercased())
-                && esCarpeta($0)
-        }) {
+        // r152 (06-3): dos pasadas bajando cada nombre de la
+        // lista (hasta 100.000 hijos); una, con el mismo
+        // veredicto: hay main carpeta y todo es main/device
+        // carpeta.
+        var hayMainLayout = false
+        var todoMainDevice = true
+        for hijo in lista {
+            let nombre = hijo.lastPathComponent
+            let bajo = Self.bajoMainDevice(nombre) // r162 (06-1)
+            // r190 (06-5): el stat iba antes de juzgar el
+            // nombre; si no es main/device el layout ya no
+            // vale sea lo que sea el hijo (hasta 100.000).
+            guard bajo == "main" || bajo == "device" else {
+                todoMainDevice = false
+                break
+            }
+            let carpeta = esCarpetaCache(hijo)
+            if bajo == "main", carpeta { hayMainLayout = true }
+            if !carpeta {
+                todoMainDevice = false
+                // r169 (06-1): sin todoMainDevice el layout
+                // ya no puede valer; se recorrían los hasta
+                // 100.000 hijos igual. Mismo veredicto.
+                break
+            }
+        }
+        if hayMainLayout, todoMainDevice {
             return
         }
         // Otra disposición de Android: carpeta y hermana <nombre>_device.
-        let carpetas = lista.filter { esCarpeta($0) }
+        // r153 (06-7): carpetas filtraba la lista entera
+        // (hasta 100.000) y solo se usa con dos hijos;
+        // y el juicio de save/ plegaba cada nombre
+        // buscando el primero cuando solo vale si hay
+        // un único hijo. La cuenta manda primero.
+        // r204 (06-8): lista.count/carpetas.count se
+        // releian en el filtro, las claves y el juicio
+        // de la pareja _device; una vez cada cuenta.
+        let cuentaLista = lista.count
+        let carpetas = cuentaLista == 2
+            ? lista.filter { esCarpetaCache($0) } : []
+        let cuentaCarpetas = carpetas.count
         // Sin distinguir mayúsculas ni forma Unicode:
         // «Partida» + «partida_DEVICE» es el mismo par en
         // este sistema de archivos, y «café» compuesta +
         // «café_device» descompuesta también (r44);
         // tratarlo como partida normal metía las dos
         // carpetas dentro de la viva.
-        if lista.count == 2, carpetas.count == 2,
-           let base = carpetas.first(where: { candidata in
-               !ModKits.plegadoAPFS(
-                   candidata.lastPathComponent)
-                   .hasSuffix("_device")
-                   && carpetas.contains {
-                       ModKits.claveAPFS(
-                           $0.lastPathComponent)
-                           == ModKits.claveAPFS(
-                               candidata.lastPathComponent)
-                               + "_device"
-                   }
-           }),
-           let dispositivo = carpetas.first(where: {
-               ModKits.claveAPFS($0.lastPathComponent)
-                   == ModKits.claveAPFS(
-                       base.lastPathComponent)
-                       + "_device"
-           }) {
+        // r186 (06-9): claveCacheada y
+        // lastPathComponent se repetían por
+        // candidata y otra vez para el dispositivo;
+        // claves de las dos una vez, mismo par.
+        let clavesCarpetas = cuentaLista == 2 // r204 (06-8)
+                && cuentaCarpetas == 2
+            ? carpetas.map {
+                claveCacheada($0.lastPathComponent)
+              } : []
+        if cuentaLista == 2, cuentaCarpetas == 2, // r204 (06-8)
+           let indiceBase = carpetas.indices
+               .first(where: { i in
+                   !ModKits.plegadoAPFS(
+                       carpetas[i].lastPathComponent)
+                       .hasSuffix("_device")
+                       && clavesCarpetas.contains(
+                           clavesCarpetas[i] + "_device")
+               }),
+           let indiceDispositivo = clavesCarpetas
+               .firstIndex(
+                   of: clavesCarpetas[indiceBase]
+                       + "_device") {
+            let base = carpetas[indiceBase]
+            let dispositivo = carpetas[indiceDispositivo]
             // A layout main/ + device/, que es lo que
             // restaurar sabe repartir.
             let pasoMain = temporal.appendingPathComponent(
@@ -2857,12 +6536,15 @@ struct PartidasJuegoView: View {
         // la única carpeta. Con otras carpetas al lado es
         // una partida que trae una subcarpeta save/, y
         // subirla borraba las demás de la copia restaurada.
-        if let save = lista.first(where: {
-            ModKits.plegadoAPFS($0.lastPathComponent)
-                == "save" && esCarpeta($0)
-        }), carpetas.count == 1 {
-            try subir(save)
-        } else if lista.count == 1, esCarpeta(lista[0]) {
+        // r121 (06-8): solo carpeta no basta -- con archivos
+        // al lado (una partida con save/ y su config en la
+        // raíz) subirla borraba los demás en silencio. Como
+        // la carpeta única de abajo: save/ a secas.
+        // r198 (06-8): las dos ramas subian la unica
+        // carpeta (save/ o cualquier otra); lista[0],
+        // su plegado y su stat (dos veces si era
+        // «save» sin ser carpeta) se pedian igual.
+        if lista.count == 1, esCarpetaCache(lista[0]) {
             try subir(lista[0])
         }
     }
@@ -2870,48 +6552,173 @@ struct PartidasJuegoView: View {
     /// Copia real a la carpeta de importadas del otro usuario y su
     /// registro; sin archivo no hay registro fingido.
     private func copiar(_ copia: CopiaPartida, a otro: Usuario) {
+        ejecutarOperacion { vista, trabajo in
+            vista.copiar(copia, a: otro, trabajo: &trabajo)
+        }
+    }
+
+    private func copiar(_ copia: CopiaPartida, a otro: Usuario,
+                        trabajo: inout TrabajoPartidas) -> String {
         // El destino puede haber desaparecido desde que
         // se pintó el menú (segunda ventana): copiarle
         // dejaba archivo y registro de un usuario que no
         // existe, invisibles en toda lista.
-        guard tienda.superficie.usuarios
+        guard trabajo.usuarios
             .contains(where: { $0.id == otro.id }) else {
-            aviso = "\(otro.nombre) ya no existe: no se ha "
+            return "\(textoSeguroAcotado(otro.nombre, maximo: 128)) ya no existe: no se ha "
                 + "copiado nada."
-            return
         }
-        guard tienda.superficie.copiasPartida.count < 10_000 else {
-            aviso = "Ya hay 10.000 copias guardadas, el tope del "
+        guard trabajo.copias.count < 10_000 else {
+            return "Ya hay 10.000 copias guardadas, el tope del "
                 + "estado: borra alguna antes de copiar."
-            return
         }
-        guard let fuente = localizar(copia) else {
-            aviso = "No se encuentra el archivo de «\(copia.nombre)»: "
-                + "no se ha copiado nada a \(otro.nombre)."
-            return
+        guard let fuente = localizar(copia, trabajo: &trabajo) else {
+            return "No se encuentra el archivo de «\(textoSeguroAcotado(copia.nombre, maximo: 128))»: "
+                + "no se ha copiado nada a \(textoSeguroAcotado(otro.nombre, maximo: 128))."
         }
         guard !Self.esEnlace(fuente) else {
-            aviso = "«\(copia.nombre)» en importadas/ es un "
+            return "«\(textoSeguroAcotado(copia.nombre, maximo: 128))» en importadas/ es un "
                 + "enlace simbólico, no la copia: no se ha "
-                + "copiado nada a \(otro.nombre)."
-            return
+                + "copiado nada a \(textoSeguroAcotado(otro.nombre, maximo: 128))."
         }
         guard let carpeta = carpetaImportadas(usuarioID: otro.id) else {
-            aviso = "Sin carpeta de documentos: no se pudo copiar."
-            return
+            return "Sin carpeta de documentos: no se pudo copiar."
+        }
+        // El manifiesto de una copia propia viaja con
+        // ella (r104, 06-1): si la fuente lo tiene se
+        // lleva tal cual —generarlo de nuevo
+        // blanquearía una copia tocada en Archivos— y
+        // si es de antes de escribirlos se genera al
+        // copiarla. Un manifiesto que es enlace o no
+        // es archivo no se lleva ni se disimula.
+        var manifiestoFuente: URL?
+        // r188 (06-9): esCopiaPropia (tres comparaciones de
+        // origen) se juzgaba aqui, al poner el manifiesto y
+        // al registrar; una vez, misma marca.
+        let copiaPropia = esCopiaPropia(copia)
+        if copiaPropia, esCarpeta(fuente) {
+            let hermano = manifiestoHermano(de: fuente)
+            // r187 (06-5): esEnlace(hermano) (lstat) se
+            // juzgaba en la condición y otra vez en el
+            // guard; en todo camino se juzgaba al menos
+            // una, así que una vez, mismo veredicto.
+            let hermanoEsEnlace = Self.esEnlace(hermano)
+            if FileManager.default.fileExists(
+                   atPath: hermano.path)
+                    || hermanoEsEnlace {
+                // Con tope (r105, 06-7): se copiaba entero
+                // un manifiesto plantado enorme; el lector
+                // solo acepta hasta 32 MiB.
+                guard !hermanoEsEnlace,
+                      let valoresHermano = try? hermano
+                          .resourceValues(forKeys: [
+                              .isRegularFileKey, .fileSizeKey]),
+                      valoresHermano.isRegularFile == true,
+                      // r116 (06-3): tamaño nil no es 0 -- un
+                      // manifiesto cuyo tamaño no se puede leer
+                      // se copiaba entero sin el tope de 32 MiB.
+                      let tamanoHermano = valoresHermano.fileSize,
+                      tamanoHermano <= 32 << 20
+                else {
+                    return "El manifiesto de «\(textoSeguroAcotado(copia.nombre, maximo: 128))» "
+                        + "es un enlace, no es un archivo o pasa "
+                        + "de 32 MiB: no se ha copiado nada a "
+                        + "\(textoSeguroAcotado(otro.nombre, maximo: 128))."
+                }
+                manifiestoFuente = hermano
+            }
         }
         let accediendo = fuente.startAccessingSecurityScopedResource()
         defer { if accediendo { fuente.stopAccessingSecurityScopedResource() } }
         do {
             try FileManager.default.createDirectory(
                 at: carpeta, withIntermediateDirectories: true)
-            barrerHuerfanos(
+            try barrerHuerfanos(
                 en: carpeta, prefijo: ".parcial-",
                 proteger: nombresRegistrados(
-                    usuarioID: otro.id))
-            let (destino, bytesCopia) = try copiarAtomico(
+                    usuarioID: otro.id, trabajo: trabajo))
+            let (destinoInicial, bytesCopia) = try copiarAtomico(
                 fuente, en: carpeta,
                 nombre: fuente.lastPathComponent)
+            var destino = destinoInicial
+            var manifiestoPuesto = false
+            if copiaPropia, esCarpeta(destino) {
+                do {
+                    if let manifiestoFuente {
+                        destino = try destinoConManifiestoLibre(
+                            destino: destino, en: carpeta)
+                        // r123 (06-8): copyItem que fallaba a
+                        // mitad dejaba un manifiesto parcial
+                        // huérfano (manifiestoPuesto solo se
+                        // marcaba al acabar, y el catch no lo
+                        // retiraba por no pisar uno aparecido).
+                        // Leído con su tope ya juzgado (32 MiB)
+                        // y puesto como los generados: atómico
+                        // y sin pisar.
+                        // r124 (06-7): la lectura era sin tope
+                        // y el guard medía después de asignar --
+                        // un manifiesto que creciera (o se
+                        // cambiara en Archivos) entre el juicio
+                        // de tamaño y la lectura entraba entero.
+                        // Lector acotado, como verificarManifiesto.
+                        guard let datosManifiesto =
+                                datosSinEnlaceAcotado(
+                                    manifiestoFuente,
+                                    maximo: 32 << 20) // r125 (06-7)
+                        else {
+                            throw NSError(
+                                domain: "Partidas", code: 14,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el manifiesto de esa copia pasa de 32 MiB o no se puede leer"])
+                        }
+                        guard let textoManifiesto = String(
+                            data: datosManifiesto,
+                            encoding: .utf8) else {
+                            throw NSError(
+                                domain: "Partidas", code: 14,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "el manifiesto de esa copia no es texto UTF-8"])
+                        }
+                        try ponerManifiestoHermano(
+                            carpeta: destino,
+                            texto: textoManifiesto)
+                        manifiestoPuesto = true
+                    } else if let texto = try textoManifiesto(
+                                  carpeta: destino) {
+                        destino = try destinoConManifiestoLibre(
+                            destino: destino, en: carpeta)
+                        try ponerManifiestoHermano(
+                            carpeta: destino, texto: texto)
+                        manifiestoPuesto = true
+                    }
+                    // Sin texto es ruta que el formato no
+                    // representa: queda sin manifiesto,
+                    // como la fuente.
+                } catch {
+                    // Sin su manifiesto no se registra
+                    // como copia del formato: fuera lo
+                    // copiado y se dice el motivo.
+                    try? FileManager.default.removeItem(
+                        at: destino)
+                    // r121 (06-9, sospecha): el hermano solo
+                    // se retira si lo puso esta copia -- uno
+                    // aparecido en Archivos entre la
+                    // comprobación y el fallo se borraba
+                    // como si fuera nuestro.
+                    if manifiestoPuesto {
+                        let hermano = manifiestoHermano(
+                            de: destino)
+                        if !esCarpeta(hermano)
+                            || Self.esEnlace(hermano) {
+                            try? FileManager.default.removeItem(
+                                at: hermano)
+                        }
+                    }
+                    throw error
+                }
+            }
             var nueva = copia
             nueva.id = UUID().uuidString
             nueva.usuarioID = otro.id
@@ -2921,20 +6728,18 @@ struct PartidasJuegoView: View {
             // como importada y desenvolver() subía su
             // única subcarpeta si era antigua sin main/.
             // Una importada sigue sin marca y se desenvuelve.
-            nueva.origen = copia.origen == "Copia de seguridad"
-                || copia.origen == "Automática antes de restaurar"
-                || copia.origen
-                    == "Copiada de otro usuario (copia de seguridad)"
+            nueva.origen = copiaPropia
                 ? "Copiada de otro usuario (copia de seguridad)"
                 : "Copiada de otro usuario"
             nueva.nombreArchivo = destino.lastPathComponent
-            nueva.bookmark = tienda.bookmark(de: destino)
+            nueva.bookmark = Self.marcador(de: destino)
             nueva.tamanoBytes = bytesCopia
             nueva.restauradaEl = nil
-            tienda.superficie.copiasPartida.append(nueva)
-            aviso = "Copia guardada para \(otro.nombre) en importadas/."
+            trabajo.copias.append(nueva)
+            trabajo.nuevas.append(nueva)
+            return "Copia guardada para \(textoSeguroAcotado(otro.nombre, maximo: 128)) en importadas/."
         } catch {
-            aviso = "No se pudo copiar a \(otro.nombre): "
+            return "No se pudo copiar a \(textoSeguroAcotado(otro.nombre, maximo: 128)): "
                 + motivoErrorArchivo(error)
         }
     }
@@ -2958,6 +6763,21 @@ struct PartidasJuegoView: View {
 /// promete que se apliquen. Una línea manual del jugador para
 /// la misma clave no se pisa: manda ella y se dice.
 enum ModsYTrucosAplicados {
+    /// Presión de memoria (r243, 06-3): los pares
+    /// env cacheados (hasta 9 archivos de 1 MiB
+    /// parseados) y los builds de pack (hasta 65)
+    /// quedaban residentes en el aviso de iOS.
+    /// Se reconstruyen del disco al pedirlos;
+    /// ningún veredicto cambia.
+    static func soltarCachesPresion() {
+        cerrojoEnvManual.lock()
+        cacheEnvManual.removeAll()
+        cerrojoEnvManual.unlock()
+        cerrojoBuildsPack.lock()
+        cacheBuildsPack.removeAll()
+        cerrojoBuildsPack.unlock()
+    }
+
     // MARK: Mods (romfs / SD / parches exefs)
 
     private struct Escenificado {
@@ -2985,14 +6805,41 @@ enum ModsYTrucosAplicados {
         // que una nota de un mod llamado «Sin carpeta de
         // datos» o «No aplicado: prueba» bloqueara el
         // arranque sin fallo alguno (r72).
-        let fallos = textos.filter {
-            $0.hasPrefix("No aplicado:")
-                || $0.contains(". No aplicado:")
-                || $0.hasPrefix("Sin carpeta de datos")
-                || $0.hasPrefix("No se pudieron escribir")
+        // r172 (06-3): contains recorría el texto entero
+        // antes que los prefijos baratos y filter+joined
+        // copiaban los fallos dos veces; prefijos primero
+        // y un solo unido, mismo motivo.
+        var fallos = ""
+        var hayFallos = false
+        // r244 (05-2): tres fallos reales no casaban
+        // ningún marcador y se arrancaba fingiendo:
+        // identificador inválido (mods y trucos no se
+        // escenifican/escriben), companion sin juego en
+        // la biblioteca (PN_COMPANION no se emite) y
+        // mods escenificados sin entorno donde emitir
+        // el overlay (parte suelta tras «. » o al
+        // principio). Mismos textos, juicio completo.
+        for texto in textos
+        where texto.hasPrefix("No aplicado:")
+            || texto.hasPrefix("Sin carpeta de datos")
+            || texto.hasPrefix("No se pudieron escribir")
+            || texto.hasPrefix(
+                "El identificador de este juego no es válido:")
+            || texto.hasPrefix(
+                "Este juego no está en la biblioteca:")
+            || texto.hasPrefix(
+                "Mods escenificados, pero este juego no "
+                    + "está en la biblioteca")
+            || texto.contains(". No aplicado:")
+            || texto.contains(
+                ". Mods escenificados, pero este juego no "
+                    + "está en la biblioteca") {
+            if hayFallos { fallos += " " }
+            fallos += texto
+            hayFallos = true
         }
-        guard !fallos.isEmpty else { return nil }
-        return "No se ha arrancado: " + fallos.joined(separator: " ")
+        guard hayFallos else { return nil }
+        return "No se ha arrancado: " + fallos
             + " Apaga ese mod o truco, o arréglalo, y vuelve a jugar."
     }
 
@@ -3017,8 +6864,18 @@ enum ModsYTrucosAplicados {
     // distintas no se cachea (se parsea esa vez, como
     // antes), para no guardar un diccionario sin tope.
     private static let cerrojoEnvManual = NSLock()
-    private static var cacheEnvManual:
-        [String: (sello: String, pares: [String: String])] = [:]
+    // r189 (06-5): el sello se construia como String con
+    // dos Double interpolados por llamada (tres claves por
+    // render en la huella, dos archivos cada una); tupla
+    // de valores, misma igualdad de sello.
+    private struct SelloEnvManual: Equatable {
+        let tamano: Int
+        let modificado: Double
+        let creado: Double
+    }
+    nonisolated(unsafe) private static var cacheEnvManual: // r205 (06-4): solo bajo cerrojoEnvManual
+        [String: (sello: SelloEnvManual,
+                  pares: [String: String])] = [:]
 
     /// Valor de una línea env ya limpia si es de `clave`:
     /// «CLAVE =valor» vale al arrancar (el original recorta
@@ -3064,27 +6921,39 @@ enum ModsYTrucosAplicados {
                   $0.value > 0x20 && $0 != "="
               })
         else { return nil }
+        return valorEnvValidada(limpia, clave: clave)
+    }
+
+    /// r189 (06-4): la clave se validaba por linea en
+    /// emitir/conservar (tres claves por sincronizacion y
+    /// DM_CHEATS), aunque es la misma en todo el bucle;
+    /// quien ya la juzgo entra por aqui. Mismo valor.
+    private static func valorEnvValidada<S: StringProtocol>(
+        _ limpia: S, clave: String) -> String? {
         // Por escalares, no grafemas: un relleno con
         // marca combinante detrás («\u{1}\u{301}DM_…»)
         // no es la clave al recortar por escalares y
         // dropFirst() se llevaba el grafema entero.
         let escalares = limpia.unicodeScalars
+        // r199 (06-6): fin de escalares en los
+        // cuatro juicios, por linea de env.
+        let finEscalares = escalares.endIndex
         var i = escalares.startIndex
-        while i < escalares.endIndex,
+        while i < finEscalares,
               escalares[i].value <= 0x20 {
             i = escalares.index(after: i)
         }
         for escalar in clave.unicodeScalars {
-            guard i < escalares.endIndex,
+            guard i < finEscalares,
                   escalares[i] == escalar
             else { return nil }
             i = escalares.index(after: i)
         }
-        while i < escalares.endIndex,
+        while i < finEscalares,
               escalares[i].value <= 0x20 {
             i = escalares.index(after: i)
         }
-        guard i < escalares.endIndex,
+        guard i < finEscalares,
               escalares[i] == "=",
               !limpia.utf8.contains(0)
         else { return nil }
@@ -3113,9 +6982,12 @@ enum ModsYTrucosAplicados {
         // Creación en el sello (r83): restaurar env.txt
         // conservando tamaño/mtime servía los pares
         // anteriores y el manual nuevo no se veía.
-        let sello = "\(valores?.fileSize ?? -1)\u{1}"
-            + "\(valores?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
-            + "\u{1}\((valores?.creationDate?.timeIntervalSince1970) ?? 0)"
+        let sello = SelloEnvManual(
+            tamano: valores?.fileSize ?? -1,
+            modificado: valores?.contentModificationDate?
+                .timeIntervalSince1970 ?? 0,
+            creado: valores?.creationDate?
+                .timeIntervalSince1970 ?? 0)
         cerrojoEnvManual.lock()
         if let guardado = cacheEnvManual[nombre],
            guardado.sello == sello {
@@ -3168,13 +7040,23 @@ enum ModsYTrucosAplicados {
                 // entraba en el diccionario/caché del
                 // detector y nunca manda al fusionar
                 // (r53, gemelo del env-<id> Unicode).
-                guard claveLinea.utf8.count <= 64,
-                      claveLinea.allSatisfy({
-                          $0.isASCII && ($0.isLetter
-                              || $0.isNumber || $0 == "_")
+                // r171 (06-6): allSatisfy por grafema y doble
+                // hash (mirar y asignar) por línea de env; por
+                // bytes ASCII y un updateValue, mismo juicio.
+                guard claveLinea.utf8.prefix(65).count <= 64, // r165 (06-6): clave manual contada entera por línea
+                      claveLinea.utf8.allSatisfy({
+                          ($0 >= 65 && $0 <= 90)
+                              || ($0 >= 97 && $0 <= 122)
+                              || ($0 >= 48 && $0 <= 57)
+                              || $0 == 95
                       }) else { continue }
                 let clave = String(claveLinea)
-                if pares[clave] == nil, pares.count >= 8192 {
+                // La última línea de cada clave manda,
+                // como al recorrerlas en orden.
+                let anterior = pares.updateValue(
+                    String(limpia[limpia.index(after: igual)...]),
+                    forKey: clave)
+                if anterior == nil, pares.count > 8192 {
                     // No se cachea, pero la clave cuenta
                     // esta vez: saltarla hacía invisible un
                     // manual DM_… escrito tras 8192 claves
@@ -3183,10 +7065,6 @@ enum ModsYTrucosAplicados {
                     // el diccionario de esta pasada también.
                     cacheable = false
                 }
-                // La última línea de cada clave manda,
-                // como al recorrerlas en orden.
-                pares[clave] = String(
-                    limpia[limpia.index(after: igual)...])
             }
         }
         if cacheable {
@@ -3219,11 +7097,25 @@ enum ModsYTrucosAplicados {
                              .interruptoresGlobales[clave]]
                .compactMap { $0 }
                .first { !$0.utf8.contains(0) } {
-            encontrado = ("interruptores",
-                          textoAcotado(fijado, maximo: 4096)
-                              .components(
-                                  separatedBy: .newlines)
-                              .joined(separator: " "))
+            // r183 (06-3): components+joined copiaba cada
+            // trozo del valor fijado; cada escalar de salto
+            // pasa a un espacio en una pasada, mismo texto
+            // (los saltos seguidos dan espacios seguidos,
+            // como los trozos vacíos entre ellos).
+            var aplanado = ""
+            let acotado = textoAcotado(fijado, maximo: 4096)
+            aplanado.reserveCapacity(
+                acotado.utf8.prefix(4096).count)
+            for escalar in acotado.unicodeScalars {
+                switch escalar.value {
+                case 0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028,
+                     0x2029:
+                    aplanado.append(" ")
+                default:
+                    aplanado.unicodeScalars.append(escalar)
+                }
+            }
+            encontrado = ("interruptores", aplanado)
         }
         if let valor = paresEnvManual("env.txt")[clave] {
             encontrado = ("env.txt", valor)
@@ -3246,10 +7138,13 @@ enum ModsYTrucosAplicados {
            // guardado de megas en cada detector, y
            // «env-<id>.txt» no cabe en disco con
            // más de 247 bytes de id.
-           juegoID.utf8.count <= 247,
-           juegoID.allSatisfy({
-               $0.isASCII && ($0.isLetter || $0.isNumber
-                   || $0 == "-" || $0 == "_")
+           juegoID.utf8.prefix(248).count <= 247, // r165 (06-2)
+           // r171 (06-6): por bytes, como la clave de arriba.
+           juegoID.utf8.allSatisfy({
+               ($0 >= 65 && $0 <= 90)
+                   || ($0 >= 97 && $0 <= 122)
+                   || ($0 >= 48 && $0 <= 57)
+                   || $0 == 45 || $0 == 95
            }) {
             let nombre = "env-\(juegoID).txt"
             if let valor = paresEnvManual(nombre)[clave] {
@@ -3262,6 +7157,7 @@ enum ModsYTrucosAplicados {
     /// Escenifica los mods activados en su orden y emite el
     /// overlay en el entorno extra. Devuelve el estado veraz
     /// para la pantalla (qué se aplicará al arrancar y qué no).
+    @MainActor // r205 (06-6): toca Tienda (@MainActor)
     static func sincronizarMods(tienda: Tienda, juegoID: String) -> String {
         // El juegoID nombra la carpeta de staging y la
         // limpieza de abajo borra lo que no sea un mod vivo:
@@ -3294,19 +7190,24 @@ enum ModsYTrucosAplicados {
                 + "escenificar para el motor."
         }
         let fm = FileManager.default
-        let raiz = base.appendingPathComponent(
-            "root/mods-stage/\(juegoID)", isDirectory: true)
+        // r203 (06-4): root y root/mods-stage se
+        // reconstruian desde base para la raiz y
+        // los dos juicios de enlace; encadenados
+        // una vez, mismas rutas.
+        let carpetaRoot = base.appendingPathComponent(
+            "root", isDirectory: true)
+        let carpetaModsStage = carpetaRoot
+            .appendingPathComponent("mods-stage",
+                                    isDirectory: true)
+        let raiz = carpetaModsStage.appendingPathComponent(
+            juegoID, isDirectory: true)
         // La raíz de escenificado como enlace: la limpieza
         // de abajo borra hijos de esa carpeta y escenificar
         // escribe en ella; apuntando a saves/ borraba y
         // pisaba la partida viva.
         guard !PartidasJuegoView.esEnlace(raiz),
-              !PartidasJuegoView.esEnlace(
-                  base.appendingPathComponent(
-                      "root/mods-stage", isDirectory: true)),
-              !PartidasJuegoView.esEnlace(
-                  base.appendingPathComponent(
-                      "root", isDirectory: true))
+              !PartidasJuegoView.esEnlace(carpetaModsStage),
+              !PartidasJuegoView.esEnlace(carpetaRoot)
         else {
             return "No aplicado: la carpeta de escenificado de "
                 + "mods es un enlace simbólico; quítalo de "
@@ -3332,36 +7233,88 @@ enum ModsYTrucosAplicados {
         // hasta 10.000 mods tres veces y calculaban
         // la clave dos veces por activado.
         var idsActivados: Set<String> = []
-        var activados: [ModJuego] = []
+        // Índice global junto al mod (r107, 05-6):
+        // con id repetido, el bookmark nuevo se
+        // escribía en la primera fila con ese id
+        // (la apagada) y la escenificada conservaba
+        // el marcador viejo, como en trucos (r106).
+        var activados: [(indice: Int, mod: ModJuego)] = []
         var idsVivos: Set<String> = []
-        for mod in tienda.superficie.mods
+        // r176 (06-8): tres reservas para los 10.000
+        // mods aunque solo entren los de este juego
+        // (y activados se capa a 256 al escenificar);
+        // acotadas, mismo contenido.
+        let reservaMods = min(
+            tienda.superficie.mods.count, 1024)
+        idsActivados.reserveCapacity(reservaMods)
+        activados.reserveCapacity(reservaMods)
+        idsVivos.reserveCapacity(reservaMods)
+        for (indice, mod) in tienda.superficie.mods
+            .enumerated()
         where mod.juegoID == juegoID {
             let clave = claveIDMod(mod.id)
             idsVivos.insert(clave)
             if mod.activado,
                idsActivados.insert(clave).inserted {
-                activados.append(mod)
+                activados.append((indice: indice, mod: mod))
             }
         }
         // Lo escenificado de mods ya borrados no se queda en
         // disco. Enumeración superficial acotada:
         // contentsOfDirectory asignaba todos los hijos.
+        // Hijos recogidos antes de mutar (r105, 05-6):
+        // mover/borrar durante la enumeración puede
+        // hacer que el enumerador salte hijos y un
+        // staging huérfano se quede para otra pasada.
+        var hijosRaiz: [URL] = []
+        // r181 (06-9): reserva inicial acotada e
+        // independiente de los vivos; recoge hasta
+        // 100.000 hijos huerfanos sin relacion con ellos
+        // y duplicaba/copiaba URL en cada sincronizacion
+        // con la raiz sucia.
+        hijosRaiz.reserveCapacity(1024) // r192 (06-7): 8192 URL aunque la raiz este vacia
         let enumeradorRaiz = fm.enumerator(
             at: raiz, includingPropertiesForKeys: nil)
-        var examinadosRaiz = 0
-        while let hijo = enumeradorRaiz?.nextObject() as? URL {
+        while hijosRaiz.count <= 100_000,
+              let hijo = enumeradorRaiz?.nextObject() as? URL {
             enumeradorRaiz?.skipDescendants()
-            examinadosRaiz += 1
-            if examinadosRaiz > 100_000 { break }
-            if !idsVivos.contains(claveIDMod(hijo.lastPathComponent)) {
+            hijosRaiz.append(hijo)
+        }
+        // r206 (06-1): la limpieza borra el staging de los
+        // mods que ya no están en la superficie, pero ese
+        // borrado de la lista puede vivir aún en el
+        // guardado con pausa de 400 ms; morir tras limpiar
+        // y antes de volcar resucitaba el mod sin su
+        // staging, que puede ser la única copia si la
+        // fuente ya no resuelve. Antes del primer borrado
+        // de la limpieza el estado se vuelca una vez.
+        var registroVolcadoLimpieza = false
+        func volcarAntesDeBorrarStaging() {
+            if !registroVolcadoLimpieza {
+                registroVolcadoLimpieza = true
+                tienda.guardarEstadoAhora()
+            }
+        }
+        for hijo in hijosRaiz {
+            // r166 (06-5): lastPathComponent se pedía dos veces
+            // por hijo huérfano (hasta 100.000); nombre una vez.
+            let nombreHijo = hijo.lastPathComponent
+            if !idsVivos.contains(claveIDMod(nombreHijo)) {
                 // Un apartado de un cambio interrumpido
                 // (.viejo-<id>-<uuid>) con su destino ausente
                 // es el staging bueno: vuelve a su sitio en
                 // vez de borrarse en esta limpieza.
-                let nombreHijo = hijo.lastPathComponent
-                if ModKits.plegadoAPFS(nombreHijo)
-                       .hasPrefix(".viejo-"),
-                   nombreHijo.count > 7 + 37 {
+                // r154 (06-6): se plegaba el nombre entero
+                // por hijo huérfano (hasta 100.000) para
+                // mirar un prefijo de 7 bytes, y otra vez
+                // en los dos recogidos de apartados de
+                // abajo; prefijoPlegadoAPFS solo pliega la
+                // cabeza que puede formarlo.
+                if ModKits.prefijoPlegadoAPFS(
+                       nombreHijo, ".viejo-"),
+                   // r166 (06-5): count contaba los grafemas del
+                   // nombre entero por hijo para juzgar > 44.
+                   nombreHijo.prefix(7 + 38).count > 7 + 37 {
                     let idApartado = String(
                         nombreHijo.dropFirst(7).dropLast(37))
                     let destinoApartado = raiz
@@ -3376,20 +7329,77 @@ enum ModsYTrucosAplicados {
                     // sin staging que recuperar (r62).
                     // Igual si el destino está ausente y
                     // el movimiento falla: se conserva.
+                    // Destino con solo la marca de no
+                    // aplicado (r104): la creó marcar
+                    // tras fallar la vuelta atrás del
+                    // intercambio y bloqueaba esta
+                    // recuperación, que borraba el
+                    // apartado bueno; se retira la marca
+                    // y el apartado vuelve a su sitio.
+                    // r175 (06-2): contentsOfDirectory asignaba
+                    // todos los nombres (hasta 100.000) solo para
+                    // juzgar que hay uno y es la marca, por cada
+                    // apartado huerfano; enumerador superficial
+                    // que para en el segundo hijo o en el primero
+                    // que no es la marca. Mismo veredicto.
+                    // r186 (06-5): esEnlace/fileExists
+                    // del apartado se repetían en
+                    // destinoSoloMarca, en la condición
+                    // y tras no borrar nada; una vez, y
+                    // solo se rejuzga tras retirar la
+                    // marca.
+                    let apartadoEsEnlace =
+                        PartidasJuegoView.esEnlace(
+                            destinoApartado)
+                    let apartadoExiste = fm.fileExists(
+                        atPath: destinoApartado.path)
+                    let destinoSoloMarca: Bool = {
+                        guard !apartadoEsEnlace
+                        else { return false }
+                        var lecturaFallida = false
+                        guard let enumerador = fm.enumerator(
+                            at: destinoApartado,
+                            includingPropertiesForKeys: nil,
+                            options: [
+                                .skipsSubdirectoryDescendants
+                            ],
+                            errorHandler: { _, _ in
+                                lecturaFallida = true
+                                return false
+                            }),
+                            let unico = enumerador
+                                .nextObject() as? URL,
+                            unico.lastPathComponent
+                                == marcaNoAplicado,
+                            enumerador.nextObject() == nil
+                        else { return false }
+                        return !lecturaFallida
+                    }()
                     if idsVivos.contains(claveIDMod(idApartado)),
                        !PartidasJuegoView.esEnlace(hijo),
-                       PartidasJuegoView.esEnlace(
-                           destinoApartado)
-                           || !fm.fileExists(
-                               atPath: destinoApartado.path) {
-                        if !PartidasJuegoView.esEnlace(
-                               destinoApartado) {
+                       apartadoEsEnlace
+                           || destinoSoloMarca
+                           || !apartadoExiste {
+                        if destinoSoloMarca {
+                            volcarAntesDeBorrarStaging() // r206 (06-1)
+                            try? fm.removeItem(
+                                at: destinoApartado)
+                        }
+                        let apartadoLibre = destinoSoloMarca
+                            ? !PartidasJuegoView.esEnlace(
+                                  destinoApartado)
+                                && !fm.fileExists(
+                                    atPath: destinoApartado.path)
+                            : !apartadoEsEnlace
+                                && !apartadoExiste
+                        if apartadoLibre {
                             try? fm.moveItem(
                                 at: hijo, to: destinoApartado)
                         }
                         continue
                     }
                 }
+                volcarAntesDeBorrarStaging() // r206 (06-1)
                 try? fm.removeItem(at: hijo)
             }
         }
@@ -3397,7 +7407,90 @@ enum ModsYTrucosAplicados {
         // en el hilo principal al abrir/tocar/jugar colgaba
         // la app, y el overlay resultante inflaba el
         // entorno. Pasado el tope no se finge aplicado.
-        let activadosProcesados = Array(activados.prefix(256))
+        // Los de fuera del tope también se marcan no
+        // aplicados (r109, 05-7): su staging anterior
+        // quedaba sin marca y la huella Local los
+        // contaba como si corrieran, aunque el
+        // overlay no los lleva.
+        // r123 (06-6): cada fuera de tope sin destino
+        // enumeraba la raíz entera buscando su apartado --
+        // miles de mods por hasta 100.000 hijos. Los apartados
+        // se saben de hijosRaiz, ya recogidos; si la raíz
+        // pasó el tope de recogida no se sabe y se enumera
+        // como antes.
+        // r124 (06-8): ese «como antes» seguía siendo
+        // cuadrático justo cuando la raíz pasa el tope.
+        // Una segunda enumeración, solo si hay fuera de
+        // tope, recoge los apartados de ids vivos; si ni
+        // esa termina (tope de examinados), nil y manda
+        // el camino viejo -- un conjunto incompleto
+        // crearía la carpeta de la marca y bloquearía la
+        // recuperación de un apartado no examinado.
+        var apartados: Set<String>? = nil
+        // r169 (06-3): apartados solo lo usa el bucle de
+        // fuera de tope (>256); se construía recorriendo
+        // los hasta 100.000 hijos en cada sincronización
+        // también con 256 o menos activados.
+        if activados.count > 256, hijosRaiz.count <= 100_000 {
+            // r175 (06-3): compactMap materializaba el array y el
+            // conjunto retenia claves de apartados no vivos (hasta
+            // 100.000) que marcarNoAplicado nunca consulta, como
+            // ya filtraba la rama de reenumeracion de abajo.
+            var recogidos: Set<String> = []
+            recogidos.reserveCapacity(
+                min(idsVivos.count, 1024)) // r178 (06-4): solo apartados vivos
+            for hijo in hijosRaiz {
+                let nombreHijo = hijo.lastPathComponent
+                guard ModKits.prefijoPlegadoAPFS(
+                          nombreHijo, ".viejo-"),
+                      nombreHijo.prefix(7 + 38).count > 7 + 37, // r166 (06-5)
+                      !PartidasJuegoView.esEnlace(hijo)
+                else { continue }
+                let clave = claveIDMod(String(
+                    nombreHijo.dropFirst(7).dropLast(37)))
+                if idsVivos.contains(clave) {
+                    recogidos.insert(clave)
+                }
+            }
+            apartados = recogidos
+        } else if activados.count > 256 {
+            var recogidos: Set<String> = []
+            // r139 (06-6): solo entran claves de ids vivos.
+            recogidos.reserveCapacity(
+                min(idsVivos.count, 1024)) // r178 (06-4): solo apartados vivos
+            var examinados = 0
+            var completa = true
+            let enumeradorApartados = fm.enumerator(
+                at: raiz, includingPropertiesForKeys: nil)
+            while let hijo = enumeradorApartados?.nextObject()
+                    as? URL {
+                enumeradorApartados?.skipDescendants()
+                examinados += 1
+                if examinados > 1_000_000 {
+                    completa = false
+                    break
+                }
+                let nombreHijo = hijo.lastPathComponent
+                guard ModKits.prefijoPlegadoAPFS(
+                          nombreHijo, ".viejo-"),
+                      nombreHijo.prefix(7 + 38).count > 7 + 37, // r166 (06-5)
+                      !PartidasJuegoView.esEnlace(hijo)
+                else { continue }
+                let clave = claveIDMod(String(
+                    nombreHijo.dropFirst(7).dropLast(37)))
+                if idsVivos.contains(clave) {
+                    recogidos.insert(clave)
+                }
+            }
+            if completa, enumeradorApartados != nil {
+                apartados = recogidos
+            }
+        }
+        for fuera in activados.dropFirst(256) {
+            marcarNoAplicado(fuera.mod, en: raiz,
+                             apartados: apartados)
+        }
+        let activadosProcesados = activados.prefix(256) // r179 (06-8): Array copiaba los 256 tuplas
         let activadosFuera = activados.count
             - activadosProcesados.count
         var romfsDirs: [String] = []
@@ -3405,31 +7498,87 @@ enum ModsYTrucosAplicados {
         var exefsDirs: [String] = []
         var fallos: [String] = []
         var notas: [String] = []
+        // r139 (06-7): a lo sumo una entrada por mod procesado
+        // (notas: cota inferior, un mod puede dejar más de una).
+        // r181 (06-4): reserva inicial acotada; cada mod
+        // aporta como mucho a una zona y fallos es la
+        // excepcion (notas conserva cota mayor).
+        let reservaZona = min(activadosProcesados.count, 16)
+        romfsDirs.reserveCapacity(reservaZona)
+        sdDirs.reserveCapacity(reservaZona)
+        exefsDirs.reserveCapacity(reservaZona)
+        fallos.reserveCapacity(reservaZona)
+        notas.reserveCapacity(
+            min(activadosProcesados.count, 256))
         // Una vez para todos: la puerta de contenido de
         // cada mod juzga contra los mismos builds.
-        let builds = buildsYModulosDelPack(
-            tienda: tienda, juegoID: juegoID)
+        // r170 (06-9): builds del pack (pack.tsv de 1 MiB y
+        // enumerador de cheats) se leían también sin mods
+        // activados que escenificar; nadie los usa entonces.
+        let builds: (builds: [String], modulos: [String],
+                     firma: String) =
+            activadosProcesados.isEmpty
+            ? (builds: [], modulos: [], firma: "")
+            : buildsYModulosDelPack(
+                tienda: tienda, juegoID: juegoID)
         let buildsModulos = builds.modulos
+        // r166 (06-4): sorted+joined de los builds se repetía por
+        // mod escenificado (hasta 256) en cada sincronización;
+        // una vez aquí, mismo componente de firma.
+        // r180 (06-8): sorted() copiaba el array de
+        // builds y joined rehacia la cadena sin reserva;
+        // indices ordenados y cadena reservada, mismos
+        // bytes de firma.
+        // r182 (06-5): la firma viene de la entrada de cache
+        // de builds (calculada al poblarla), sin reducir ni
+        // ordenar los ~14.000 modulos en cada sincronizacion.
+        let buildsFirma = builds.firma
         let buildPrincipal = builds.builds.first
-        for mod in activadosProcesados {
+        // r191 (06-8): cada bookmark refrescado publicaba
+        // la superficie entera y rearmaba el guardado
+        // (hasta 256 por sincronizacion, en cada
+        // interruptor); se recogen y entran de una vez
+        // tras el bucle, mismos marcadores e indices.
+        var bookmarksNuevos: [(indice: Int, id: String,
+                               bookmark: Data)] = []
+        for activado in activadosProcesados {
+            let mod = activado.mod
             do {
                 let hecho = try escenificar(
                     mod, juegoID: juegoID, en: raiz,
                     buildsModulos: buildsModulos,
+                    buildsFirma: buildsFirma,
                     buildPrincipal: buildPrincipal)
-                if let nuevo = hecho.bookmarkNuevo,
-                   let i = tienda.superficie.mods.firstIndex(
-                       where: {
-                           $0.id == mod.id
-                               && $0.juegoID == juegoID
-                       }) {
-                    tienda.superficie.mods[i].bookmark = nuevo
+                if let nuevo = hecho.bookmarkNuevo {
+                    bookmarksNuevos.append(
+                        (activado.indice, mod.id, nuevo))
                 }
-                if let romfs = hecho.romfs { romfsDirs.append(romfs.path) }
-                if let sd = hecho.sd { sdDirs.append(sd.path) }
-                if let exefs = hecho.exefs { exefsDirs.append(exefs.path) }
-                if hecho.codigoBinario {
-                    notas.append("«\(mod.nombre)» trae código "
+                // r204 (06-9): romfs/sd/exefs/codigo/
+                // trucos/dlc del hecho se releian en
+                // las zonas, el nombre seguro y cada
+                // nota por mod (hasta 256); una vez.
+                let romfsHecho = hecho.romfs
+                let sdHecho = hecho.sd
+                let exefsHecho = hecho.exefs
+                let codigoHecho = hecho.codigoBinario
+                let trucosHecho = hecho.trucosDeMod
+                let dlcHecho = hecho.dlc
+                if let romfs = romfsHecho { romfsDirs.append(romfs.path) }
+                if let sd = sdHecho { sdDirs.append(sd.path) }
+                if let exefs = exefsHecho { exefsDirs.append(exefs.path) }
+                // r187 (06-6): el nombre seguro del mod se
+                // recalculaba por cada nota (hasta cinco por
+                // mod); una vez y solo si alguna nota sale,
+                // mismos textos.
+                let nombreSeguroMod = (codigoHecho // r204 (06-9)
+                    || mod.kitPort != nil || trucosHecho
+                    || dlcHecho
+                    || (romfsHecho == nil && sdHecho == nil
+                        && exefsHecho == nil))
+                    ? textoSeguroAcotado(mod.nombre, maximo: 128)
+                    : ""
+                if codigoHecho { // r204 (06-9)
+                    notas.append("«\(nombreSeguroMod)» trae código "
                         + "(exefs o plugin .nro/skyline): no entra "
                         + "en el arranque normal, necesita "
                         + "construcción con mods.")
@@ -3442,67 +7591,123 @@ enum ModsYTrucosAplicados {
                     // implementado en iOS: se escenifica el
                     // mod tal cual y decir «se convierte»
                     // fingía la conversión.
-                    notas.append("«\(mod.nombre)» tiene kit de "
+                    notas.append("«\(nombreSeguroMod)» tiene kit de "
                         + "mods, pero su receta aún no se "
                         + "aplica en iOS: se escenifica sin "
                         + "convertir, como viene.")
                 }
-                if hecho.trucosDeMod {
-                    notas.append("Los trucos de «\(mod.nombre)» aún no "
+                if trucosHecho { // r204 (06-9)
+                    notas.append("Los trucos de «\(nombreSeguroMod)» aún no "
                         + "se fusionan con los importados.")
                 }
-                if hecho.dlc {
-                    notas.append("«\(mod.nombre)» trae archivos de "
+                if dlcHecho { // r204 (06-9)
+                    notas.append("«\(nombreSeguroMod)» trae archivos de "
                         + "un DLC y ese romfs no se aplica al juego "
                         + "base (sin índice AOC no hay DM_AOC_OVERLAY "
                         + "que emitir).")
                 }
-                if hecho.romfs == nil, hecho.sd == nil,
-                   hecho.exefs == nil, !hecho.codigoBinario, !hecho.dlc {
-                    notas.append("«\(mod.nombre)» no trae romfs, SD ni "
+                if romfsHecho == nil, sdHecho == nil, // r204 (06-9)
+                   exefsHecho == nil, !codigoHecho, !dlcHecho {
+                    notas.append("«\(nombreSeguroMod)» no trae romfs, SD ni "
                         + "parches que aplicar.")
                 }
             } catch let fallo as FalloMod {
                 marcarNoAplicado(mod, en: raiz)
-                fallos.append("«\(mod.nombre)»: \(fallo.texto)")
+                fallos.append("«\(textoSeguroAcotado(mod.nombre, maximo: 128))»: \(fallo.texto)")
             } catch {
                 marcarNoAplicado(mod, en: raiz)
-                fallos.append("«\(mod.nombre)»: "
+                fallos.append("«\(textoSeguroAcotado(mod.nombre, maximo: 128))»: "
                     + motivoErrorArchivo(error))
             }
         }
+        if !bookmarksNuevos.isEmpty {
+            var modsLocales = tienda.superficie.mods
+            var huboCambio = false
+            for nuevo in bookmarksNuevos {
+                // r200 (06-8): nuevo.indice y la fila
+                // modsLocales[indice] se releian en
+                // guarda, id, juego y asignacion.
+                let indiceNuevo = nuevo.indice
+                guard modsLocales.indices.contains(indiceNuevo)
+                else { continue }
+                let modLocal = modsLocales[indiceNuevo]
+                guard modLocal.id == nuevo.id,
+                      modLocal.juegoID == juegoID
+                else { continue }
+                modsLocales[indiceNuevo].bookmark =
+                    nuevo.bookmark
+                huboCambio = true
+            }
+            if huboCambio {
+                tienda.superficie.mods = modsLocales
+            }
+        }
         var manuales: [String] = []
-        let emitidoRomfs = emitir(
-            clave: "DM_ROMFS_OVERLAY", dirs: romfsDirs,
-            tienda: tienda, juegoID: juegoID, manuales: &manuales)
-        let emitidoSD = emitir(
-            clave: "DM_SDCARD_OVERLAY", dirs: sdDirs,
-            tienda: tienda, juegoID: juegoID, manuales: &manuales)
-        let emitidoExefs = emitir(
-            clave: "DM_EXEFS_PATCHES", dirs: exefsDirs,
-            tienda: tienda, juegoID: juegoID, manuales: &manuales)
+        // r192 (06-3): las tres claves partian el entorno
+        // extra, lo reescribian y lo asignaban (publicando
+        // y rearmando el guardado) una vez cada una, y la
+        // cache de ids de mods se rehacia por clave; una
+        // sola pasada sobre las lineas y una asignacion
+        // al final, mismo texto y mismos manuales.
+        var emitidoRomfs = false
+        var emitidoSD = false
+        var emitidoExefs = false
+        if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
+            var lineas = ModKits.trozosEnv(
+                ajustes.wrappedValue.entornoExtra)
+            var cambioEnv = false
+            var idsModsCache: Set<String>?
+            emitidoRomfs = emitir(
+                clave: "DM_ROMFS_OVERLAY", dirs: romfsDirs,
+                tienda: tienda, juegoID: juegoID,
+                manuales: &manuales, lineas: &lineas,
+                cambio: &cambioEnv, idsCache: &idsModsCache)
+            emitidoSD = emitir(
+                clave: "DM_SDCARD_OVERLAY", dirs: sdDirs,
+                tienda: tienda, juegoID: juegoID,
+                manuales: &manuales, lineas: &lineas,
+                cambio: &cambioEnv, idsCache: &idsModsCache)
+            emitidoExefs = emitir(
+                clave: "DM_EXEFS_PATCHES", dirs: exefsDirs,
+                tienda: tienda, juegoID: juegoID,
+                manuales: &manuales, lineas: &lineas,
+                cambio: &cambioEnv, idsCache: &idsModsCache)
+            if let nuevo = ModKits.reescribirEnv(
+                lineas, cambio: cambioEnv,
+                original: ajustes.wrappedValue.entornoExtra) {
+                ajustes.wrappedValue.entornoExtra = nuevo
+            }
+        }
         let sinDondeEmitir = tienda.ajustesDeJuego(id: juegoID) == nil
             && (!romfsDirs.isEmpty || !sdDirs.isEmpty
                 || !exefsDirs.isEmpty)
         var partes: [String] = []
+        // r139 (06-7): capas, manuales, notas acotadas y resumen.
+        partes.reserveCapacity(manuales.count + 27)
         if activados.isEmpty {
             partes.append("Sin mods activados: no se emite la capa "
                           + "y el próximo arranque va sin mods.")
         } else {
             if !romfsDirs.isEmpty, emitidoRomfs {
-                partes.append("RomFS de \(romfsDirs.count) mod(s) "
+                partes.append("RomFS de "
+                    + textoCantidad(romfsDirs.count,
+                                    "mod", "mods") + " "
                     + "escenificado y emitido como DM_ROMFS_OVERLAY "
                     + "en orden (el de arriba gana): el motor lo lee "
                     + "al arrancar, desde el próximo arranque.")
             }
             if !sdDirs.isEmpty, emitidoSD {
                 partes.append("Archivos de tarjeta SD de "
-                    + "\(sdDirs.count) mod(s) emitidos como "
+                    + textoCantidad(sdDirs.count,
+                                    "mod", "mods")
+                    + " emitidos como "
                     + "DM_SDCARD_OVERLAY para el próximo arranque.")
             }
             if !exefsDirs.isEmpty, emitidoExefs {
-                partes.append("Parches exefs de \(exefsDirs.count) "
-                    + "mod(s) escenificados y emitidos como "
+                partes.append("Parches exefs de "
+                    + textoCantidad(exefsDirs.count,
+                                    "mod", "mods")
+                    + " escenificados y emitidos como "
                     + "DM_EXEFS_PATCHES, pero el constructor de iOS "
                     + "aún no lee esa variable: hoy no se aplican, "
                     + "hace falta construir con mods.")
@@ -3523,20 +7728,37 @@ enum ModsYTrucosAplicados {
         // enteros en el texto de estado de cada render.
         partes += notas.prefix(20)
         if notas.count > 20 {
-            partes.append("Y \(notas.count - 20) nota(s) más "
+            partes.append("Y "
+                          + textoCantidad(notas.count - 20,
+                                          "nota", "notas")
+                          + " más "
                           + "de mods.")
         }
         if activadosFuera > 0 {
-            fallos.append("\(activadosFuera) mod(s) activado(s) "
-                          + "pasan del tope de 256 procesados")
+            fallos.append(
+                textoCantidad(activadosFuera,
+                              "mod activado", "mods activados")
+                + (activadosFuera == 1 ? " pasa" : " pasan")
+                + " del tope de 256 procesados")
         }
         if !fallos.isEmpty {
-            var resumen = fallos.prefix(20)
-                .joined(separator: "; ")
-            if fallos.count > 20 {
-                resumen += "; y \(fallos.count - 20) fallo(s) más"
+            // r184 (06-7): joined y luego «No aplicado: »
+            // + resumen + «.» copiaban el resumen entero;
+            // directo, mismo texto.
+            var resumen = "No aplicado: "
+            var primeroFallo = true
+            for fallo in fallos.prefix(20) {
+                if !primeroFallo { resumen += "; " }
+                resumen += fallo
+                primeroFallo = false
             }
-            partes.append("No aplicado: " + resumen + ".")
+            if fallos.count > 20 {
+                resumen += "; y "
+                    + textoCantidad(fallos.count - 20,
+                                    "fallo", "fallos") + " más"
+            }
+            resumen += "."
+            partes.append(resumen)
         }
         return partes.joined(separator: " ")
     }
@@ -3557,16 +7779,51 @@ enum ModsYTrucosAplicados {
     /// borra. Sin escribir a través de enlaces.
     static let marcaNoAplicado = ".peanuts-no-aplicado"
 
-    private static func marcarNoAplicado(_ mod: ModJuego,
-                                         en raiz: URL) {
+    private static func marcarNoAplicado(
+        _ mod: ModJuego, en raiz: URL,
+        apartados: Set<String>? = nil) {
         guard PartidasJuegoView.componenteSeguro(mod.id),
-              mod.id.utf8.count <= 200,
+              mod.id.utf8.prefix(201).count <= 200, // r165 (06-3): id guardado contado entero por mod
               !mod.id.contains(":"),
               !PartidasJuegoView.esEnlace(raiz)
         else { return }
         let destino = raiz.appendingPathComponent(
             mod.id, isDirectory: true)
         guard !PartidasJuegoView.esEnlace(destino) else { return }
+        // Sin destino pero con un apartado recuperable
+        // (.viejo-<id>-<uuid>) no se crea la carpeta de
+        // la marca (r104): crearla bloqueaba la
+        // recuperación de la limpieza y esta borraba el
+        // staging bueno, que puede ser la única copia.
+        // La limpieza lo devuelve y entonces la marca
+        // entra en el staging recuperado si sigue sin
+        // aplicarse.
+        if !FileManager.default.fileExists(atPath: destino.path) {
+            // r123 (06-6): con los apartados ya recogidos por
+            // quien llama no se reenumera la raíz por mod.
+            if let apartados {
+                if apartados.contains(
+                    ModKits.claveAPFSResumida(mod.id)) {
+                    return
+                }
+            } else {
+                let prefijo = ".viejo-"
+                    + ModKits.plegadoAPFS(mod.id) + "-"
+                let enumerador = FileManager.default.enumerator(
+                    at: raiz, includingPropertiesForKeys: nil)
+                var examinados = 0
+                while let hijo = enumerador?.nextObject() as? URL {
+                    enumerador?.skipDescendants()
+                    examinados += 1
+                    if examinados > 100_000 { break }
+                    if ModKits.prefijoPlegadoAPFS(
+                            hijo.lastPathComponent, prefijo),
+                       !PartidasJuegoView.esEnlace(hijo) {
+                        return
+                    }
+                }
+            }
+        }
         try? FileManager.default.createDirectory(
             at: destino, withIntermediateDirectories: true)
         guard !PartidasJuegoView.esEnlace(destino) else { return }
@@ -3581,7 +7838,7 @@ enum ModsYTrucosAplicados {
     /// o el orden solo cambia la línea del overlay.
     private static func escenificar(
         _ mod: ModJuego, juegoID: String, en raiz: URL,
-        buildsModulos: [String],
+        buildsModulos: [String], buildsFirma: String,
         buildPrincipal: String?) throws -> Escenificado {
         guard let bookmark = mod.bookmark else {
             throw FalloMod(texto: "sin marcador del archivo elegido "
@@ -3641,7 +7898,7 @@ enum ModsYTrucosAplicados {
         // un id guardado de 250 bytes pasaba como carpeta
         // y cada escenificado fallaba al crear el trabajo.
         guard PartidasJuegoView.componenteSeguro(mod.id),
-              mod.id.utf8.count <= 200,
+              mod.id.utf8.prefix(201).count <= 200, // r165 (06-3): id guardado contado entero por mod
               !mod.id.contains(":") else {
             throw FalloMod(texto: "su identificador guardado no es "
                 + "una carpeta válida; quítalo y añádelo otra vez")
@@ -3676,13 +7933,24 @@ enum ModsYTrucosAplicados {
             // del mismo tamaño dejaba la firma igual y lo
             // escenificado viejo.
             var lineasFirma: [String] = []
+            // r180 (06-10): hasta 200.000 lineas sin
+            // reserva inicial; acotada, mismas lineas.
+            lineasFirma.reserveCapacity(1024)
+            var bytesFirma = 0
+            // r152 (06-5): el corte del prefijo (hasSuffix y
+            // utf8.count de la raiz) se recalculaba por hijo,
+            // hasta 200.000 en cada sincronizacion.
+            let rutaFirma = url.path // r162 (06-5)
+            let corteFirma = rutaFirma.utf8.count
+                + (rutaFirma.utf8.last == 47 ? 0 : 1)
             var visitadosFirma = 0
             var lecturaIncompleta = false
             guard let enumerador = fm.enumerator(
                 at: url,
                 includingPropertiesForKeys: [.fileSizeKey,
                     .contentModificationDateKey, .isRegularFileKey,
-                    .creationDateKey],
+                    .creationDateKey, .isDirectoryKey,
+                    .isSymbolicLinkKey],
                 errorHandler: { _, _ in
                     lecturaIncompleta = true
                     return false
@@ -3701,19 +7969,57 @@ enum ModsYTrucosAplicados {
                 let v = try? hijo.resourceValues(
                     forKeys: [.fileSizeKey,
                         .contentModificationDateKey, .isRegularFileKey,
-                        .creationDateKey])
-                if v?.isRegularFile == true {
-                    // Mismo tope que al escenificar: sin él,
-                    // la firma de una carpeta con millones de
-                    // archivos se construía entera (y se
-                    // ordenaba) en cada sincronización antes
-                    // de llegar al tope de entradas.
-                    guard lineasFirma.count < 200_000 else {
-                        throw FalloMod(texto: "trae demasiados archivos")
-                    }
-                    let relativo = String(hijo.path.dropFirst(
-                        url.path.hasSuffix("/") ? url.path.count
-                                                : url.path.count + 1))
+                        .creationDateKey, .isDirectoryKey,
+                        .isSymbolicLinkKey])
+                // Carpetas y enlaces/especiales también
+                // firman (r105, 05-5): añadir una carpeta
+                // vacía no cambiaba la huella y el staging
+                // viejo se servía sin ella (o con una ya
+                // retirada); un enlace añadido saltaba la
+                // enumeración que lo rechaza. El destino
+                // de un enlace no se cuenta.
+                // r169 (06-4): las tres ramas (enlace/
+                // especial, carpeta, archivo) repetían
+                // guarda, relativo y presupuesto por hijo
+                // (hasta 200.000 en cada sincronización), y
+                // el relativo se contaba entero para la
+                // suma con tope. Una vez, con prefijo hasta
+                // pasar el tope; mismas líneas de firma y
+                // mismos lanzamientos en el mismo orden.
+                if v?.isSymbolicLink == true {
+                    enumerador.skipDescendants()
+                }
+                guard lineasFirma.count < 200_000 else {
+                    throw FalloMod(texto: "trae demasiados archivos")
+                }
+                let relativo = String(decoding:
+                    hijo.path.utf8.dropFirst(corteFirma),
+                    as: UTF8.self) // r148 (06-7)
+                // r147 (06-1): sin presupuesto de bytes,
+                // 200.000 relativos con un prefijo común
+                // largo se retenían enteros y se
+                // ordenaban comparando el prefijo en
+                // cada comparación, en cada
+                // sincronización y antes del juicio de
+                // nombres (suma <=32 MiB) de las
+                // entradas. El mismo presupuesto, aquí.
+                let bytesRelativo = relativo.utf8.prefix(
+                    (32 << 20) - bytesFirma + 1).count // r169 (06-4)
+                bytesFirma += bytesRelativo
+                guard bytesFirma <= 32 << 20 else {
+                    throw FalloMod(
+                        texto: "trae nombres demasiado "
+                            + "largos en conjunto")
+                }
+                if v?.isSymbolicLink == true
+                    || (v?.isRegularFile != true
+                        && v?.isDirectory != true) {
+                    lineasFirma.append(
+                        "x\(bytesRelativo):\(relativo)")
+                } else if v?.isDirectory == true {
+                    lineasFirma.append(
+                        "d\(bytesRelativo):\(relativo)")
+                } else {
                     // Relativo con longitud: un nombre con
                     // salto y «|tamaño|fecha» forjaba la
                     // huella de otro árbol y el acierto de
@@ -3726,7 +8032,7 @@ enum ModsYTrucosAplicados {
                     // firma acertaba y el staging viejo
                     // (y su puerta) seguía aplicado.
                     lineasFirma.append(
-                        "\(relativo.utf8.count):\(relativo)"
+                        "\(bytesRelativo):\(relativo)"
                         + "|\(v?.fileSize ?? 0)|"
                         + "\(v?.contentModificationDate?.timeIntervalSince1970 ?? 0)|"
                         + "\((v?.creationDate?.timeIntervalSince1970) ?? 0)")
@@ -3742,8 +8048,12 @@ enum ModsYTrucosAplicados {
             // Hash por líneas (r94): el unido de
             // 200.000 líneas y su Data se construían
             // en cada sincronización.
+            // r163 (06-1): sorted() copiaba las hasta
+            // 200.000 líneas antes de ordenar; en el
+            // sitio (es su último uso), mismo orden.
+            lineasFirma.sort()
             huellaCarpeta = "|" + ModKits.sha256HexLineas(
-                lineasFirma.sorted())
+                lineasFirma)
         }
         // Versión del escenificado en la firma: sin ella, un
         // arreglo de qué entra en el staging (la SD junto a
@@ -3843,6 +8153,11 @@ enum ModsYTrucosAplicados {
         // en el overlay, su «romfſ» como SD o su parche
         // «.ipſ» sin juzgar acertaba la caché y nunca
         // se reescenificaba ni pasaba la puerta nueva.
+        // La 23: las carpetas vacías del mod se
+        // escenifican y entran en el manifiesto (r106,
+        // 05-2); sin subirla, la caché servía el staging
+        // sin ellas y su manifiesto no casaba con el
+        // nuevo en disco.
         let componentesFirma = [
             url.lastPathComponent,
             "\(valores?.fileSize ?? 0)",
@@ -3853,15 +8168,45 @@ enum ModsYTrucosAplicados {
             // 22; lo ya escenificado se rehace una vez.
             "\((valores?.creationDate?.timeIntervalSince1970) ?? 0)",
             huellaCarpeta,
-            buildsModulos.sorted().joined(separator: ","),
+            buildsFirma, // r166 (06-4)
             buildPrincipal ?? "",
             mod.kitPort ?? "",
             mod.nombreArchivo ?? "",
             juegoID,
         ]
-        let firma = "escenificado-22|" + ModKits.sha256Hex(Data(
-            componentesFirma.map { "\($0.utf8.count):\($0)" }
-                .joined(separator: "\n").utf8))
+        // r163 (06-8): map+joined construía la cadena
+        // entera y Data la copiaba otra vez en cada
+        // sincronización; Data con reserva, mismos bytes.
+        // r165 (06-7): cada componente se contaba
+        // entero dos veces (reserva y prefijo «n:»),
+        // con nombreArchivo/juegoID guardados de
+        // megas por sincronización; una vez.
+        // r173 (06-2): los componentes se copiaban
+        // enteros a un Data (nombreArchivo/juegoID
+        // guardados de megas) solo para hashearlo;
+        // en flujo sobre los bytes contiguos, misma
+        // firma.
+        var contextoFirma = SHA256()
+        for (i, componente) in componentesFirma.enumerated() {
+            if i > 0 {
+                var salto: UInt8 = 0x0A
+                withUnsafeBytes(of: &salto) {
+                    contextoFirma.update(bufferPointer: $0)
+                }
+            }
+            var prefijo = "\(componente.utf8.count):"
+            prefijo.withUTF8 { bytes in
+                contextoFirma.update(
+                    bufferPointer: UnsafeRawBufferPointer(bytes))
+            }
+            var componente = componente
+            componente.withUTF8 { bytes in
+                contextoFirma.update(
+                    bufferPointer: UnsafeRawBufferPointer(bytes))
+            }
+        }
+        let firma = "escenificado-23|"
+            + ModKits.hexMinusculas(contextoFirma.finalize())
         let marca = destino.appendingPathComponent(".peanuts-firma")
         // Tope por encima del manifiesto posible (nombres
         // hasta 32 MiB más zona y bytes por línea): con
@@ -3875,15 +8220,15 @@ enum ModsYTrucosAplicados {
         // en cada sincronización, y el conteo no
         // paraba al pasar el tope.
         let prefijoMarca = Array((firma + "\n").utf8)
-        func marcaVale(_ datos: Data) -> Bool {
+        func marcaVale(_ datos: Data) -> Int {
             guard datos.starts(with: prefijoMarca)
-            else { return false }
+            else { return -1 }
             var saltos = 0
             for byte in datos where byte == 0x0A {
                 saltos += 1
-                if saltos > 200_002 { return false }
+                if saltos > 200_002 { return -1 }
             }
-            return true
+            return saltos
         }
         // Saltos contados antes de partir (r66,
         // ahora en marcaVale con corte): una marca
@@ -3892,7 +8237,8 @@ enum ModsYTrucosAplicados {
         // millones de líneas y su Set en cada
         // sincronización.
         if let datosMarca = marca.datosSiNoPasaDe(40 << 20),
-           marcaVale(datosMarca),
+           case let saltosMarca = marcaVale(datosMarca),
+           saltosMarca >= 0,
            let guardada = String(data: datosMarca,
                                  encoding: .utf8) {
             // Sin copiar cada línea a String dos
@@ -3900,9 +8246,15 @@ enum ModsYTrucosAplicados {
             // de hasta 200.002 cadenas y el
             // manifiesto filtraba y copiaba otra
             // vez al Set.
-            let restoMarca = guardada.dropFirst(firma.count + 1)
-                .split(separator: "\n",
-                       omittingEmptySubsequences: false)
+            // r173 (06-3): split materializaba el
+            // array de hasta 200.002 líneas por
+            // sincronización; corte a corte abajo,
+            // mismas líneas con vacías.
+            // r186 (06-7): firma.count contaba
+            // grafemas por sincronización; la firma
+            // son 16 + 64 hex, más el salto: 81.
+            let restoMarca = guardada.dropFirst(81)
+            let corteFila = restoMarca.firstIndex(of: "\n")
             // La fila de marcas buena trae 5 bytes
             // («0|1|0»): sin tope, una marca tocada con
             // esa fila de 40 MiB de «a|a|a…» y la firma
@@ -3913,10 +8265,15 @@ enum ModsYTrucosAplicados {
             // no vale y se reescenifica, como con
             // cualquier marca que no casa: lo aplicado
             // es lo mismo, solo se pierde la caché.
-            let filaMarcas = restoMarca.first ?? ""
-            let marcas = filaMarcas.utf8.count <= 64
+            let filaMarcas = corteFila.map {
+                restoMarca[..<$0]
+            } ?? restoMarca[...]
+            // r164 (06-9): utf8.count recorría la fila
+            // entera (hasta 40 MiB tocada) en cada
+            // sincronización para juzgar <= 64, y map
+            // copiaba los tres trozos a String.
+            let marcas = filaMarcas.utf8.prefix(65).count <= 64
                 ? filaMarcas.split(separator: "|")
-                    .map(String.init)
                 : []
             // Manifiesto de lo escenificado (zona/ruta|bytes):
             // si falta un archivo, sobra otro o cambió de
@@ -3924,19 +8281,46 @@ enum ModsYTrucosAplicados {
             // esto, borrar un archivo del staging dejaba el
             // overlay incompleto diciendo que estaba aplicado.
             var manifiesto: Set<String> = []
+            // r177 (06-8): reservaba para las 200.000 lineas de
+            // la marca aunque sean vacias o repetidas.
             manifiesto.reserveCapacity(
-                min(restoMarca.count, 200_000))
-            for linea in restoMarca.dropFirst()
-            where !linea.isEmpty {
-                manifiesto.insert(String(linea))
+                min(saltosMarca, 1024)) // r182 (06-8)
+            var restoLineas: Substring? = corteFila.map {
+                restoMarca[restoMarca.index(after: $0)...]
             }
-            var enDisco: Set<String> = []
+            while let actual = restoLineas {
+                let corte = actual.firstIndex(of: "\n")
+                let linea = corte.map { actual[..<$0] }
+                    ?? actual[...]
+                if !linea.isEmpty {
+                    manifiesto.insert(String(linea))
+                }
+                restoLineas = corte.map {
+                    actual[actual.index(after: $0)...]
+                }
+            }
+            // r175 (06-4): enDisco era un segundo conjunto de
+            // hasta 200.000 lineas y sus marcadores
+            // "\u{1}demasiados"/"\u{1}especial" podian venir
+            // literalmente en una marca artesanal e igualar el
+            // conjunto con un staging invalido. Se consume el
+            // manifiesto linea a linea: lo que sobra en disco,
+            // falta o es especial invalida, y se para ahi.
+            var discoInvalido = false
+            var enDiscoCuenta = 0
+            var hayRomfs = false
+            var haySdcard = false
+            var hayExefs = false
             var visitadosDisco = 0
             carpetas: for carpeta in ["romfs", "sdcard",
                                       "exefs-patches"] {
                 let dir = destino.appendingPathComponent(
                     carpeta, isDirectory: true)
                 var lecturaIncompleta = false
+                // r156 (06-3): dir.path.utf8.count se
+                // recalculaba por hijo (hasta 200.000 entre
+                // las tres zonas); una vez por zona.
+                let corteDir = dir.path.utf8.count + 1
                 let enumerador = fm.enumerator(
                     at: dir, includingPropertiesForKeys: [
                         .isRegularFileKey, .fileSizeKey],
@@ -3947,7 +8331,7 @@ enum ModsYTrucosAplicados {
                 while let hijo = enumerador?.nextObject() as? URL {
                     visitadosDisco += 1
                     if visitadosDisco > 200_000 {
-                        enDisco.insert("\u{1}demasiados")
+                        discoInvalido = true
                         break carpetas
                     }
                     let v = try? hijo.resourceValues(forKeys: [
@@ -3960,7 +8344,36 @@ enum ModsYTrucosAplicados {
                     if v?.isSymbolicLink == true
                         || !(v?.isRegularFile == true
                              || v?.isDirectory == true) {
-                        enDisco.insert("\u{1}especial")
+                        discoInvalido = true
+                        break carpetas
+                    }
+                    if v?.isDirectory == true {
+                        // Carpetas en el manifiesto (r106,
+                        // 05-2): borrar una vacía del
+                        // staging no invalidaba la caché y
+                        // el overlay la perdía en silencio.
+                        guard enDiscoCuenta < 200_000 else {
+                            discoInvalido = true
+                            break carpetas
+                        }
+                        let relativoDir = String(decoding:
+                            hijo.path.utf8.dropFirst(corteDir),
+                            as: UTF8.self) // r148 (06-7)
+                        guard manifiesto.remove(
+                            "\(carpeta)/\(relativoDir)/|")
+                            != nil
+                        else {
+                            discoInvalido = true
+                            break carpetas
+                        }
+                        enDiscoCuenta += 1
+                        if carpeta == "romfs" {
+                            hayRomfs = true
+                        } else if carpeta == "sdcard" {
+                            haySdcard = true
+                        } else {
+                            hayExefs = true
+                        }
                         continue
                     }
                     guard v?.isRegularFile == true else { continue }
@@ -3968,21 +8381,37 @@ enum ModsYTrucosAplicados {
                     // el conjunto en disco no crece sin fin;
                     // pasado el tope la caché no vale y se
                     // reescenifica (que sí tiene tope).
-                    guard enDisco.count < 200_000 else {
-                        enDisco.insert("\u{1}demasiados")
-                        continue
+                    guard enDiscoCuenta < 200_000 else {
+                        discoInvalido = true
+                        break carpetas
                     }
-                    let relativo = String(hijo.path.dropFirst(
-                        dir.path.count + 1))
-                    enDisco.insert(
+                    let relativo = String(decoding:
+                        hijo.path.utf8.dropFirst(corteDir),
+                        as: UTF8.self) // r148 (06-7)
+                    guard manifiesto.remove(
                         "\(carpeta)/\(relativo)|\(v?.fileSize ?? 0)")
+                        != nil
+                    else {
+                        discoInvalido = true
+                        break carpetas
+                    }
+                    enDiscoCuenta += 1
+                    if carpeta == "romfs" {
+                        hayRomfs = true
+                    } else if carpeta == "sdcard" {
+                        haySdcard = true
+                    } else {
+                        hayExefs = true
+                    }
                 }
                 if lecturaIncompleta,
                    fm.fileExists(atPath: dir.path) {
-                    enDisco.insert("\u{1}especial")
+                    discoInvalido = true
+                    break carpetas
                 }
             }
-            if marcas.count == 3, manifiesto == enDisco {
+            if marcas.count == 3, !discoInvalido,
+               manifiesto.isEmpty {
                 // Aplicado de verdad: fuera la marca de
                 // no-aplicado de un fallo anterior (el
                 // cambio de carpeta ya la dejaba fuera,
@@ -3995,25 +8424,18 @@ enum ModsYTrucosAplicados {
                 hecho.codigoBinario = marcas[0] == "1"
                 hecho.trucosDeMod = marcas[1] == "1"
                 hecho.dlc = marcas[2] == "1"
-                // Zonas desde lo ya enumerado (r94):
-                // tieneArchivos reenumeraba las tres
-                // zonas que la pasada de manifiesto
-                // acababa de recorrer. Con manifiesto
-                // == enDisco, una zona tiene archivos
-                // si el manifiesto trae alguna línea
-                // suya; el «true por lectura
-                // incompleta» de tieneArchivos no
-                // puede darse aquí, porque eso mete
-                // «\u{1}especial» en enDisco y el
-                // manifiesto no casaría.
-                for (clave, carpeta) in [("romfs", "romfs"),
-                                         ("sd", "sdcard"),
-                                         ("exefs", "exefs-patches")] {
+                // Zonas desde lo ya enumerado (r94): los
+                // booleanos salen de las lineas casadas al
+                // consumir el manifiesto (r175, 06-4); con la
+                // cache valida, una zona tiene linea suya si
+                // y solo si se caso alguna de esa carpeta.
+                for (clave, carpeta, presente) in [
+                    ("romfs", "romfs", hayRomfs),
+                    ("sd", "sdcard", haySdcard),
+                    ("exefs", "exefs-patches", hayExefs)] {
                     let dir = destino.appendingPathComponent(
                         carpeta, isDirectory: true)
-                    guard manifiesto.contains(where: {
-                        $0.hasPrefix(carpeta + "/")
-                    }) else { continue }
+                    guard presente else { continue }
                     if clave == "romfs" { hecho.romfs = dir }
                     if clave == "sd" { hecho.sd = dir }
                     if clave == "exefs" { hecho.exefs = dir }
@@ -4028,11 +8450,28 @@ enum ModsYTrucosAplicados {
         // libre, y el staging anterior se borraba antes de
         // copiar: un mod enorme llenaba el disco y dejaba
         // al juego sin el staging que sí funcionaba.
-        var entradas: [(nombre: String, datos: Data?, archivo: URL?)] = []
+        // Con las carpetas (r106, 05-2): solo entraban
+        // archivos y una carpeta vacía del romfs se
+        // perdía al escenificar (y un mod solo con
+        // romfs/<vacía> se registraba, porque
+        // nombresDelMod sí las lista, y al escenificar
+        // caía por «sin disposición»).
+        var entradas: [(nombre: String, datos: Data?,
+                        archivo: URL?, carpeta: Bool)] = []
         var bytesEntradas: Int64 = 0
         func sumaBytes(_ n: Int64) {
             bytesEntradas = n > (1 << 62) - bytesEntradas
                 ? 1 << 62 : bytesEntradas + max(n, 0)
+        }
+        // Extracción temporal del zip (r104), fuera al
+        // salir se escenifique o no: si el proceso muere
+        // a mitad, la limpieza de la próxima
+        // sincronización la retira como hijo no vivo.
+        var carpetaExtraida: URL?
+        defer {
+            if let carpetaExtraida {
+                try? fm.removeItem(at: carpetaExtraida)
+            }
         }
         if esCarpeta.boolValue {
             var visitados = 0
@@ -4047,14 +8486,40 @@ enum ModsYTrucosAplicados {
                 }) else {
                 throw FalloMod(texto: "no se pudo leer la carpeta del mod")
             }
+            var bytesNombres = 0
+            // r156 (06-2): el mismo corte por hijo al
+            // escenificar la carpeta (hasta 200.000); una vez,
+            // como corteFirma.
+            // r168 (06-9): url.path se reconstruía tres
+            // veces para el corte; una, mismo corte.
+            let rutaEntradas = url.path
+            let corteEntradas = rutaEntradas.utf8.count
+                + (rutaEntradas.utf8.last == 47 ? 0 : 1)
             while let hijo = enumerador.nextObject() as? URL {
                 visitados += 1
                 guard visitados <= 200_000 else {
                     throw FalloMod(texto: "trae demasiados archivos")
                 }
-                let relativo = String(hijo.path.dropFirst(
-                    url.path.hasSuffix("/") ? url.path.count
-                                            : url.path.count + 1))
+                let relativo = String(decoding:
+                    hijo.path.utf8.dropFirst(corteEntradas),
+                    as: UTF8.self) // r148 (06-7)
+                // r147 (06-1): el juicio de nombres (cada
+                // uno <=1024, suma <=32 MiB) llegaba tras
+                // materializar todas las entradas; el mismo
+                // veredicto y texto, al enumerar.
+                // r165 (06-9): el relativo se contaba
+                // entero dos veces por hijo (200.000);
+                // prefix basta: pasado 1024 se rechaza
+                // igual y la suma no se usa.
+                let bytesRelativo =
+                    relativo.utf8.prefix(1025).count
+                bytesNombres += bytesRelativo
+                guard bytesRelativo <= 1024,
+                      bytesNombres <= 32 << 20 else {
+                    throw FalloMod(
+                        texto: "trae un nombre de archivo "
+                            + "con caracteres de control")
+                }
                 let valoresHijo = try? hijo.resourceValues(
                     forKeys: [.isRegularFileKey,
                               .isSymbolicLinkKey,
@@ -4072,7 +8537,9 @@ enum ModsYTrucosAplicados {
                 }
                 if valoresHijo?.isRegularFile == true {
                     sumaBytes(Int64(valoresHijo?.fileSize ?? 0))
-                    entradas.append((relativo, nil, hijo))
+                    entradas.append((relativo, nil, hijo, false))
+                } else if valoresHijo?.isDirectory == true {
+                    entradas.append((relativo, nil, nil, true))
                 }
                 if entradas.count > 200_000 {
                     throw FalloMod(texto: "trae demasiados archivos")
@@ -4082,55 +8549,181 @@ enum ModsYTrucosAplicados {
                 throw FalloMod(
                     texto: "no se pudo leer la carpeta del mod completa")
             }
-        } else if url.pathExtension.lowercased() == "zip" {
+        } else if ModsYTrucosAplicados.esExtensionZip(url) {
+            // En flujo entrada a entrada (r104), como al
+            // restaurar partidas (r103): antes el zip
+            // entero, su copia a bytes y todas las
+            // entradas descomprimidas vivían en memoria
+            // a la vez (~1,5 GiB en el tope de 512 MiB)
+            // y escenificar moría por jetsam en su
+            // propio límite declarado. Cada entrada se
+            // vuelca a un archivo temporal nombrado por
+            // índice —el nombre del zip nunca es ruta,
+            // así duplicados, «\» y componentes largos
+            // se juzgan como antes en disposición,
+            // puerta y staging— y de ahí se copia al
+            // staging como una carpeta. Mismos topes.
             // Sin tamaño en disco no es «0»: un FIFO o un
             // archivo que crece se cargaba entero sin tope.
-            guard let datos = url.datosSiNoPasaDe(512 << 20) else {
-                throw FalloMod(texto: "el zip pasa de 512 MiB o no "
-                    + "se pudo leer, y en iOS aún no se escenifica "
-                    + "sin cargarlo entero; añádelo descomprimido "
+            let tamanoZip = valores?.fileSize ?? Int.max
+            guard tamanoZip <= 512 << 20 else {
+                throw FalloMod(texto: "el zip pasa de 512 MiB "
+                    + "o no se pudo leer; añádelo descomprimido "
                     + "como carpeta")
             }
-            guard
-                  ModKits.totalDescomprimidoEnZip(
-                      datos, maximo: 512 << 20,
-                      maximoEntradas: 200_000),
-                  let leidas = try? ZipPnc.leer(
-                      datos, maximoTotal: 512 << 20,
-                      maximoEntradas: 200_000) else {
-                throw FalloMod(texto: "ese zip no se puede leer "
-                    + "o descomprime más de 512 MiB; añádelo "
-                    + "descomprimido como carpeta")
-            }
-            // «..» en cualquier entrada (también de
-            // carpeta) rechaza el zip entero, como
-            // extractZip del original: aquí la de
-            // «../romfs/…» se filtraba como oculta en la
-            // disposición y el resto se escenificaba, y
-            // la de dentro del contenido tumbaba el
-            // staging con otro motivo. Sin escape
-            // demostrado (nunca escenificaba ni la
-            // juzgaba la puerta porque tampoco entraba),
-            // pero la paridad es rechazarlo entero.
-            guard !leidas.contains(where: { entrada in
-                entrada.nombre
-                    .replacingOccurrences(of: "\\", with: "/")
-                    .split(separator: "/")
-                    .contains("..")
-            }) else {
-                throw FalloMod(texto: "el zip trae una ruta "
-                    + "insegura («..»): no se ha aplicado")
-            }
-            entradas = leidas.filter { !$0.nombre.hasSuffix("/") }
-                .map { ($0.nombre, $0.datos, nil) }
-            for entrada in entradas {
-                sumaBytes(Int64(entrada.datos?.count ?? 0))
+            let extraida = raiz.appendingPathComponent(
+                ".extraido-\(mod.id)-\(UUID().uuidString)",
+                isDirectory: true)
+            carpetaExtraida = extraida
+            do {
+                try fm.createDirectory(
+                    at: extraida, withIntermediateDirectories: true)
+                var indice = 0
+                var bytesNombresZip = 0
+                try ZipPnc.extraerEnFlujo(
+                    url, maximoTotal: 512 << 20,
+                    maximoEntradas: 200_000,
+                    antesDeEscribir: { total in
+                        // Espacio antes de la primera
+                        // entrada, como el preflight de
+                        // abajo: sin él el disco se
+                        // llenaba a mitad de extraer.
+                        var ancestro = raiz
+                        while !fm.fileExists(
+                                  atPath: ancestro.path),
+                              ancestro.pathComponents.count > 1 {
+                            ancestro = ancestro
+                                .deletingLastPathComponent()
+                        }
+                        if let libre = (try? ancestro
+                                .resourceValues(forKeys: [
+                                    .volumeAvailableCapacityForImportantUsageKey]))?
+                                .volumeAvailableCapacityForImportantUsage,
+                           libre < Int64(total) + (16 << 20) {
+                            throw FalloMod(
+                                texto: "no hay espacio libre para "
+                                    + "escenificarlo (necesita unos "
+                                    + "\(total / (1 << 20)) MiB además "
+                                    + "de lo ya escenificado); libera "
+                                    + "espacio o quita otros mods")
+                        }
+                    },
+                    entrada: { nombre, descomprimido, escribir in
+                        // «..» en cualquier entrada (también
+                        // de carpeta) rechaza el zip entero,
+                        // como extractZip del original.
+                        // r147 (06-1): nombre imposible o suma
+                        // pasada, antes de volcar la entrada;
+                        // mismo veredicto y texto que el
+                        // juicio posterior de nombres.
+                        // r155 (06-9): utf8.count dos veces por
+                        // entrada (200.000); cuenta una vez.
+                        // r168 (06-6): gemelo; pasado 1025
+                        // se rechaza igual y la suma no se
+                        // usa, prefijo basta.
+                        let bytesNombre =
+                            nombre.utf8.prefix(1026).count
+                        bytesNombresZip += bytesNombre
+                        guard bytesNombre <= 1025,
+                              bytesNombresZip <= 32 << 20 else {
+                            throw FalloMod(
+                                texto: "trae un nombre de "
+                                    + "archivo con caracteres "
+                                    + "de control")
+                        }
+                        guard !Self.tieneComponentePuntoPunto(
+                            nombre) else { // r148 (06-6)
+                            throw FalloMod(
+                                texto: "el zip trae una ruta "
+                                    + "insegura («..»): no se ha "
+                                    + "aplicado")
+                        }
+                        // r161 (06-5): hasSuffix("/") por
+                        // entrada del zip en flujo (200.000),
+                        // gemelo que r160 no tocó; el último
+                        // byte decide, mismo veredicto.
+                        if nombre.utf8.last == 0x2F {
+                            entradas.append(
+                                (String(nombre.dropLast()),
+                                 nil, nil, true))
+                            return
+                        }
+                        let destinoEntrada = extraida
+                            .appendingPathComponent("\(indice)")
+                        indice += 1
+                        try escribir(destinoEntrada)
+                        entradas.append(
+                            (nombre, nil, destinoEntrada, false))
+                        sumaBytes(Int64(descomprimido))
+                    })
+            } catch let fallo as FalloMod {
+                throw fallo
+            } catch {
+                // La vía en flujo exige directorio central
+                // íntegro; un zip pequeño sin él (o con
+                // descriptor zip64) se leía antes por las
+                // cabeceras locales y sigue leyéndose así,
+                // acotado a 32 MiB para no volver al pico
+                // de memoria. El grande sin central se
+                // rechaza con el texto de siempre.
+                entradas = []
+                bytesEntradas = 0
+                guard tamanoZip <= 32 << 20,
+                      let datos = url.datosSiNoPasaDe(32 << 20),
+                      ModKits.totalDescomprimidoEnZip(
+                          datos, maximo: 512 << 20,
+                          maximoEntradas: 200_000),
+                      let leidas = try? ZipPnc.leer(
+                          datos, maximoTotal: 512 << 20,
+                          maximoEntradas: 200_000) else {
+                    throw FalloMod(texto: "ese zip no se puede leer "
+                        + "o descomprime más de 512 MiB; añádelo "
+                        + "descomprimido como carpeta")
+                }
+                // r180 (06-1): contains, map y suma eran
+                // tres pasadas sobre las hasta 200.000
+                // entradas del repliegue; una, con el
+                // mismo rechazo «..» y la misma suma.
+                entradas.reserveCapacity(
+                    min(leidas.count, 8192))
+                for entrada in leidas {
+                    // r199 (06-8): nombre/datos de la
+                    // entrada releidos por rama (hasta
+                    // 200.000 del repliegue zip).
+                    let nombreLeida = entrada.nombre
+                    guard !Self.tieneComponentePuntoPunto(
+                        nombreLeida) // r148 (06-6)
+                    else {
+                        throw FalloMod(
+                            texto: "el zip trae una ruta "
+                                + "insegura («..»): no se "
+                                + "ha aplicado")
+                    }
+                    if nombreLeida.utf8.last == 0x2F {
+                        entradas.append(
+                            (String(nombreLeida
+                                        .dropLast()),
+                             nil, nil, true))
+                    } else {
+                        let datosLeida = entrada.datos
+                        entradas.append(
+                            (nombreLeida,
+                             datosLeida, nil, false))
+                        sumaBytes(
+                            Int64(datosLeida.count))
+                    }
+                }
             }
         } else {
             sumaBytes(Int64(valores?.fileSize ?? 0))
-            entradas = [(url.lastPathComponent, nil, url)]
+            entradas = [(url.lastPathComponent, nil, url, false)]
         }
-        let nombres = entradas.map { $0.nombre }
+        // r174 (06-2): map copiaba los hasta 200.000
+        // nombres antes de juzgarlos; un nombre con
+        // controles o imposible se rechazaba con la
+        // copia ya hecha. Se juzga sobre las entradas
+        // y la lista solo se materializa si vale,
+        // mismos nombres para disposición y puerta.
         // Sin controles en las rutas: un salto o tabulador
         // en un nombre rompía la firma y el manifiesto del
         // staging (líneas que se pueden forjar) y la huella
@@ -4139,15 +8732,65 @@ enum ModsYTrucosAplicados {
         // de decenas de miles de componentes construía la
         // salida componente a componente (cuadrático) y
         // los nombres sumados inflaban firma/manifiesto.
-        guard nombres.reduce(0, { $0 + $1.utf8.count })
-                <= 32 << 20,
-              nombres.allSatisfy({ nombre in
-            nombre.utf8.count <= 1024
-                && nombre.split(separator: "/").count <= 64
-                && nombre.unicodeScalars.allSatisfy {
-                !CharacterSet.controlCharacters.contains($0)
+        // r151 (06-3): split materializaba los componentes y
+        // unicodeScalars segmentaba cada nombre (200.000 de
+        // hasta 1 KiB) para tres juicios de bytes. Una pasada:
+        // total con corte, componentes no vacíos como split, y
+        // controles U+0000-001F/U+007F-009F por su UTF-8
+        // (C2 80-9F para los últimos). Mismos veredictos.
+        var nombresValidos = true
+        var bytesNombres = 0
+        // r182 (06-10): canonicos en la misma pasada que valida
+        // los nombres (la barra invertida se juzga en su bucle
+        // de bytes); sin contains("\\") que reescanee cada
+        // nombre. Si un nombre no vale, se descarta con el
+        // rechazo de abajo, como antes.
+        var canonicos: [String] = []
+        canonicos.reserveCapacity(min(entradas.count, 8192))
+        for entrada in entradas {
+            let nombre = entrada.nombre
+            // r168 (06-7): pasado 1024 se rechaza igual
+            // y la suma no se usa; prefijo, no el nombre
+            // entero (200.000).
+            let bytesNombre = nombre.utf8.prefix(1025).count
+            bytesNombres += bytesNombre
+            guard bytesNombres <= 32 << 20,
+                  bytesNombre <= 1024 else {
+                nombresValidos = false
+                break
             }
-        }) else {
+            var componentes = 0
+            var enComponente = false
+            var anterior: UInt8 = 0
+            var barraInvertida = false
+            for byte in nombre.utf8 {
+                if byte == 0x5C { barraInvertida = true }
+                if byte < 0x20 || byte == 0x7F
+                    || (anterior == 0xC2
+                        && (0x80...0x9F).contains(byte)) {
+                    nombresValidos = false
+                    break
+                }
+                if byte == 0x2F {
+                    enComponente = false
+                } else if !enComponente {
+                    enComponente = true
+                    componentes += 1
+                    if componentes > 64 {
+                        nombresValidos = false
+                        break
+                    }
+                }
+                anterior = byte
+            }
+            if !nombresValidos { break }
+            canonicos.append(ModKits.nombreCanonicoMod(
+                barraInvertida
+                    ? nombre.replacingOccurrences(
+                        of: "\\", with: "/")
+                    : nombre))
+        }
+        guard nombresValidos else {
             throw FalloMod(texto: "trae un nombre de archivo "
                 + "con caracteres de control")
         }
@@ -4155,9 +8798,19 @@ enum ModsYTrucosAplicados {
         // mapa, puerta y bucle (r94): cada uno
         // recanonicalizaba los hasta 200.000
         // nombres.
-        let canonicos = ModKits.canonicosMod(nombres)
+        // r181 (06-2): sin materializar el [String] de
+        // nombres solo para canonicosMod/disposicion/
+        // rechazo (otro array junto a entradas y
+        // canonicos). Canonicos directo de las entradas
+        // con el mismo calculo de canonicosMod, y como
+        // nombres van los propios canonicos: con
+        // canonicos dados, disposicion juzga sobre
+        // ellos y rechazo solo usaba nombres para
+        // recalcularlos. Mismos canonicos y disposicion
+        // sin tocar la firma de ModKits.
+        // (canonicos ya construidos arriba, r182 06-10)
         guard let disposicion = ModKits.disposicion(
-            nombres: nombres, titleID: juegoID,
+            nombres: canonicos, titleID: juegoID,
             nombreElegido: Self.nombreElegido(
                 mod.nombreArchivo ?? url.lastPathComponent),
             canonicos: canonicos)
@@ -4187,32 +8840,112 @@ enum ModsYTrucosAplicados {
         // dejaba pasar el malo si el bueno iba después
         // (el exefs sin parches no choca de destino al
         // escenificar, así que nada más lo paraba).
+        // r174 (06-3): el mapa por canónico se construía
+        // entero (hasta 200.000 entradas) antes de la
+        // puerta, aunque esta no pidiera leer nada (sin
+        // main.npdm ni parches candidatos); perezoso al
+        // primer leer, mismo contenido cuando se pide.
+        // r175 (06-5): al primer leer se construia el mapa de
+        // las hasta 200.000 entradas aunque la puerta pidiera
+        // unas variantes; se indexa solo lo pedido y se acumula
+        // entre llamadas (main.npdm y luego el lote .pchtxt).
+        struct HuellaVariante: Hashable {
+            let cuenta: Int
+            let hash: Int
+        }
         var entradaPorCanonico:
             [String: [(datos: Data?, archivo: URL?)]] = [:]
-        for (indice, entrada) in entradas.enumerated() {
-            entradaPorCanonico[canonicos[indice],
-                               default: []]
-                .append((entrada.datos, entrada.archivo))
-        }
+        var canonicosIndexados: Set<String> = []
+        // r182 (06-1): al segundo lote grande se indexan todas
+        // las entradas una vez y se reusa entre llamadas, en
+        // vez de reescanear las hasta 200.000 por lote de
+        // .pchtxt. Mismos contenidos e incompleto.
+        var indiceCompleto = false
+        var lotesConBusqueda = 0
         if let rechazo = rechazoContenidoMod(
-            nombres: nombres, canonicos: canonicos,
+            nombres: canonicos, canonicos: canonicos,
             disposicion: disposicion,
             juegoID: juegoID, conKit: mod.kitPort != nil,
             buildsModulos: buildsModulos,
             buildPrincipal: buildPrincipal,
             leer: { pedidos in
+                // r178 (06-8): filter copiaba los pedidos
+                // (hasta 4.096) antes del conjunto; directo.
+                var buscados: Set<String> = []
+                buscados.reserveCapacity(min(pedidos.count, 1024))
+                for pedido in pedidos
+                where !canonicosIndexados.contains(pedido) {
+                    buscados.insert(pedido)
+                }
+                if !buscados.isEmpty, !indiceCompleto {
+                    lotesConBusqueda += 1
+                    if lotesConBusqueda >= 2,
+                       buscados.count > 64 {
+                        indiceCompleto = true
+                        entradaPorCanonico = [:]
+                        entradaPorCanonico.reserveCapacity(
+                            min(entradas.count, 8192))
+                        for (indice, entrada)
+                            in entradas.enumerated() {
+                            entradaPorCanonico[
+                                canonicos[indice], default: []]
+                                .append((entrada.datos,
+                                         entrada.archivo))
+                        }
+                    } else {
+                        for (indice, entrada)
+                            in entradas.enumerated() {
+                            // r202 (06-4): canonicos[indice]
+                            // se reindexaba en el juicio de
+                            // buscado y en la clave, por
+                            // entrada (200.000); una vez.
+                            let canonicoEntrada =
+                                canonicos[indice]
+                            guard buscados.contains(
+                                canonicoEntrada)
+                            else { continue }
+                            entradaPorCanonico[
+                                canonicoEntrada, default: []]
+                                .append((entrada.datos,
+                                         entrada.archivo))
+                        }
+                        canonicosIndexados.formUnion(buscados)
+                    }
+                }
                 var salida: [String: [Data]] = [:]
+                // r180 (06-7): sin reserva, el diccionario
+                // rehasheaba al crecer por pedido presente.
+                salida.reserveCapacity(
+                    min(pedidos.count, 1024))
                 var bytesSalida = 0
                 var incompleto = false
-                for pedido in pedidos {
+                // r148 (06-2): bytesSalida solo sumaba
+                // contenidos únicos; variantes idénticas de
+                // 1 MiB se leían y hasheaban sin acercarse al
+                // tope (200.000 variantes = ~200 GiB leídos
+                // al escenificar). Mismo tope de pedidas
+                // intentadas que datosEnZip (r147 08-1).
+                var pedidas = 0
+                pedidosLoop: for pedido in pedidos {
                     // Sin variantes idénticas repetidas:
                     // juzgar el mismo contenido miles de
                     // veces no dice nada nuevo. Las de
                     // carpeta son archivos distintos y se
                     // leen igual (≤1 MiB cada uno).
-                    var vistos: Set<Data> = []
-                    for entrada in entradaPorCanonico[pedido]
-                        ?? [] {
+                    // r182 (06-3): huella (tamano + hash), no
+                    // Set<Data> reteniendo cada variante; en
+                    // colision de huella se compara contra lo
+                    // ya guardado en salida. Mismas variantes.
+                    var huellas: Set<HuellaVariante> = []
+                    let variantes = entradaPorCanonico[pedido] ?? []
+                    // r139 (06-9): a lo sumo una huella por variante.
+                    huellas.reserveCapacity(min(variantes.count, 8192))
+                    for entrada in variantes {
+                        pedidas += 1
+                        if pedidas > 8192 {
+                            incompleto = true
+                            break pedidosLoop
+                        }
                         // Tope como en registrar (r70):
                         // la puerta pide ahora hasta
                         // 4.096 nombres de una vez y sin
@@ -4223,22 +8956,48 @@ enum ModsYTrucosAplicados {
                         // puerta rechaza con motivo.
                         if incompleto { continue }
                         let datos: Data?
+                        // Pedida que existe pero pasa
+                        // del tope de lectura (r108,
+                        // 05-9): datos nil sin marcar
+                        // incompleto daba por bueno un
+                        // main.npdm/.pchtxt de más de
+                        // 1 MiB sin juzgarlo.
                         if let enMemoria = entrada.datos {
+                            if enMemoria.count > 1 << 20 {
+                                incompleto = true
+                            }
                             datos = enMemoria.count <= 1 << 20
                                 ? enMemoria : nil
                         } else if let archivo = entrada.archivo {
                             datos = archivo
                                 .datosSiNoPasaDe(1 << 20)
+                            if datos == nil {
+                                incompleto = true
+                            }
                         } else {
                             datos = nil
                         }
-                        if let datos,
-                           vistos.insert(datos).inserted {
+                        if let datos {
+                            let huella = HuellaVariante(
+                                cuenta: datos.count,
+                                hash: datos.hashValue)
+                            let repetida = huellas.contains(huella)
+                                && (salida[pedido] ?? []).contains {
+                                    $0.count == datos.count
+                                        && $0 == datos
+                                }
+                            if repetida {
+                                continue
+                            }
+                            // Tope juzgado antes de retener
+                            // (r182, 06-3): lo que no entra no
+                            // queda en el conjunto.
                             if bytesSalida + datos.count
                                 > 64 << 20 {
                                 incompleto = true
                                 continue
                             }
+                            huellas.insert(huella)
                             bytesSalida += datos.count
                             salida[pedido, default: []]
                                 .append(datos)
@@ -4280,7 +9039,33 @@ enum ModsYTrucosAplicados {
             ".nuevo-\(mod.id)-\(UUID().uuidString)",
             isDirectory: true)
         var manifiesto: [String] = []
-        var destinosVistos: Set<String> = []
+        // r180 (06-9): manifiesto y conjuntos de destino
+        // crecian sin reserva sobre las hasta 200.000
+        // entradas; inicial acotada, mismo contenido.
+        // r199 (06-7): la reserva acotada se
+        // recalculaba en las cuatro colecciones.
+        let reservaEntradas = min(entradas.count, 8192)
+        manifiesto.reserveCapacity(reservaEntradas)
+        // r148 (06-5): zonas/parches al escenificar, sin
+        // reescanear el manifiesto por zona al cerrar.
+        var zonasEscenificadas: Set<String> = []
+        var hayParchesExefs = false
+        // r176 (06-3): vistos y archivo retenian las
+        // mismas claves (hasta 200.000) dos veces; un
+        // diccionario, el valor dice si era archivo.
+        var destinosVistos: [String: Bool] = [:]
+        destinosVistos.reserveCapacity(
+            reservaEntradas) // r180 (06-9)
+        // Huellas, no las cadenas prefijo: retenerlas
+        // todas con 200.000 entradas de 64 componentes
+        // inflaba la escenificación, como en el
+        // companion (r107, 05-3).
+        var destinosAncestro: Set<UInt64> = []
+        destinosAncestro.reserveCapacity(
+            reservaEntradas) // r180 (06-9)
+        var destinosArchivoHuella: Set<UInt64> = []
+        destinosArchivoHuella.reserveCapacity(
+            reservaEntradas) // r180 (06-9)
         // Conjunto: contains sobre el array por cada
         // entrada era cuadrático con un mod de miles de
         // archivos SD.
@@ -4289,7 +9074,19 @@ enum ModsYTrucosAplicados {
         // recalculaba —con su concatenación de
         // raíz— por cada entrada.
         let prefijoParches = prefijoParchesDe(disposicion)
+        // r156 (06-5): prefijoParches/raiz/prefijoSD
+        // .utf8.count se recontaban por entrada (hasta
+        // 200.000); una vez, mismo corte.
+        let bytesPrefijoParches = prefijoParches?.utf8.count ?? 0
+        let bytesRaiz = disposicion.raiz.utf8.count
+        let bytesPrefijoSD = disposicion.prefijoSD.utf8.count
+        // r156 (06-6): destinoTrabajo.path se reconstruía
+        // por entrada para la ruta de salida; una vez.
+        let rutaDestinoTrabajo = destinoTrabajo.path + "/"
         var carpetasCreadas: Set<String> = []
+        carpetasCreadas.reserveCapacity(
+            min(entradas.count, 8192)) // r180 (06-9)
+        var bytesCarpetas = 0
         do {
             for (indice, entrada) in entradas.enumerated() {
                 // La misma canonicalización que la
@@ -4307,40 +9104,87 @@ enum ModsYTrucosAplicados {
                 // no lo lee el constructor, y escenificarlo
                 // emitía como parche lo que el original
                 // deja como SD o ignora.
+                // r175 (06-6): dentro/resto se copiaban enteros
+                // por entrada (200.000) antes de juzgar rama, y
+                // relativo los copiaba otra vez; los juicios van
+                // sobre la vista de bytes y solo se copia lo que
+                // entra. Mismos veredictos y mismo relativo.
                 if let prefijoParches,
                    nombre.hasPrefix(prefijoParches) {
-                    let dentro = String(nombre.dropFirst(
-                        prefijoParches.count))
-                    if dentro.split(separator: "/").count == 2,
-                       esParche(dentro) {
-                        relativo = dentro
-                        zona = "exefs-patches"
+                    let dentroBytes = nombre.utf8
+                        .dropFirst(bytesPrefijoParches)
+                    // r157 (06-6): split materializaba los
+                    // componentes por entrada (200.000)
+                    // para juzgar que son dos; tramos por
+                    // bytes con corte al tercero.
+                    let dentroComponentes = {
+                        var componentes = 0
+                        var enComponente = false
+                        for byte in dentroBytes {
+                            if byte == 47 {
+                                enComponente = false
+                            } else if !enComponente {
+                                componentes += 1
+                                enComponente = true
+                                if componentes > 2 { break }
+                            }
+                        }
+                        return componentes
+                    }()
+                    if dentroComponentes == 2 {
+                        let dentro = String(
+                            decoding: dentroBytes,
+                            as: UTF8.self)
+                        if esParche(dentro) {
+                            relativo = dentro
+                            zona = "exefs-patches"
+                        }
                     }
                 } else if nombre.hasPrefix(disposicion.raiz) {
-                    let resto = String(nombre.dropFirst(
-                        disposicion.raiz.count))
-                    if resto.hasPrefix("romfs/") {
+                    let restoBytes = nombre.utf8
+                        .dropFirst(bytesRaiz)
+                    // r160 (06-9): tres hasPrefix por entrada
+                    // (200.000); el primer byte decide cuál
+                    // puede casar, como zonasPresentes r159.
+                    let primeroResto = restoBytes.first
+                    if primeroResto == 0x72,
+                       restoBytes.prefix(6).elementsEqual(
+                           "romfs/".utf8) {
                         if disposicion.soloDLC { continue }
-                        relativo = String(resto.dropFirst(6))
+                        relativo = String(decoding: restoBytes.dropFirst(6), as: UTF8.self)
                         zona = "romfs"
-                    } else if resto.hasPrefix("exefs/") {
+                    } else if primeroResto == 0x65,
+                              restoBytes.prefix(6)
+                                  .elementsEqual(
+                                      "exefs/".utf8) {
                         // El exefs de una carpeta solo-DLC
                         // no es del mod (dlcSinExefs): ni
                         // sus parches se aplican al base.
                         if disposicion.dlcSinExefs { continue }
-                        let dentro = String(resto.dropFirst(6))
+                        let dentroBytes = restoBytes
+                            .dropFirst(6)
                         // Parche hijo directo de exefs/, como
                         // el patchSet del original; en una
                         // subcarpeta es código sin aplicar.
-                        if esParche(dentro),
-                           !dentro.contains("/") {
-                            relativo = dentro
-                            zona = "exefs-patches"
+                        if !dentroBytes.contains(47) {
+                            let dentro = String(
+                                decoding: dentroBytes,
+                                as: UTF8.self)
+                            if esParche(dentro) {
+                                relativo = dentro
+                                zona = "exefs-patches"
+                            } else {
+                                hecho.codigoBinario = true
+                                continue
+                            }
                         } else {
                             hecho.codigoBinario = true
                             continue
                         }
-                    } else if resto.hasPrefix("cheats/") {
+                    } else if primeroResto == 0x63,
+                              restoBytes.prefix(7)
+                                  .elementsEqual(
+                                      "cheats/".utf8) {
                         if !disposicion.dlcSinExefs {
                             hecho.trucosDeMod = true
                         }
@@ -4357,11 +9201,18 @@ enum ModsYTrucosAplicados {
                         // dos caían en el mismo destino y el
                         // mod entero fallaba por duplicado,
                         // o entraba SD no anunciada.
-                        relativo = resto
+                        relativo = String(
+                            decoding: restoBytes,
+                            as: UTF8.self)
                         zona = "sdcard"
-                    } else if esParche(resto), !resto.contains("/") {
-                        relativo = resto
-                        zona = "exefs-patches"
+                    } else if !restoBytes.contains(47) {
+                        let resto = String(
+                            decoding: restoBytes,
+                            as: UTF8.self)
+                        if esParche(resto) {
+                            relativo = resto
+                            zona = "exefs-patches"
+                        }
                     }
                 } else if archivosSD.contains(nombre) {
                     // SD fuera del envoltorio Yuzu/Eden (p. ej.
@@ -4375,8 +9226,9 @@ enum ModsYTrucosAplicados {
                     // engage/…, no <envoltorio>/engage/…
                     relativo = nombre.hasPrefix(
                         disposicion.prefijoSD)
-                        ? String(nombre.dropFirst(
-                            disposicion.prefijoSD.count))
+                        ? String(decoding: nombre.utf8
+                            .dropFirst(bytesPrefijoSD),
+                                 as: UTF8.self) // r148 (06-7)
                         : nombre
                     zona = "sdcard"
                 }
@@ -4410,12 +9262,76 @@ enum ModsYTrucosAplicados {
                     hecho.codigoBinario = true
                     continue
                 }
-                let partes = relativo.split(separator: "/")
-                guard !partes.isEmpty,
-                      !partes.contains(".."), !partes.contains("."),
-                      !relativo.hasPrefix("/") else {
-                    throw FalloMod(texto: "una ruta sale del mod: "
-                        + nombre)
+                // r153 (06-3): split materializaba los
+                // componentes por entrada (200.000) para
+                // tres juicios (255 bytes, «.»/«..», vacío)
+                // que re-recorrían el array. Una pasada por
+                // bytes con los mismos veredictos y el
+                // mismo orden de errores: primero el de
+                // 255, luego el de ruta que sale.
+                // Componente que APFS no admite (r109,
+                // 05-8): pasaba hasta crear la carpeta o
+                // copiar y moría con el error genérico
+                // del sistema, sin nombrar la ruta.
+                var componenteLargo = false
+                // r160 (06-10): hasPrefix("/") y, al canonizar,
+                // contains("//")+hasSuffix("/") re-recorrían
+                // el relativo por entrada (200.000) tras esta
+                // pasada; primera/doble/última barra salen
+                // de ella (relativo no vacío, guard de arriba).
+                var rutaSale = false
+                var hayComponente = false
+                var largoParte = 0
+                var puntosParte = 0
+                var dobleBarra = false
+                var ultimaBarra = false
+                var esPrimero = true
+                for byte in relativo.utf8 {
+                    if esPrimero {
+                        rutaSale = byte == 0x2F
+                        esPrimero = false
+                    }
+                    if byte == 0x2F {
+                        if ultimaBarra { dobleBarra = true }
+                        ultimaBarra = true
+                        if largoParte > 0 {
+                            hayComponente = true
+                            if largoParte <= 2,
+                               puntosParte == largoParte {
+                                rutaSale = true
+                            }
+                        }
+                        largoParte = 0
+                        puntosParte = 0
+                    } else {
+                        ultimaBarra = false // r160 (06-10)
+                        largoParte += 1
+                        if byte == 0x2E { puntosParte += 1 }
+                        if largoParte > 255 {
+                            componenteLargo = true
+                        }
+                    }
+                }
+                if largoParte > 0 {
+                    hayComponente = true
+                    if largoParte <= 2,
+                       puntosParte == largoParte {
+                        rutaSale = true
+                    }
+                }
+                guard !componenteLargo else {
+                    throw FalloMod(
+                        texto: "trae un nombre de más de "
+                            + "255 bytes en «" + zona + "/"
+                            + textoSeguroAcotado(
+                                relativo, maximo: 128)
+                            + "»")
+                }
+                guard hayComponente, !rutaSale else {
+                    throw FalloMod(
+                        texto: "una ruta sale del mod: "
+                            + textoSeguroAcotado(
+                                nombre, maximo: 128))
                 }
                 // Ruta canónica (sin componentes vacíos):
                 // «romfs//a» y «romfs/a» caen en el mismo
@@ -4425,24 +9341,169 @@ enum ModsYTrucosAplicados {
                 // Sin vacíos ni barra final, el relativo
                 // ya es el canónico (r94): joined
                 // copiaba cada ruta por archivo.
-                let canonico = relativo.contains("//")
-                        || relativo.hasSuffix("/")
-                    ? partes.joined(separator: "/")
-                    : relativo
+                // r158 (06-6): split+joined materializaba
+                // los componentes y copiaba la ruta por
+                // entrada (200.000); por bytes se colapsan
+                // las barras y cae la final, que es lo que
+                // split (sin vacíos) + joined hacía. La
+                // barra es un byte ASCII: mismos bytes.
+                let canonico: String = {
+                    guard dobleBarra || ultimaBarra // r160 (06-10)
+                    else { return relativo }
+                    var salida: [UInt8] = []
+                    salida.reserveCapacity(relativo.utf8.count)
+                    var barraPrevia = true
+                    for byte in relativo.utf8 {
+                        if byte == 0x2F {
+                            if barraPrevia { continue }
+                            barraPrevia = true
+                        } else {
+                            barraPrevia = false
+                        }
+                        salida.append(byte)
+                    }
+                    if salida.last == 0x2F {
+                        salida.removeLast()
+                    }
+                    return String(decoding: salida, as: UTF8.self)
+                }()
                 // Dos entradas a la misma ruta (también por
                 // mayúsculas): la última pisaba a la primera
                 // en silencio y la huella era de la otra.
-                let claveDestino = ModKits.claveAPFS(
+                // r205 (06-1): var desde el principio;
+                // abajo se redeclara como var para
+                // withUTF8 y en el mismo ambito no
+                // compilaba (invalid redeclaration).
+                var claveDestino = ModKits.claveAPFS(
                     zona + "/" + canonico)
-                guard destinosVistos.insert(claveDestino).inserted
-                else {
-                    throw FalloMod(texto: "trae dos veces "
-                        + zona + "/" + canonico)
+                // Archivo ancestro de otra entrada
+                // o descendiente de un archivo
+                // (r108, 05-8): romfs/a archivo con
+                // romfs/a/b pasaba la clave exacta
+                // y moría al crear la carpeta en
+                // .nuevo-… con el error genérico.
+                // r153 (06-1): split materializaba los
+                // componentes de la clave y cada uno se
+                // copiaba a Data, con otro Data([0x2F]) por
+                // componente (200.000 entradas de hasta 64).
+                // Una pasada por bytes, como ancestrosDe
+                // del companion (r152, 05-5): componentes no
+                // vacíos como split, unidos por una barra
+                // (la que precede al componente), ancestro
+                // todo componente menos el último no vacío.
+                // Mismos prefijos hasheados y misma huella
+                // final.
+                var ancestrosClave: [UInt64] = []
+                ancestrosClave.reserveCapacity(8)
+                var contextoClave = SHA256()
+                // r173 (06-1): Array(utf8) copiaba la
+                // clave entera por entrada (200.000);
+                // sobre el almacenamiento contiguo,
+                // mismas huellas.
+                // r205 (06-1): ya es var (arriba).
+                var huellaDestino: UInt64 = 0
+                claveDestino.withUTF8 { bytesClave in
+                let ultimoUtilClave = bytesClave
+                    .lastIndex(where: { $0 != 0x2F }) ?? -1
+                var primeroClave = true
+                var inicioClave = 0
+                var iClave = 0
+                // r204 (06-10): bytesClave.count se
+                // releia en la condicion y en el juicio
+                // de fin por byte de la clave (200.000
+                // entradas); una vez, mismas huellas.
+                let cuentaBytesClave = bytesClave.count
+                while iClave <= cuentaBytesClave {
+                    if iClave == cuentaBytesClave
+                        || bytesClave[iClave] == 0x2F {
+                        if iClave > inicioClave {
+                            // r154 (06-9): el trozo aún se
+                            // copiaba a Data por componente
+                            // (200.000 entradas de hasta 64);
+                            // update por puntero, mismos
+                            // bytes hasheados.
+                            contextoClave.update(
+                                bufferPointer:
+                                    UnsafeRawBufferPointer(
+                                        UnsafeBufferPointer(
+                                            rebasing: bytesClave[
+                                                (primeroClave
+                                                 ? inicioClave
+                                                 : inicioClave - 1)
+                                                    ..<iClave])))
+                            primeroClave = false
+                            if iClave <= ultimoUtilClave {
+                                var copia = contextoClave
+                                var huella: UInt64 = 0
+                                for byte in copia.finalize()
+                                    .prefix(8) {
+                                    huella = huella << 8
+                                        | UInt64(byte)
+                                }
+                                ancestrosClave.append(huella)
+                            }
+                        }
+                        inicioClave = iClave + 1
+                    }
+                    iClave += 1
                 }
-                var salida = destinoTrabajo.appendingPathComponent(
-                    zona, isDirectory: true)
-                for parte in partes {
-                    salida.appendPathComponent(String(parte))
+                for byte in contextoClave.finalize()
+                    .prefix(8) {
+                    huellaDestino = huellaDestino << 8
+                        | UInt64(byte)
+                }
+                }
+                if ancestrosClave.contains(where: {
+                       destinosArchivoHuella.contains($0)
+                   }) || (!entrada.carpeta
+                       && destinosAncestro
+                           .contains(huellaDestino)) {
+                    throw FalloMod(
+                        texto: "trae «" + zona + "/"
+                            + textoSeguroAcotado(
+                                canonico, maximo: 128)
+                            + "» como archivo "
+                            + "y como carpeta a la vez")
+                }
+                // r203 (06-5): entrada.carpeta se
+                // leia en el conflicto, el registro y
+                // el juicio de archivo, por entrada
+                // del zip; una vez.
+                let esCarpetaEntrada = entrada.carpeta
+                if let eraArchivo = destinosVistos[claveDestino] {
+                    // Carpeta repetida en el zip (r106,
+                    // 05-2): no es dos veces el mismo
+                    // archivo; se salta. Contra un
+                    // archivo sí es conflicto.
+                    if esCarpetaEntrada, !eraArchivo {
+                        continue
+                    }
+                    throw FalloMod(
+                        texto: "trae dos veces " + zona + "/"
+                            + textoSeguroAcotado(
+                                canonico, maximo: 128))
+                }
+                destinosVistos[claveDestino] = !esCarpetaEntrada
+                if !esCarpetaEntrada {
+                    destinosArchivoHuella
+                        .insert(huellaDestino)
+                }
+                destinosAncestro.formUnion(ancestrosClave)
+                // r148 (06-4): appendPathComponent por
+                // componente reconstruía la ruta entera cada
+                // vez (componentes × longitud por archivo).
+                // canonico ya es partes unidas sin vacíos ni
+                // barra inicial/final: la ruta se construye
+                // una vez, misma salida.
+                let salida = URL(fileURLWithPath:
+                    rutaDestinoTrabajo + zona + "/" + canonico)
+                if entrada.carpeta || entrada.datos != nil
+                    || entrada.archivo != nil {
+                    zonasEscenificadas.insert(zona)
+                    if zona == "exefs-patches",
+                       !entrada.carpeta {
+                        hayParchesExefs = true
+                    }
                 }
                 // Carpetas ya creadas, en conjunto
                 // (r94): createDirectory por archivo
@@ -4450,20 +9511,77 @@ enum ModsYTrucosAplicados {
                 // carpetas 200.000 veces.
                 let carpetaSalida = salida
                     .deletingLastPathComponent()
+                // r156 (06-7): carpetaSalida.path y salida.path
+                // se reconstruían dos veces por entrada (hasta
+                // 200.000); una vez cada una.
+                let rutaCarpetaSalida = carpetaSalida.path
                 if carpetasCreadas.insert(
-                    carpetaSalida.path).inserted {
+                    rutaCarpetaSalida).inserted {
+                    // r147 (06-2): las rutas completas de
+                    // carpeta se retenían sin presupuesto;
+                    // con muchas ramas profundas el
+                    // manifiesto de carpetas repetía el
+                    // prefijo por línea y el sorted().joined
+                    // lo materializaba entero sin tope.
+                    bytesCarpetas += rutaCarpetaSalida.utf8.count
+                    guard bytesCarpetas <= 64 << 20 else {
+                        throw FalloMod(
+                            texto: "trae demasiadas carpetas "
+                                + "para escenificarlo")
+                    }
                     try fm.createDirectory(
                         at: carpetaSalida,
                         withIntermediateDirectories: true)
                 }
+                if entrada.carpeta {
+                    // Carpeta vacía (o no) del mod: se
+                    // crea y su línea de manifiesto sale
+                    // de carpetasCreadas al cerrar.
+                    let rutaSalida = salida.path
+                    if carpetasCreadas.insert(rutaSalida).inserted {
+                        bytesCarpetas += rutaSalida.utf8.count
+                        guard bytesCarpetas <= 64 << 20 else {
+                            throw FalloMod(
+                                texto: "trae demasiadas "
+                                    + "carpetas para "
+                                    + "escenificarlo")
+                        }
+                    }
+                    try fm.createDirectory(
+                        at: salida,
+                        withIntermediateDirectories: true)
+                    continue
+                }
                 if let datos = entrada.datos {
-                    try datos.write(to: salida, options: .atomic)
+                    // r243 (06-2): sin .atomic en el
+                    // .nuevo- recién creado, como la
+                    // extracción companion: el
+                    // temporal duplicaba la entrada
+                    // mayor sobre el preflight (cada
+                    // byte una vez) y llenaba el disco
+                    // a mitad. Nadie lee el trabajo
+                    // hasta el intercambio; un corte
+                    // lo retira entero en el catch.
+                    try datos.write(to: salida)
                     manifiesto.append(
                         "\(zona)/\(canonico)|\(datos.count)")
                 } else if let archivo = entrada.archivo {
                     try fm.copyItem(at: archivo, to: salida)
-                    let bytes = (try? salida.resourceValues(
-                        forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    // r118 (06-8): a size that could not be
+                    // read went into the manifest as 0 -- the
+                    // staged tree then never matched its own
+                    // manifest and the cache/verification
+                    // judged a good staging as damaged.
+                    guard let bytes = (try? salida.resourceValues(
+                        forKeys: [.fileSizeKey]))?.fileSize
+                    else {
+                        throw FalloMod(
+                            texto: "no se pudo leer lo "
+                                + "escenificado de «" + zona + "/"
+                                + textoSeguroAcotado(
+                                    canonico, maximo: 128)
+                                + "»")
+                    }
                     manifiesto.append("\(zona)/\(canonico)|\(bytes)")
                 }
             }
@@ -4471,9 +9589,7 @@ enum ModsYTrucosAplicados {
             // .mncf y el exefs sin parches se marcaban después
             // de escribir la firma y la caché los olvidaba.
             if disposicion.tieneExefs, !disposicion.dlcSinExefs,
-               !manifiesto.contains(where: {
-                   $0.hasPrefix("exefs-patches/")
-               }) {
+               !hayParchesExefs { // r148 (06-5)
                 hecho.codigoBinario = true
             }
             // Sufijo por bytes (r89): lowercased()
@@ -4481,21 +9597,96 @@ enum ModsYTrucosAplicados {
             // 200.000 de 1 KiB) para mirar sus
             // últimos 5 bytes, y sin .mncf se
             // recorrían todos al escenificar.
-            if nombres.contains(where: {
-                tieneSufijoASCII($0, ".mncf")
-            }) {
+            // r153 (06-4): el escaneo de .mncf recorría
+            // los hasta 200.000 nombres también cuando
+            // codigoBinario ya estaba puesto por el exefs
+            // o un .nro; solo puede cambiar el veredicto
+            // si aún es falso.
+            if !hecho.codigoBinario,
+               entradas.contains(where: {
+                   tieneSufijoASCII($0.nombre, ".mncf")
+               }) { // r181 (06-2): sin el array de nombres
                 hecho.codigoBinario = true
+            }
+            // Líneas de carpeta del manifiesto (r106,
+            // 05-2), también las intermedias creadas para
+            // un archivo: la caché las exige todas en
+            // disco. La raíz de cada zona no lleva línea.
+            // r151 (06-4): el prefijo y su cuenta se reconstruían
+            // por carpeta creada (hasta 200.000).
+            let prefijoDestino = destinoTrabajo.path + "/"
+            // r155 (06-10): prefijoDestino.utf8.count se
+            // recontaba y el relativo se copiaba entero por
+            // carpeta creada (hasta 200.000), también las
+            // sin «/» que se descartan. Cuenta una vez y la
+            // barra se mira en los bytes antes de copiar.
+            let bytesPrefijoDestino = prefijoDestino.utf8.count
+            for creada in carpetasCreadas {
+                guard creada.hasPrefix(prefijoDestino)
+                else { continue }
+                let resto = creada.utf8
+                    .dropFirst(bytesPrefijoDestino)
+                if resto.contains(0x2F) {
+                    manifiesto.append(
+                        String(decoding: resto, as: UTF8.self)
+                            + "/|") // r148 (06-7)
+                }
             }
             try fm.createDirectory(at: destinoTrabajo,
                                    withIntermediateDirectories: true)
             let marcas = "\(hecho.codigoBinario ? 1 : 0)|"
                 + "\(hecho.trucosDeMod ? 1 : 0)|"
                 + "\(hecho.dlc ? 1 : 0)"
-            try (firma + "\n" + marcas + "\n"
-                 + manifiesto.sorted().joined(separator: "\n")).write(
+            // r147 (06-2): presupuesto del manifiesto antes
+            // de ordenar y unir (la marca de caché ya se
+            // lee con tope de 40 MiB; esto acota la memoria
+            // de escribirla).
+            let bytesManifiesto = manifiesto.reduce(
+                0, { $0 + $1.utf8.count + 1 })
+            guard bytesManifiesto <= 64 << 20 else {
+                throw FalloMod(
+                    texto: "trae demasiadas carpetas para "
+                        + "escenificarlo")
+            }
+            // r152 (06-6): sorted().joined() copiaba el
+            // manifiesto entero (hasta 64 MiB) y la suma con
+            // firma/marcas otra vez antes de escribir. Data
+            // con la capacidad ya contada; mismos bytes.
+            var datosFirma = Data()
+            datosFirma.reserveCapacity(
+                firma.utf8.count + marcas.utf8.count + 2
+                    + bytesManifiesto)
+            // r154 (06-10): Data(linea.utf8) y Data([0x0A])
+            // asignaban por línea del manifiesto (hasta
+            // 200.000); anexar por el almacenamiento
+            // contiguo y un salto compartido, mismos bytes.
+            datosFirma.append(contentsOf: firma.utf8)
+            datosFirma.append(contentsOf: [0x0A])
+            datosFirma.append(contentsOf: marcas.utf8)
+            datosFirma.append(contentsOf: [0x0A])
+            // r162 (06-3): sorted() copiaba el manifiesto
+            // entero (hasta 200.000 líneas) antes de
+            // ordenar; en el sitio (es su último uso),
+            // mismo orden y mismos bytes.
+            manifiesto.sort()
+            for (i, linea) in manifiesto.enumerated() {
+                if i > 0 {
+                    datosFirma.append(contentsOf: [0x0A])
+                }
+                if linea.utf8.withContiguousStorageIfAvailable({
+                    datosFirma.append($0)
+                }) == nil {
+                    datosFirma.append(Data(linea.utf8))
+                }
+            }
+            // r243 (06-2): idem el manifiesto (hasta
+            // 64 MiB, fuera del preflight de bytes
+            // de entradas): su temporal atómico
+            // era otro tanto de pico en el
+            // .nuevo- que nadie lee hasta cerrar.
+            try datosFirma.write(
                 to: destinoTrabajo
-                    .appendingPathComponent(".peanuts-firma"),
-                atomically: true, encoding: .utf8)
+                    .appendingPathComponent(".peanuts-firma"))
         } catch {
             // Lo anterior sigue en su sitio: solo se tira
             // el trabajo a medias.
@@ -4522,15 +9713,36 @@ enum ModsYTrucosAplicados {
             }
         } catch {
             try? fm.removeItem(at: destinoTrabajo)
+            // r219 (05-2): «se queda lo anterior» solo
+            // si sigue en su sitio; si la vuelta atrás
+            // también falló, lo anterior quedó en el
+            // apartado .viejo- y la limpieza de la
+            // próxima sincronización lo devuelve (sin
+            // destino, marcarNoAplicado no crea la
+            // carpeta de la marca que lo bloquearía).
+            let anteriorApartado =
+                fm.fileExists(atPath: apartada.path)
+                && !fm.fileExists(atPath: destino.path)
             throw FalloMod(texto: "no se pudo activar lo "
-                + "escenificado; se queda lo anterior")
+                + "escenificado"
+                + (anteriorApartado
+                   ? "; lo anterior quedó apartado y se "
+                       + "recupera en la próxima "
+                       + "sincronización"
+                   : fm.fileExists(atPath: destino.path)
+                       ? "; se queda lo anterior" : ""))
         }
         try? fm.removeItem(at: apartada)
         for (clave, carpeta) in [("romfs", "romfs"), ("sd", "sdcard"),
                                  ("exefs", "exefs-patches")] {
             let dir = destino.appendingPathComponent(
                 carpeta, isDirectory: true)
-            guard tieneArchivos(dir) else { continue }
+            // Zona con solo carpetas vacías también se
+            // emite (r106, 05-2), como en el acierto de
+            // caché: tieneArchivos la dejaba fuera y el
+            // romfs vacío no llegaba al motor.
+            guard zonasEscenificadas.contains(carpeta)
+            else { continue } // r148 (06-5)
             if clave == "romfs" { hecho.romfs = dir }
             if clave == "sd" { hecho.sd = dir }
             if clave == "exefs" { hecho.exefs = dir }
@@ -4545,19 +9757,53 @@ enum ModsYTrucosAplicados {
     /// y registro— para mirar el sufijo (r89). Lo
     /// que lowercased() casa aquí es solo la caja
     /// ASCII de las letras del sufijo.
+    /// ¿Extensión «zip» sin distinguir caja? r159
+    /// (06-7): pathExtension.lowercased() bajaba la
+    /// extensión entera en cada sitio que juzga un
+    /// archivo/carpeta; solo una de 3 bytes puede ser
+    /// «zip» al bajarla, como el «txt» de r158.
+    static func esExtensionZip(_ url: URL) -> Bool {
+        let ext = url.pathExtension
+        // r171 (06-3): count contaba la extensión entera.
+        return ext.utf8.prefix(4).count == 3
+            && tieneSufijoASCII(ext, "zip")
+    }
+
     static func tieneSufijoASCII(_ texto: String,
                                  _ sufijo: String) -> Bool {
-        let bytes = texto.utf8
-        let buscado = sufijo.utf8
-        guard bytes.count >= buscado.count else {
-            return false
+        // r171 (06-3): bytes.count recorría el texto entero
+        // (un nombre guardado de megas) para mirar su cola;
+        // desde el final, solo los bytes del sufijo.
+        var cola = texto.utf8.reversed().makeIterator()
+        for buscado in sufijo.utf8.reversed() {
+            guard let byte = cola.next() else { return false }
+            let b = byte >= 65 && byte <= 90 ? byte + 32 : byte
+            guard b == buscado else { return false }
         }
-        return zip(bytes.suffix(buscado.count), buscado)
-            .allSatisfy { par in
-                let b = par.0 >= 65 && par.0 <= 90
-                    ? par.0 + 32 : par.0
-                return b == par.1
+        return true
+    }
+
+    /// ¿Trae «..» como componente (separado por «/» o
+    /// «\»)? Por bytes (r148, 06-6): replacingOccurrences
+    /// copiaba cada nombre y split asignaba un substring
+    /// por componente, hasta 200.000 nombres por zip.
+    /// Mismo veredicto: componentes vacíos no cuentan.
+    static func tieneComponentePuntoPunto(
+        _ nombre: String) -> Bool {
+        var puntos = 0
+        var otro = false
+        for byte in nombre.utf8 {
+            if byte == 0x2F || byte == 0x5C {
+                if puntos == 2 && !otro { return true }
+                puntos = 0
+                otro = false
+            } else if byte == 0x2E {
+                puntos += 1
+            } else {
+                otro = true
             }
+        }
+        return puntos == 2 && !otro
     }
 
     /// Nombre elegido sin el «.zip»: una carpeta o zip
@@ -4568,12 +9814,19 @@ enum ModsYTrucosAplicados {
             ? String(nombreArchivo.dropLast(4)) : nombreArchivo
     }
 
+    // r172 (06-5): el array de sufijos se construía por
+    // entrada (hasta 200.000) en esParche y en la puerta;
+    // una vez, mismo veredicto.
+    private static let sufijosParche = [
+        ".ips", ".ips32", ".pchtxt"]
+    private static let sufijosIps = [".ips", ".ips32"]
+
     private static func esParche(
         _ nombre: some StringProtocol) -> Bool {
         // Sufijo por la cola (r94), no plegar el
         // nombre entero por entrada.
         ModKits.algunSufijoPlegadoAPFS(
-            nombre, [".ips", ".ips32", ".pchtxt"])
+            nombre, sufijosParche)
     }
 
 
@@ -4653,14 +9906,39 @@ enum ModsYTrucosAplicados {
             // escalares, así que más de 4 bytes por
             // byte plegado nunca casa—.
             let npdmPlegado = ModKits.plegadoAPFS(npdm)
+            // r154 (06-7): el límite se recalculaba por
+            // nombre (hasta 200.000) y todo nombre corto
+            // se plegaba entero aunque su cola no pudiera
+            // ser «exefs/main.npdm». Límite una vez y
+            // prefiltro por la cola plegada; la igualdad
+            // entera sigue mandando.
+            let limiteNpdm = 4 * npdmPlegado.utf8.count
             // Sin duplicados exactos de nombre: las
             // variantes de contenido de cada nombre ya
             // las trae todas `leer`.
-            let variantes = sinDuplicados(canonicos.filter {
-                $0.utf8.count <= 4 * npdmPlegado.utf8.count
-                    && ModKits.plegadoAPFS($0) == npdmPlegado
-            })
+            // r179 (06-1): filter copiaba los hasta 200.000
+            // canonicos y sinDuplicados otra vez; una pasada
+            // con deduplicacion, mismo orden y variantes.
+            var variantes: [String] = []
+            var variantesVistas: Set<String> = []
+            variantes.reserveCapacity(min(canonicos.count, 1024))
+            variantesVistas.reserveCapacity(min(canonicos.count, 1024))
+            for nombre in canonicos
+            where nombre.utf8.prefix(limiteNpdm + 1).count <= limiteNpdm
+                && ModKits.sufijoPlegadoAPFS(
+                    nombre, "exefs/main.npdm")
+                && ModKits.plegadoAPFS(nombre) == npdmPlegado {
+                if variantesVistas.insert(nombre).inserted {
+                    variantes.append(nombre)
+                }
+            }
             if !variantes.isEmpty {
+                // r166 (06-3): juegoID guardado se contaba entero
+                // y se subía a mayúsculas por variante/datos;
+                // título una vez con prefix, mismo veredicto.
+                let tituloNpdm: String? =
+                    juegoID.utf8.prefix(17).count == 16
+                    ? mayusculasASCII(juegoID) : nil
                 let lectura = leer(variantes)
                 for variante in variantes {
                     for datos in lectura.contenidos[variante]
@@ -4675,9 +9953,7 @@ enum ModsYTrucosAplicados {
                         // salía entero en el aviso.
                         if !disposicion.porTitleID,
                            let otro = ModKits.titleIDDeNpdm(datos),
-                           juegoID.utf8.count != 16
-                               || otro != mayusculasASCII(
-                                   juegoID) {
+                           otro != tituloNpdm { // r166 (06-3)
                             return "es para otro juego: su "
                                 + "exefs/main.npdm es del title ID "
                                 + "\(otro), no de este "
@@ -4712,11 +9988,35 @@ enum ModsYTrucosAplicados {
         // una carpeta de copias no juzga el mod.
         var stems: [String?] = []
         var pchtxts: [String] = []
+        // r171 (06-4): reserva de 200.000 por lista y conjunto
+        // SD entero (100.000 hashes) también sin un solo
+        // parche candidato; reserva acotada y conjunto
+        // perezoso al primer juicio que lo necesita.
+        stems.reserveCapacity(min(canonicos.count, 1024))
+        pchtxts.reserveCapacity(min(canonicos.count, 1024))
         // En conjunto, como al escenificar: buscar cada
         // parche en la lista SD entera era cuadrático con
         // 100.000 archivos SD y 100.000 parches en la raíz
         // (10^10 comparaciones al registrar, r65).
-        let archivosSD = Set(disposicion.archivosSD)
+        var archivosSD: Set<String>?
+        func esSD(_ nombre: String) -> Bool {
+            if archivosSD == nil {
+                archivosSD = Set(disposicion.archivosSD)
+            }
+            return archivosSD!.contains(nombre)
+        }
+        // r154 (06-8): los conteos de grafemas de los
+        // prefijos se recalculaban por parche y los tres
+        // juicios de sitio se evaluaban siempre; el de
+        // conjunto partía el resto con split y el stem
+        // partía la ruta entera para quedarse el último
+        // componente (hasta 200.000 parches). Conteos una
+        // vez, juicios en cortocircuito, componentes por
+        // bytes y último componente por la última barra
+        // (el sufijo ya casa, no hay barra final).
+        let cuentaExefs = prefijoExefs?.count ?? 0
+        let cuentaParches = prefijoParches?.count ?? 0
+        let cuentaRaiz = disposicion.raiz.count
         for nombre in canonicos {
             // Sufijo por la cola (r94): se plegaba
             // cada nombre entero de la puerta.
@@ -4724,17 +10024,33 @@ enum ModsYTrucosAplicados {
                 nombre, ".pchtxt")
             guard esPchtxt
                     || ModKits.algunSufijoPlegadoAPFS(
-                        nombre, [".ips", ".ips32"])
+                        nombre, sufijosIps)
             else { continue }
             let enExefs = prefijoExefs.map {
                 nombre.hasPrefix($0)
-                    && !nombre.dropFirst($0.count).contains("/")
+                    && !nombre.dropFirst(cuentaExefs)
+                        .contains("/")
             } ?? false
-            let enConjunto = prefijoParches.map {
-                nombre.hasPrefix($0)
-                    && nombre.dropFirst($0.count)
-                        .split(separator: "/").count == 2
-            } ?? false
+            let enConjunto = !enExefs
+                && (prefijoParches.map { prefijo in
+                    guard nombre.hasPrefix(prefijo)
+                    else { return false }
+                    var componentes = 0
+                    var enComponente = false
+                    for byte in nombre.dropFirst(
+                        cuentaParches).utf8 {
+                        if byte == 0x2F {
+                            enComponente = false
+                        } else if !enComponente {
+                            enComponente = true
+                            componentes += 1
+                            if componentes > 2 {
+                                return false
+                            }
+                        }
+                    }
+                    return componentes == 2
+                } ?? false)
             // Directo bajo la raíz del mod, no solo con
             // raíz vacía: al escenificar, un parche suelto
             // bajo «MiMod/» (Yuzu), «mods/contents/<id>/
@@ -4744,10 +10060,11 @@ enum ModsYTrucosAplicados {
             // romfs sin rechazo. El que la disposición
             // registra como SD va a la tarjeta, no es
             // parche, y no juzga.
-            let enRaiz = nombre.hasPrefix(disposicion.raiz)
-                && !nombre.dropFirst(disposicion.raiz.count)
+            let enRaiz = !enExefs && !enConjunto
+                && nombre.hasPrefix(disposicion.raiz)
+                && !nombre.dropFirst(cuentaRaiz)
                     .contains("/")
-                && !archivosSD.contains(nombre)
+                && !esSD(nombre) // r171 (06-4)
             guard enExefs || enConjunto || enRaiz else { continue }
             if esPchtxt {
                 stems.append(nil)
@@ -4761,8 +10078,9 @@ enum ModsYTrucosAplicados {
                 // .ips32, ſ incluida), así que el
                 // último punto tras la última barra
                 // es el de la extensión.
-                let componente = nombre.split(
-                    separator: "/").last ?? ""
+                let componente = nombre.lastIndex(of: "/")
+                    .map { nombre[nombre.index(after: $0)...] }
+                    ?? nombre[...]
                 let stem = componente.lastIndex(of: ".")
                     .map { String(componente[..<$0]) }
                     ?? String(componente)
@@ -4770,21 +10088,44 @@ enum ModsYTrucosAplicados {
             }
         }
         func esHex8(_ texto: String) -> Bool {
-            texto.utf8.count >= 8 && texto.utf8.allSatisfy {
-                ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70)
-                    || ($0 >= 97 && $0 <= 102)
+            // r153 (06-10): utf8.count y allSatisfy eran
+            // dos pasadas por stem (hasta 200.000); una,
+            // contando y saliendo al primer no-hex.
+            var cuenta = 0
+            for byte in texto.utf8 {
+                guard (byte >= 48 && byte <= 57)
+                    || (byte >= 65 && byte <= 70)
+                    || (byte >= 97 && byte <= 102)
+                else { return false }
+                cuenta += 1
             }
+            return cuenta >= 8
         }
-        func build32(_ id: String) -> String {
+        // r181 (06-6): cadena construida directa, sin
+        // array de bytes intermedio por build/stem.
+        func buildRelleno(_ id: String, _ largo: Int)
+            -> String {
             // Solo hex ASCII llega aquí (builds del
             // pack y stems esHex8): mayúsculas por
             // bytes y relleno sin contar grafemas
             // por cero (r94).
-            var bytes = Array(id.utf8.prefix(32)).map {
-                $0 >= 97 && $0 <= 122 ? $0 - 32 : $0
+            var salida = ""
+            salida.reserveCapacity(largo)
+            var cuenta = 0
+            for byte in id.utf8.prefix(largo) {
+                salida.unicodeScalars.append(UnicodeScalar(
+                    byte >= 97 && byte <= 122
+                        ? byte - 32 : byte))
+                cuenta += 1
             }
-            while bytes.count < 32 { bytes.append(48) }
-            return String(decoding: bytes, as: UTF8.self)
+            while cuenta < largo {
+                salida.append("0")
+                cuenta += 1
+            }
+            return salida
+        }
+        func build32(_ id: String) -> String {
+            buildRelleno(id, 32)
         }
         // Conjuntos precalculados: encaja recorría todos
         // los builds por cada stem (200.000 parches por
@@ -4793,16 +10134,62 @@ enum ModsYTrucosAplicados {
         // los primeros 8 bytes del build, como el
         // original; otra longitud se rellena con ceros
         // hasta 32 y tiene que casar entera.
-        let builds32 = buildsModulos.map(build32)
-        let prefijos16 = Set(builds32.map { String($0.prefix(16)) })
-        let enteros32 = Set(builds32)
+        // r151 (06-8): los dos conjuntos se construían enteros
+        // (build32 y prefijo por build, ~14.000 filas) aunque
+        // ningún stem llegara a juzgarse contra esa longitud.
+        // Perezosos, una vez cada uno; mismos veredictos.
+        var prefijos16Cache: Set<String>?
+        var enteros32Cache: Set<String>?
         func encaja(_ stem: String) -> Bool {
-            stem.count == 16
-                ? prefijos16.contains(stem)
-                : enteros32.contains(build32(stem))
+            // Más de 32 hex no es el build de ningún
+            // módulo (r107, 05-7): build32 truncaba
+            // a 32 y un stem «<build><hex extra>»
+            // encajaba por truncado, contra el
+            // «tiene que casar entera» de arriba.
+            // Los stems que llegan son hex ASCII
+            // (esHex8 + mayusculasASCII): su cuenta de
+            // grafemas es su cuenta de bytes, ya contada.
+            let bytesStem = stem.utf8.count
+            guard bytesStem <= 32 else { return false }
+            if bytesStem == 16 {
+                if prefijos16Cache == nil {
+                    // r179 (06-10): builds32() materializaba
+                    // el array (~14.000) y map otro para el
+                    // conjunto de prefijos; directo, mismo set.
+                    // r181 (06-6): prefijo de 16 directo, sin
+                    // construir el build32 entero por build.
+                    prefijos16Cache = Set(buildsModulos.lazy.map {
+                        buildRelleno($0, 16)
+                    })
+                }
+                return prefijos16Cache!.contains(stem)
+            }
+            if enteros32Cache == nil {
+                // r181 (06-6): sin materializar el array
+                // de ~14.000 builds32 antes del conjunto.
+                enteros32Cache = Set(
+                    buildsModulos.lazy.map(build32))
+            }
+            return enteros32Cache!.contains(build32(stem))
         }
-        var nombrados = stems.compactMap { $0 }
-            .filter(esHex8).map(mayusculasASCII)
+        // r152 (06-7): compactMap+filter+map eran tres
+        // pasadas y dos arrays intermedios sobre hasta
+        // 200.000 stems. Una pasada, mismo orden.
+        var nombrados: [String] = []
+        // r172 (06-10): reserva de hasta 200.000 stems
+        // aunque casi ninguno sea hex; acotada, mismo
+        // resultado.
+        nombrados.reserveCapacity(min(stems.count, 1024))
+        for stem in stems {
+            if let stem, esHex8(stem) {
+                // r171 (06-5): un stem hex de megas se copiaba
+                // entero en mayúsculas para que encaja lo
+                // rechazara por >32 y el aviso usara 16; con
+                // 33 basta para ambos juicios.
+                nombrados.append(
+                    mayusculasASCII(String(stem.prefix(33))))
+            }
+        }
         if nombrados.contains(where: encaja) { return nil }
         if !pchtxts.isEmpty {
             // El .pchtxt nombra su build dentro: sin
@@ -4845,14 +10232,32 @@ enum ModsYTrucosAplicados {
                                         unicos.count)])
                 let lectura = leer(lote)
                 var nuevos: [String] = []
+                nuevos.reserveCapacity(min(lote.count, 1024)) // r180 (06-4): solo stems hex
                 for nombre in lote {
                     for datos in lectura.contenidos[nombre]
                         ?? [] {
                         bytesLeidos += datos.count
                         let stem = ModKits.buildDePchtxt(datos)
                         guard esHex8(stem) else { continue }
-                        nuevos.append(mayusculasASCII(stem))
+                        // r171 (06-5): como los stems de arriba.
+                        nuevos.append(
+                            mayusculasASCII(String(stem.prefix(33))))
                     }
+                }
+                // r180 (06-3): la reserva exacta por lote
+                // reasignaba y copiaba todos los nombrados
+                // en cada lote; crecimiento geometrico.
+                // r203 (06-6): nombrados.count y su
+                // capacidad se releian en el juicio
+                // y la reserva por lote; una vez.
+                let cuentaNombrados = nombrados.count
+                let capacidadNombrados = nombrados.capacity
+                let necesariosNombrados =
+                    cuentaNombrados + nuevos.count
+                if capacidadNombrados < necesariosNombrados {
+                    nombrados.reserveCapacity(max(
+                        necesariosNombrados,
+                        capacidadNombrados * 2))
                 }
                 nombrados.append(contentsOf: nuevos)
                 // Solo los del lote: rejudgar todos los
@@ -4889,6 +10294,7 @@ enum ModsYTrucosAplicados {
                 lecturaIncompleta = true
                 return false
             })
+        if enumerador == nil { lecturaIncompleta = true } // r122 (06-5)
         var examinados = 0
         while let hijo = enumerador?.nextObject() as? URL {
             examinados += 1
@@ -4907,16 +10313,13 @@ enum ModsYTrucosAplicados {
     @discardableResult
     private static func emitir(clave: String, dirs: [String],
                                tienda: Tienda, juegoID: String,
-                               manuales: inout [String]) -> Bool {
-        guard let ajustes = tienda.ajustesDeJuego(id: juegoID) else {
-            return false
-        }
-        // Solo «\n», como lineasManuales (r70): un
-        // CRLF deja el «\r» al final y lo quita el
-        // recorte Java; un CR/VT/U+2028 suelto no
-        // abre línea nueva ni aquí ni al arrancar.
-        var lineas = ModKits.trozosEnv(
-            ajustes.wrappedValue.entornoExtra)
+                               manuales: inout [String],
+                               lineas: inout [Substring],
+                               cambio: inout Bool,
+                               idsCache: inout Set<String>?) -> Bool {
+        // r192 (06-3): lineas/cambio/cache vienen de la
+        // pasada unica de sincronizarMods; el llamador
+        // parte y reescribe el entorno una vez.
         var manual = false
         // Nuestra línea también con el id de antes de la
         // migración (SINID-… que pasó a title ID, o el
@@ -4938,15 +10341,21 @@ enum ModsYTrucosAplicados {
         // aunque el entorno extra no trajera línea
         // que juzgar. Y el juego plegado, una vez:
         // se plegaba por cada carpeta de la línea.
-        var idsModsCache: Set<String>?
         func idsMods() -> Set<String> {
-            if let idsModsCache { return idsModsCache }
-            let ids = Set(tienda.superficie.mods
-                .filter { $0.juegoID == juegoID }
+            if let idsCache { return idsCache } // r192 (06-3)
+            // r178 (06-7): filter copiaba los ModJuego de
+            // este juego (hasta 10.000) y map otro array por
+            // emitir; una pasada, mismo conjunto.
+            var ids: Set<String> = []
+            ids.reserveCapacity(
+                min(tienda.superficie.mods.count, 1024))
+            for mod in tienda.superficie.mods
+            where mod.juegoID == juegoID {
                 // Resumida (r91): el id de megas se
                 // plegaba entero y quedaba retenido.
-                .map { ModKits.claveAPFSResumida($0.id) })
-            idsModsCache = ids
+                ids.insert(ModKits.claveAPFSResumida(mod.id))
+            }
+            idsCache = ids // r192 (06-3)
             return ids
         }
         // Acotado (r91): un juegoID guardado de
@@ -4956,7 +10365,7 @@ enum ModsYTrucosAplicados {
         // 1.024 no nombra staging que exista: es
         // manual y no se retira.
         let juegoPlegado: String? =
-            juegoID.utf8.count <= 1024
+            juegoID.utf8.prefix(1025).count <= 1024 // r165 (06-2)
             ? ModKits.plegadoAPFS(juegoID) : nil
         // La zona que esta clave emite: una línea manual a
         // mods-stage/<juego>/<mod>/otra-zona o a una
@@ -4966,30 +10375,86 @@ enum ModsYTrucosAplicados {
         let zonaEsperada = clave == "DM_ROMFS_OVERLAY" ? "romfs"
             : clave == "DM_SDCARD_OVERLAY" ? "sdcard"
             : "exefs-patches"
+        // r186 (06-8): zonaEsperada.utf8.count se
+        // contaba dos veces por carpeta en cada
+        // uno de los dos juicios; una vez.
+        let bytesZonaEsperada = zonaEsperada.utf8.count
+        // r202 (06-5): 4 * bytesZonaEsperada se
+        // recalculaba en el prefijo y el tope de los
+        // dos juicios de zona; una vez, mismo tope.
+        let limiteZonaEsperada = 4 * bytesZonaEsperada
         func esNuestra(_ valor: String) -> Bool {
             // Trozos sin copiar (r95): una línea
             // manual de 1 MiB se copiaba entera
             // por carpeta, y otra vez por
             // segmento, para juzgarla.
-            let dirs = valor.split(separator: ":")
-            guard !dirs.isEmpty else { return false }
-            return dirs.allSatisfy { dir in
-                guard let marca = dir.range(
-                    of: "root/mods-stage/") else { return false }
-                let resto = dir[marca.upperBound...]
-                    .split(separator: "/")
+            // Sin omitir vacíos (r109, 05-9): un
+            // overlay manual con «:» final o «::»
+            // contaba como nuestro y la línea se
+            // retiraba como si la hubiéramos emitido.
+            // r174 (06-5): los split materializaban el
+            // array de carpetas (y el de segmentos del
+            // resto) de una línea manual de megas antes
+            // de juzgar la primera; corte a corte, con
+            // los mismos vacíos y el mismo veredicto.
+            func dirEsNuestra(_ dir: Substring) -> Bool {
+                if dir.isEmpty { return false }
+                // La marca en frontera de componente
+                // (r110, 05-4): «copiaroot/mods-stage/…»
+                // contaba como nuestra porque la marca
+                // caía dentro del componente «copiaroot»,
+                // y la línea manual se retiraba. Lo de
+                // delante puede ser cualquier contenedor
+                // (migración), pero «root» es componente.
+                var marca: Range<Substring.Index>?
+                var desde = dir.startIndex
+                while let hallada = dir.range(
+                    of: "root/mods-stage/",
+                    range: desde..<dir.endIndex) {
+                    if hallada.lowerBound == dir.startIndex
+                        || dir[dir.index(
+                            before: hallada.lowerBound)]
+                            == "/" {
+                        marca = hallada
+                        break
+                    }
+                    desde = dir.index(
+                        after: hallada.lowerBound)
+                }
+                guard let marca else { return false }
+                // Sin omitir vacíos: barra final o doble
+                // en el resto no es la forma emitida.
+                // Tres segmentos corte a corte (r174).
+                let restoTexto = dir[marca.upperBound...]
+                guard let corte1 = restoTexto
+                        .firstIndex(of: "/")
+                else { return false }
+                let seg0 = restoTexto[..<corte1]
+                let tras1 = restoTexto[
+                    restoTexto.index(after: corte1)...]
+                guard let corte2 = tras1.firstIndex(of: "/")
+                else { return false }
+                let seg1 = tras1[..<corte2]
+                let seg2 = tras1[tras1.index(after: corte2)...]
+                let resto = (seg0, seg1, seg2)
                 // Prefiltros por bytes (r91): se
                 // plegaban los tres segmentos enteros
                 // —uno manual puede ser de megas en
                 // una línea del entorno— por carpeta;
                 // la zona son ≤13 bytes y el plegado
                 // no borra escalares.
-                guard resto.count == 3,
-                      resto[0].utf8.count <= 1024,
-                      resto[1].utf8.count <= 1024,
-                      resto[2].utf8.count
-                          <= 4 * zonaEsperada.utf8.count,
-                      ModKits.plegadoAPFS(String(resto[2]))
+                guard !resto.2.contains("/"),
+                      !resto.0.isEmpty, !resto.1.isEmpty,
+                      !resto.2.isEmpty,
+                      // r164 (06-1): utf8.count recorría
+                      // los segmentos enteros (de megas en
+                      // una línea manual) para el tope.
+                      resto.0.utf8.prefix(1025).count <= 1024,
+                      resto.1.utf8.prefix(1025).count <= 1024,
+                      resto.2.utf8.prefix(
+                          limiteZonaEsperada + 1).count
+                          <= limiteZonaEsperada, // r202 (06-5)
+                      ModKits.plegadoAPFS(String(resto.2))
                           == zonaEsperada
                 else { return false }
                 // El id de mod solo ata la línea si lo de
@@ -5001,31 +10466,57 @@ enum ModsYTrucosAplicados {
                 // la carpeta escenificada del otro juego.
                 // Un SINID- sigue siendo nuestro siempre,
                 // también si su mod ya no está en la lista.
-                let otroTitulo = resto[0].utf8.count == 16
-                    && resto[0].utf8.allSatisfy {
+                let otroTitulo = resto.0.utf8.prefix(17).count == 16 // r164 (06-1)
+                    && resto.0.utf8.allSatisfy {
                         ($0 >= 48 && $0 <= 57)
                             || ($0 >= 65 && $0 <= 70)
                             || ($0 >= 97 && $0 <= 102)
                     }
                 let resto0Plegado =
-                    ModKits.plegadoAPFS(String(resto[0]))
+                    ModKits.plegadoAPFS(String(resto.0))
                 return resto0Plegado == juegoPlegado
                     || resto0Plegado.hasPrefix("sinid-")
                     || (!otroTitulo
                         && idsMods().contains(
-                            ModKits.claveAPFS(
-                                String(resto[1]))))
+                            // r245 (06-5): misma clave
+                            // resumida que construyó el
+                            // conjunto, con su prefijo.
+                            ModKits.claveAPFSResumida(
+                                String(resto.1))))
+            }
+            var restoDirs = valor[...]
+            while true {
+                let corte = restoDirs.firstIndex(of: ":")
+                let dir = corte.map { restoDirs[..<$0] }
+                    ?? restoDirs[...]
+                guard dirEsNuestra(dir) else {
+                    return false
+                }
+                guard let corte else { return true }
+                restoDirs = restoDirs[
+                    restoDirs.index(after: corte)...]
             }
         }
         let lineasAntes = lineas.count
-        lineas = lineas.filter { linea in
+        // r189 (06-4): clave juzgada una vez para todo el
+        // bucle de lineas, no por linea en valorEnv.
+        let claveValida = !clave.isEmpty
+            && clave.unicodeScalars.allSatisfy({
+                $0.value > 0x20 && $0 != "="
+            })
+        // r180 (06-2): filter copiaba el array de líneas
+        // del entorno extra; en el sitio, mismo orden y
+        // mismos efectos de la limpieza.
+        func conservar(_ linea: Substring) -> Bool {
             // Sin quitar el BOM: una línea «\u{FEFF}DM_…»
             // no pasa lineasManuales al arrancar, manual
             // o nuestra; reconocerla aquí dejaba de
             // emitir la nuestra y corría lo de antes, o
             // retiraba una que nunca mandó (r45).
             let limpia = ModKits.recortarJavaTrozo(linea)
-            guard let valor = valorEnv(limpia, clave: clave)
+            guard claveValida,
+                  let valor = valorEnvValidada(limpia,
+                                               clave: clave)
             else { return true }
             if esNuestra(valor) {
                 // El staging del id retirado se va con su
@@ -5035,12 +10526,48 @@ enum ModsYTrucosAplicados {
                 // bajo ese id, reconstruida desde la base,
                 // nunca la ruta absoluta de la línea.
                 if let base = RutasJuego.base {
-                    for dir in valor.split(separator: ":") {
-                        guard let marca = dir.range(
-                            of: "root/mods-stage/")
-                        else { continue }
-                        let resto = dir[marca.upperBound...]
-                            .split(separator: "/")
+                    // r175 (06-7): gemelo de esNuestra (r174):
+                    // split materializaba todas las carpetas de
+                    // una linea de megas y el split del resto por
+                    // carpeta antes de juzgar la primera; corte
+                    // a corte, mismos vacios y mismo veredicto.
+                    func limpiaDir(_ dir: Substring) {
+                        // Marca en frontera (r110, 05-4),
+                        // como esNuestra: sin esto la
+                        // limpieza borraba staging por una
+                        // línea manual «copiaroot/…».
+                        var marca: Range<Substring.Index>?
+                        var desde = dir.startIndex
+                        while let hallada = dir.range(
+                            of: "root/mods-stage/",
+                            range: desde..<dir.endIndex) {
+                            if hallada.lowerBound
+                                == dir.startIndex
+                                || dir[dir.index(
+                                    before:
+                                        hallada.lowerBound)]
+                                    == "/" {
+                                marca = hallada
+                                break
+                            }
+                            desde = dir.index(
+                                after: hallada.lowerBound)
+                        }
+                        guard let marca else { return }
+                        let restoTexto = dir[marca.upperBound...]
+                        guard let corte1 = restoTexto
+                                .firstIndex(of: "/")
+                        else { return }
+                        let seg0 = restoTexto[..<corte1]
+                        let tras1 = restoTexto[
+                            restoTexto.index(after: corte1)...]
+                        guard let corte2 = tras1
+                                .firstIndex(of: "/")
+                        else { return }
+                        let resto = (seg0,
+                                     tras1[..<corte2],
+                                     tras1[tras1.index(
+                                         after: corte2)...])
                         // Nunca el title ID de otro juego:
                         // su staging no se borra desde aquí
                         // aunque un mod comparta id.
@@ -5049,23 +10576,32 @@ enum ModsYTrucosAplicados {
                         // exige ≤255 bytes, pero se
                         // miraba tras plegar segmentos
                         // manuales de megas enteros.
-                        guard resto.count == 3,
-                              resto[0].utf8.count <= 255,
-                              resto[1].utf8.count <= 255,
-                              resto[2].utf8.count
-                                  <= 4 * zonaEsperada
-                                      .utf8.count
-                        else { continue }
+                        // r165 (06-1): gemelo del de r164
+                        // (06-1) en la limpieza del id
+                        // retirado: los tres segmentos se
+                        // contaban enteros (uno manual de
+                        // megas) para juzgar el tope.
+                        guard !resto.2.contains("/"),
+                              resto.0.utf8.prefix(256).count
+                                  <= 255,
+                              resto.1.utf8.prefix(256).count
+                                  <= 255,
+                              resto.2.utf8.prefix(
+                                  limiteZonaEsperada
+                                      + 1).count
+                                  <= limiteZonaEsperada // r202 (06-5)
+                        else { return }
                         let resto0Plegado =
                             ModKits.plegadoAPFS(
-                                String(resto[0]))
+                                String(resto.0))
                         guard ModKits.plegadoAPFS(
-                                  String(resto[2]))
+                                  String(resto.2))
                                   == zonaEsperada,
                               resto0Plegado != juegoPlegado,
                               resto0Plegado.hasPrefix("sinid-")
-                                  || !(resto[0].utf8.count == 16
-                                      && resto[0].utf8
+                                  || !(resto.0.utf8.prefix(17)
+                                           .count == 16 // r165 (06-1)
+                                      && resto.0.utf8
                                           .allSatisfy {
                                               ($0 >= 48
                                                   && $0 <= 57)
@@ -5075,17 +10611,17 @@ enum ModsYTrucosAplicados {
                                                       && $0 <= 102)
                                           }),
                               idsMods().contains(
-                                  ModKits.claveAPFS(
-                                      String(resto[1]))),
+                                  ModKits.claveAPFSResumida(
+                                      String(resto.1))),
                               PartidasJuegoView
                                   .componenteSeguro(
-                                      String(resto[0])),
+                                      String(resto.0)),
                               PartidasJuegoView
                                   .componenteSeguro(
-                                      String(resto[1]))
-                        else { continue }
+                                      String(resto.1))
+                        else { return }
                         let vieja = base.appendingPathComponent(
-                            "root/mods-stage/\(resto[0])/\(resto[1])",
+                            "root/mods-stage/\(resto.0)/\(resto.1)",
                             isDirectory: true)
                         // Ancestros también: sincronizarMods
                         // mira root/, mods-stage/ y la raíz
@@ -5099,7 +10635,7 @@ enum ModsYTrucosAplicados {
                         if !PartidasJuegoView.esEnlace(vieja),
                            !PartidasJuegoView.esEnlace(
                                base.appendingPathComponent(
-                                   "root/mods-stage/\(resto[0])",
+                                   "root/mods-stage/\(resto.0)",
                                    isDirectory: true)),
                            !PartidasJuegoView.esEnlace(
                                base.appendingPathComponent(
@@ -5112,12 +10648,27 @@ enum ModsYTrucosAplicados {
                                 .removeItem(at: vieja)
                         }
                     }
+                    var restoDirs = valor[...]
+                    while true {
+                        let corte = restoDirs
+                            .firstIndex(of: ":")
+                        let dir = corte.map {
+                            restoDirs[..<$0]
+                        } ?? restoDirs[...]
+                        if !dir.isEmpty {
+                            limpiaDir(dir)
+                        }
+                        guard let corte else { break }
+                        restoDirs = restoDirs[
+                            restoDirs.index(after: corte)...]
+                    }
                 }
                 return false
             }
             manual = true
             return true
         }
+        lineas.removeAll(where: { !conservar($0) })
         // Manual también fuera del entorno extra
         // (interruptores, env.txt, env-<title ID>.txt):
         // manda él y nuestra línea no se emite, también
@@ -5129,18 +10680,13 @@ enum ModsYTrucosAplicados {
             juegoID: juegoID) != nil {
             manual = true
         }
-        var cambio = lineas.count != lineasAntes
+        if lineas.count != lineasAntes { cambio = true }
         if manual {
             manuales.append(clave)
         } else if !dirs.isEmpty {
             lineas.append(Substring(
                 "\(clave)=\(dirs.joined(separator: ":"))"))
             cambio = true
-        }
-        if let nuevo = ModKits.reescribirEnv(
-            lineas, cambio: cambio,
-            original: ajustes.wrappedValue.entornoExtra) {
-            ajustes.wrappedValue.entornoExtra = nuevo
         }
         return !manual && !dirs.isEmpty
     }
@@ -5163,11 +10709,23 @@ enum ModsYTrucosAplicados {
         // dos veces por truco antes del tope de
         // codigoLimpio). Mirar el prefijo basta.
         guard let codigo = truco.codigo else { return false }
-        return codigo.hasPrefix(marcaMaster)
-            || codigo.hasPrefix(marcaMasterConBOM)
+        // r143 (06-1): bastaba el prefijo, así que un código
+        // guardado artesanal «{master}foo\n04000000…» era
+        // master siempre activo aunque la marca no va en su
+        // línea: codigoSinMarca no la quita (no hay salto
+        // tras ella) y codigoLimpio descarta esa primera
+        // línea y conserva el código. La marca vale como la
+        // guarda importar, «{master}» y salto (o fin), que
+        // es lo que codigoSinMarca reconoce.
+        var resto = codigo[...]
+        if resto.hasPrefix("\u{FEFF}") {
+            resto = resto.dropFirst()
+        }
+        guard resto.hasPrefix(marcaMaster) else { return false }
+        resto = resto.dropFirst(8) // r185 (06-9): "{master}" son 8
+        return resto.isEmpty || resto.hasPrefix("\n")
+            || resto.hasPrefix("\r")
     }
-
-    private static let marcaMasterConBOM = "\u{FEFF}{master}"
 
     /// Masters primero en una pasada, con su marca
     /// ya calculada (r94): la fusión, las claves
@@ -5180,6 +10738,11 @@ enum ModsYTrucosAplicados {
     ) -> [(truco: TrucoJuego, esMaster: Bool)] {
         var masters: [(TrucoJuego, Bool)] = []
         var normales: [(TrucoJuego, Bool)] = []
+        // r172 (06-10): cada lista reservaba la entrada
+        // entera (el doble en total) por sincronización;
+        // acotada, mismo orden.
+        masters.reserveCapacity(min(trucos.count, 1024))
+        normales.reserveCapacity(min(trucos.count, 1024))
         for truco in trucos {
             if esMaster(truco) {
                 masters.append((truco, true))
@@ -5187,7 +10750,10 @@ enum ModsYTrucosAplicados {
                 normales.append((truco, false))
             }
         }
-        return masters + normales
+        // r195 (06-8): masters+normales copiaba las dos
+        // listas a una tercera por sincronizacion.
+        masters.append(contentsOf: normales)
+        return masters
     }
 
     static func codigoSinMarca(_ truco: TrucoJuego) -> String {
@@ -5204,7 +10770,7 @@ enum ModsYTrucosAplicados {
         // la marca viajaba en el código y la clave de
         // «ya estaba» no casaba al reimportar.
         if codigo.hasPrefix(marcaMaster) {
-            let resto = codigo.dropFirst(marcaMaster.count)
+            let resto = codigo.dropFirst(8) // r185 (06-9)
             if resto.hasPrefix("\r\n") {
                 return String(resto.dropFirst(2))
             }
@@ -5229,7 +10795,18 @@ enum ModsYTrucosAplicados {
     /// el truco nunca se encendía.
     static func nombreTrucoCorto(_ nombre: String,
                                  maximo: Int = 127) -> String {
+        // r183 (06-4): un nombre que ya cabe (y sin grafema
+        // de más de 128 escalares, imposible con ≤128 bytes)
+        // se recorría grafema a grafema y se copiaba entero
+        // por clave/exportación; tal cual, mismo texto.
+        let topeRapido = min(maximo, 128)
+        if topeRapido >= 0,
+           nombre.utf8.prefix(topeRapido + 1).count
+               <= topeRapido {
+            return nombre
+        }
         var salida = ""
+        salida.reserveCapacity(min(max(maximo, 0), 128))
         var bytes = 0
         for caracter in nombre {
             // Bytes y escalares contados sin
@@ -5270,6 +10847,9 @@ enum ModsYTrucosAplicados {
     /// nombre visible o clave de truco solo disfrazan.
     static func esInvisible(_ escalar: UnicodeScalar) -> Bool {
         let v = escalar.value
+        // r171 (06-2): once rangos por escalar ASCII (el caso
+        // común en nombres y claves); bajo 0x034F solo U+00AD.
+        if v < 0x034F { return v == 0x00AD }
         return (0x200B...0x200F).contains(v)
             || (0x202A...0x202E).contains(v)
             || (0x2060...0x2064).contains(v)
@@ -5292,16 +10872,43 @@ enum ModsYTrucosAplicados {
         // asignaba una cadena por escalar; con un nombre
         // guardado de megas (truco/kit) eran millones de
         // asignaciones en cada exportación/render.
-        var salida = ""
-        salida.reserveCapacity(min(texto.utf8.count, 8192))
-        for escalar in texto.unicodeScalars {
-            salida.unicodeScalars.append(
-                esInvisible(escalar)
+        // r171 (06-2): ASCII sin CharacterSet (controles
+        // ASCII: <0x20 y 0x7F; invisible: ninguno).
+        func esMalo(_ escalar: UnicodeScalar) -> Bool {
+            let v = escalar.value
+            return v < 0x80
+                ? (v < 0x20 || v == 0x7F)
+                : esInvisible(escalar)
                     || CharacterSet.controlCharacters
                         .contains(escalar)
-                    ? " " : escalar)
         }
-        return salida
+        // r172 (06-8): se copiaba el nombre entero escalar
+        // a escalar aunque viniera limpio (el caso común,
+        // por render); limpio se devuelve tal cual, mismo
+        // texto.
+        // r194 (06-5): con algun malo se recorria el texto
+        // dos veces (allSatisfy y la copia); una pasada y
+        // la salida solo nace en el primer malo, con el
+        // prefijo limpio tal cual. Mismo texto.
+        var salida: String?
+        var indice = texto.unicodeScalars.startIndex
+        while indice < texto.unicodeScalars.endIndex {
+            let escalar = texto.unicodeScalars[indice]
+            if esMalo(escalar) {
+                if salida == nil {
+                    salida = String(
+                        texto.unicodeScalars[..<indice])
+                    // r171 (06-1): reserva acotada a 8192.
+                    salida?.reserveCapacity(
+                        texto.utf8.prefix(8192).count)
+                }
+                salida?.unicodeScalars.append(" ")
+            } else {
+                salida?.unicodeScalars.append(escalar)
+            }
+            indice = texto.unicodeScalars.index(after: indice)
+        }
+        return salida ?? texto
     }
 
     /// La clave de un truco en el archivo fusionado: sin
@@ -5314,6 +10921,27 @@ enum ModsYTrucosAplicados {
     /// del archivo como la fusión.
     static func claveTruco(nombre: String,
                            usados: [String]) -> String {
+        claveTruco(nombre: nombre, usados: Set(usados))
+    }
+
+    // r147 (06-6): Set(usados) se reconstruía por llamada;
+    // con miles de trucos que no entran en la fusión (la
+    // clave se calcula antes de juzgar el código) eran
+    // miles de conjuntos de hasta 256 en cada
+    // sincronización y llamada en vivo. Quien itera lleva
+    // el conjunto; la forma con array queda para el resto.
+    static func claveTruco(nombre: String,
+                           usados: Set<String>) -> String {
+        claveTrucoConBaja(nombre: nombre, usados: usados).clave
+    }
+
+    // r173 (06-5): quien fusiona bajaba la clave otra
+    // vez por truco (256 por sincronización y llamada
+    // en vivo) aunque aquí ya se calculó para juzgar
+    // duplicados; se devuelve también, misma clave.
+    static func claveTrucoConBaja(
+        nombre: String, usados: Set<String>
+    ) -> (clave: String, baja: String) {
         // En flujo y parando a los 127 bytes: un nombre
         // guardado enorme se transformaba entero (varias
         // copias) en cada sincronización y en cada huella,
@@ -5326,27 +10954,36 @@ enum ModsYTrucosAplicados {
         // puestos aquí: todo escalar de .whitespaces
         // es esEspacio y ya entró como « ».
         var limpio = ""
+        limpio.reserveCapacity(128) // r183 (06-5): la clave no pasa de 127 bytes
         var bytes = 0
         var examinados = 0
         for escalar in nombre.unicodeScalars {
             examinados += 1
             if examinados > 8192 { break }
-            let esEspacio = CharacterSet.whitespaces.contains(escalar)
-                || CharacterSet.controlCharacters.contains(escalar)
-                || esInvisible(escalar)
+            // r171 (06-2): ASCII sin CharacterSet (blancos y
+            // controles ASCII: <=0x20 y 0x7F; invisible: no).
+            let vEspacio = escalar.value
+            let esEspacio = vEspacio < 0x80
+                ? (vEspacio <= 0x20 || vEspacio == 0x7F)
+                : CharacterSet.whitespaces.contains(escalar)
+                    || CharacterSet.controlCharacters.contains(escalar)
+                    || esInvisible(escalar)
             if limpio.isEmpty, esEspacio { continue }
             if esEspacio {
                 limpio.append(" ")
                 bytes += 1
-            } else if escalar.value == 91
-                || escalar.value == 93
-                || escalar.value == 123
-                || escalar.value == 125 {
+            } else if vEspacio == 91
+                || vEspacio == 93
+                || vEspacio == 123
+                || vEspacio == 125 {
+                // r200 (06-9): escalar.value se releia
+                // en los cuatro corchetes y en el
+                // tamano, ya ligado como vEspacio.
                 limpio.append("_")
                 bytes += 1
             } else {
                 limpio.unicodeScalars.append(escalar)
-                let v = escalar.value
+                let v = vEspacio
                 bytes += v < 0x80 ? 1 : v < 0x800 ? 2
                     : v < 0x10000 ? 3 : 4
             }
@@ -5365,16 +11002,35 @@ enum ModsYTrucosAplicados {
         if limpio.isEmpty { limpio = "Truco" }
         var clave = limpio
         var n = 2
-        // Conjunto una vez (r94): contains lineal
-        // sobre hasta 256 usados por intento.
-        let usadosSet = Set(usados)
-        while usadosSet.contains(clave.lowercased()) {
+        // r151 (06-5): el recorte solo cambia cuando el sufijo
+        // gana un dígito; se recortaba en cada candidato (hasta
+        // 256 con el mismo nombre).
+        // r158 (06-7): y la clave entera se bajaba a
+        // minúsculas en cada candidato; el recorte bajo
+        // se cachea con el recorte (el sufijo « #n» ya
+        // va en minúsculas y el espacio corta cualquier
+        // contexto, como la sigma final).
+        // r195 (06-8): el diccionario nacia tambien sin
+        // duplicado que recortar (el caso comun).
+        var cortoCache: [Int: (String, String)]?
+        var claveBaja = clave.lowercased()
+        while usados.contains(claveBaja) {
             let sufijo = " #\(n)"
-            clave = nombreTrucoCorto(
-                limpio, maximo: 127 - sufijo.utf8.count) + sufijo
+            let maximo = 127 - sufijo.utf8.count
+            let (corto, cortoBajo): (String, String)
+            if let guardado = cortoCache?[maximo] {
+                (corto, cortoBajo) = guardado
+            } else {
+                let c = nombreTrucoCorto(limpio, maximo: maximo)
+                (corto, cortoBajo) = (c, c.lowercased())
+                if cortoCache == nil { cortoCache = [:] }
+                cortoCache?[maximo] = (corto, cortoBajo)
+            }
+            clave = corto + sufijo
+            claveBaja = cortoBajo + sufijo
             n += 1
         }
-        return clave
+        return (clave, claveBaja)
     }
 
     /// Palabras de código de un truco ya limpio. Sin
@@ -5393,6 +11049,12 @@ enum ModsYTrucosAplicados {
                 || byte == 10 || byte == 13 {
                 total += largo / 8
                 largo = 0
+                // r150 (06-1): quien llama solo juzga <= 8192
+                // (fusión, claves en vivo y huella Local); contar
+                // las ~32.000 palabras de un código de 256 KiB
+                // entero por truco que no entra era trabajo
+                // regalado. El veredicto es el mismo.
+                if total > 8192 { return total }
             } else {
                 largo += 1
             }
@@ -5411,7 +11073,12 @@ enum ModsYTrucosAplicados {
         // saltaba, igual aquí: el grupo de 8 con
         // un byte no hex no entra.
         var salida: [UInt32] = []
-        salida.reserveCapacity(codigo.utf8.count / 9 + 1)
+        // r183 (06-7): 1.024 fijas (4 KiB) también para un
+        // código de una palabra, por truco y sincronización;
+        // reserva según el prefijo acotado (una palabra por
+        // cada 8 bytes como mucho), mismo resultado.
+        salida.reserveCapacity(min(
+            1024, codigo.utf8.prefix(8192).count / 8 + 1))
         var valor: UInt32 = 0
         var digitos = 0
         var grupoValido = true
@@ -5491,8 +11158,17 @@ enum ModsYTrucosAplicados {
         // restore s+ (the s+)? (original s+)? codes,
         // original s+ codes, codes s+ restore, con
         // codes = code + s opcional.
-        let v = Array(nombre.unicodeScalars.prefix(8192))
-            .map(\.value)
+        // r171 (06-7): dos arrays (escalares y valores) por
+        // truco y sincronización; uno, mismos valores.
+        var v: [UInt32] = []
+        // r183 (06-6): 64 fijas reasignaban copiando hasta
+        // los 8.192 escalares por nombre largo; reserva
+        // según los bytes acotados, mismos valores.
+        v.reserveCapacity(min(
+            8192, nombre.utf8.prefix(8192).count))
+        for escalar in nombre.unicodeScalars.prefix(8192) {
+            v.append(escalar.value)
+        }
         func letra(_ i: Int, _ esperada: UInt32) -> Bool {
             guard i < v.count else { return false }
             let c = v[i]
@@ -5509,9 +11185,11 @@ enum ModsYTrucosAplicados {
         }
         func blancos(_ i: Int) -> Int? {
             var j = i
+            // r187 (06-8): el array de blancos se construía
+            // por carácter juzgado; \s de Java es espacio
+            // o 0x09-0x0D, mismo conjunto.
             while j < v.count,
-                  [0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D]
-                      .contains(v[j]) {
+                  v[j] == 0x20 || (0x09...0x0D).contains(v[j]) {
                 j += 1
             }
             return j > i ? j : nil
@@ -5537,15 +11215,26 @@ enum ModsYTrucosAplicados {
             return false
         }
         for i in v.indices {
-            if let j = palabra(i, "restore"),
+            // r187 (06-7): las tres alternativas se
+            // probaban en cada escalar (hasta 8.192 por
+            // truco, 10.000 trucos) y dos morían siempre
+            // en la primera letra; manda esa letra (caja
+            // ASCII, como letra), mismas alternativas.
+            let primera = v[i]
+            let bajaPrimera = primera >= 65 && primera <= 90
+                ? primera + 32 : primera
+            if bajaPrimera == 114, // r
+               let j = palabra(i, "restore"),
                let k = blancos(j), trasRestore(k) {
                 return true
             }
-            if let j = palabra(i, "original"),
+            if bajaPrimera == 111, // o
+               let j = palabra(i, "original"),
                let k = blancos(j), codes(k) {
                 return true
             }
-            if let j = palabra(i, "code") {
+            if bajaPrimera == 99, // c
+               let j = palabra(i, "code") {
                 // codes: la s opcional puede ser la
                 // que abre el hueco o parte de la
                 // palabra; «codes restore» y
@@ -5666,7 +11355,9 @@ enum ModsYTrucosAplicados {
         // son ~73 KiB): limpiarlo línea a línea en cada
         // sincronización/huella congelaba con un código
         // guardado de megas.
-        guard (truco.codigo?.utf8.count ?? 0) <= 256 * 1024
+        let bytesCodigo = truco.codigo?
+            .utf8.prefix(256 * 1024 + 1).count ?? 0
+        guard bytesCodigo <= 256 * 1024 // r165 (06-4): código guardado contado entero
         else { return "" }
         // En una pasada y sin copiar cada línea: con miles
         // de trucos guardados, sincronizar limpiaba el
@@ -5675,6 +11366,16 @@ enum ModsYTrucosAplicados {
         // Si ya venía limpio se devuelve tal cual.
         let sinMarca = codigoSinMarca(truco)
         var lineas: [Substring] = []
+        // r169 (06-8): la reserva contaba los saltos
+        // recorriendo el código entero (hasta 256 KiB por
+        // truco) antes de recorrerlo otra vez por líneas;
+        // la capacidad no cambia el resultado.
+        // r181 (06-7): reserva segun el tamano ya juzgado
+        // del codigo; 64 fijas reasignaban con miles de
+        // lineas en cada sincronizacion/huella.
+        lineas.reserveCapacity(
+            min(8192, max(64, bytesCodigo / 16)))
+        var bytesLineas = 0 // r181 (06-7): capacidad de la salida
         // CRLF/CR no es «intacto»: devolverlo tal cual
         // dejaba el salto de Windows en el archivo
         // fusionado (bytes de más contra el tope de
@@ -5682,14 +11383,65 @@ enum ModsYTrucosAplicados {
         // espacios y contaba «\\r\\n» dentro de una
         // palabra: dos dispositivos con el mismo truco
         // se rechazaban por el salto de línea guardado.
-        var intacto = !sinMarca.contains("\r")
+        // r171 (06-8): contains("\r") recorría el código
+        // entero (256 KiB por truco) y trozosFisicos lo
+        // repetía; un juicio y el mismo corte que él hace.
+        let tieneCR = sinMarca.contains("\r")
+        var intacto = !tieneCR
         // CRLF: split(separator: "\n") no corta y el
         // código guardado con saltos de Windows salía
         // vacío entero (ningún truco corría).
         // Trozos sin copiar cada línea (r94):
         // lineasFisicas copiaba cada línea a String
         // y aquí se volvía a envolver en Substring.
-        for cruda in ModKits.trozosFisicos(sinMarca) {
+        // r172 (06-6): dos replacingOccurrences copiaban
+        // el código entero (hasta 256 KiB por truco) para
+        // pasar CR/CRLF a LF; una pasada por bytes, mismos
+        // bytes. r172 (06-7): split materializaba todas
+        // las líneas; corte a corte, mismas líneas
+        // (vacías incluidas).
+        let textoLineas: String
+        if tieneCR {
+            var bytes: [UInt8] = []
+            // r183 (06-8): 8.192 fijas recopiando al crecer
+            // hasta los 256 KiB del código con CR; el tamaño
+            // ya juzgado es la cota de la salida.
+            bytes.reserveCapacity(bytesCodigo)
+            // r202 (06-6): la vista utf8 y su fin se
+            // pedian por byte del codigo con CR (hasta
+            // 256 KiB por truco) en el bucle, el avance
+            // y el juicio CRLF; una vez, mismos bytes.
+            let vistaUTF8 = sinMarca.utf8
+            let finUTF8 = vistaUTF8.endIndex
+            var i = vistaUTF8.startIndex
+            while i < finUTF8 {
+                let byte = vistaUTF8[i]
+                i = vistaUTF8.index(after: i)
+                if byte == 0x0D {
+                    bytes.append(0x0A)
+                    if i < finUTF8,
+                       vistaUTF8[i] == 0x0A {
+                        i = vistaUTF8.index(after: i)
+                    }
+                } else {
+                    bytes.append(byte)
+                }
+            }
+            textoLineas = String(decoding: bytes,
+                                 as: UTF8.self)
+        } else {
+            textoLineas = sinMarca
+        }
+        for cruda in sequence(
+            state: textoLineas[...] as Substring?) { resto in
+            guard let actual = resto else { return nil }
+            if let corte = actual.firstIndex(of: "\n") {
+                resto = actual[actual.index(after: corte)...]
+                return actual[..<corte]
+            }
+            resto = nil
+            return actual
+        } {
             var linea = cruda
             var recortada = false
             while let primero = linea.first,
@@ -5712,6 +11464,7 @@ enum ModsYTrucosAplicados {
             if recortada { intacto = false }
             var palabras = 0
             var largo = 0
+            var bytesLinea = 0 // r181 (06-7)
             var valida = !linea.isEmpty
             // Por bytes (r94): una línea válida es
             // hex ASCII y espacios/tabs; un byte no
@@ -5719,6 +11472,7 @@ enum ModsYTrucosAplicados {
             // no hex de antes, marca combinante
             // incluida.
             for byte in linea.utf8 {
+                bytesLinea += 1
                 if byte == 32 || byte == 9 {
                     if largo > 0 {
                         if largo % 8 != 0 { valida = false; break }
@@ -5743,33 +11497,48 @@ enum ModsYTrucosAplicados {
             }
             if valida, palabras > 0 {
                 lineas.append(linea)
+                bytesLineas += bytesLinea
             } else {
                 intacto = false
             }
         }
-        return intacto ? sinMarca
-            : lineas.joined(separator: "\n")
+        if intacto { return sinMarca }
+        // r181 (06-7): salida con la capacidad sumada de
+        // las lineas conservadas, sin joined sin reserva.
+        var salida = ""
+        salida.reserveCapacity(
+            bytesLineas + max(0, lineas.count - 1))
+        for (i, linea) in lineas.enumerated() {
+            if i > 0 { salida.append("\n") }
+            salida.append(contentsOf: linea)
+        }
+        return salida
     }
 
     /// Handle del proceso, abierto una vez: dlopen en
     /// cada toque de interruptor sin dlclose sumaba una
     /// referencia por llamada (como KitsPnk.proceso).
     nonisolated(unsafe) private static let procesoDlopen:
-        UnsafeMutableRawPointer? = dlopen(nil, RTLD_NOW)
+        UnsafeMutableRawPointer? = Darwin.dlopen(nil, RTLD_NOW)
 
     /// Puente real en vivo: nxhost_cheat_set del motor
     /// (hle_cheats.c dm_cheat_set, el panel del original).
     /// 1 = aplicado en vivo; 0 = no es un truco con interruptor
     /// (master, roto o apagado en tiempo de ejecución);
     /// -1 = sin esa clave cargada o sin símbolo.
+    // r189 (06-3): dlsym por clave aplicada en vivo (hasta
+    // 256 al apagar/encender en marcha); el simbolo del
+    // proceso no cambia, como en CompanionRuntime.
+    private typealias FnCheatSet = @convention(c)
+        (UnsafePointer<CChar>?, Int32) -> Int32
+    private static let fnCheatSet: FnCheatSet? =
+        procesoDlopen
+            .flatMap { Darwin.dlsym($0, "nxhost_cheat_set") }
+            .map { unsafeBitCast($0, to: FnCheatSet.self) }
+
     static func aplicarTrucoEnVivo(nombre: String,
                                    activado: Bool) -> Int32 {
-        typealias Fn = @convention(c) (UnsafePointer<CChar>?, Int32)
-            -> Int32
-        guard let proceso = procesoDlopen,
-              let direccion = dlsym(proceso, "nxhost_cheat_set")
-        else { return -1 }
-        let funcion = unsafeBitCast(direccion, to: Fn.self)
+        guard let funcion = fnCheatSet else { return -1 }
         return nombre.withCString { funcion($0, activado ? 1 : 0) }
     }
 
@@ -5783,9 +11552,36 @@ enum ModsYTrucosAplicados {
     /// en vivo; uno con corchetes o más de 127 bytes no
     /// se encontraba nunca. Sin clave no se llama al
     /// puente: mandar el nombre crudo puede tocar otro.
+    @MainActor // r205 (06-9): lee Tienda (@MainActor)
     static func claveEnVivo(trucoID: String, tienda: Tienda,
                             juegoID: String) -> String? {
         clavesEnVivo(tienda: tienda, juegoID: juegoID)[trucoID]
+    }
+
+    /// La clave de una fila concreta por su índice global
+    /// (r106, 05-3): con un id repetido en el mismo juego
+    /// el diccionario por id daba la clave del primero y
+    /// tocar el segundo encendía el primero en vivo.
+    @MainActor // r205 (06-9)
+    static func claveEnVivo(indiceGlobal: Int, tienda: Tienda,
+                            juegoID: String) -> String? {
+        clavesEnVivoDetalle(tienda: tienda,
+                            juegoID: juegoID,
+                            que: .porIndice).porIndice[indiceGlobal]
+    }
+
+    /// Todas las claves por indice en una pasada
+    /// (r192, 05-1): «Apagar todos» del menu en juego
+    /// pedia claveEnVivo por truco y cada una
+    /// reescaneaba los hasta 10.000 trucos y releia el
+    /// build del pack (cuadratico al tocar). Mismas
+    /// claves por indice.
+    @MainActor // r205 (06-9)
+    static func clavesEnVivoPorIndice(
+        tienda: Tienda, juegoID: String) -> [Int: String] {
+        clavesEnVivoDetalle(tienda: tienda,
+                            juegoID: juegoID,
+                            que: .porIndice).porIndice
     }
 
     /// Todas las claves en vivo en una pasada: apagar
@@ -5796,58 +11592,189 @@ enum ModsYTrucosAplicados {
     /// el diccionario por id pierde la segunda fila
     /// con id repetido y apagar todos en vivo dejaba
     /// ese truco encendido, aplicando dos veces la
-    /// clave del primero.
+    /// clave del primero. `conEstado` lleva además el
+    /// interruptor de cada una (r104): al volver a
+    /// encender «Trucos activados» en marcha se
+    /// re-aplica lo que la lista marca activado.
+    @MainActor // r205 (06-9)
     private static func clavesEnVivo(tienda: Tienda,
                                      juegoID: String)
         -> [String: String] {
         clavesEnVivoDetalle(tienda: tienda,
-                            juegoID: juegoID).porID
+                            juegoID: juegoID, que: .porID).porID
     }
 
+    // r190 (06-1): se construian los cuatro contenedores
+    // (y se hasheaba/copiaba el id guardado, sin cota, en
+    // porID) pidiera el llamador solo uno: apagar en
+    // marcha solo usa `todas`, un interruptor solo su
+    // indice. Solo se llena lo pedido, mismas claves.
+    private struct QueClavesEnVivo: OptionSet {
+        let rawValue: Int
+        static let porID = QueClavesEnVivo(rawValue: 1)
+        static let todas = QueClavesEnVivo(rawValue: 2)
+        static let conEstado = QueClavesEnVivo(rawValue: 4)
+        static let porIndice = QueClavesEnVivo(rawValue: 8)
+    }
+
+    @MainActor // r205 (06-9)
     private static func clavesEnVivoDetalle(
-        tienda: Tienda, juegoID: String
-    ) -> (porID: [String: String], todas: [String]) {
-        guard let build = buildTrucos(tienda: tienda,
+        tienda: Tienda, juegoID: String, que: QueClavesEnVivo
+    ) -> (porID: [String: String], todas: [String],
+          conEstado: [(clave: String, activado: Bool)],
+          porIndice: [Int: String]) {
+        // r170 (06-9): sin trucos de este juego no hace falta
+        // leer el build del pack para devolver vacío.
+        guard tienda.superficie.trucos.contains(
+                  where: { $0.juegoID == juegoID }),
+              let build = buildTrucos(tienda: tienda,
                                       juegoID: juegoID)
-        else { return ([:], []) }
-        let trucos = tienda.superficie.trucos.filter {
-            $0.juegoID == juegoID
-        }.filter { truco in
-            guard let declarado = buildDeclarado(
-                    nombreArchivo: truco.nombreArchivo)
-            else { return true }
-            return declarado == build
+        else { return ([:], [], [], [:]) }
+        // Una pasada (r137, 06-2): los dos filter+map
+        // llamaban esMaster dos veces por truco y copiaban
+        // la lista cuatro veces en cada llamada en vivo.
+        // r169 (06-7): conIndice copiaba los hasta 10.000
+        // trucos para repartirlos después en ordenados/
+        // normales; el reparto va en la misma pasada, con
+        // su índice global (r106, 05-3). Mismo orden.
+        // r170 (06-10): índices, no copias de TrucoJuego
+        // (nombre/código) de los hasta 10.000 trucos.
+        var ordenados: [(indice: Int, esMaster: Bool)] = []
+        // r175 (06-10): cada lista reservaba los hasta 10.000
+        // trucos (el doble en total) por llamada en vivo, como
+        // mastersPrimero antes de r172; acotada, mismo orden.
+        // r200 (06-10): la reserva acotada y la
+        // lista de trucos se releian en las dos
+        // reservas y el recorrido en vivo.
+        let trucosEnVivo = tienda.superficie.trucos
+        let reservaTrucos = min(trucosEnVivo.count, 1024)
+        ordenados.reserveCapacity(reservaTrucos)
+        var normales: [(indice: Int, esMaster: Bool)] = []
+        normales.reserveCapacity(reservaTrucos)
+        // r195 (06-4): buildDeclarado parseaba el mismo
+        // archivo por truco en cada llamada en vivo (r194
+        // lo cerro solo en sincronizarTrucos); por archivo.
+        for (i, truco) in trucosEnVivo.enumerated()
+        where truco.juegoID == juegoID {
+            var declarado: String?
+            if let nombre = truco.nombreArchivo {
+                if let guardado = declaradoPorArchivo[nombre] {
+                    declarado = guardado
+                } else {
+                    declarado = buildDeclarado(
+                        nombreArchivo: nombre)
+                    declaradoPorArchivo[nombre] =
+                        .some(declarado)
+                }
+            }
+            if let declarado, declarado != build { continue }
+            if esMaster(truco) {
+                ordenados.append((i, true))
+            } else {
+                normales.append((i, false))
+            }
         }
-        let ordenados = mastersPrimero(trucos)
-        var usados: [String] = []
+        // r181 (06-8): sin concatenar normales sobre
+        // ordenados copiando las tuplas; dos pasadas
+        // sobre las listas ya repartidas (masters y
+        // luego normales), mismas claves y orden.
+        // r179 (06-7): usados solo se contaba (el conjunto
+        // manda); retenia hasta 256 claves por llamada.
+        var usadosCuenta = 0
+        var usadosSet: Set<String> = [] // r147 (06-6)
         var bytesArchivo = 0
         var claves: [String: String] = [:]
         var todas: [String] = []
-        for (truco, esMaster) in ordenados {
-            guard usados.count < 256 else { continue }
-            let clave = claveTruco(nombre: truco.nombre,
-                                   usados: usados)
+        var conEstado: [(clave: String, activado: Bool)] = []
+        var porIndice: [Int: String] = [:]
+        // r137 (06-3): el bucle para en 256 usados
+        // r181 (06-8): reserva inicial acotada en los
+        // cuatro contenedores; muchos trucos quedan
+        // fuera por codigo vacio, palabras o bytes.
+        let plazas = min(256, ordenados.count
+                         + normales.count)
+        let reservaPlazas = min(plazas, 64)
+        // r196 (06-7): que.contains se juzgaba hasta
+        // cuatro veces por truco en cada llamada en
+        // vivo; ligados una vez, mismas salidas.
+        let pidePorID = que.contains(.porID)
+        let pideTodas = que.contains(.todas)
+        let pideConEstado = que.contains(.conEstado)
+        let pidePorIndice = que.contains(.porIndice)
+        if pidePorID {
+            claves.reserveCapacity(reservaPlazas)
+        }
+        if pideTodas {
+            todas.reserveCapacity(reservaPlazas)
+        }
+        if pideConEstado {
+            conEstado.reserveCapacity(reservaPlazas)
+        }
+        if pidePorIndice {
+            porIndice.reserveCapacity(reservaPlazas)
+        }
+        func procesa(_ indice: Int, _ esMaster: Bool)
+            -> Bool {
+            // r202 (06-7): procesa reindexaba la
+            // superficie por truco en vivo teniendo
+            // trucosEnVivo ya ligado (r200); la misma
+            // lista, mismas claves.
+            let truco = trucosEnVivo[indice]
+            // Sin plazas no entra ninguno más (r111, 05-8):
+            // seguir calculaba la clave y el código limpio de
+            // cada truco restante en cada llamada en vivo.
+            guard usadosCuenta < 256 else { return false } // r179 (06-7)
+            // r195 (06-7): clave solo si el truco entra.
             let codigo = codigoLimpio(truco)
             guard !codigo.isEmpty,
+                  palabrasCodigo(codigo) <= 8192
+            else { return true }
+            let (clave, bajaTruco) = claveTrucoConBaja(
+                nombre: truco.nombre, usados: usadosSet)
+            // r150 (06-1): palabras y bytes antes de
+            // entraEnFusion, que parsea el código entero a
+            // palabras: un truco pasado de 8192 palabras o del
+            // archivo de 4 MiB se parseaba entero para luego
+            // quedarse fuera por el tope. Mismos veredictos.
+            // r196 (06-8): la cabecera se construia y se
+            // contaba solo para su tamano (clave + 2).
+            let bytesBloque = clave.utf8.count + 2 + 1
+                + codigo.utf8.count + 1
+            guard bytesArchivo + bytesBloque <= 4 << 20,
                   entraEnFusion(nombre: truco.nombre,
                                 codigo: codigo,
                                 esMaster: esMaster)
-            else { continue }
-            let cabecera = esMaster
-                ? "{\(clave)}" : "[\(clave)]"
-            let bytesBloque = cabecera.utf8.count + 1
-                + codigo.utf8.count + 1
-            guard palabrasCodigo(codigo) <= 8192,
-                  bytesArchivo + bytesBloque <= 4 << 20
-            else { continue }
-            if claves[truco.id] == nil {
+            else { return true }
+            if pidePorID, claves[truco.id] == nil {
                 claves[truco.id] = clave
             }
-            if !esMaster { todas.append(clave) }
+            if pidePorIndice {
+                porIndice[indice] = clave
+            }
+            if !esMaster {
+                if pideTodas {
+                    todas.append(clave)
+                }
+                if pideConEstado {
+                    conEstado.append((clave, truco.activado))
+                }
+            }
             bytesArchivo += bytesBloque
-            usados.append(clave.lowercased())
+            // r151 (06-5): la clave se bajaba dos veces por truco.
+            let baja = bajaTruco // r173 (06-5)
+            usadosCuenta += 1 // r179 (06-7)
+            usadosSet.insert(baja)
+            return true
         }
-        return (claves, todas)
+        pasadas: for lista in [ordenados, normales] {
+            for entrada in lista {
+                if !procesa(entrada.indice,
+                            entrada.esMaster) {
+                    break pasadas
+                }
+            }
+        }
+        return (claves, todas, conEstado, porIndice)
     }
 
     /// Builds principales del pack (pack.tsv, filas
@@ -5864,10 +11791,41 @@ enum ModsYTrucosAplicados {
     /// build del juego (antes sí, y un truco de otro build
     /// definía el nombre del archivo fusionado).
     private static let cerrojoBuildsPack = NSLock()
-    private static var cacheBuildsPack:
-        [String: (sello: String, builds: [String],
-                  modulos: [String])] = [:]
+    // r189 (06-6): gemelo del sello env (06-5): dos sellos
+    // String con cuatro Double interpolados por llamada a
+    // buildsPack (cada sincronizacion/registro); valores,
+    // misma igualdad.
+    private struct SelloBuildsPack: Equatable {
+        let tamanoTsv: Int
+        let modificadoTsv: Double
+        let creadoTsv: Double
+        let tamanoCheats: Int
+        let modificadoCheats: Double
+        let creadoCheats: Double
+    }
+    nonisolated(unsafe) private static var cacheBuildsPack: // r205 (06-5): solo bajo cerrojoBuildsPack
+        [String: (sello: SelloBuildsPack, builds: [String],
+                  modulos: [String], firma: String)] = [:]
 
+    /// Firma de los builds de modulos (ordenados, separados
+    /// por comas): la misma cadena que construia la
+    /// sincronizacion en cada pasada (r182, 06-5).
+    private static func firmaBuildsModulos(
+        _ modulos: [String]) -> String {
+        var firma = ""
+        firma.reserveCapacity(modulos.reduce(0) {
+            $0 + $1.utf8.count + 1
+        })
+        for (i, indice) in modulos.indices
+            .sorted(by: { modulos[$0] < modulos[$1] })
+            .enumerated() {
+            if i > 0 { firma += "," }
+            firma += modulos[indice]
+        }
+        return firma
+    }
+
+    @MainActor // r205 (06-8): lee Tienda (@MainActor)
     static func buildsDelPack(tienda: Tienda,
                               juegoID: String) -> [String] {
         buildsPack(tienda: tienda, juegoID: juegoID).builds
@@ -5881,6 +11839,7 @@ enum ModsYTrucosAplicados {
     /// parche para otro módulo del mismo juego se
     /// rechazaba como de otra versión, y con el de
     /// cheats/ se rechazaba sin build de verdad.
+    @MainActor // r205 (06-8)
     static func buildsModulosDelPack(tienda: Tienda,
                                      juegoID: String) -> [String] {
         buildsPack(tienda: tienda, juegoID: juegoID).modulos
@@ -5890,15 +11849,19 @@ enum ModsYTrucosAplicados {
     /// registrar pedía los dos por separado y
     /// cada llamada repetía stats de pack/
     /// pack.tsv/cheats y la clave de caché.
+    @MainActor // r205 (06-8)
     static func buildsYModulosDelPack(
         tienda: Tienda, juegoID: String
-    ) -> (builds: [String], modulos: [String]) {
+    ) -> (builds: [String], modulos: [String],
+          firma: String) {
         buildsPack(tienda: tienda, juegoID: juegoID)
     }
 
+    @MainActor // r205 (06-8)
     private static func buildsPack(tienda: Tienda,
                                    juegoID: String)
-        -> (builds: [String], modulos: [String]) {
+        -> (builds: [String], modulos: [String],
+            firma: String) {
         func esHex(_ texto: some StringProtocol,
                    minimo: Int, maximo: Int) -> Bool {
             // Bytes (r91): contar grafemas recorría
@@ -5906,13 +11869,19 @@ enum ModsYTrucosAplicados {
             // fila; el válido es hex ASCII. Rango,
             // no Array(16...64) creado por fila
             // (r94).
-            let n = texto.utf8.count
-            return n >= minimo && n <= maximo
-                && texto.utf8.allSatisfy {
-                    ($0 >= 48 && $0 <= 57)
-                        || ($0 >= 65 && $0 <= 70)
-                        || ($0 >= 97 && $0 <= 102)
-                }
+            // r166 (06-1): utf8.count recorría el id entero (de
+            // hasta 1 MiB en una fila de pack.tsv) para juzgar el
+            // tope; prefix, mismo juicio.
+            let n = texto.utf8.prefix(maximo + 1).count
+            // r169 (06-5): allSatisfy recorría el id entero
+            // (hasta 1 MiB) también pasado el tope, donde
+            // el veredicto ya es falso. Mismo juicio.
+            guard n >= minimo, n <= maximo else { return false }
+            return texto.utf8.allSatisfy {
+                ($0 >= 48 && $0 <= 57)
+                    || ($0 >= 65 && $0 <= 70)
+                    || ($0 >= 97 && $0 <= 102)
+            }
         }
         var salida: [String] = []
         var modulos: [String] = []
@@ -5940,59 +11909,85 @@ enum ModsYTrucosAplicados {
                 modulos.append(entero)
             }
         }
-        guard let pack = RutasJuego.pack(titleID: juegoID),
-              // Gemelo de ofreceLocal/archivoEnPack (r80):
-              // pack, ancestro, pack.tsv o cheats/ como
-              // enlace daba los builds de otra carpeta a
-              // la fusión de trucos y la puerta IPS, antes
-              // de que preparar rechazara el pack enlazado.
-              RutasJuego.packSinEnlaces(pack),
-              !PartidasJuegoView.esEnlace(
-                  pack.appendingPathComponent("pack.tsv")),
-              !PartidasJuegoView.esEnlace(
-                  pack.appendingPathComponent("cheats"))
-        else { return ([], []) }
+        guard let pack = RutasJuego.pack(titleID: juegoID)
+        else { return ([], [], "") }
+        // r171 (06-9): pack.tsv/cheats se reconstruían tres y
+        // dos veces por llamada; una URL cada una.
+        let packTsv = pack.appendingPathComponent("pack.tsv")
+        let cheatsDir = pack.appendingPathComponent(
+            "cheats", isDirectory: true)
+        // Gemelo de ofreceLocal/archivoEnPack (r80):
+        // pack, ancestro, pack.tsv o cheats/ como
+        // enlace daba los builds de otra carpeta a
+        // la fusión de trucos y la puerta IPS, antes
+        // de que preparar rechazara el pack enlazado.
+        guard RutasJuego.packSinEnlaces(pack),
+              !PartidasJuegoView.esEnlace(packTsv),
+              !PartidasJuegoView.esEnlace(cheatsDir)
+        else { return ([], [], "") }
         // Cacheado por el sello de pack.tsv y de la
         // carpeta cheats/: importar 500 archivos de
         // trucos lo pedía 500 veces y cada vez releía
         // pack.tsv (hasta 1 MiB) y enumeraba cheats/.
-        let cheatsDir = pack.appendingPathComponent(
-            "cheats", isDirectory: true)
-        func selloDe(_ url: URL) -> String {
+        func selloDe(_ url: URL)
+            -> (tamano: Int, modificado: Double,
+                creado: Double) {
             // Creación también (r83): pack.tsv/cheats
             // restaurados con tamaño/mtime servían los
             // builds anteriores a trucos y puerta IPS.
             let v = try? url.resourceValues(forKeys: [
                 .fileSizeKey, .contentModificationDateKey,
                 .creationDateKey])
-            return "\(v?.fileSize ?? -1)\u{1}"
-                + "\(v?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
-                + "\u{1}\((v?.creationDate?.timeIntervalSince1970) ?? 0)"
+            return (v?.fileSize ?? -1,
+                    v?.contentModificationDate?
+                        .timeIntervalSince1970 ?? 0,
+                    v?.creationDate?
+                        .timeIntervalSince1970 ?? 0)
         }
-        let sello = selloDe(pack.appendingPathComponent("pack.tsv"))
-            + "\u{1}" + selloDe(cheatsDir)
+        let selloTsv = selloDe(packTsv) // r171 (06-9)
+        let selloCheats = selloDe(cheatsDir)
+        let sello = SelloBuildsPack(
+            tamanoTsv: selloTsv.tamano,
+            modificadoTsv: selloTsv.modificado,
+            creadoTsv: selloTsv.creado,
+            tamanoCheats: selloCheats.tamano,
+            modificadoCheats: selloCheats.modificado,
+            creadoCheats: selloCheats.creado)
         cerrojoBuildsPack.lock()
         if let guardado = cacheBuildsPack[pack.path],
            guardado.sello == sello {
             cerrojoBuildsPack.unlock()
-            return (guardado.builds, guardado.modulos)
+            return (guardado.builds, guardado.modulos,
+                    guardado.firma)
         }
         cerrojoBuildsPack.unlock()
         // Acotado: pack.tsv vive en Documents, visible en
         // Archivos, y se lee en cada sincronización.
-        let textoCrudo = pack.appendingPathComponent("pack.tsv")
+        let textoCrudo = packTsv // r171 (06-9)
             .datosSiNoPasaDe(1 << 20)
             .flatMap { String(data: $0, encoding: .utf8) } ?? ""
         // BOM: la primera fila build/main= se perdía y
         // no había build para trucos ni puerta de parches.
         let texto = textoCrudo.hasPrefix("\u{FEFF}")
             ? String(textoCrudo.dropFirst()) : textoCrudo
+        // r138 (06-2): cada módulo es un hex de >=16 en el texto real.
+        // r169 (06-5): texto.utf8.count se contaba cuatro
+        // veces (hasta 1 MiB) para las reservas; una vez.
+        let cotaBuilds = texto.utf8.count / 16 + 1
+        // r176 (06-7): cuatro reservas segun el tamano
+        // de pack.tsv (hasta ~65.537) para un punado de
+        // builds reales; acotadas, mismo contenido.
+        let reservaBuilds = min(cotaBuilds, 1024)
+        modulos.reserveCapacity(reservaBuilds)
+        modulosVistos.reserveCapacity(reservaBuilds)
+        salida.reserveCapacity(reservaBuilds)
+        salidaVista.reserveCapacity(reservaBuilds)
         var primeraFilaMain = true
         var mainRoto = false
         // CRLF: split(separator: "\n") no corta y el
         // pack.tsv entero era una fila inválida, sin
         // build para trucos ni puerta de parches.
-        for linea in ModKits.trozosFisicos(texto) {
+        for linea in TrozosFisicosPerezosos(texto) { // r174 (06-4)
             // La fila main= exacta de RoomCompat.mainBuild,
             // como en Local (r48): prefijo literal y el id
             // es todo lo que sigue al primer «=», recortado
@@ -6024,8 +12019,24 @@ enum ModsYTrucosAplicados {
             // Sin copiar campos (r94): split+map
             // copiaba cada campo de cada fila de
             // pack.tsv antes de saber si era build.
+            // r143 (06-2): sin omitir vacíos, como la fila
+            // main exacta de arriba: omitiéndolos,
+            // «build\t\tfoo=<id>» y «\tbuild\tfoo=<id>»
+            // declaraban un build de módulo que el
+            // original salta, y «build\t=<id>» (módulo
+            // vacío) también entraba en los builds que
+            // juzgan la puerta IPS.
+            // r159 (06-10): split materializaba los
+            // campos de cada fila de pack.tsv antes de
+            // juzgar el primero; solo «build\t» o
+            // «mod_build\t» puede dar partes[0] válido
+            // con un segundo campo.
+            guard linea.hasPrefix("build\t")
+                    || linea.hasPrefix("mod_build\t")
+            else { continue }
             let partes = linea.split(separator: "\t",
-                                     maxSplits: 2)
+                                     maxSplits: 2,
+                                     omittingEmptySubsequences: false)
             guard partes.count >= 2,
                   partes[0] == "build" || partes[0] == "mod_build",
                   let igual = partes[1].firstIndex(of: "=")
@@ -6034,7 +12045,7 @@ enum ModsYTrucosAplicados {
             // Una fila main que no es la exacta (tab vacío
             // antes de main=) no es la fila main del
             // original: no manda ni bloquea a la siguiente.
-            guard modulo != "main" else { continue }
+            guard !modulo.isEmpty, modulo != "main" else { continue }
             let id = ModKits.recortarJavaTrozo(
                 partes[1][partes[1].index(after: igual)...])
             guard esHex(id, minimo: 16, maximo: 64)
@@ -6049,6 +12060,10 @@ enum ModsYTrucosAplicados {
         // acota una carpeta patológica sin esconder el
         // build tras archivos que no son candidatos.
         var candidatos: [String] = []
+        // r181 (06-3): reserva inicial acotada; sin ella
+        // crecia duplicando y copiando cadenas hasta
+        // 100.000 en cada lectura sin cache de builds.
+        candidatos.reserveCapacity(8192)
         var examinados = 0
         let enumeradorCheats = FileManager.default.enumerator(
             at: cheatsDir,
@@ -6058,18 +12073,44 @@ enum ModsYTrucosAplicados {
             examinados += 1
             enumeradorCheats?.skipDescendants()
             // Carpeta «<build>.txt» tapaba el real (r57).
-            guard archivo.pathExtension.lowercased() == "txt",
+            // r158 (06-8): la extensión se bajaba entera
+            // por archivo examinado (100.000) para casar
+            // «txt»; solo una de 3 bytes puede casar,
+            // como r157 (06-9).
+            let extensionCruda = archivo.pathExtension
+            // r163 (06-7): lowercased() copiaba la
+            // extensión por archivo examinado (100.000)
+            // para casar «txt»; ASCII por bytes y el
+            // resto por la vía original, mismo veredicto.
+            guard extensionCruda.utf8.prefix(4).count == 3, // r165 (06-10)
+                  extensionCruda.utf8.allSatisfy({ $0 < 0x80 })
+                    ? extensionCruda.utf8.lazy.map({
+                        $0 >= 65 && $0 <= 90 ? $0 + 32 : $0
+                      }).elementsEqual("txt".utf8)
+                    : extensionCruda.lowercased() == "txt",
                   !PartidasJuegoView.esEnlace(archivo),
                   (try? archivo.resourceValues(
                       forKeys: [.isRegularFileKey]))?
                       .isRegularFile == true
             else { continue }
-            let stem = archivo.deletingPathExtension()
-                .lastPathComponent
-            if stem.utf8.count == 16
-                || stem.utf8.count == 32,
-               esHex(stem, minimo: 16, maximo: 32) {
-                candidatos.append(stem)
+            // r171 (06-9): deletingPathExtension+componente
+            // copiaban la ruta por candidato (100.000); la
+            // extensión ya juzgada son los 4 bytes finales.
+            // r175 (06-8): el stem se copiaba antes de juzgar
+            // largo/hex; sobre la vista, y solo entra copiado
+            // el candidato que casa. Mismo veredicto que esHex
+            // con largo 16/32.
+            let stemBytes = archivo.lastPathComponent.utf8
+                .dropLast(4)
+            let bytesStem = stemBytes.prefix(33).count
+            if bytesStem == 16 || bytesStem == 32,
+               stemBytes.allSatisfy({
+                   ($0 >= 48 && $0 <= 57)
+                       || ($0 >= 65 && $0 <= 70)
+                       || ($0 >= 97 && $0 <= 102)
+               }) {
+                candidatos.append(String(
+                    decoding: stemBytes, as: UTF8.self))
             }
         }
         // Ordenados por nombre: sin fila main= manda el
@@ -6077,14 +12118,36 @@ enum ModsYTrucosAplicados {
         // no es un orden; Local (buildDelPack) elige el
         // mismo o la huella contaba unos trucos y la
         // fusión corría otros.
-        for stem in candidatos.sorted() { anade(stem) }
-        cerrojoBuildsPack.lock()
-        if cacheBuildsPack.count > 64 {
-            cacheBuildsPack.removeAll()
+        // r138 (06-3): a lo sumo un build nuevo por candidato.
+        // r176 (06-7): reserva para los 100.000
+        // candidatos aunque casi ninguno sea build.
+        salida.reserveCapacity(
+            salida.count + min(candidatos.count, 1024))
+        salidaVista.reserveCapacity(
+            salidaVista.count + min(candidatos.count, 1024))
+        // r163 (06-2): sorted() copiaba los hasta
+        // 100.000 candidatos; en el sitio (último uso).
+        candidatos.sort()
+        for stem in candidatos { anade(stem) }
+        // r130 (06-8): the entry count was capped (64) but
+        // not an entry's size -- salida can hold the 100.000
+        // <build>.txt candidates and modulos ~14.000 rows,
+        // so 65 pathological packs retained hundreds of MB
+        // of strings for the life of the process. Past a
+        // generous size it is parsed each time and not
+        // cached, as cacheEnvManual already does past
+        // 8192 keys; a real pack's builds are a handful.
+        let firma = firmaBuildsModulos(modulos) // r182 (06-5)
+        if salida.count + modulos.count <= 8192 {
+            cerrojoBuildsPack.lock()
+            if cacheBuildsPack.count > 64 {
+                cacheBuildsPack.removeAll()
+            }
+            cacheBuildsPack[pack.path] = (sello, salida,
+                                          modulos, firma)
+            cerrojoBuildsPack.unlock()
         }
-        cacheBuildsPack[pack.path] = (sello, salida, modulos)
-        cerrojoBuildsPack.unlock()
-        return (salida, modulos)
+        return (salida, modulos, firma)
     }
 
     /// El build que un archivo de trucos declara, como
@@ -6102,19 +12165,51 @@ enum ModsYTrucosAplicados {
         // uno más largo no puede declarar por el
         // nombre (sigue pudiendo por el texto).
         if let nombreArchivo,
-           nombreArchivo.utf8.count <= 36 {
+           nombreArchivo.utf8.prefix(37).count <= 36 { // r165 (06-10)
             // Solo «<build>.txt» declara por el nombre, como
             // Cheats.buildOf: quitar cualquier extensión
             // hacía declarar a un «<otro build>.dat» con su
             // línea «build» correcta, y se rechazaba o se
             // excluía de la fusión por un build que el
             // archivo no decía.
-            let stem = nombreArchivo.lowercased().hasSuffix(".txt")
-                ? String(nombreArchivo.dropLast(4))
-                : nombreArchivo
-            if [16, 32].contains(stem.count),
-               stem.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
-                return String(stem.prefix(16)).uppercased()
+            // r162 (06-6): lowercased() copiaba el nombre,
+            // stem.count contaba grafemas y uppercased()
+            // copiaba el build, por truco. Por bytes: lo
+            // que baja a «.txt» es ASCII en cualquier caja
+            // y un stem hex ASCII de 16/32 grafemas son
+            // 16/32 bytes hex; mismos bytes devueltos.
+            // r173 (06-10): dos Array copiaban el
+            // nombre y el stem por truco; la vista
+            // utf8 basta, mismo veredicto.
+            let bytesNombre = nombreArchivo.utf8
+            // r190 (06-8): Array(suffix(4)) copiaba la cola
+            // por truco juzgado (fusion/claves/exportacion,
+            // hasta 10.000); la vista basta, mismo juicio.
+            let colaNombre = bytesNombre.suffix(4)
+            let esTxt = colaNombre.count == 4
+                && nombreArchivo.utf8.prefix(5).count > 4
+                && zip(colaNombre,
+                       [UInt8(46), 116, 120, 116])
+                    .enumerated().allSatisfy { i, par in
+                        i == 0 ? par.0 == 46
+                            : (par.0 | 32) == par.1
+                    }
+            // r233 (06-1): sin «.txt» el stem era el
+            // nombre entero y un «<build>» a secas
+            // (16/32 hex) declaraba, contra el
+            // «solo <build>.txt» de arriba.
+            let stem = bytesNombre.dropLast(4)
+            if esTxt,
+               stem.count == 16 || stem.count == 32,
+               stem.allSatisfy({ b in
+                   (48...57).contains(b)
+                       || (65...70).contains(b)
+                       || (97...102).contains(b)
+               }) {
+                // r184 (06-10): map materializaba los 16 bytes.
+                return String(decoding: stem.prefix(16).lazy.map {
+                    $0 >= 97 && $0 <= 122 ? $0 - 32 : $0
+                }, as: UTF8.self)
             }
         }
         guard let textoCrudo = texto else { return nil }
@@ -6133,38 +12228,64 @@ enum ModsYTrucosAplicados {
             let corte = resto.firstIndex(where: {
                 $0 == "\n" || $0 == "\r" || $0 == "\r\n"
             })
-            let linea = corte.map { String(resto[..<$0]) }
-                ?? String(resto)
+            // r171 (06-10): la línea se copiaba a String y el
+            // recorte la copiaba otra vez (una primera línea
+            // de megas, por truco); trozo y recorte en trozo.
+            let linea = corte.map { resto[..<$0] } ?? resto[...]
             // trim() y \s de Java, como Cheats.buildOf:
             // con VT/FF antes de «build» o entre «build»
             // y el id, el original lo lee y aquí el
             // archivo no declaraba build.
-            let limpia = ModKits.recortarJava(linea)
+            let limpia = ModKits.recortarJavaTrozo(linea)
             if !limpia.isEmpty {
                 // Sin copiar las partes: un token de
                 // la primera línea se copiaba entero
                 // antes de contarlas, y «build» en
                 // minúsculas solo puede salir de ≤20
                 // bytes (5 escalares de salida).
-                let partes = limpia.split(whereSeparator: {
-                    $0 == " " || $0 == "\t" || $0 == "\u{0B}"
-                        || $0 == "\u{0C}" || $0 == "\r"
-                })
+                // r158 (06-9): split materializaba todos
+                // los tokens de la línea para exigir que
+                // fueran dos; con maxSplits 2 el tercero
+                // ya declara que hay más, mismo veredicto
+                // y mismos dos primeros si solo hay dos.
+                let partes = limpia.split(
+                    maxSplits: 2,
+                    whereSeparator: {
+                        $0 == " " || $0 == "\t" || $0 == "\u{0B}"
+                            || $0 == "\u{0C}" || $0 == "\r"
+                    })
+                // r164 (06-7): utf8.count recorría el id
+                // entero dos veces y uppercased() copiaba
+                // el prefijo hex ya juzgado.
+                // r169 (06-6): el prefijo del id se contaba
+                // dos veces y allSatisfy segmentaba el id
+                // entero también pasado el techo de 64.
+                let bytesID = partes.count == 2
+                    ? partes[1].utf8.prefix(65).count : 0
                 guard partes.count == 2,
-                      partes[0].utf8.count <= 20,
+                      partes[0].utf8.prefix(21).count <= 20,
                       partes[0].lowercased() == "build",
-                      partes[1].utf8.count >= 16,
+                      bytesID >= 16,
+                      // r144 (06-1): sin máximo, un id de
+                      // cientos de hex declaraba por su
+                      // prefijo de 16; pack.tsv acota sus
+                      // ids a 16-64 y por el nombre solo
+                      // valen 16/32. Mismo techo que allí.
+                      bytesID <= 64,
                       partes[1].allSatisfy({
                           $0.isASCII && $0.isHexDigit
                       })
                 else { return nil }
-                return String(partes[1].prefix(16)).uppercased()
+                return String(decoding: partes[1].utf8.prefix(16).lazy.map {
+                    ($0 >= 97 && $0 <= 102) ? $0 - 32 : $0
+                }, as: UTF8.self) // r164 (06-7)
             }
             guard let corte else { return nil }
             resto = resto[resto.index(after: corte)...]
         }
     }
 
+    @MainActor // r205 (06-10): lee Tienda via buildsDelPack
     private static func buildTrucos(tienda: Tienda,
                                     juegoID: String) -> String? {
         buildsDelPack(tienda: tienda, juegoID: juegoID).first
@@ -6178,6 +12299,7 @@ enum ModsYTrucosAplicados {
     /// build, la línea nuestra se retira y el estado lo declara.
     /// Lo llaman la pantalla de mods y el menú en juego al tocar
     /// un interruptor: el archivo queda siempre sincronizado.
+    @MainActor // r205 (06-7): toca Tienda (@MainActor)
     static func sincronizarTrucos(tienda: Tienda,
                                   juegoID: String) -> String {
         // Igual que en mods: el juegoID nombra la carpeta y
@@ -6212,28 +12334,94 @@ enum ModsYTrucosAplicados {
             if tienda.ajustesDeJuego(id: juegoID)?
                 .wrappedValue.trucosActivados == false {
                 var apagados = 0
+                // r244 (05-1): el código del puente se
+                // tragaba para los que no apagaban y la
+                // nota solo contaba aciertos, como si el
+                // resto también hubiera quedado apagado
+                // en vivo (igual en «Apagar todos», cuya
+                // nota final es esta sincronización).
+                var noApagados = 0
                 // Una clave por truco de la fusión, no
                 // por id: con id repetido el diccionario
                 // apagaba dos veces el primero y el
                 // segundo seguía encendido en vivo.
                 for clave in clavesEnVivoDetalle(
-                    tienda: tienda, juegoID: juegoID).todas {
+                    tienda: tienda, juegoID: juegoID,
+                    que: .todas).todas {
                     if aplicarTrucoEnVivo(
                         nombre: clave, activado: false) == 1 {
                         apagados += 1
+                    } else {
+                        noApagados += 1
                     }
                 }
                 return "«Trucos activados» está apagado: "
-                    + "\(apagados) truco(s) se han apagado en vivo "
-                    + "por el puente del motor; los principales, "
+                    + textoCantidad(apagados, "truco", "trucos")
+                    + (apagados == 1
+                       ? " se ha apagado en vivo "
+                       : " se han apagado en vivo ")
+                    + "por el puente del motor"
+                    + (noApagados > 0
+                       ? "; " + textoCantidad(
+                           noApagados, "truco", "trucos")
+                           + (noApagados == 1
+                              ? " no se ha podido apagar "
+                              : " no se han podido apagar ")
+                           + "en vivo (el motor no los tiene "
+                           + "cargados o no admiten interruptor) "
+                           + (noApagados == 1
+                              ? "y queda como esté hasta el "
+                              : "y quedan como estén hasta el ")
+                           + "próximo arranque"
+                       : "")
+                    + "; los principales, "
                     + "si los hay, quedan hasta el próximo "
                     + "arranque. El archivo se sincroniza al "
                     + "jugar tras reabrir Peanuts."
             }
-            return "El juego está en marcha: los trucos no se "
-                + "reescriben bajo el motor; el cambio queda "
-                + "guardado y se aplica al jugar tras reabrir "
-                + "Peanuts."
+            // Simetría en vivo (r104): encenderlo en
+            // marcha re-aplica por el puente lo que la
+            // lista marca activado (y apaga lo demás);
+            // antes caía en el aviso genérico y ningún
+            // truco corría hasta reabrir, con el
+            // interruptor y cada truco diciendo encendido.
+            var encendidos = 0
+            var noAplicados = 0 // r244 (05-1): idem
+            for entrada in clavesEnVivoDetalle(
+                tienda: tienda, juegoID: juegoID,
+                que: .conEstado).conEstado {
+                if aplicarTrucoEnVivo(
+                    nombre: entrada.clave,
+                    activado: entrada.activado) == 1 {
+                    if entrada.activado {
+                        encendidos += 1
+                    }
+                } else {
+                    noAplicados += 1
+                }
+            }
+            return "«Trucos activados» está encendido: "
+                + textoCantidad(encendidos, "truco", "trucos")
+                + (encendidos == 1
+                   ? " se ha encendido en "
+                   : " se han encendido en ")
+                + "vivo por el puente del motor"
+                + (noAplicados > 0
+                   ? "; " + textoCantidad(
+                       noAplicados, "truco", "trucos")
+                       + (noAplicados == 1
+                          ? " no se ha podido aplicar "
+                          : " no se han podido aplicar ")
+                       + "en vivo (el motor no los tiene "
+                       + "cargados o no admiten interruptor) "
+                       + (noAplicados == 1
+                          ? "y manda desde el próximo arranque"
+                          : "y mandan desde el próximo arranque")
+                   : "")
+                + "; los "
+                + "principales no tienen interruptor en "
+                + "vivo. El archivo se sincroniza al jugar "
+                + "tras reabrir Peanuts."
         }
         guard let base = RutasJuego.base else {
             return "Sin carpeta de datos: los trucos no se pueden "
@@ -6261,27 +12449,65 @@ enum ModsYTrucosAplicados {
         // marca también la carpeta que ya hubiera de
         // antes, aunque esta vez no se escriba nada
         // (apagado, sin trucos o sin build).
-        RutasJuego.excluirDeCopia(carpeta)
-        let trucosGuardados = tienda.superficie.trucos.filter {
-            $0.juegoID == juegoID
-        }
+        // r192 (06-8): la segunda exclusion tras crear
+        // solo hace falta si la carpeta no existia; si ya
+        // estaba, esta primera ya la marco y la segunda
+        // repetia stat/enlace/lectura por sincronizacion.
+        let carpetaExistia = RutasJuego.excluirDeCopia(carpeta)
         let ajustes = tienda.ajustesDeJuego(id: juegoID)
         let encendidos = ajustes?.wrappedValue.trucosActivados ?? true
-        let build = buildTrucos(tienda: tienda, juegoID: juegoID)
+        // r170 (06-9/06-10): sin trucos del juego no se lee
+        // el build del pack ni se copian los TrucoJuego.
+        // r195 (06-6): indices del juego en una pasada y
+        // filtro de build en otra sobre ellos; contains
+        // para en el primer truco del juego y el filtro
+        // va en la pasada unica, mismos indices/excluidos.
+        let build = tienda.superficie.trucos.contains(
+            where: { $0.juegoID == juegoID })
+            ? buildTrucos(tienda: tienda, juegoID: juegoID)
+            : nil
         // Un truco guardado que declara otro build (de una
         // versión anterior del juego, o importado antes de
         // esta puerta) no se fusiona en el archivo de este
         // build: escribiría en las direcciones de otra
         // versión. Sin build declarado no se puede saber y
         // se queda, como hasta ahora.
-        let trucos = trucosGuardados.filter { truco in
-            guard let build,
-                  let declarado = buildDeclarado(
-                      nombreArchivo: truco.nombreArchivo)
-            else { return true }
-            return declarado == build
+        // r142 (06-3): una pasada, sin filtrar dos veces
+        // (por juego y por build) copiando los hasta
+        // 10.000 trucos en cada sincronización.
+        // r202 (06-8): la lista de trucos se releia en
+        // la reserva, el recorrido por juego/build y
+        // las dos pasadas de fusion (10.000); una vez
+        // tras leer el build (CoW), mismos indices.
+        let trucosSuperficie = tienda.superficie.trucos
+        var indicesTrucos: [Int] = []
+        indicesTrucos.reserveCapacity(
+            min(trucosSuperficie.count, 1024))
+        var excluidos = 0
+        // r194 (06-4): buildDeclarado parseaba el mismo
+        // nombre de archivo por truco (hasta 10.000 de un
+        // mismo .txt) en cada sincronizacion; por archivo.
+        var declaradoPorArchivo: [String: String?] = [:]
+        for (indice, truco) in trucosSuperficie
+            .enumerated() where truco.juegoID == juegoID { // r202 (06-8)
+            var declarado: String?
+            if build != nil, let nombre = truco.nombreArchivo {
+                if let guardado = declaradoPorArchivo[nombre] {
+                    declarado = guardado
+                } else {
+                    declarado = buildDeclarado(
+                        nombreArchivo: nombre)
+                    declaradoPorArchivo[nombre] =
+                        .some(declarado)
+                }
+            }
+            if let build, let declarado,
+               declarado != build {
+                excluidos += 1
+            } else {
+                indicesTrucos.append(indice)
+            }
         }
-        let excluidos = trucosGuardados.count - trucos.count
         var quitarLinea = true
         var estado: String
         if !encendidos {
@@ -6292,7 +12518,7 @@ enum ModsYTrucosAplicados {
         // solo existía en la vista y aquí no
         // compilaba; el vacío que manda es el de la
         // fusión ya filtrada por build.
-        } else if trucos.isEmpty {
+        } else if indicesTrucos.isEmpty {
             estado = excluidos > 0
                 ? "Los trucos guardados son de otro build del "
                     + "juego: no se aplican a este."
@@ -6305,16 +12531,66 @@ enum ModsYTrucosAplicados {
             do {
                 try FileManager.default.createDirectory(
                     at: carpeta, withIntermediateDirectories: true)
-                RutasJuego.excluirDeCopia(carpeta)
+                if !carpetaExistia { // r192 (06-8)
+                    RutasJuego.excluirDeCopia(carpeta)
+                }
                 // Masters primero, como la fusión del original;
                 // claves únicas «Nombre #2» también para datos viejos.
-                var usados: [String] = []
-                var lineas: [String] = []
-                var activos: [String] = []
+                var usadosCuenta = 0 // r179 (06-7): solo se contaba
+                var usadosSet: Set<String> = [] // r147 (06-6)
+                // r176 (06-4): las lineas (hasta 4 MiB)
+                // se retenian enteras y luego se copiaban
+                // a Data; el Data se construye al aceptar
+                // cada truco, mismos bytes.
+                var nuevoTxt = Data()
+                // r196 (06-9): las claves activas se
+                // retenian en un array y luego se copiaban
+                // a nuevoEnabled; directo, mismos bytes.
+                var nuevoEnabled = Data()
                 var fueraPorTope = 0
                 var bytesArchivo = 0
-                let ordenados = mastersPrimero(trucos)
-                for (truco, esMaster) in ordenados {
+                // r170 (06-10): masters primero por índice,
+                // sin copiar los TrucoJuego otra vez.
+                var ordenados: [(indice: Int,
+                                 esMaster: Bool)] = []
+                var normales: [(indice: Int,
+                                esMaster: Bool)] = []
+                // r203 (06-7): min(indicesTrucos.count,
+                // 1024) se recalculaba en las dos
+                // reservas al sincronizar; una vez.
+                let reservaIndicesTrucos =
+                    min(indicesTrucos.count, 1024)
+                ordenados.reserveCapacity(
+                    reservaIndicesTrucos) // r175 (06-10)
+                normales.reserveCapacity(
+                    reservaIndicesTrucos)
+                for indice in indicesTrucos {
+                    if esMaster(
+                        trucosSuperficie[indice]) { // r202 (06-8)
+                        ordenados.append((indice, true))
+                    } else {
+                        normales.append((indice, false))
+                    }
+                }
+                // r183 (06-1): sin concatenar normales sobre
+                // ordenados copiando las tuplas (como clavesEnVivo
+                // en r181); dos pasadas, mismo orden.
+                // r138 (06-4): tope de 256 trucos por archivo.
+                var procesados = 0
+                pasadas: for lista in [ordenados, normales] {
+                for (indice, esMaster) in lista {
+                    // r183 (06-1): pasado el tope se recorrían
+                    // los hasta 10.000 restantes copiando cada
+                    // TrucoJuego solo para contarlos fuera; el
+                    // resto se cuenta de una vez, mismo aviso.
+                    guard usadosCuenta < 256 else {
+                        fueraPorTope += ordenados.count
+                            + normales.count - procesados
+                        break pasadas
+                    }
+                    procesados += 1
+                    let truco =
+                        trucosSuperficie[indice] // r202 (06-8)
                     // Topes del motor (hle_cheats.c): 256
                     // trucos por archivo y 8192 palabras por
                     // truco. Pasados, el motor saltaba el
@@ -6325,12 +12601,9 @@ enum ModsYTrucosAplicados {
                     // va antes de limpiar el código: con
                     // miles de trucos guardados se limpiaba el
                     // código de todos en cada sincronización.
-                    guard usados.count < 256 else {
-                        fueraPorTope += 1
-                        continue
-                    }
-                    let clave = claveTruco(
-                        nombre: truco.nombre, usados: usados)
+                    // r195 (06-7): la clave se calculaba antes
+                    // de saber si el truco entraba (codigo
+                    // vacio o pasado de palabras).
                     let codigo = codigoLimpio(truco)
                     // Sin código hex no es un truco: una
                     // cabecera vacía en el archivo y su clave
@@ -6340,34 +12613,68 @@ enum ModsYTrucosAplicados {
                     // (entraEnFusion): ocupaban plaza de
                     // las 256 y trucos de verdad se quedaban
                     // fuera por el tope.
-                    guard !codigo.isEmpty,
-                          entraEnFusion(
-                              nombre: truco.nombre,
-                              codigo: codigo,
-                              esMaster: esMaster)
-                    else { continue }
+                    // r150 (06-1): como en clavesEnVivo, el tope
+                    // de palabras se juzga abajo antes de parsear;
+                    // aquí solo el vacío, que no parsea nada. El
+                    // entraEnFusion va tras los topes.
+                    guard !codigo.isEmpty else { continue }
+                    guard palabrasCodigo(codigo) <= 8192 else {
+                        fueraPorTope += 1
+                        continue
+                    }
+                    let (clave, bajaTruco) = claveTrucoConBaja(
+                        nombre: truco.nombre, usados: usadosSet)
                     // Y 4 MiB el archivo entero (FILE_MAX):
                     // más grande no es un archivo de trucos
                     // para el motor y no corre ninguno,
                     // aunque cada importado pese 256 KiB y
                     // entre varios se pase del tope.
-                    let cabecera = esMaster
-                        ? "{\(clave)}" : "[\(clave)]"
-                    let bytesBloque = cabecera.utf8.count + 1
+                    // r196 (06-8): cabecera construida y
+                    // contada por truco; tamano directo y
+                    // anexado por partes abajo, mismos bytes.
+                    let bytesCabecera = clave.utf8.count + 2
+                    let bytesBloque = bytesCabecera + 1
                         + codigo.utf8.count + 1
-                    guard palabrasCodigo(codigo) <= 8192,
-                          bytesArchivo + bytesBloque <= 4 << 20
+                    guard bytesArchivo + bytesBloque <= 4 << 20
                     else {
                         fueraPorTope += 1
                         continue
                     }
+                    guard entraEnFusion(
+                              nombre: truco.nombre,
+                              codigo: codigo,
+                              esMaster: esMaster)
+                    else { continue }
                     bytesArchivo += bytesBloque
-                    usados.append(clave.lowercased())
-                    lineas.append(cabecera)
-                    lineas.append(codigo)
-                    if !esMaster, truco.activado {
-                        activos.append(clave)
+                    // r151 (06-5): como en clavesEnVivo.
+                    let baja = bajaTruco // r173 (06-5)
+                    usadosCuenta += 1 // r179 (06-7)
+                    usadosSet.insert(baja)
+                    // r183 (06-2): nuevoTxt crecía recopiendo
+                    // hasta los 4 MiB del archivo en cada
+                    // sincronización; reserva al primer bloque
+                    // aceptado, mismos bytes.
+                    if nuevoTxt.isEmpty {
+                        nuevoTxt.reserveCapacity(min(
+                            1 << 20, bytesBloque + 4096))
                     }
+                    nuevoTxt.append(contentsOf: [
+                        esMaster ? 0x7B : 0x5B]) // { o [
+                    nuevoTxt.append(contentsOf: clave.utf8)
+                    nuevoTxt.append(contentsOf: [
+                        esMaster ? 0x7D : 0x5D, 0x0A]) // } o ]
+                    nuevoTxt.append(contentsOf: codigo.utf8)
+                    nuevoTxt.append(contentsOf: [0x0A])
+                    if !esMaster, truco.activado {
+                        if nuevoEnabled.isEmpty {
+                            nuevoEnabled.reserveCapacity(min(
+                                256 << 10, bytesCabecera + 4096))
+                        }
+                        nuevoEnabled.append(
+                            contentsOf: clave.utf8)
+                        nuevoEnabled.append(contentsOf: [0x0A])
+                    }
+                }
                 }
                 // Sin ningún truco que entre (p. ej. el
                 // único guardado pasa de 8192 palabras, que
@@ -6386,11 +12693,6 @@ enum ModsYTrucosAplicados {
                     .appendingPathComponent("\(build).txt")
                 let urlEnabled = carpeta
                     .appendingPathComponent("\(build).enabled")
-                let nuevoTxt = lineas.isEmpty ? Data() : Data(
-                    (lineas.joined(separator: "\n") + "\n").utf8)
-                let nuevoEnabled = Data(
-                    (activos.isEmpty ? ""
-                     : activos.joined(separator: "\n") + "\n").utf8)
                 // El anterior solo para reponerlo si algo
                 // falla, y acotado a lo que el motor lee
                 // (4 MiB el .txt, 256 claves el .enabled):
@@ -6398,18 +12700,51 @@ enum ModsYTrucosAplicados {
                 // sincronización (abrir la pantalla, tocar
                 // un interruptor en juego, jugar) era memoria
                 // regalada en LiveContainer. Uno mayor no
-                // corre en el motor: se sustituye y, si la
-                // pareja falla, se retira en vez de reponerse.
+                // corre en el motor: no se toca ninguno
+                // de los dos (r108, 05-10, abajo).
                 let txtAnterior = urlTxt.datosSiNoPasaDe(4 << 20)
                 let enabledAnterior = urlEnabled
                     .datosSiNoPasaDe(256 << 10)
+                // Existe pero no se pudo guardar
+                // para la vuelta atrás (r108,
+                // 05-10): un .txt de más de 4 MiB o
+                // un .enabled de más de 256 KiB
+                // leía nil como si no existiera y
+                // el rollback borraba el anterior.
+                // No se toca ninguno de los dos.
+                func existeSinLeer(_ url: URL,
+                                   _ anterior: Data?)
+                    -> Bool {
+                    anterior == nil
+                        && (FileManager.default
+                                .fileExists(atPath: url.path)
+                            || PartidasJuegoView
+                                .esEnlace(url))
+                }
+                if existeSinLeer(urlTxt, txtAnterior)
+                    || existeSinLeer(urlEnabled,
+                                     enabledAnterior) {
+                    throw NSError(
+                        domain: "Partidas", code: 14,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "el archivo de trucos que "
+                                + "ya hay pasa del tope "
+                                + "que el motor lee o no "
+                                + "es un archivo regular: "
+                                + "no se ha tocado; "
+                                + "revísalo en Archivos"])
+                }
+                // r195 (06-5): la igualdad del .txt (hasta
+                // 4 MiB) se juzgaba dos veces por sincronizacion.
+                let txtCambia = txtAnterior != nuevoTxt
                 do {
                     // Solo lo que cambió: tocar un interruptor
                     // reescribía el .txt entero (hasta 4 MiB)
                     // aunque solo cambiara el .enabled, y
                     // abrir la pantalla o jugar reescribía los
                     // dos sin haber tocado nada.
-                    if txtAnterior != nuevoTxt {
+                    if txtCambia {
                         // Corte entre los dos archivos: con el
                         // .enabled viejo sobre el .txt nuevo,
                         // una clave repetida («Nombre #2» al
@@ -6427,26 +12762,82 @@ enum ModsYTrucosAplicados {
                                            options: .atomic)
                     }
                     if enabledAnterior != nuevoEnabled
-                        || txtAnterior != nuevoTxt {
+                        || txtCambia {
                         try nuevoEnabled.write(to: urlEnabled,
                                                options: .atomic)
                     }
                 } catch {
+                    // r217 (06-1): la vuelta atrás ignoraba
+                    // sus propios fallos y reponía el
+                    // .enabled viejo aunque el .txt nuevo
+                    // se hubiera quedado (su reposición
+                    // falló): la pareja mezclada que el
+                    // vaciado previo existía para evitar,
+                    // con claves que encienden otro truco.
+                    // El .enabled anterior solo vuelve si
+                    // el .txt en disco es otra vez el
+                    // anterior (releído: si la escritura
+                    // original falló, el viejo seguía ahí
+                    // y la reposición sobraba); si no, el
+                    // .enabled queda vacío, trucos sin
+                    // encender en vez de trucos cambiados.
+                    let txtRepuesto: Bool
                     if let txtAnterior {
                         try? txtAnterior.write(
                             to: urlTxt, options: .atomic)
+                        txtRepuesto = urlTxt
+                            .datosSiNoPasaDe(4 << 20)
+                            == txtAnterior
                     } else {
                         // Solo archivo: una carpeta
                         // «<build>.txt» plantada se borraba
                         // recursiva en el rollback (r56,
                         // gemelo r55-ui).
-                        _ = borrarSoloArchivo(urlTxt)
+                        txtRepuesto =
+                            borrarSoloArchivo(urlTxt)
                     }
-                    if let enabledAnterior {
-                        try? enabledAnterior.write(
-                            to: urlEnabled, options: .atomic)
-                    } else {
+                    if txtRepuesto {
+                        if let enabledAnterior {
+                            try? enabledAnterior.write(
+                                to: urlEnabled,
+                                options: .atomic)
+                        } else {
+                            _ = borrarSoloArchivo(
+                                urlEnabled)
+                        }
+                    } else if (try? Data().write(
+                            to: urlEnabled,
+                            options: .atomic)) == nil {
                         _ = borrarSoloArchivo(urlEnabled)
+                    }
+                    // r228 (06-2): con la pareja anterior
+                    // repuesta y verificada, quitarLinea
+                    // seguia true y la linea DM_CHEATS se
+                    // retiraba igual: los trucos que ya
+                    // funcionaban dejaban de aplicarse en
+                    // silencio tras un fallo de escritura.
+                    // Solo se conserva si el .txt anterior
+                    // (no vacio) y su .enabled estan otra
+                    // vez en disco tal cual; si la vuelta
+                    // quedo a medias, la linea se retira
+                    // como hasta ahora.
+                    if txtRepuesto,
+                       let txtAnterior, !txtAnterior.isEmpty {
+                        let enabledRepuesto: Bool
+                        if let enabledAnterior {
+                            enabledRepuesto = urlEnabled
+                                .datosSiNoPasaDe(256 << 10)
+                                == enabledAnterior
+                        } else {
+                            enabledRepuesto =
+                                !FileManager.default.fileExists(
+                                    atPath: urlEnabled.path)
+                                && !PartidasJuegoView
+                                    .esEnlace(urlEnabled)
+                        }
+                        if enabledRepuesto {
+                            quitarLinea = false
+                        }
                     }
                     throw error
                 }
@@ -6456,6 +12847,17 @@ enum ModsYTrucosAplicados {
                 let enumeradorCarpeta = FileManager.default
                     .enumerator(at: carpeta,
                                 includingPropertiesForKeys: nil)
+                // Hijos recogidos antes de borrar (r106,
+                // 05-5, como el staging de r105): mutar
+                // durante la enumeración puede saltar un
+                // .enabled de otro build, que resucita al
+                // volver ese build.
+                // r175 (06-9): se retenian las hasta 100.001 URL
+                // de todos los hijos aunque casi ninguno fuera
+                // candidato; el filtro (extension/clave/tallo,
+                // sin mutar) va al enumerar y solo se recogen
+                // los borrables. Mismo tope de examinados.
+                var candidatosBorrar: [URL] = []
                 var examinadosCarpeta = 0
                 // El actual se reconoce plegado, como
                 // APFS: creado como «<build>.TXT» o con
@@ -6477,21 +12879,66 @@ enum ModsYTrucosAplicados {
                 let claveTxt = ModKits.claveAPFS("\(build).txt")
                 let claveEnabled = ModKits.claveAPFS(
                     "\(build).enabled")
-                while let hijo = enumeradorCarpeta?.nextObject()
-                        as? URL {
+                while examinadosCarpeta < 100_000,
+                      let hijo = enumeradorCarpeta?
+                          .nextObject() as? URL {
                     enumeradorCarpeta?.skipDescendants()
                     examinadosCarpeta += 1
-                    if examinadosCarpeta > 100_000 { break }
-                    let extensionHijo = hijo.pathExtension
-                        .lowercased()
-                    guard extensionHijo == "txt"
-                            || extensionHijo == "enabled"
-                    else { continue }
+                    // r157 (06-9): la extensión se bajaba
+                    // entera por hijo (100.000) para casar
+                    // txt/enabled; solo 3/7 bytes pueden
+                    // serlo, como r153.
+                    let extensionCruda = hijo.pathExtension
+                    // r163 (06-7): al ternario le faltaba
+                    // su cadena vacía (no compilaba, como
+                    // r151) y lowercased() copiaba por hijo
+                    // (100.000); ASCII por bytes y el resto
+                    // por la vía original, mismo veredicto.
+                    let bytesExtension = extensionCruda.utf8.prefix(8).count // r165 (06-10): solo 3/7 casan
+                    let esTxtOEnabled: Bool = {
+                        guard bytesExtension == 3
+                                || bytesExtension == 7
+                        else { return false }
+                        if extensionCruda.utf8
+                            .allSatisfy({ $0 < 0x80 }) {
+                            return extensionCruda.utf8.lazy.map({
+                                $0 >= 65 && $0 <= 90
+                                    ? $0 + 32 : $0
+                            }).elementsEqual(
+                                (bytesExtension == 3
+                                    ? "txt" : "enabled").utf8)
+                        }
+                        let baja = extensionCruda.lowercased()
+                        return baja == "txt" || baja == "enabled"
+                    }()
+                    guard esTxtOEnabled else { continue }
+                    // r186 (06-3): lastPathComponent
+                    // dos veces por candidato (clave y
+                    // tallo); nombre una vez.
+                    let nombreHijo = hijo.lastPathComponent
                     let claveHijo = ModKits.claveAPFS(
-                        hijo.lastPathComponent)
+                        nombreHijo)
                     guard claveHijo != claveTxt,
                           claveHijo != claveEnabled
                     else { continue }
+                    // Solo archivos de build nuestros
+                    // (r109, 05-10): se borraba todo
+                    // .txt/.enabled regular de la
+                    // carpeta, también uno puesto a
+                    // mano que no nombra ningún build.
+                    // r175 (06-9): tallo por la vista, sin
+                    // deletingPathExtension+componente.
+                    let talloBytes = nombreHijo
+                        .utf8.dropLast(bytesExtension + 1)
+                    guard talloBytes.prefix(17).count == 16,
+                          talloBytes.allSatisfy({
+                              ($0 >= 48 && $0 <= 57)
+                                  || ($0 >= 65 && $0 <= 70)
+                                  || ($0 >= 97 && $0 <= 102)
+                          }) else { continue }
+                    candidatosBorrar.append(hijo)
+                }
+                for hijo in candidatosBorrar {
                     // Solo archivos regulares que no sean
                     // enlace: una carpeta «otro.txt» se
                     // borraba recursiva entera por extensión.
@@ -6507,8 +12954,8 @@ enum ModsYTrucosAplicados {
                 // retira (quitarLinea sigue true) y un
                 // DM_CHEATS manual ya no resucita la
                 // pareja vieja de esta carpeta.
-                quitarLinea = lineas.isEmpty
-                estado = lineas.isEmpty
+                quitarLinea = nuevoTxt.isEmpty
+                estado = nuevoTxt.isEmpty
                     ? "Ningún truco guardado entra en el archivo "
                         + "del motor (sin código aplicable o fuera "
                         + "de los topes): DM_CHEATS no se emite."
@@ -6516,13 +12963,22 @@ enum ModsYTrucosAplicados {
                         + "(build \(build)): el motor los lee al "
                         + "arrancar, desde el próximo arranque."
                 if fueraPorTope > 0 {
-                    estado += " \(fueraPorTope) truco(s) no entran: "
+                    estado += " "
+                        + textoCantidad(fueraPorTope,
+                                        "truco", "trucos")
+                        + (fueraPorTope == 1
+                           ? " no entra: " : " no entran: ")
                         + "el motor admite 256 por archivo, 8192 "
                         + "palabras por truco y 4 MiB el archivo."
                 }
             } catch {
                 estado = "No se pudieron escribir los trucos para el "
                     + "motor: \(motivoErrorArchivo(error))"
+                if !quitarLinea { // r228 (06-2)
+                    estado += " Los trucos de antes quedan "
+                        + "como estaban y DM_CHEATS sigue "
+                        + "apuntando a ellos."
+                }
             }
         } else {
             estado = "Los trucos no se emiten al motor."
@@ -6544,14 +13000,17 @@ enum ModsYTrucosAplicados {
             // entero por línea DM_CHEATS; la carpeta
             // de trucos no pasa de 255 bytes.
             let juegoPlegado: String? =
-                juegoID.utf8.count <= 1024
+                juegoID.utf8.prefix(1025).count <= 1024 // r165 (06-2)
                 ? ModKits.plegadoAPFS(juegoID) : nil
             let lineasAntes = lineas.count
-            lineas = lineas.filter { linea in
+            // r180 (06-2): gemelo del de emitir, en el sitio.
+            func conservar(_ linea: Substring) -> Bool {
                 // Sin quitar el BOM, como en emitir: esa
                 // línea no manda al arrancar (r45).
                 let limpia = ModKits.recortarJavaTrozo(linea)
-                guard let valor = valorEnv(
+                // r189 (06-4): «DM_CHEATS» ya es clave
+                // valida; sin revalidarla por linea.
+                guard let valor = valorEnvValidada(
                         limpia, clave: "DM_CHEATS")
                 else { return true }
                 // Nuestra también con el id de antes de la
@@ -6560,22 +13019,56 @@ enum ModsYTrucosAplicados {
                 // trucos de ese juego no se emitían nunca
                 // más, con la carpeta del id retirado
                 // mandando al arrancar.
-                let segmento = valor.range(
-                    of: "root/cheats/", options: .backwards)
-                    .map { String(valor[$0.upperBound...]) }
+                // Marca en frontera de componente
+                // (r110, 05-4): «copiaroot/cheats/<juego>»
+                // contaba como nuestra y la línea manual
+                // se retiraba. La última en frontera, como
+                // antes la última sin más.
+                // r174 (06-6): String(sufijo) copiaba el
+                // resto de la línea por cada marca
+                // «root/cheats/» en frontera —cuadrático
+                // con una línea manual artesanal—; el
+                // segmento queda en trozo y solo se copia
+                // acotado a 1.024 al plegarlo/juzgarlo.
+                var segmento: Substring?
+                var desde = valor.startIndex
+                while let hallada = valor.range(
+                    of: "root/cheats/",
+                    range: desde..<valor.endIndex) {
+                    if hallada.lowerBound == valor.startIndex
+                        || valor[valor.index(
+                            before: hallada.lowerBound)]
+                            == "/" {
+                        segmento = valor[hallada.upperBound...]
+                    }
+                    desde = valor.index(
+                        after: hallada.lowerBound)
+                }
                 // SINID- como componente único: una manual
                 // a root/cheats/SINID-…/subcarpeta contaba
                 // como nuestra por el prefijo y se retiraba.
                 let segmentoPlegado = segmento.flatMap {
-                    $0.utf8.count <= 1024
-                        ? ModKits.plegadoAPFS($0) : nil
+                    $0.utf8.prefix(1025).count <= 1024 // r165 (06-2)
+                        ? ModKits.plegadoAPFS(String($0)) : nil
                 }
-                if let segmento, let segmentoPlegado,
-                   segmentoPlegado == juegoPlegado
-                       || (segmentoPlegado
-                           .hasPrefix("sinid-")
-                           && PartidasJuegoView
-                               .componenteSeguro(segmento)) {
+                if let segmento, let segmentoPlegado {
+                    // r187 (06-10): hasPrefix("sinid-") y
+                    // componenteSeguro(String(segmento)) —con su
+                    // copia del segmento— se juzgaban dos veces
+                    // por línea manual; el prefijo una vez y el
+                    // componente perezoso, mismos veredictos.
+                    let esSinid = segmentoPlegado
+                        .hasPrefix("sinid-")
+                    var seguroCache: Bool?
+                    func segmentoSeguro() -> Bool {
+                        if let seguroCache { return seguroCache }
+                        let valor = PartidasJuegoView
+                            .componenteSeguro(String(segmento))
+                        seguroCache = valor
+                        return valor
+                    }
+                    if segmentoPlegado == juegoPlegado
+                        || (esSinid && segmentoSeguro()) {
                     // Nunca el id vivo: un SINID-… puede
                     // ser el juegoID de hoy (sin title ID
                     // detectado) y borrar su carpeta se
@@ -6583,10 +13076,9 @@ enum ModsYTrucosAplicados {
                     // recién escritos, emitiendo DM_CHEATS
                     // a una carpeta ya borrada. Misma
                     // guarda que emitir con el staging.
-                    if segmentoPlegado.hasPrefix("sinid-"),
+                    if esSinid,
                        segmentoPlegado != juegoPlegado,
-                       PartidasJuegoView
-                           .componenteSeguro(segmento) {
+                       segmentoSeguro() {
                         let vieja = base.appendingPathComponent(
                             "root/cheats/\(segmento)",
                             isDirectory: true)
@@ -6597,9 +13089,11 @@ enum ModsYTrucosAplicados {
                     }
                     return false
                 }
+                }
                 manual = true
                 return true
             }
+            lineas.removeAll(where: { !conservar($0) })
             // Manual fuera del entorno extra también manda
             // (interruptores/env.txt antes, env-<title
             // ID>.txt después): sin esto nuestra línea lo
@@ -6639,9 +13133,13 @@ enum ModsYTrucosAplicados {
                 + "biblioteca y no hay entorno extra donde emitir "
                 + "DM_CHEATS: aún no se aplican."
         }
-        if excluidos > 0, !trucos.isEmpty {
-            estado += " \(excluidos) truco(s) guardado(s) de otro "
-                + "build no se aplican a este."
+        if excluidos > 0, !indicesTrucos.isEmpty {
+            estado += " "
+                + textoCantidad(excluidos, "truco guardado",
+                                "trucos guardados")
+                + (excluidos == 1
+                   ? " de otro build no se aplica a este."
+                   : " de otro build no se aplican a este.")
         }
         return estado
     }
@@ -6687,19 +13185,20 @@ struct ModsJuegoView: View {
     // la lista (regex por entrada) y leía/hasheaba cada
     // kit para decir si está aquí.
     @State private var entradasCatalogo: [ModKits.EntradaCatalogo] = []
+    // r191 (06-10): URL(string:) y host por entrada y
+    // render; calculados al refrescar el catalogo,
+    // alineados por indice. Mismo enlace y texto.
+    @State private var urlsCatalogo:
+        [(url: URL, host: String)?] = []
     @State private var kitsAqui: Set<String> = []
     // Kits de este juego, calculados al refrescar
     // (r94): la sección filtraba el libro entero
     // —miles de kits— en cada render.
     @State private var kitsDeEsteJuego: [ModKits.Kit] = []
 
-    private var mods: [ModJuego] {
-        tienda.superficie.mods.filter { $0.juegoID == juegoID }
-    }
-    private var trucos: [TrucoJuego] {
-        tienda.superficie.trucos.filter { $0.juegoID == juegoID }
-    }
-
+    // r169 (06-10): había un `mods` calculado que nadie
+    // leía (las filas salen de indicesMod, r93) y filtraba
+    // copiando los hasta 10.000 mods si se tocaba; fuera.
     var body: some View {
         // Índices globales por posición una vez: el get
         // de cada interruptor recorría la lista entera
@@ -6712,13 +13211,26 @@ struct ModsJuegoView: View {
         // identidad del ForEach también es la posición,
         // que con id repetido SwiftUI reutilizaba la
         // fila equivocada.
+        // r202 (06-9): las listas de mods y trucos se
+        // releian en reserva, recorrido y cada fila
+        // por render (10.000); una vez cada una
+        // (CoW). globalMod/globalTruco y los get/set
+        // siguen en vivo en tienda.
+        let modsSuperficie = tienda.superficie.mods
+        let trucosSuperficie = tienda.superficie.trucos
         var indicesMod: [Int] = []
-        for (i, mod) in tienda.superficie.mods.enumerated()
+        // r178 (06-1): reservaba los 10.000 mods y trucos
+        // por render aunque solo entren los de este juego.
+        indicesMod.reserveCapacity(
+            min(modsSuperficie.count, 1024))
+        for (i, mod) in modsSuperficie.enumerated()
         where mod.juegoID == juegoID {
             indicesMod.append(i)
         }
         var indicesTruco: [Int] = []
-        for (i, truco) in tienda.superficie.trucos.enumerated()
+        indicesTruco.reserveCapacity(
+            min(trucosSuperficie.count, 1024)) // r178 (06-1)
+        for (i, truco) in trucosSuperficie.enumerated()
         where truco.juegoID == juegoID {
             indicesTruco.append(i)
         }
@@ -6750,7 +13262,9 @@ struct ModsJuegoView: View {
                 if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                     Toggle("Trucos activados", isOn: ajustes.trucosActivados)
                         .onChange(of: ajustes.wrappedValue.trucosActivados) {
-                            _, _ in sincronizarTrucos()
+                            _, _ in
+                            tienda.guardarEstadoAhora() // r206 (06-9)
+                            sincronizarTrucos()
                         }
                 }
                 if let estadoTrucos {
@@ -6765,11 +13279,14 @@ struct ModsJuegoView: View {
                 }
                 ForEach(indicesMod.indices,
                         id: \.self) { posicion in
-                    let mod = tienda.superficie
-                        .mods[indicesMod[posicion]]
+                    let mod = modsSuperficie[indicesMod[posicion]] // r202 (06-9)
+                    // r185 (06-2): nombre seguro dos veces por
+                    // fila y render; una vez, mismo texto.
+                    let nombreSeguroMod = textoSeguroAcotado(
+                        mod.nombre, maximo: 128)
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(mod.nombre)
+                            Text(nombreSeguroMod)
                             Text(detalleMod(mod))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
@@ -6783,10 +13300,14 @@ struct ModsJuegoView: View {
                                     tienda.superficie.mods[i]
                                         .activado = nuevo
                                 }
+                                // r206 (06-9): registro
+                                // durable antes de
+                                // reescenificar/emitir.
+                                tienda.guardarEstadoAhora()
                                 sincronizarMods()
                             }))
                         .labelsHidden()
-                        .accessibilityLabel("Activar mod \(mod.nombre)")
+                        .accessibilityLabel("Activar mod \(nombreSeguroMod)")
                     }
                 }
                 .onDelete { indices in
@@ -6797,18 +13318,19 @@ struct ModsJuegoView: View {
                     // remove(atOffsets:) (r94):
                     // remove(at:) por fila desplazaba
                     // la lista entera por cada borrado.
-                    var vistos = 0
+                    // r179 (06-5): se enumeraban los hasta
+                    // 10.000 mods pese a indicesMod ya hecho.
                     var globales = IndexSet()
-                    for (i, mod)
-                        in tienda.superficie.mods.enumerated()
-                    where mod.juegoID == juegoID {
-                        if indices.contains(vistos) {
-                            globales.insert(i)
-                        }
-                        vistos += 1
+                    for posicion in indices
+                    where posicion < indicesMod.count {
+                        globales.insert(indicesMod[posicion])
                     }
                     tienda.superficie.mods
                         .remove(atOffsets: globales)
+                    // r206 (06-9): el borrado se vuelca
+                    // antes de que la limpieza retire su
+                    // staging (ver sincronizarMods, 06-1).
+                    tienda.guardarEstadoAhora()
                     sincronizarMods()
                 }
                 .onMove { origen, destino in moverMods(origen, destino) }
@@ -6840,19 +13362,23 @@ struct ModsJuegoView: View {
                 }
                 ForEach(indicesTruco.indices,
                         id: \.self) { posicion in
-                    let truco = tienda.superficie
-                        .trucos[indicesTruco[posicion]]
+                    let truco = trucosSuperficie[indicesTruco[posicion]] // r202 (06-9)
                     let esPrincipal = esMaster(truco)
+                    // r185 (06-3): nombre seguro hasta tres
+                    // veces por fila y render; una vez.
+                    let nombreSeguroTruco = textoSeguroAcotado(
+                        truco.nombre, maximo: 128)
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(truco.nombre)
+                            Text(nombreSeguroTruco)
                             if esPrincipal {
                                 Text("Principal: siempre activo con "
                                      + "«Trucos activados»")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if let archivo = truco.nombreArchivo {
-                                Text(archivo).font(.caption)
+                                Text(textoSeguroAcotado(archivo, maximo: 128))
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -6882,7 +13408,7 @@ struct ModsJuegoView: View {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .accessibilityLabel(
-                                "Valor del truco \(truco.nombre)")
+                                "Valor del truco \(nombreSeguroTruco)")
                             .frame(width: 64)
                             .multilineTextAlignment(.trailing)
                             Toggle("", isOn: Binding<Bool>(
@@ -6895,11 +13421,12 @@ struct ModsJuegoView: View {
                                         tienda.superficie.trucos[i]
                                             .activado = nuevo
                                     }
+                                    tienda.guardarEstadoAhora() // r206 (06-9)
                                     sincronizarTrucos()
                                 }))
                             .labelsHidden()
                             .accessibilityLabel(
-                                "Activar truco \(truco.nombre)")
+                                "Activar truco \(nombreSeguroTruco)")
                         }
                     }
                 }
@@ -6907,18 +13434,15 @@ struct ModsJuegoView: View {
                     // Solo las filas elegidas, como en mods:
                     // por id caía también un truco de otro
                     // juego con el id repetido.
-                    var vistos = 0
+                    // r179 (06-5): idem con indicesTruco.
                     var globales = IndexSet()
-                    for (i, truco)
-                        in tienda.superficie.trucos.enumerated()
-                    where truco.juegoID == juegoID {
-                        if indices.contains(vistos) {
-                            globales.insert(i)
-                        }
-                        vistos += 1
+                    for posicion in indices
+                    where posicion < indicesTruco.count {
+                        globales.insert(indicesTruco[posicion])
                     }
                     tienda.superficie.trucos
                         .remove(atOffsets: globales)
+                    tienda.guardarEstadoAhora() // r206 (06-9)
                     sincronizarTrucos()
                 }
                 Button("Importar trucos (archivo .txt)") {
@@ -6934,10 +13458,35 @@ struct ModsJuegoView: View {
                               systemImage: "square.and.arrow.up")
                     }
                     Button("Apagar todos los trucos") {
-                        for i in tienda.superficie.trucos.indices
-                        where tienda.superficie.trucos[i].juegoID == juegoID
-                            && !esMaster(tienda.superficie.trucos[i]) {
-                            tienda.superficie.trucos[i].activado = false
+                        // r189 (06-9): recorria los hasta
+                        // 10.000 trucos de todos los juegos
+                        // con indicesTruco ya hecho en el
+                        // body; solo los de este, mismos.
+                        // r191 (06-1): cada asignacion
+                        // publicaba la superficie entera y
+                        // rearmaba el guardado (hasta 10.000
+                        // renders al tocar); se apagan en
+                        // local y entran de una vez, mismos
+                        // trucos y mismo orden.
+                        var trucosApagados = tienda.superficie.trucos
+                        var huboCambio = false
+                        for i in indicesTruco
+                        where trucosApagados.indices.contains(i) {
+                            // r202 (06-10): la fila se
+                            // reindexaba en juego, activado
+                            // y master por truco al apagar
+                            // todos; una vez, mismos trucos.
+                            let trucoApagado = trucosApagados[i]
+                            guard trucoApagado.juegoID == juegoID,
+                                  trucoApagado.activado,
+                                  !esMaster(trucoApagado)
+                            else { continue }
+                            trucosApagados[i].activado = false
+                            huboCambio = true
+                        }
+                        if huboCambio {
+                            tienda.superficie.trucos = trucosApagados
+                            tienda.guardarEstadoAhora() // r206 (06-9)
                         }
                         sincronizarTrucos()
                     }
@@ -6959,7 +13508,9 @@ struct ModsJuegoView: View {
                          : "El catálogo no tiene mods probados para este juego.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(entradasCatalogo) { entrada in
+                ForEach(entradasCatalogo.indices,
+                        id: \.self) { indiceEntrada in
+                    let entrada = entradasCatalogo[indiceEntrada]
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entrada.nombre).font(.subheadline.bold())
                         Text("De \(entrada.por)"
@@ -6981,17 +13532,22 @@ struct ModsJuegoView: View {
                         // esquema (tel:, otra app) con el
                         // anfitrión vacío disfrazado de
                         // «otro sitio».
-                        if let pagina = entrada.paginaDescarga,
-                           let url = URL(string: pagina),
-                           url.scheme == "https"
-                               || url.scheme == "http",
-                           url.host != nil {
+                        // r189 (06-7): url.host se pedia en
+                        // el juicio y otra vez en el texto,
+                        // por entrada y render; una vez.
+                        // r191 (06-10): y la URL entera se
+                        // construia por render; viene del
+                        // refresco, alineada por indice.
+                        let pagina = indiceEntrada
+                            < urlsCatalogo.count
+                            ? urlsCatalogo[indiceEntrada] : nil
+                        if let pagina {
                             // Con el anfitrión a la vista: el
                             // texto solo no decía a qué sitio
                             // manda el catálogo.
                             Link("Obtener (página del mod en "
-                                 + "\(url.host ?? "otro sitio"))",
-                                 destination: url)
+                                 + "\(pagina.host))",
+                                 destination: pagina.url)
                         }
                     }
                     .padding(.vertical, 2)
@@ -7039,7 +13595,11 @@ struct ModsJuegoView: View {
         .navigationTitle("Mods y trucos")
         .toolbar { EditButton() }
         .onAppear {
-            juegoVisibleID = juegoID
+            // r194 (06-1): tres @State se reasignaban en
+            // cada onAppear aunque no cambiaran.
+            if juegoVisibleID != juegoID {
+                juegoVisibleID = juegoID
+            }
             migrarLegado()
             // Siempre, no solo la primera vez: la lista y
             // el permiso pueden haber cambiado en la
@@ -7047,8 +13607,18 @@ struct ModsJuegoView: View {
             // y esta enseñaba el catálogo y el interruptor
             // de antes. El libro va cacheado por sello.
             libroKits = ModKits.libroGuardado()
-            kitsPermitidos = ModKits.permitido
-            comprobandoKits = ModKits.actualizandoAhora
+            // r203 (06-9): permitido (UserDefaults) y
+            // actualizandoAhora (cerrojo) se leian dos
+            // veces en cada onAppear si cambiaban;
+            // una vez cada uno.
+            let permitidoKits = ModKits.permitido
+            if kitsPermitidos != permitidoKits {
+                kitsPermitidos = permitidoKits
+            }
+            let actualizandoKits = ModKits.actualizandoAhora
+            if comprobandoKits != actualizandoKits {
+                comprobandoKits = actualizandoKits
+            }
             refrescarCatalogo()
             sincronizarMods()
             sincronizarTrucos()
@@ -7110,59 +13680,156 @@ struct ModsJuegoView: View {
                 // de la sincronización lo pisaba siempre
                 // y un mod rechazado por otro juego o
                 // sin disposición desaparecía sin motivo.
+                // r181 (06-5): primeros 20 y conteo del
+                // resto, mismo texto de aviso.
                 var avisosMods: [String] = []
+                var avisosModsTotal = 0
+                avisosMods.reserveCapacity(min(20, urls.count))
+                // r191 (06-4/5): cada archivo del lote
+                // reescaneaba los hasta 10.000 mods plegando
+                // su nombre para el duplicado, pedia los
+                // builds del pack y publicaba la superficie
+                // al entrar; indice de claves, builds y
+                // altas una vez por lote, mismos veredictos
+                // (la clave resumida casa igual que el
+                // escaneo: exacto implica misma clave) y
+                // mismo orden. Con un solo archivo no se
+                // indexa, como antes.
+                var clavesPresentes: Set<String>?
+                if urls.count > 1 {
+                    var claves: Set<String> = []
+                    claves.reserveCapacity(min(
+                        tienda.superficie.mods.count, 1024))
+                    for mod in tienda.superficie.mods
+                    where mod.juegoID == juegoID {
+                        if let nombreArchivo = mod.nombreArchivo {
+                            claves.insert(ModKits
+                                .claveAPFSResumida(nombreArchivo))
+                        }
+                    }
+                    clavesPresentes = claves
+                }
+                let buildsLote = ModsYTrucosAplicados
+                    .buildsYModulosDelPack(tienda: tienda,
+                                           juegoID: juegoID)
+                var modsNuevos: [ModJuego] = []
+                modsNuevos.reserveCapacity(min(urls.count, 500))
+                var cuentaMods = tienda.superficie.mods.count
                 for url in urls.prefix(500) {
-                    aviso = nil
-                    registrarMod(url)
-                    if let aviso { avisosMods.append(aviso) }
+                    // r192 (06-2): aviso es @State y se
+                    // escribia (nil + rechazo) por archivo
+                    // del lote (hasta 500 renders del
+                    // formulario); registrarMod devuelve su
+                    // aviso y solo se publica el final.
+                    if let aviso = registrarMod(
+                        url,
+                        clavesPresentes: &clavesPresentes,
+                        builds: buildsLote,
+                        nuevos: &modsNuevos,
+                        cuentaMods: &cuentaMods) {
+                        avisosModsTotal += 1
+                        if avisosMods.count < 20 {
+                            avisosMods.append(aviso)
+                        }
+                    }
+                }
+                if !modsNuevos.isEmpty {
+                    tienda.superficie.mods
+                        .append(contentsOf: modsNuevos)
+                    // r206 (06-8): altas durables antes de
+                    // escenificar; morir con el registro en
+                    // la pausa de guardado dejaba el staging
+                    // huérfano y la limpieza siguiente lo
+                    // borraba sin mod que lo reclamara.
+                    tienda.guardarEstadoAhora()
                 }
                 sincronizarMods()
-                aviso = (avisosMods.prefix(20)
-                    + (avisosMods.count > 20
-                       ? ["Y \(avisosMods.count - 20) aviso(s) más de mods."]
-                       : [])
-                    + (estadoMods.map { [$0] } ?? []))
+                // r180 (06-6): prefix+arrays+joined copiaba
+                // los avisos a dos arrays; directo, mismo
+                // texto (vacio si no hay ninguno).
+                var textoAviso = avisosMods
                     .joined(separator: " ")
+                if avisosModsTotal > 20 {
+                    if !textoAviso.isEmpty { textoAviso += " " }
+                    textoAviso += "Y " + textoCantidad(
+                        avisosModsTotal - 20,
+                        "aviso", "avisos") + " más de mods."
+                }
+                if let estadoMods {
+                    if !textoAviso.isEmpty { textoAviso += " " }
+                    textoAviso += estadoMods
+                }
+                aviso = textoAviso
                 if omitidas > 0 {
                     aviso = (aviso.map { $0 + " " } ?? "")
-                        + "\(omitidas) archivo(s) de la selección "
-                        + "no se han procesado (máximo 500 por "
+                        + textoCantidad(omitidas,
+                                        "archivo", "archivos")
+                        + (omitidas == 1
+                           ? " de la selección no se ha procesado"
+                           : " de la selección no se han procesado")
+                        + " (máximo 500 por "
                         + "vez); vuelve a elegirlos."
                 }
             } else {
                 var leidos = 0
                 var maestros = 0
                 var yaEstaban = 0
+                // r181 (06-5): primeros 20 y conteo.
                 var fallos: [String] = []
+                var fallosTotal = 0
+                fallos.reserveCapacity(min(20, urls.count))
                 // Índice una vez para todo el lote: cada
                 // archivo lo reconstruía sobre todos los
                 // trucos guardados (500 archivos × miles de
                 // trucos, copiando su código entero como
                 // clave del diccionario).
                 let indiceTrucos = indiceTrucosImportar()
+                // r190 (06-10): los builds del pack se
+                // pedian por archivo del lote (hasta 500:
+                // stats y clave de cache cada vez); una
+                // vez para todo el lote, mismo build.
+                let delPackTrucos = ModsYTrucosAplicados
+                    .buildsDelPack(tienda: tienda,
+                                   juegoID: juegoID)
                 for url in urls.prefix(500) {
                     let resultado = registrarTrucos(
-                        url, indice: indiceTrucos)
+                        url, indice: indiceTrucos,
+                        delPack: delPackTrucos)
                     leidos += resultado.leidos
                     maestros += resultado.maestros
                     yaEstaban += resultado.yaEstaban
-                    if let error = resultado.error { fallos.append(error) }
+                    if let error = resultado.error {
+                        fallosTotal += 1
+                        if fallos.count < 20 {
+                            fallos.append(error)
+                        }
+                    }
                 }
+                // r206 (06-8): como los mods, los trucos
+                // importados se vuelcan antes de escribir
+                // la pareja fusionada.
+                tienda.guardarEstadoAhora()
                 sincronizarTrucos()
-                if !fallos.isEmpty {
+                if fallosTotal > 0 {
                     // Acotado como partidas/amiibo/mods:
                     // 500 fallos con su nombre de archivo
                     // eran una alerta de ~200 KB.
-                    aviso = fallos.prefix(20)
+                    // r184 (06-8): joined + dos concatenaciones
+                    // copiaban el aviso entero dos veces.
+                    var textoFallo = fallos
                         .joined(separator: " ")
-                        + (fallos.count > 20
-                           ? " Y \(fallos.count - 20) fallo(s) "
-                               + "más de trucos."
-                           : "")
-                        + (leidos > 0
-                           ? " Entraron " + textoCantidad(leidos, "truco", "trucos")
-                                + " de los demás."
-                           : "")
+                    if fallosTotal > 20 {
+                        textoFallo += " Y " + textoCantidad(
+                            fallosTotal - 20,
+                            "fallo", "fallos")
+                            + " más de trucos."
+                    }
+                    if leidos > 0 {
+                        textoFallo += " Entraron "
+                            + textoCantidad(leidos, "truco", "trucos")
+                            + " de los demás."
+                    }
+                    aviso = textoFallo
                 } else {
                     aviso = leidos > 0
                         ? textoCantidad(leidos, "truco importado",
@@ -7185,8 +13852,13 @@ struct ModsJuegoView: View {
                 }
                 if omitidas > 0 {
                     aviso = (aviso ?? "")
-                        + " \(omitidas) archivo(s) de la "
-                        + "selección no se han procesado (máximo "
+                        + " " + textoCantidad(omitidas,
+                                              "archivo",
+                                              "archivos")
+                        + (omitidas == 1
+                           ? " de la selección no se ha procesado"
+                           : " de la selección no se han procesado")
+                        + " (máximo "
                         + "500 por vez); vuelve a elegirlos."
                 }
             }
@@ -7199,8 +13871,16 @@ struct ModsJuegoView: View {
 
     /// Los nombres guardados por la versión anterior entran como mods.
     private func migrarLegado() {
-        guard let ajustes = tienda.ajustesDeJuego(id: juegoID),
-              !ajustes.wrappedValue.mods.isEmpty else { return }
+        guard let ajustes = tienda.ajustesDeJuego(id: juegoID)
+        else { return }
+        // r192 (06-4): wrappedValue.mods se releia (busca
+        // el juego y copia ajustes) en guarda, reservas y
+        // bucle, y al final se reasignaba aunque quedara
+        // igual (tope lleno: publica y rearma guardado en
+        // cada visita). Una lectura y asignacion solo si
+        // cambia; misma migracion.
+        let viejos = ajustes.wrappedValue.mods
+        guard !viejos.isEmpty else { return }
         // Sin exigir la lista vacía: una migración parcial
         // (tope del estado) dejaba el resto en la lista
         // vieja para siempre, porque ya había mods y no
@@ -7208,31 +13888,44 @@ struct ModsJuegoView: View {
         // migrado de un SINID) bloqueaba igual la
         // migración entera. Lo ya presente por nombre de
         // archivo no se duplica y sale de la lista vieja.
-        // Clave acotada (r89): un nombre guardado de
-        // megas en la lista vieja (o en un mod) se
-        // hasheaba y retenía entero en el conjunto
-        // en cada visita a la pantalla; el absurdo
-        // se resume por huella y dos iguales siguen
+        // Clave APFS resumida (r238-06.6), la misma
+        // que registrarMod: con la cadena exacta,
+        // «Mod.zip» legado y «mod.zip» ya registrado
+        // (o los dos en la lista vieja) migraban una
+        // segunda fila apagada del mismo archivo.
+        // Sigue acotada (r89): pasado 1.024 bytes se
+        // resume por huella y dos iguales siguen
         // contando como el mismo.
-        func clavePresente(_ nombre: String) -> String {
-            nombre.utf8.count <= 1024 ? nombre
-                : "sha256:" + ModKits.sha256Hex(
-                    Data(nombre.utf8))
-        }
         // Sin filtrar/copiar los mods del juego ni
         // calcular la clave dos veces por nombre
         // (r94): un nombre de megas se hasheaba en
         // contains y otra vez en insert.
         var presentes: Set<String> = []
+        // r178 (06-2): reservaba los 10.000 mods y la lista
+        // vieja entera aunque solo entren los de este juego
+        // con nombre / los que no migran.
+        presentes.reserveCapacity(
+            min(tienda.superficie.mods.count, 1024))
         for mod in tienda.superficie.mods
         where mod.juegoID == juegoID {
             if let nombreArchivo = mod.nombreArchivo {
-                presentes.insert(clavePresente(nombreArchivo))
+                presentes.insert(
+                    ModKits.claveAPFSResumida(nombreArchivo))
             }
         }
         var quedan: [String] = []
-        for nombre in ajustes.wrappedValue.mods {
-            let clave = clavePresente(nombre)
+        quedan.reserveCapacity(
+            min(viejos.count, 1024)) // r178 (06-2)
+        // r190 (06-2): cada append publicaba el estado
+        // entero (hasta 10.000 renders al abrir la
+        // pantalla); se recogen y entran de una vez, en
+        // el mismo orden y con el mismo tope.
+        var nuevos: [ModJuego] = []
+        nuevos.reserveCapacity(
+            min(viejos.count, 1024))
+        var cuentaMods = tienda.superficie.mods.count
+        for nombre in viejos {
+            let clave = ModKits.claveAPFSResumida(nombre)
             if presentes.contains(clave) {
                 continue
             }
@@ -7240,10 +13933,11 @@ struct ModsJuegoView: View {
             // filas las enseñaba hoy y al reabrir se
             // perdían. Lo que no cabe se queda en la
             // lista vieja y entra en una visita posterior.
-            guard tienda.superficie.mods.count < 10_000 else {
+            guard cuentaMods < 10_000 else {
                 quedan.append(nombre)
                 continue
             }
+            cuentaMods += 1
             presentes.insert(clave)
             // Apagado: el nombre viejo no trae marcador y
             // activado hacía fallar la sincronización
@@ -7251,7 +13945,7 @@ struct ModsJuegoView: View {
             // apagarlo a mano, tras solo abrir esta
             // pantalla. Queda en la lista para quitarlo y
             // añadir el archivo de verdad.
-            tienda.superficie.mods.append(ModJuego(
+            nuevos.append(ModJuego(
                 juegoID: juegoID,
                 // Solo se quita «.zip», como el nombre
                 // sugerido del original: una carpeta
@@ -7261,7 +13955,12 @@ struct ModsJuegoView: View {
                 activado: false,
                 nombreArchivo: nombre))
         }
-        ajustes.wrappedValue.mods = quedan
+        if !nuevos.isEmpty {
+            tienda.superficie.mods.append(contentsOf: nuevos)
+        }
+        if quedan != viejos { // r192 (06-4)
+            ajustes.wrappedValue.mods = quedan
+        }
     }
 
     static func tipo(deNombre nombre: String) -> String {
@@ -7273,37 +13972,75 @@ struct ModsJuegoView: View {
         // se mira por bytes sobre el entero.
         let bajo = ModKits.plegadoAPFS(
             textoAcotado(nombre, maximo: 4096))
-        if bajo.contains("romfs") { return "romfs" }
-        if bajo.contains("exefs") { return "exefs" }
-        for (sufijo, tipo) in [(".pchtxt", ".pchtxt"),
-                               (".ips", "IPS"),
-                               (".mncf", ".mncf"),
-                               (".zip", "zip"),
-                               (".txt", "Trucos")]
-        where nombre.utf8.count <= 4096
-            ? bajo.hasSuffix(sufijo)
-            : ModsYTrucosAplicados.tieneSufijoASCII(
-                nombre, sufijo) {
-            return tipo
+        // r162 (06-4): dos contains recorrían el nombre
+        // plegado entero; una pasada por grafemas r/e con
+        // la misma prioridad (romfs manda esté donde
+        // esté, exefs solo si no hay romfs).
+        var hayExefs = false
+        var restoBajo = bajo[...]
+        while let i = restoBajo.firstIndex(where: {
+            $0 == "r" || $0 == "e"
+        }) {
+            let cola = restoBajo[i...]
+            if cola.hasPrefix("romfs") { return "romfs" }
+            if cola.hasPrefix("exefs") { hayExefs = true }
+            restoBajo = restoBajo[
+                restoBajo.index(after: i)...]
         }
+        if hayExefs { return "exefs" }
+        // r152 (06-8): utf8.count de un nombre guardado de
+        // megas se contaba por sufijo (cinco pasadas).
+        let nombreCorto = nombre.utf8.prefix(4097).count <= 4096 // r165 (06-5)
+        // r185 (06-5): array de tuplas construido por llamada;
+        // cadena en el mismo orden, mismo tipo.
+        func casa(_ sufijo: String) -> Bool {
+            nombreCorto
+                ? bajo.hasSuffix(sufijo)
+                : ModsYTrucosAplicados.tieneSufijoASCII(
+                    nombre, sufijo)
+        }
+        if casa(".pchtxt") { return ".pchtxt" }
+        if casa(".ips") { return "IPS" }
+        if casa(".mncf") { return ".mncf" }
+        if casa(".zip") { return "zip" }
+        if casa(".txt") { return "Trucos" }
         return "Carpeta"
     }
 
     private func detalleMod(_ mod: ModJuego) -> String {
-        var partes = [mod.tipo]
-        if let disposicion = mod.disposicion { partes.append(disposicion) }
+        // r120 (05-10): tipo/disposicion/kit come from a stored
+        // record whose decode bounds none of them; whole, with
+        // controls, in the row, as copia.origen was (r119).
+        // r184 (06-2): array de partes + joined por fila
+        // en cada render; directo con reserva, mismo texto.
+        var salida = textoSeguroAcotado(mod.tipo, maximo: 128)
+        // r189 (06-8): reserva de 384 por fila y render
+        // tambien sin disposicion/kit/avisos que anadir;
+        // solo cuando algo se va a pegar, mismo texto.
+        if mod.disposicion != nil || mod.kitPort != nil
+            || mod.tocaCodigo || mod.bookmark == nil {
+            salida.reserveCapacity(384)
+        }
+        if let disposicion = mod.disposicion {
+            salida += " · "
+            salida += textoSeguroAcotado(disposicion, maximo: 128)
+        }
         if let kit = mod.kitPort {
-            partes.append("kit de mods \(kit)"
-                + (mod.kitVersion.map { " \($0)" } ?? ""))
+            salida += " · kit de mods "
+            salida += textoSeguroAcotado(kit, maximo: 128)
+            if let version = mod.kitVersion {
+                salida += " "
+                salida += textoSeguroAcotado(version, maximo: 128)
+            }
         }
         if mod.tocaCodigo {
-            partes.append("toca código: necesita construcción con mods")
+            salida += " · toca código: necesita construcción con mods"
         }
         if mod.bookmark == nil {
-            partes.append("sin archivo (de la lista vieja): "
-                          + "quítalo y añádelo otra vez")
+            salida += " · sin archivo (de la lista vieja): "
+                + "quítalo y añádelo otra vez"
         }
-        return partes.joined(separator: " · ")
+        return salida
     }
 
     private func textoEstadoCatalogo(_ estado: String) -> String {
@@ -7320,29 +14057,75 @@ struct ModsJuegoView: View {
         let juego = visible ?? juegoID
         // Hex16 o nada (r91), como en la sección
         // de kits: entrada y kit son hex16.
-        let tituloJuego: String? = juego.utf8.count == 16
+        let tituloJuego: String? = juego.utf8.prefix(17).count == 16 // r165 (06-5)
             ? mayusculasASCII(juego) : nil
         // Solo este título (r95): se construía
         // el catálogo entero para filtrarlo.
         // Sin título hex16, vacío, como el
         // filtro de antes.
-        entradasCatalogo = tituloJuego.flatMap { titulo in
+        // r192 (06-6): los cuatro @State se asignaban en
+        // cada refresco (al aparecer y tras kits) aunque
+        // nada cambiara, re-renderizando el formulario;
+        // solo si difieren, mismo catalogo.
+        let entradasNuevas = tituloJuego.flatMap { titulo in
             libroKits.map {
                 ModKits.catalogo(de: $0, titulo: titulo)
             }
         } ?? []
-        kitsDeEsteJuego = (libroKits?.kits ?? []).filter {
-            $0.titleID == tituloJuego
+        let entradasCambian = entradasNuevas != entradasCatalogo
+        if entradasCambian {
+            entradasCatalogo = entradasNuevas
         }
-        kitsAqui = Set(kitsDeEsteJuego
-            .filter { ModKits.estaAqui($0) }
-            .map(\.sha256))
+        // r194 (06-8): las URL se reconstruian y comparaban
+        // en cada refresco aunque las entradas fueran las
+        // mismas (de ellas salen, deterministas).
+        if entradasCambian
+            || urlsCatalogo.count != entradasNuevas.count {
+        let urlsNuevas = entradasNuevas.map { entrada in
+            guard let url = entrada.paginaDescarga
+                    .flatMap({ URL(string: $0) }),
+                  url.scheme == "https" || url.scheme == "http",
+                  let host = url.host else { return nil }
+            return (url, host)
+        }
+        let urlsIguales = urlsNuevas.count == urlsCatalogo.count
+            && zip(urlsNuevas, urlsCatalogo).allSatisfy {
+                $0?.url == $1?.url && $0?.host == $1?.host
+            }
+        if !urlsIguales { urlsCatalogo = urlsNuevas }
+        }
+        // r152 (06-9): filter+filter+map sobre el libro
+        // entero en cada refresco; una pasada, mismos kits
+        // en el mismo orden y mismo conjunto.
+        var deEste: [ModKits.Kit] = []
+        var aqui: Set<String> = []
+        // r190 (06-9): sin titulo hex16 ningun kit puede
+        // casar y se recorria el libro entero igual en
+        // cada refresco; mismo catalogo vacio.
+        let kitsLibro: [ModKits.Kit] = tituloJuego == nil
+            ? [] : libroKits?.kits ?? []
+        // r183 (06-9): sin reserva reasignaban/rehaseaban
+        // por refresco del catálogo; acotada, mismo orden.
+        deEste.reserveCapacity(min(kitsLibro.count, 1024))
+        aqui.reserveCapacity(min(kitsLibro.count, 1024))
+        for kit in kitsLibro
+        where kit.titleID == tituloJuego {
+            deEste.append(kit)
+            if ModKits.estaAqui(kit) {
+                aqui.insert(kit.sha256)
+            }
+        }
+        if deEste != kitsDeEsteJuego { kitsDeEsteJuego = deEste }
+        if aqui != kitsAqui { kitsAqui = aqui }
     }
 
     private func comprobarKits() {
-        comprobandoKits = true
+        if !comprobandoKits { comprobandoKits = true } // r195 (06-10)
         let juego = juegoID
-        Task {
+        // r205 (05-4): Task a secas reanudaba fuera
+        // del principal tras el await y asignaba los
+        // @State del catalogo/aviso ahi.
+        Task { @MainActor in
             var texto: String
             do {
                 libroKits = try await ModKits.actualizar()
@@ -7358,7 +14141,10 @@ struct ModsJuegoView: View {
             // visible, no para el que lanzó la tarea.
             if juegoVisibleID == juego { aviso = texto }
             refrescarCatalogo(para: juegoVisibleID ?? juego)
-            comprobandoKits = ModKits.actualizandoAhora
+            // r194 (06-10): sin reasignar el mismo valor.
+            if comprobandoKits != ModKits.actualizandoAhora {
+                comprobandoKits = ModKits.actualizandoAhora
+            }
         }
     }
 
@@ -7394,18 +14180,44 @@ struct ModsJuegoView: View {
            esCarpeta.boolValue {
             var lecturaIncompleta = false
             guard let enumerador = FileManager.default.enumerator(
-                at: url, includingPropertiesForKeys: nil,
+                at: url, includingPropertiesForKeys: [
+                    .isSymbolicLinkKey, .isRegularFileKey,
+                    .isDirectoryKey],
                 errorHandler: { _, _ in
                     lecturaIncompleta = true
                     return false
                 }) else { return [] }
             var nombres: [String] = []
+            nombres.reserveCapacity(1024) // r180 (06-10)
             var bytesNombres = 0
+            // r156 (06-1): url.path y su utf8.count se
+            // reconstruían por hijo (hasta 200.000), gemelo
+            // del corteFirma de la firma; una vez.
+            let rutaNombres = url.path // r162 (06-5)
+            let corteNombres = rutaNombres.utf8.count
+                + (rutaNombres.utf8.last == 47 ? 0 : 1)
             while let hijo = enumerador.nextObject() as? URL {
-                let relativo = String(hijo.path.dropFirst(
-                    url.path.hasSuffix("/") ? url.path.count
-                                            : url.path.count + 1))
-                bytesNombres += relativo.utf8.count
+                // Enlace/especial dentro (r106, 05-8): se
+                // registraba como mod válido y solo
+                // fallaba al escenificar, bloqueando el
+                // arranque; lista vacía y no entra.
+                let valoresHijo = try? hijo.resourceValues(
+                    forKeys: [.isSymbolicLinkKey,
+                              .isRegularFileKey,
+                              .isDirectoryKey])
+                guard valoresHijo?.isSymbolicLink != true,
+                      valoresHijo?.isRegularFile == true
+                          || valoresHijo?.isDirectory == true
+                else { return [] }
+                let relativo = String(decoding:
+                    hijo.path.utf8.dropFirst(corteNombres),
+                    as: UTF8.self) // r148 (06-7)
+                // r168 (06-8): utf8.count recorría el
+                // relativo entero por hijo (200.000)
+                // para la suma con tope; prefijo hasta
+                // pasar el tope, mismo veredicto.
+                bytesNombres += relativo.utf8.prefix(
+                    (32 << 20) - bytesNombres + 1).count
                 if bytesNombres > 32 << 20 { return [] }
                 nombres.append(relativo)
                 // Truncada no vale: con la lista a medias la
@@ -7423,7 +14235,7 @@ struct ModsJuegoView: View {
         // zip entero (512 MiB y otra copia) solo para
         // listar nombres mataba la app por memoria al
         // importar un mod grande.
-        if url.pathExtension.lowercased() == "zip" {
+        if ModsYTrucosAplicados.esExtensionZip(url) {
             // Ilegible o pasado de topes: lista vacía, que
             // registrarMod anuncia como tal; fingir el
             // nombre del zip como único archivo lo
@@ -7447,7 +14259,8 @@ struct ModsJuegoView: View {
     private func contenidoDelMod(
         _ url: URL, nombres: [String],
         canonicos: [String]? = nil,
-        pedidos: [String])
+        pedidos: [String],
+        indicePorCanonico: [String: [Int]]? = nil)
         -> (contenidos: [String: [Data]], incompleto: Bool) {
         guard !pedidos.isEmpty else { return ([:], false) }
         let accediendo = url.startAccessingSecurityScopedResource()
@@ -7457,21 +14270,55 @@ struct ModsJuegoView: View {
         // «exefs/main.npdm» canonicalizan igual y la
         // puerta tiene que juzgar los dos, no el último.
         var crudosPorCanonico: [String: [String]] = [:]
-        var vistos: Set<String> = []
-        for (indice, nombre) in nombres.enumerated() {
-            let canonico = canonicos?[indice]
-                ?? ModKits.nombreCanonicoMod(
-                    nombre.contains("\\")
-                        ? nombre.replacingOccurrences(
-                            of: "\\", with: "/")
-                        : nombre)
-            // Conjunto, no contains sobre la lista: miles
-            // de variantes de caja del mismo canónico
-            // hacían la búsqueda cuadrática al registrar.
-            if vistos.insert(canonico + "\u{1}" + nombre)
-                .inserted {
-                crudosPorCanonico[canonico, default: []]
-                    .append(nombre)
+        // r148 (06-3): se construía para los 200.000 nombres
+        // aunque pedidos fuera un puñado; solo entran los
+        // pedidos, mismo resultado.
+        let pedidosSet = Set(pedidos)
+        // r178 (06-10): dos diccionarios reservaban los
+        // 4.096 pedidos aunque solo entren los presentes.
+        crudosPorCanonico.reserveCapacity(
+            min(pedidosSet.count, 1024))
+        // r174 (06-7): la clave de vistos concatenaba
+        // canónico y nombre (copia y hash de ambos)
+        // por variante pedida; conjunto por canónico,
+        // misma deduplicación.
+        var vistos: [String: Set<String>] = [:]
+        vistos.reserveCapacity(
+            min(pedidosSet.count, 1024)) // r178 (06-10)
+        // r182 (06-2): con indice canonico -> posiciones
+        // (construido una vez por el cierre de registro) no
+        // se reescanean los hasta 200.000 nombres por lote;
+        // sin el, la pasada de siempre. Mismos crudos y
+        // mismo orden (posiciones ascendentes).
+        if let indicePorCanonico {
+            for pedido in pedidosSet {
+                for indice in indicePorCanonico[pedido] ?? [] {
+                    let nombre = nombres[indice]
+                    if vistos[pedido, default: []]
+                        .insert(nombre).inserted {
+                        crudosPorCanonico[pedido, default: []]
+                            .append(nombre)
+                    }
+                }
+            }
+        } else {
+            for (indice, nombre) in nombres.enumerated() {
+                let canonico = canonicos?[indice]
+                    ?? ModKits.nombreCanonicoMod(
+                        nombre.contains("\\")
+                            ? nombre.replacingOccurrences(
+                                of: "\\", with: "/")
+                            : nombre)
+                guard pedidosSet.contains(canonico)
+                else { continue }
+                // Conjunto, no contains sobre la lista: miles
+                // de variantes de caja del mismo canónico
+                // hacían la búsqueda cuadrática al registrar.
+                if vistos[canonico, default: []]
+                    .insert(nombre).inserted { // r174 (06-7)
+                    crudosPorCanonico[canonico, default: []]
+                        .append(nombre)
+                }
             }
         }
         var esCarpeta: ObjCBool = false
@@ -7480,10 +14327,26 @@ struct ModsJuegoView: View {
             && esCarpeta.boolValue
         if esDirectorio {
             var salida: [String: [Data]] = [:]
+            salida.reserveCapacity(
+                min(pedidos.count, 1024)) // r180 (06-7)
             var bytesSalida = 0
             var incompleto = false
-            for pedido in pedidos {
+            // r148 (06-1): gemelo de datosEnZip (r147 08-1) en
+            // la rama carpeta: el presupuesto cobraba bytes,
+            // no pedidas; variantes de 0/1 bytes del mismo
+            // canónico hacían cientos de miles de stats y
+            // lecturas sin acercarse al tope. Mismo tope de
+            // pedidas intentadas que en zip, incompleto al
+            // pasarlo para que la puerta no dé por juzgado lo
+            // no leído.
+            var pedidas = 0
+            pedidosLoop: for pedido in pedidos {
                 for crudo in crudosPorCanonico[pedido] ?? [] {
+                    pedidas += 1
+                    if pedidas > 8192 {
+                        incompleto = true
+                        break pedidosLoop
+                    }
                     // Solo «/» separa en la carpeta
                     // enumerada: una barra invertida es
                     // parte del nombre del archivo en APFS
@@ -7491,15 +14354,22 @@ struct ModsJuegoView: View {
                     // por ella buscaba una subcarpeta que
                     // no existe y la puerta no leía ese
                     // npdm.
-                    let partes = crudo
-                        .split(separator: "/").map(String.init)
+                    // r157 (06-10): map(String.init)
+                    // copiaba cada componente antes del
+                    // juicio «..»/«.»; trozos y copia solo
+                    // al construir el destino.
+                    let partes = crudo.split(separator: "/")
+                    // r164 (06-8): contains dos veces
+                    // recorría los componentes por pedida.
                     guard !partes.isEmpty,
-                          !partes.contains(".."),
-                          !partes.contains(".") else { continue }
+                          !partes.contains(where: {
+                              $0 == ".." || $0 == "."
+                          }) else { continue }
                     var destino = url
                     var enlace = false
                     for parte in partes {
-                        destino.appendPathComponent(parte)
+                        destino.appendPathComponent(
+                            String(parte)) // r157 (06-10)
                         if PartidasJuegoView.esEnlace(destino) {
                             enlace = true
                             break
@@ -7519,6 +14389,15 @@ struct ModsJuegoView: View {
                     let tamanoVariante = (try? destino
                         .resourceValues(
                             forKeys: [.fileSizeKey]))?.fileSize
+                    // Pedida que pasa del tope
+                    // (r108, 05-9, gemelo de
+                    // escenificar): incompleto, no
+                    // saltada como si no existiera.
+                    if let tamanoVariante,
+                       tamanoVariante > 1 << 20 {
+                        incompleto = true
+                        continue
+                    }
                     if let tamanoVariante,
                        tamanoVariante <= 1 << 20,
                        bytesSalida + tamanoVariante
@@ -7528,7 +14407,12 @@ struct ModsJuegoView: View {
                     }
                     guard let datos = destino
                               .datosSiNoPasaDe(1 << 20)
-                    else { continue }
+                    else {
+                        if tamanoVariante != nil {
+                            incompleto = true
+                        }
+                        continue
+                    }
                     guard bytesSalida + datos.count
                             <= 64 << 20
                     else {
@@ -7541,9 +14425,18 @@ struct ModsJuegoView: View {
             }
             return (salida, incompleto)
         }
-        if url.pathExtension.lowercased() == "zip" {
+        if ModsYTrucosAplicados.esExtensionZip(url) {
             var crudos: Set<String> = []
             var canonicoPorCrudo: [String: String] = [:]
+            // r138 (06-5): total de crudos de los pedidos.
+            let totalCrudos = pedidos.reduce(0) {
+                $0 + (crudosPorCanonico[$1]?.count ?? 0)
+            }
+            // r179 (06-6): ambas reservaban todas las
+            // variantes (hasta 200.000) aunque crudos sea
+            // el conjunto distinto y canonico su subconjunto.
+            crudos.reserveCapacity(min(totalCrudos, 8192))
+            canonicoPorCrudo.reserveCapacity(min(totalCrudos, 8192))
             for pedido in pedidos {
                 for crudo in crudosPorCanonico[pedido] ?? [] {
                     crudos.insert(crudo)
@@ -7553,6 +14446,8 @@ struct ModsJuegoView: View {
             let leidos = ModKits.datosEnZip(
                 url: url, nombres: crudos, maximo: 1 << 20)
             var salida: [String: [Data]] = [:]
+            salida.reserveCapacity(
+                min(pedidos.count, 1024)) // r180 (06-7)
             for (crudo, variantes) in leidos.datos {
                 if let canonico = canonicoPorCrudo[crudo] {
                     salida[canonico, default: []]
@@ -7562,28 +14457,95 @@ struct ModsJuegoView: View {
             return (salida, leidos.incompleto)
         }
         // Archivo suelto: solo él mismo, sin enlace.
-        guard pedidos.contains(url.lastPathComponent),
-              !PartidasJuegoView.esEnlace(url),
-              let datos = url.datosSiNoPasaDe(1 << 20)
+        // r176 (06-10): contains lineal sobre hasta
+        // 4.096 pedidos y lastPathComponent dos veces,
+        // con pedidosSet ya construido; mismo veredicto.
+        let nombreArchivoURL = url.lastPathComponent
+        guard pedidosSet.contains(nombreArchivoURL),
+              !PartidasJuegoView.esEnlace(url)
         else { return ([:], false) }
-        return ([url.lastPathComponent: [datos]], false)
+        guard let datos = url.datosSiNoPasaDe(1 << 20)
+        else { return ([:], true) }   // existe y pasa del tope (r108, 05-9)
+        return ([nombreArchivoURL: [datos]], false)
     }
 
-    private func registrarMod(_ url: URL) {
-        guard tienda.superficie.mods.count < 10_000 else {
-            aviso = "Ya hay 10.000 mods guardados, el tope "
+    private func registrarMod(
+        _ url: URL,
+        clavesPresentes: inout Set<String>?,
+        builds: (builds: [String], modulos: [String],
+                 firma: String),
+        nuevos: inout [ModJuego],
+        cuentaMods: inout Int) -> String? { // r191 (06-4/5), r192 (06-2)
+        // r122 (06-2): los avisos de abajo usan
+        // nombreSeguro y no estaba definido en ninguna
+        // parte de la vista; no compilaba.
+        // r167 (06-10): lastPathComponent se pedía
+        // cuatro veces al registrar.
+        let nombreElegidoURL = url.lastPathComponent
+        let nombreSeguro = textoSeguroAcotado(
+            nombreElegidoURL, maximo: 128)
+        guard cuentaMods < 10_000 else {
+            return "Ya hay 10.000 mods guardados, el tope "
                 + "del estado: quita alguno antes de añadir "
-                + "«\(url.lastPathComponent)»."
-            return
+                + "«\(nombreSeguro)»."
         }
-        if tienda.superficie.mods.contains(where: {
-            $0.juegoID == juegoID && $0.nombreArchivo == url.lastPathComponent
-        }) {
-            aviso = "Ya hay un mod de «\(url.lastPathComponent)» en "
+        // Por clave APFS (r105, 05-9): «Mod.zip» y
+        // «mod.zip» son el mismo archivo y entraban dos
+        // veces, escenificando la misma fuente dos veces.
+        // r147 (06-5): la clave del archivo elegido se
+        // plegaba por cada mod guardado del juego.
+        let claveElegido = ModKits.claveAPFSResumida(
+            nombreElegidoURL) // r167 (06-10)
+        // r174 (06-10): claveAPFSResumida hasheaba
+        // entero un nombreArchivo guardado de megas
+        // por mod del juego (hasta 10.000) al
+        // registrar; pasado 1.024 su clave es la forma
+        // «sha256:<64 hex>» y solo puede casar con una
+        // clave elegida de esa forma (la corta va
+        // prefijada «c:» desde r245, 06-5, y un nombre
+        // literal «sha256:…» ya no finge ser huella),
+        // mismo veredicto.
+        let claveElegidoEsHuella = claveElegido.hasPrefix("sha256:")
+            && claveElegido.utf8.prefix(72).count == 71
+        let yaPresente = clavesPresentes?.contains(claveElegido)
+            ?? tienda.superficie.mods.contains(where: { mod in
+            guard mod.juegoID == juegoID,
+                  let nombreArchivo = mod.nombreArchivo
+            else { return false }
+            // r182 (06-9): igualdad exacta primero y, si
+            // ambos son ASCII (el plegado solo baja A-Z y
+            // conserva el largo), largo distinto no casa
+            // sin plegar. Mismo veredicto de duplicado.
+            if nombreArchivo == nombreElegidoURL {
+                return true
+            }
+            guard claveElegidoEsHuella
+                    || nombreArchivo.utf8.prefix(1025).count
+                        <= 1024
+            else { return false }
+            if !claveElegidoEsHuella,
+               nombreArchivo.utf8.count
+                    != nombreElegidoURL.utf8.count,
+               nombreArchivo.utf8.allSatisfy({ $0 < 0x80 }),
+               nombreElegidoURL.utf8.allSatisfy({ $0 < 0x80 }) {
+                return false
+            }
+            return ModKits.claveAPFSResumida(nombreArchivo)
+                == claveElegido
+            })
+        if yaPresente {
+            return "Ya hay un mod de «\(nombreSeguro)» en "
                 + "este juego: no se ha añadido otra vez. Si es "
                 + "otra versión con el mismo nombre de archivo, "
                 + "quita primero el de la lista."
-            return
+        }
+        // La raíz elegida como enlace (r106, 05-8):
+        // escenificar lo rechaza; registrarlo dejaba un
+        // mod activado que bloqueaba jugar.
+        guard !PartidasJuegoView.esEnlace(url) else {
+            return "«\(nombreSeguro)» es un enlace "
+                + "simbólico, no el mod: elige la carpeta o "
+                + "archivo de verdad. No se ha añadido."
         }
         let nombres = nombresDelMod(url)
         // Zip con «..»: el original lo rechaza entero al
@@ -7594,33 +14556,30 @@ struct ModsJuegoView: View {
         // «..» no puede ser un componente enumerado y
         // una barra invertida es parte del nombre.
         var esCarpetaZip: ObjCBool = false
-        if url.pathExtension.lowercased() == "zip",
+        if ModsYTrucosAplicados.esExtensionZip(url),
            !(FileManager.default.fileExists(
                atPath: url.path, isDirectory: &esCarpetaZip)
              && esCarpetaZip.boolValue),
            nombres.contains(where: { nombre in
-               nombre.replacingOccurrences(of: "\\", with: "/")
-                   .split(separator: "/").contains("..")
+               ModsYTrucosAplicados
+                   .tieneComponentePuntoPunto(nombre) // r148 (06-6)
            }) {
-            aviso = "«\(url.lastPathComponent)» trae una ruta "
+            return "«\(nombreSeguro)» trae una ruta "
                 + "insegura («..») en el zip: no se ha añadido."
-            return
         }
         let canonicos = ModKits.canonicosMod(nombres)
         let disposicion = ModKits.disposicion(
             nombres: nombres, titleID: juegoID,
             nombreElegido: ModsYTrucosAplicados.nombreElegido(
-                url.lastPathComponent),
+                nombreElegidoURL), // r167 (06-10)
             canonicos: canonicos)
         if let otro = disposicion?.otroJuego {
-            aviso = "Ese mod es para otro juego (title ID \(otro)), no "
+            return "Ese mod es para otro juego (title ID \(otro)), no "
                 + "para este. No se ha añadido."
-            return
         }
         if let rechazo = disposicion?.rechazo {
-            aviso = "«\(url.lastPathComponent)» " + rechazo
+            return "«\(nombreSeguro)» " + rechazo
                 + ". No se ha añadido."
-            return
         }
         // Sin disposición reconocida no entra, como
         // ModImporter: entraba activado igual, la
@@ -7634,21 +14593,20 @@ struct ModsJuegoView: View {
             // ilegible o más de 200.000 archivos); decir
             // «elige su zip» a quien ya eligió el zip no
             // le deja recuperarse.
-            aviso = nombres.isEmpty
-                ? "«\(url.lastPathComponent)» no se pudo "
+            return nombres.isEmpty
+                ? "«\(nombreSeguro)» no se pudo "
                     + "listar (zip ilegible o más de 200.000 "
                     + "archivos): no se ha añadido. "
                     + "Descomprímelo y elige su carpeta, o "
                     + "reparte el mod en carpetas más "
                     + "pequeñas."
-                : "«\(url.lastPathComponent)» no trae romfs, "
+                : "«\(nombreSeguro)» no trae romfs, "
                     + "exefs, trucos ni parches reconocibles "
                     + "para este juego: no se ha añadido. "
                     + "Elige la carpeta del mod (con "
                     + "romfs/exefs dentro), su zip "
                     + "Atmosphère/Yuzu/Ryujinx, o importa "
                     + "los trucos desde «Importar trucos»."
-            return
         }
         // Un mod con kit lo convierte su receta: el
         // original no le juzga los 32 bits ni los
@@ -7666,9 +14624,27 @@ struct ModsJuegoView: View {
         // entraba y su romfs se aplicaba a este, y uno
         // de otra versión solo con .pchtxt se
         // escenificaba como si fuera de esta.
-        let builds = ModsYTrucosAplicados
-            .buildsYModulosDelPack(tienda: tienda,
-                                   juegoID: juegoID)
+        // r182 (06-2): indice canonico -> posiciones una
+        // vez, perezoso: solo si la puerta pide un lote
+        // grande o un segundo lote (sin npdm ni parches no
+        // se construye). Reusado entre llamadas de leer.
+        var indiceRegistro: [String: [Int]]?
+        var lotesRegistro = 0
+        func indiceCanonicoRegistro(
+            pedidos: [String]) -> [String: [Int]]? {
+            if let indiceRegistro { return indiceRegistro }
+            lotesRegistro += 1
+            guard pedidos.count > 64 || lotesRegistro >= 2
+            else { return nil }
+            var indice: [String: [Int]] = [:]
+            indice.reserveCapacity(min(nombres.count, 8192))
+            for (posicion, canonico) in canonicos.enumerated() {
+                indice[canonico, default: []].append(posicion)
+            }
+            indiceRegistro = indice
+            return indice
+        }
+        // r191 (06-5): builds del lote, no por archivo.
         if let rechazo = ModsYTrucosAplicados
             .rechazoContenidoMod(
                 nombres: nombres, canonicos: canonicos,
@@ -7677,13 +14653,16 @@ struct ModsJuegoView: View {
                 buildsModulos: builds.modulos,
                 buildPrincipal: builds.builds.first,
                 leer: { pedidos in
-                    contenidoDelMod(url, nombres: nombres,
-                                    canonicos: canonicos,
-                                    pedidos: pedidos)
+                    contenidoDelMod(
+                        url, nombres: nombres,
+                        canonicos: canonicos,
+                        pedidos: pedidos,
+                        indicePorCanonico:
+                            indiceCanonicoRegistro(
+                                pedidos: pedidos))
                 }) {
-            aviso = "Ese mod " + rechazo
+            return "Ese mod " + rechazo
                 + ". No se ha añadido."
-            return
         }
         // Sin marcador no entra: entraba activado igual,
         // la sincronización fallaba («sin marcador») y
@@ -7691,12 +14670,15 @@ struct ModsJuegoView: View {
         // puede escenificar, como el legado sin marcador
         // que migrarLegado deja apagado a propósito.
         guard let marcador = tienda.bookmark(de: url) else {
-            aviso = "«\(url.lastPathComponent)» no se pudo "
+            return "«\(nombreSeguro)» no se pudo "
                 + "guardar como mod (sin marcador del archivo "
                 + "elegido): no se ha añadido. Elige el "
                 + "archivo otra vez."
-            return
         }
+        // r162 (06-7): lastPathComponent tres veces para
+        // el mismo nombre al registrar; una.
+        // r192 (06-5): ya estaba en nombreElegidoURL.
+        let nombreArchivoMod = nombreElegidoURL
         var mod = ModJuego(
             juegoID: juegoID,
             // Solo se quita «.zip», como el nombre
@@ -7704,14 +14686,15 @@ struct ModsJuegoView: View {
             // «Mi.Mod» se enseñaba «Mi» (r44).
             nombre: ModsYTrucosAplicados.nombreVisibleSeguro(
                 ModsYTrucosAplicados.nombreElegido(
-                    url.lastPathComponent)),
-            tipo: Self.tipo(deNombre: url.lastPathComponent),
-            nombreArchivo: url.lastPathComponent,
+                    nombreArchivoMod)),
+            tipo: Self.tipo(deNombre: nombreArchivoMod),
+            nombreArchivo: nombreArchivoMod,
             bookmark: marcador)
         mod.disposicion = disposicion.resumen
         if disposicion.tocaCodigo, mod.tipo == "Carpeta" {
             mod.tipo = "exefs"
         }
+        var avisoKit: String? // r192 (06-2)
         if let conKit {
             mod.kitPort = conKit.port
             mod.nombre = ModsYTrucosAplicados
@@ -7721,7 +14704,7 @@ struct ModsJuegoView: View {
                                           port: conKit.port,
                                           en: libroKits) {
                 mod.kitVersion = kit.version
-                aviso = "«\(conKit.nombre)» tiene kit de mods "
+                avisoKit = "«\(conKit.nombre)» tiene kit de mods "
                     + "\(kit.version)"
                     + (ModKits.estaAqui(kit)
                        ? ", que ya está en este iPhone."
@@ -7733,7 +14716,10 @@ struct ModsJuegoView: View {
                     + "mod se escenifica sin convertir."
             }
         }
-        tienda.superficie.mods.append(mod)
+        nuevos.append(mod) // r191 (06-5)
+        cuentaMods += 1
+        clavesPresentes?.insert(claveElegido)
+        return avisoKit // r192 (06-2)
     }
 
     // MARK: Trucos (Cheats.java / hle_cheats.c del original)
@@ -7751,8 +14737,19 @@ struct ModsJuegoView: View {
         // de «ya estaba» no casaba con el reimportado.
         // Sin copiar el código entero por el BOM (r87).
         guard let codigo = truco.codigo else { return false }
-        return codigo.hasPrefix(Self.marcaMaster)
-            || codigo.hasPrefix("\u{FEFF}" + Self.marcaMaster)
+        // r143 (06-1): como en ModsYTrucosAplicados, la
+        // marca solo vale en su línea («{master}» y salto
+        // o fin); «{master}foo» no es un master.
+        var resto = codigo[...]
+        if resto.hasPrefix("\u{FEFF}") {
+            resto = resto.dropFirst()
+        }
+        guard resto.hasPrefix(Self.marcaMaster) else {
+            return false
+        }
+        resto = resto.dropFirst(8) // r185 (06-9)
+        return resto.isEmpty || resto.hasPrefix("\n")
+            || resto.hasPrefix("\r")
     }
 
     private func codigoSinMarca(_ truco: TrucoJuego) -> String {
@@ -7760,10 +14757,17 @@ struct ModsJuegoView: View {
         var codigo = crudo[...]
         let teniaBOM = codigo.hasPrefix("\u{FEFF}")
         if teniaBOM { codigo = codigo.dropFirst() }
-        for salto in ["\r\n", "\n", "\r"]
-        where codigo.hasPrefix(Self.marcaMaster + salto) {
-            return String(codigo.dropFirst(
-                Self.marcaMaster.count + salto.count))
+        // r185 (06-4): array literal y marca+salto (tres
+        // concatenaciones) por llamada, tambien sin marca;
+        // como la gemela estatica, mismo codigo sin marca.
+        if codigo.hasPrefix(Self.marcaMaster) {
+            let resto = codigo.dropFirst(8) // r185 (06-9)
+            if resto.hasPrefix("\r\n") {
+                return String(resto.dropFirst(2))
+            }
+            if resto.hasPrefix("\n") || resto.hasPrefix("\r") {
+                return String(resto.dropFirst())
+            }
         }
         if codigo == Self.marcaMaster[...] { return "" }
         return teniaBOM ? String(codigo) : crudo
@@ -7796,30 +14800,27 @@ struct ModsJuegoView: View {
         // (con ceros a la izquierda como Int, y
         // desbordado = nil).
         var resto = nombre.utf8[...]
-        var valor = 0
         var digitos = 0
-        var desborda = false
         while let b = resto.last, (48...57).contains(b) {
-            if !desborda {
-                let d = Int(b - 48)
-                var peso = 1
-                for _ in 0..<digitos {
-                    if peso > Int.max / 10 {
-                        desborda = true
-                        break
-                    }
-                    peso *= 10
-                }
-                if !desborda {
-                    if d > 0, peso > (Int.max - valor) / d {
-                        desborda = true
-                    } else {
-                        valor += d * peso
-                    }
-                }
-            }
             digitos += 1
             resto = resto.dropLast()
+        }
+        // r169 (06-9): el peso de cada dígito se recalculaba
+        // desde 1 (cuadrático en un nombre artesanal de
+        // dígitos, hasta 1.024 al indexar); de izquierda a
+        // derecha con la misma guarda de desbordamiento,
+        // mismo valor y mismo nil si desborda.
+        var valor = 0
+        // Con 20+ dígitos el peso de la vía anterior ya
+        // desbordaba aunque fueran ceros: mismo nil.
+        var desborda = digitos >= 20
+        for b in nombre.utf8.suffix(digitos) where !desborda {
+            let d = Int(b - 48)
+            if valor > (Int.max - d) / 10 {
+                desborda = true
+                break
+            }
+            valor = valor * 10 + d
         }
         guard digitos >= 1, !desborda, valor >= 2,
               resto.count >= 2,
@@ -7835,19 +14836,53 @@ struct ModsJuegoView: View {
 
     private func clavePrevio(nombre: String, archivo: String,
                              codigo: String) -> String {
+        clavePrevio(nombre: nombre, archivo: archivo,
+                    huella: huellaSHA256Hex(codigo))
+    }
+
+    // r142 (06-5): la huella ya calculada entra tal
+    // cual; con base « #n» se limpiaba el código y
+    // se hasheaba (hasta 256 KiB) dos veces por truco.
+    private func clavePrevio(nombre: String, archivo: String,
+                             huella: String) -> String {
         // Con longitudes, como cubre (r62): un nombre o
         // archivo guardado con el propio separador
         // desplazaba los campos y reimportar contaba
         // como «ya estaba» (o cambiaba a master) el
         // truco de otra fila con el mismo código (r63).
-        [nombre, archivo,
-         ModKits.sha256Hex(Data(codigo.utf8))]
-            .map { "\($0.utf8.count):\($0)" }
-            .joined(separator: "\u{1}")
+        // r163 (06-9): map+joined copiaba nombre y
+        // archivo por truco al indexar; una cadena con
+        // reserva, mismos bytes.
+        // r165 (06-8): nombre/archivo/huella se
+        // contaban enteros dos veces por truco al
+        // indexar; una vez, mismos bytes.
+        let bytesNombre = nombre.utf8.count
+        let bytesArchivo = archivo.utf8.count
+        let bytesHuella = huella.utf8.count
+        var clave = ""
+        clave.reserveCapacity(
+            bytesNombre + bytesArchivo + bytesHuella + 16)
+        clave += "\(bytesNombre):\(nombre)\u{1}"
+        clave += "\(bytesArchivo):\(archivo)\u{1}"
+        clave += "\(bytesHuella):\(huella)"
+        return clave
     }
 
     private func indiceTrucosImportar() -> IndiceTrucosImportar {
         let indice = IndiceTrucosImportar()
+        // r150 (06-8): un nombre y hasta dos claves previas por
+        // truco guardado; sin reserva los conjuntos rehasheaban
+        // al crecer en cada importación.
+        // r177 (06-7): reservaba para los 10.000 trucos (y el
+        // doble en previos) aunque solo entren los de este
+        // juego con nombre acotado.
+        // r199 (06-9): cuenta de trucos dos veces
+        // para las dos reservas del indice.
+        let cuentaTrucos = tienda.superficie.trucos.count
+        indice.nombres.reserveCapacity(
+            min(cuentaTrucos, 1024))
+        indice.previos.reserveCapacity(
+            min(cuentaTrucos * 2, 2048))
         // Nombre/archivo de longitud real (r87): el
         // código ya se acotaba a 256 KiB, pero un
         // nombre guardado de megas se bajaba a
@@ -7857,19 +14892,38 @@ struct ModsJuegoView: View {
         // real es ≤127+sufijo y un archivo ≤255: el
         // absurdo no se indexa (no puede casar con
         // una cabecera importada, que viene acotada).
-        indice.nombres = Set(tienda.superficie.trucos
-            .filter { $0.juegoID == juegoID
-                && $0.nombre.utf8.count <= 1024 }
-            .map { $0.nombre.lowercased() })
+        // r142 (06-4): nombres y previos en la misma
+        // pasada, sin filter+map intermedios ni
+        // reescanear los hasta 10.000 trucos.
         for (i, truco) in tienda.superficie.trucos.enumerated()
         where truco.juegoID == juegoID
-            && truco.nombre.utf8.count <= 1024
-            && (truco.nombreArchivo?.utf8.count ?? 0) <= 1024
-            && (truco.codigo?.utf8.count ?? 0) <= 256 * 1024 {
+            // r164 (06-2): utf8.count recorría nombre,
+            // archivo y código enteros (de megas) por
+            // truco guardado para juzgar el tope.
+            && truco.nombre.utf8.prefix(1025).count <= 1024 {
+            // r203 (06-8): nombre y nombreArchivo del
+            // truco se releian en el indice, la guarda
+            // y las dos claves de previo, por truco
+            // guardado (10.000); una vez cada uno.
+            let nombreTruco = truco.nombre
+            let archivoTruco = truco.nombreArchivo
+            // r184 (06-9): lowercased() copiaba cada nombre
+            // guardado (hasta 10.000, 1.024 bytes) en cada
+            // importacion tambien ya en minusculas ASCII,
+            // donde es la identidad; el resto, como antes.
+            indice.nombres.insert(
+                nombreTruco.utf8.allSatisfy {
+                    $0 < 0x80 && !($0 >= 65 && $0 <= 90)
+                } ? nombreTruco : nombreTruco.lowercased())
+            guard (archivoTruco?.utf8.prefix(1025).count ?? 0) <= 1024,
+                  (truco.codigo?.utf8.prefix(256 * 1024 + 1).count ?? 0) <= 256 * 1024
+            else { continue }
+            let huella = huellaSHA256Hex(
+                codigoSinMarca(truco))
             let clave = clavePrevio(
-                nombre: truco.nombre,
-                archivo: truco.nombreArchivo ?? "",
-                codigo: codigoSinMarca(truco))
+                nombre: nombreTruco, // r203 (06-8)
+                archivo: archivoTruco ?? "",
+                huella: huella)
             if indice.previos[clave] == nil {
                 indice.previos[clave] = i
             }
@@ -7880,11 +14934,11 @@ struct ModsJuegoView: View {
             // archivo; sin esto cada reimportación creaba
             // «Foo #3», «Foo #4»… duplicados (un master
             // duplicado corre dos veces y ocupa plaza).
-            if let base = Self.baseSinSufijo(truco.nombre) {
+            if let base = Self.baseSinSufijo(nombreTruco) {
                 let claveBase = clavePrevio(
                     nombre: base,
-                    archivo: truco.nombreArchivo ?? "",
-                    codigo: codigoSinMarca(truco))
+                    archivo: archivoTruco ?? "", // r203 (06-8)
+                    huella: huella)
                 if indice.previos[claveBase] == nil {
                     indice.previos[claveBase] = i
                 }
@@ -7894,16 +14948,20 @@ struct ModsJuegoView: View {
     }
 
     private func registrarTrucos(_ url: URL,
-                                 indice: IndiceTrucosImportar)
+                                 indice: IndiceTrucosImportar,
+                                 delPack: [String]) // r190 (06-10)
         -> (leidos: Int, maestros: Int, yaEstaban: Int,
             error: String?) {
+        // r185 (06-8): url.lastPathComponent se reconstruia
+        // diez veces por archivo importado; una vez.
+        let nombreArchivoURL = url.lastPathComponent
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
         // Por trozos con tope: sin tamaño en disco el «?? 0»
         // dejaba cargar entero un archivo de gigas (o un
         // FIFO que bloqueaba) antes de rechazarlo.
         guard let datos = url.datosSiNoPasaDe(256 * 1024) else {
-            return (0, 0, 0, "«\(url.lastPathComponent)» pesa más de "
+            return (0, 0, 0, "«\(nombreArchivoURL)» pesa más de "
                 + "256 KiB, el tope de un archivo de trucos, o no "
                 + "se pudo leer: no se ha importado nada de él.")
         }
@@ -7913,29 +14971,39 @@ struct ModsJuegoView: View {
         // («Pok\xE9mon») se rechazaba entero aquí y el
         // original lo importa con U+FFFD. El NUL sigue
         // fuera, como allí.
-        var texto = ModKits.textoJavaUTF8(datos)
-        guard !texto.contains("\0") else {
-            return (0, 0, 0, "«\(url.lastPathComponent)» no es texto UTF-8.")
+        // r192 (06-9): el NUL se buscaba escaneando el
+        // texto decodificado (hasta 256 KiB); el byte 0
+        // es lo unico que produce U+0000 al decodificar.
+        guard !datos.contains(0) else {
+            return (0, 0, 0, "«\(nombreArchivoURL)» no es texto UTF-8.")
         }
-        // Un BOM al principio escondía la primera cabecera
-        // y su truco se perdía entero.
-        if texto.hasPrefix("\u{FEFF}") { texto.removeFirst() }
+        // r193 (06-9): removeFirst del BOM copiaba el
+        // archivo entero (hasta 256 KiB por archivo del
+        // lote) y era redundante: buildDeclarado quita el
+        // BOM inicial y el bucle de lineas quita el de
+        // cada linea (sinBom). Mismo parseo.
+        let texto = ModKits.textoJavaUTF8(datos)
         // La puerta del original (Cheats.checkImport): el
         // archivo declara su build y tiene que ser el de
         // este juego. Sin ella, trucos de otra versión se
         // fusionaban en el archivo de este build y el motor
         // escribía en direcciones de otra versión.
-        let declarado = ModsYTrucosAplicados.buildDeclarado(
-            nombreArchivo: url.lastPathComponent, texto: texto)
+        // r190 (06-10): el declarado por nombre se
+        // calculaba otra vez abajo para archivoGuardado;
+        // una vez, y el texto solo si el nombre no declara
+        // (mismo orden que buildDeclarado(nombre, texto)).
+        let declaradoNombre = ModsYTrucosAplicados
+            .buildDeclarado(nombreArchivo: nombreArchivoURL)
+        let declarado = declaradoNombre
+            ?? ModsYTrucosAplicados.buildDeclarado(
+                nombreArchivo: nil, texto: texto)
         guard let declarado else {
-            return (0, 0, 0, "«\(url.lastPathComponent)» no dice "
+            return (0, 0, 0, "«\(nombreArchivoURL)» no dice "
                 + "para qué build del juego es: nómbralo "
                 + "<build>.txt o empieza el archivo con una "
                 + "línea «build <build>». No se ha importado.")
         }
-        let delPack = ModsYTrucosAplicados.buildsDelPack(
-            tienda: tienda, juegoID: juegoID)
-        guard !delPack.isEmpty else {
+        guard !delPack.isEmpty else { // r190 (06-10)
             return (0, 0, 0, "Aún no se conoce el build de este "
                 + "juego: constrúyelo primero y luego importa "
                 + "los trucos, para comprobar que son de su "
@@ -7947,23 +15015,51 @@ struct ModsJuegoView: View {
         // trucos que la fusión excluye por declarar otro
         // build, con aviso de importados y sin correr nunca.
         guard declarado == delPack[0] else {
-            return (0, 0, 0, "«\(url.lastPathComponent)» es para "
+            return (0, 0, 0, "«\(nombreArchivoURL)» es para "
                 + "el build \(declarado) y este juego es el "
                 + "\(delPack[0]): los trucos de otro build "
                 + "escriben donde no deben, así que no se ha "
                 + "importado.")
         }
+        // El build declarado solo en el texto se perdía al
+        // guardar (r110, 05-7): la fila conservaba el nombre
+        // («trucos.txt») y la fusión lo leía como «sin build
+        // declarado», así que al actualizar el juego a otro
+        // build esos trucos se fusionaban en el archivo del
+        // build nuevo. Guardar el nombre canónico del build
+        // declarado; reimportar el mismo archivo lo busca
+        // también por él, abajo.
+        let archivoGuardado = declaradoNombre == nil
+            ? "\(declarado).txt" : nombreArchivoURL // r190 (06-10)
+        // r191 (06-3): cada truco importado (y cada
+        // actualizacion al reimportar) publicaba la
+        // superficie entera y rearmaba el guardado, hasta
+        // miles por archivo; se trabaja en local y entra
+        // de una vez al cerrar el archivo, mismos trucos,
+        // orden, topes e indice del lote.
+        // r193 (06-1): «var trucosLocales = trucosLocales»
+        // se referia a si misma (no hay propiedad ni
+        // parametro con ese nombre): no compilaba. La
+        // copia local es la lista guardada, como dice el
+        // comentario de arriba.
+        var trucosLocales = tienda.superficie.trucos
+        var huboCambio = false
         var leidos = 0
         var maestros = 0
         var yaEstaban = 0
         var nombre: String?
         var maestro = false
         var codigo: [String] = []
+        // r181 (06-10): reserva inicial acotada; el
+        // archivo de 256 KiB puede traer miles de lineas
+        // y cabeceras y se repite por archivo del lote.
+        codigo.reserveCapacity(256)
         // Las etiquetas también ocupan su nombre para el
         // «#2» del original (Cheats.parse cuenta todas las
         // cabeceras): [Foo] etiqueta y luego [Foo] con código
         // es «Foo #2», no «Foo».
         var cabecerasVistas: [String: Int] = [:]
+        cabecerasVistas.reserveCapacity(256) // r181 (06-10)
         var omitidosPorTope = 0
         var omitidosFormato = 0
         func cerrar() {
@@ -7972,13 +15068,15 @@ struct ModsJuegoView: View {
             // Sin mayúsculas: la clave en vivo del motor
             // compara así y «Foo»/«foo» eran el mismo
             // interruptor (tocar uno movía el otro).
-            let veces = (cabecerasVistas[baseCruda.lowercased()]
-                ?? 0) + 1
-            cabecerasVistas[baseCruda.lowercased()] = veces
+            // r152 (06-4): la base se bajaba dos veces aquí y
+            // la clave/base otra vez en cada juicio de abajo.
+            let baseBaja = baseCruda.lowercased()
+            let veces = (cabecerasVistas[baseBaja] ?? 0) + 1
+            cabecerasVistas[baseBaja] = veces
             let base = veces == 1 ? baseCruda : "\(baseCruda) #\(veces)"
             // Sin código es una etiqueta (créditos, secciones): no
             // es un truco con interruptor ni un master.
-            guard !codigo.isEmpty else { codigo = []; return }
+            guard !codigo.isEmpty else { codigo.removeAll(keepingCapacity: true); return }
             // Cabecera de grupo (solo 20000000/1), «Restore
             // Code» y no soportado: el original los deja
             // fuera de la fusión (CheatFile/CheatSources) y
@@ -7986,13 +15084,20 @@ struct ModsJuegoView: View {
             // plaza de las 256 del motor. La cabecera ya
             // contó para el «#2», como en su parse. Un
             // master sí entra, como en su fusión.
+            // r149 (06-4): el cuerpo se unía tres veces y
+            // su huella se calculaba dos por truco en
+            // cerrar() (entraEnFusion, cuerpoPrevio y las
+            // dos clavePrevio con código). Una unión y una
+            // huella; el archivo entero ya está acotado a
+            // 256 KiB, pero era trabajo regalado por truco.
+            let cuerpoPrevio = codigo.joined(separator: "\n")
             if !maestro,
                !ModsYTrucosAplicados.entraEnFusion(
                    nombre: baseCruda,
-                   codigo: codigo.joined(separator: "\n"),
+                   codigo: cuerpoPrevio,
                    esMaster: false) {
                 omitidosFormato += 1
-                codigo = []
+                codigo.removeAll(keepingCapacity: true)
                 return
             }
             // Reimportar el mismo archivo no duplica: mismo
@@ -8000,69 +15105,109 @@ struct ModsJuegoView: View {
             // Si cambió de [normal] a {master} (o al revés) se
             // actualiza el que hay: antes contaba como «ya
             // estaba» y el master nunca entraba.
-            let cuerpoPrevio = codigo.joined(separator: "\n")
+            let huellaPrevia = huellaSHA256Hex(cuerpoPrevio)
             if let i = indice.previos[clavePrevio(
                     nombre: base,
-                    archivo: url.lastPathComponent,
-                    codigo: cuerpoPrevio)] {
-                if esMaster(tienda.superficie.trucos[i]) != maestro {
-                    tienda.superficie.trucos[i].codigo = maestro
+                    archivo: nombreArchivoURL,
+                    huella: huellaPrevia)]
+                ?? indice.previos[clavePrevio(
+                    nombre: base,
+                    archivo: archivoGuardado,
+                    huella: huellaPrevia)] {
+                // Una fila vieja guardada con el nombre sin
+                // build aprende el declarado al reimportar.
+                trucosLocales[i].nombreArchivo =
+                    archivoGuardado
+                // Y el índice del lote también (r234,
+                // 06-1): sin esto, un segundo archivo del
+                // mismo lote con otro nombre (mismo build
+                // en el texto, mismo truco) no encontraba
+                // la fila por su nombre ya canónico y la
+                // duplicaba como «#2».
+                let claveCanonica = clavePrevio(
+                    nombre: base,
+                    archivo: archivoGuardado,
+                    huella: huellaPrevia)
+                if indice.previos[claveCanonica] == nil {
+                    indice.previos[claveCanonica] = i
+                }
+                huboCambio = true
+                if esMaster(trucosLocales[i]) != maestro {
+                    trucosLocales[i].codigo = maestro
                         ? Self.marcaMaster + "\n" + cuerpoPrevio
                         : cuerpoPrevio
-                    tienda.superficie.trucos[i].activado = maestro
+                    trucosLocales[i].activado = maestro
                     leidos += 1
                     if maestro { maestros += 1 }
                 } else {
                     yaEstaban += 1
                 }
-                codigo = []
+                codigo.removeAll(keepingCapacity: true)
                 return
             }
             // Tope del estado guardado (10.000 filas al
             // decodificar): importar más los enseñaba hoy y
             // al reabrir la app se perdían en silencio.
-            guard tienda.superficie.trucos.count < 10_000 else {
+            guard trucosLocales.count < 10_000 else {
                 omitidosPorTope += 1
-                codigo = []
+                codigo.removeAll(keepingCapacity: true)
                 return
             }
             var clave = base
-            if indice.nombres.contains(clave.lowercased()) {
+            // r164 (06-3): clave (= base) se bajaba dos
+            // veces y otra entera por sufijo probado;
+            // la baja de base más « #n» es la misma
+            // (el espacio corta el contexto, como la
+            // sigma final de r158).
+            // r173 (06-6): base se bajaba otra vez por
+            // truco importado; baseBaja ya es esa baja
+            // y el sufijo « #veces» va en minúsculas
+            // (el espacio corta el contexto).
+            var claveBaja = veces == 1 ? baseBaja
+                : baseBaja + " #\(veces)"
+            if indice.nombres.contains(claveBaja) {
                 // Siguiente sufijo recordado por base: buscar
                 // desde #2 en cada cabecera era cuadrático
                 // con miles de duplicados ya en la lista.
-                var n = indice.siguienteSufijo[base.lowercased()] ?? 2
+                let baseConVecesBaja = claveBaja // r164 (06-3)
+                var n = indice.siguienteSufijo[baseConVecesBaja] ?? 2
                 repeat {
                     clave = "\(base) #\(n)"
+                    claveBaja = baseConVecesBaja + " #\(n)"
                     n += 1
-                } while indice.nombres.contains(clave.lowercased())
-                indice.siguienteSufijo[base.lowercased()] = n
+                } while indice.nombres.contains(claveBaja)
+                indice.siguienteSufijo[baseConVecesBaja] = n
             }
-            indice.nombres.insert(clave.lowercased())
-            let cuerpo = codigo.joined(separator: "\n")
+            indice.nombres.insert(claveBaja)
+            let cuerpo = cuerpoPrevio // r149 (06-4)
             // Por la clave final y por la cabecera: el
             // mismo archivo otra vez en este lote (o el
             // siguiente) busca por «Foo» aunque la fila
             // haya entrado como «Foo #2».
-            for nombrePrevio in [clave, base] {
+            // r194 (06-7): array literal por truco importado
+            // y, si clave == base, la misma clavePrevia se
+            // calculaba y sondaba dos veces.
+            for nombrePrevio in clave == base
+                ? [clave] : [clave, base] {
                 let clavePrevia = clavePrevio(
                     nombre: nombrePrevio,
-                    archivo: url.lastPathComponent,
-                    codigo: cuerpo)
+                    archivo: archivoGuardado,
+                    huella: huellaPrevia)
                 if indice.previos[clavePrevia] == nil {
                     indice.previos[clavePrevia] =
-                        tienda.superficie.trucos.count
+                        trucosLocales.count
                 }
             }
-            tienda.superficie.trucos.append(TrucoJuego(
+            trucosLocales.append(TrucoJuego(
                 juegoID: juegoID, nombre: clave,
                 activado: maestro,
-                nombreArchivo: url.lastPathComponent,
+                nombreArchivo: archivoGuardado,
                 codigo: maestro ? Self.marcaMaster + "\n" + cuerpo
                                 : cuerpo))
+            huboCambio = true
             leidos += 1
             if maestro { maestros += 1 }
-            codigo = []
+            codigo.removeAll(keepingCapacity: true)
         }
         // CRLF: split(separator: "\n") no corta (un
         // solo Character) y un archivo de trucos de
@@ -8072,7 +15217,7 @@ struct ModsJuegoView: View {
         // Trozos sin copiar (r95): el archivo
         // entero se copiaba línea a línea y el
         // BOM reconstruía cada una.
-        for lineaCruda in ModKits.trozosFisicos(texto) {
+        for lineaCruda in TrozosFisicosPerezosos(texto) { // r174 (06-4)
             // CheatFile.parse: el BOM se quita de la línea
             // entera y se recorta con trim() de Java; con
             // solo « \t\r» una cabecera tras VT/FF/U+0001
@@ -8080,17 +15225,44 @@ struct ModsJuegoView: View {
             // código se pegaba al truco anterior, y una
             // línea de código con NBSP al final entraba
             // aquí y allí no es código.
-            let sinBom = lineaCruda.contains("\u{FEFF}")
-                ? Substring(lineaCruda
-                    .replacingOccurrences(
-                        of: "\u{FEFF}", with: ""))
-                : lineaCruda
+            // r164 (06-5): contains y replacingOccurrences
+            // recorrían la línea dos veces; el BOM es
+            // EF BB BF en UTF-8 y quitarlo por bytes es
+            // el mismo texto, en una pasada.
+            let sinBom: Substring = {
+                guard var hallado = lineaCruda.range(
+                    of: "\u{FEFF}") else { return lineaCruda }
+                var salida = String(lineaCruda[..<hallado.lowerBound])
+                while true {
+                    let desde = hallado.upperBound
+                    if let siguiente = lineaCruda.range(
+                        of: "\u{FEFF}",
+                        range: desde..<lineaCruda.endIndex) {
+                        salida += lineaCruda[desde..<siguiente.lowerBound]
+                        hallado = siguiente
+                    } else {
+                        salida += lineaCruda[desde...]
+                        break
+                    }
+                }
+                return Substring(salida)
+            }()
             let linea = ModKits.recortarJavaTrozo(sinBom)
             var resto = linea
-            if linea.hasPrefix("[") || linea.hasPrefix("{") {
-                let cierre: Character = linea.hasPrefix("[") ? "]" : "}"
-                if let fin = linea.firstIndex(of: cierre),
-                   linea.distance(from: linea.startIndex, to: fin) > 1 {
+            let esCorchete = linea.hasPrefix("[")
+            if esCorchete || linea.hasPrefix("{") {
+                let cierre: Character = esCorchete ? "]" : "}"
+                // r144 (06-2): «[]»/«{}» no cerraban la
+                // entrada anterior ni abrían la suya —su
+                // código se pegaba al truco anterior, master
+                // siempre activo si lo era— mientras «[ ]»
+                // sí entra como «Truco».
+                // r173 (06-8): distance segmentaba la
+                // línea entera (hasta 256 KiB) para un
+                // >= 1 que siempre vale: el cierre no es
+                // la apertura, así que fin nunca es el
+                // primer carácter.
+                if let fin = linea.firstIndex(of: cierre) {
                     cerrar()
                     var cabecera = String(
                         linea[linea.index(after: linea.startIndex)..<fin])
@@ -8109,21 +15281,28 @@ struct ModsJuegoView: View {
                     // cerrar() la deja fuera como etiqueta):
                     // tirar su código siempre lo perdía.
                     nombre = cabecera.isEmpty ? "Truco" : cabecera
-                    maestro = linea.hasPrefix("{")
+                    maestro = !esCorchete // r173 (06-8)
                     resto = ModKits.recortarJavaTrozo(
                         linea[linea.index(after: fin)...])
                 }
             }
-            if nombre != nil, esLineaCodigo(String(resto)) {
+            if nombre != nil, esLineaCodigo(resto) {
                 codigo.append(String(resto))
             }
         }
         cerrar()
+        if huboCambio {
+            tienda.superficie.trucos = trucosLocales
+        }
         var avisos: [String] = []
+        avisos.reserveCapacity(2) // r141 (06-9): formato + tope
         if omitidosFormato > 0 {
             avisos.append(
-                "\(omitidosFormato) entrada(s) de "
-                    + "«\(url.lastPathComponent)» se han dejado "
+                textoCantidad(omitidosFormato,
+                              "entrada", "entradas") + " de "
+                    + "«\(nombreArchivoURL)»"
+                    + (omitidosFormato == 1
+                       ? " se ha dejado " : " se han dejado ")
                     + "fuera, como el original: cabeceras de "
                     + "grupo, «Restore Code» (el motor pone el "
                     + "código original de vuelta al apagar un "
@@ -8131,9 +15310,12 @@ struct ModsJuegoView: View {
         }
         if omitidosPorTope > 0 {
             avisos.append(
-                "\(omitidosPorTope) truco(s) de "
-                    + "«\(url.lastPathComponent)» no han "
-                    + "entrado: ya hay 10.000 trucos "
+                textoCantidad(omitidosPorTope,
+                              "truco", "trucos") + " de "
+                    + "«\(nombreArchivoURL)»"
+                    + (omitidosPorTope == 1
+                       ? " no ha entrado: ya hay 10.000 trucos "
+                       : " no han entrado: ya hay 10.000 trucos ")
                     + "guardados, el tope del estado.")
         }
         return (leidos, maestros, yaEstaban,
@@ -8142,14 +15324,61 @@ struct ModsJuegoView: View {
     }
 
     /// Línea de código: palabras hex cuya longitud es múltiplo de 8.
-    private func esLineaCodigo(_ linea: String) -> Bool {
+    private func esLineaCodigo(_ linea: Substring) -> Bool {
         // CheatFile.codeLine parte por [ \t\r]+ tras trim().
-        let palabras = linea.split(whereSeparator: {
-            $0 == " " || $0 == "\t" || $0 == "\r"
-        })
-        return !palabras.isEmpty && palabras.allSatisfy {
-            $0.count % 8 == 0 && $0.allSatisfy { $0.isASCII && $0.isHexDigit }
+        // r150 (06-5): por bytes y sin copiar la línea a String
+        // antes de juzgarla (y otra vez al guardarla): contar
+        // grafemas segmentaba una línea artesanal de 256 KiB y
+        // una palabra válida es hex ASCII, donde bytes y grafemas
+        // cuentan lo mismo; lo no ASCII no es hex en ninguna de
+        // las dos cuentas. Mismo veredicto.
+        // r158 (06-10): split materializaba todas las
+        // palabras de la línea (artesanal, de 256 KiB)
+        // antes de juzgar la primera; una pasada por
+        // bytes juzga cada palabra al cerrarla y para
+        // en la mala. Separadores ASCII y hex ASCII:
+        // mismo veredicto que por grafemas.
+        var hayPalabra = false
+        var largo = 0
+        for byte in linea.utf8 {
+            if byte == 32 || byte == 9 || byte == 13 {
+                if largo > 0 {
+                    if largo % 8 != 0 { return false }
+                    hayPalabra = true
+                    largo = 0
+                }
+            } else {
+                guard (byte >= 48 && byte <= 57)
+                        || (byte >= 65 && byte <= 70)
+                        || (byte >= 97 && byte <= 102)
+                else { return false }
+                largo += 1
+            }
         }
+        if largo > 0 {
+            if largo % 8 != 0 { return false }
+            hayPalabra = true
+        }
+        return hayPalabra
+    }
+
+    // r142 (06-7): sin corchetes no hay nada que
+    // sustituir; los cuatro replacingOccurrences
+    // recorrían y copiaban nombre y valor por truco.
+    private func sinCorchetes(_ texto: String) -> String {
+        // r164 (06-4): cuatro contains y cuatro
+        // replacingOccurrences recorrían/copiaban el
+        // texto por truco; una pasada por bytes (los
+        // corchetes son ASCII), mismo texto.
+        guard texto.utf8.contains(where: {
+            $0 == 0x5B || $0 == 0x5D || $0 == 0x7B || $0 == 0x7D
+        }) else { return texto }
+        // r184 (06-3): map materializaba el array de bytes
+        // antes de decodificar; perezoso, mismo texto.
+        return String(decoding: texto.utf8.lazy.map {
+            ($0 == 0x5B || $0 == 0x5D || $0 == 0x7B || $0 == 0x7D)
+                ? 0x5F : $0
+        }, as: UTF8.self)
     }
 
     private func textoTrucos() -> String {
@@ -8160,41 +15389,86 @@ struct ModsJuegoView: View {
         // línea es prosa para el motor, como al importar.
         let build = ModsYTrucosAplicados
             .buildsDelPack(tienda: tienda, juegoID: juegoID).first
-        let cabeceraBuild = build.map { "build \($0)\n\n" } ?? ""
+        var salida = build.map { "build \($0)\n\n" } ?? ""
         // Los de otro build no salen bajo este: exportarlos
         // con la cabecera nueva los haría pasar por trucos
         // de esta versión al reimportar.
-        return cabeceraBuild + trucos.filter { truco in
-            guard let build,
-                  let declarado = ModsYTrucosAplicados
-                      .buildDeclarado(
-                          nombreArchivo: truco.nombreArchivo)
-            else { return true }
-            return declarado == build
-        }.map { truco in
+        // r142 (06-6): una pasada sobre la lista, sin
+        // filtrar por juego, filtrar por build, mapear
+        // a textos y unir (cuatro copias de la lista).
+        var primero = true
+        // r145 (06-1): sin techo, 10.000 trucos guardados con código
+        // limpio de hasta 256 KiB construían una exportación de GiB
+        // en memoria al tocar compartir. Techo generoso y nota en
+        // español en el propio archivo (prosa para el motor).
+        var truncado = false
+        // r149 (06-6, sospecha): salida.utf8.count por
+        // truco sobre una salida de hasta 64 MiB -- en una
+        // String nativa el conteo UTF-8 debería ser O(1),
+        // pero no está verificado en dispositivo y el
+        // contador llevado a mano es exacto y gratis.
+        // Mismo punto de truncado.
+        var bytesSalida = salida.utf8.count
+        // r150 (06-10, sospecha): anexar truco a truco hasta
+        // 64 MiB sin reserva puede recopiar la salida al crecer;
+        // una reserva inicial acotada es gratis y el punto de
+        // truncado no cambia. Sin verificar en dispositivo.
+        // r177 (06-10): el MiB se reservaba tambien sin trucos
+        // de este juego o con todos de otro build; al primer
+        // truco que entra, misma salida.
+        for truco in tienda.superficie.trucos
+        where truco.juegoID == juegoID {
+            if bytesSalida > 64 << 20 {
+                truncado = true
+                break
+            }
+            if let build,
+               let declarado = ModsYTrucosAplicados
+                   .buildDeclarado(
+                       nombreArchivo: truco.nombreArchivo),
+               declarado != build {
+                continue
+            }
             let codigo = ModsYTrucosAplicados.codigoLimpio(truco)
             // Acotado antes de transformar (r87): la
             // cabecera se queda en 127 bytes, pero un
             // nombre guardado de megas pasaba entero
-            // por nombreVisibleSeguro y cuatro
-            // replacingOccurrences en cada exportación.
-            let nombre = ModsYTrucosAplicados
-                .nombreVisibleSeguro(
-                    textoAcotado(truco.nombre, maximo: 4096))
-                .replacingOccurrences(of: "[", with: "_")
-                .replacingOccurrences(of: "]", with: "_")
-                .replacingOccurrences(of: "{", with: "_")
-                .replacingOccurrences(of: "}", with: "_")
+            // por nombreVisibleSeguro en cada exportación.
+            let nombre = sinCorchetes(
+                ModsYTrucosAplicados.nombreVisibleSeguro(
+                    textoAcotado(truco.nombre, maximo: 4096)))
             // Nombre solo invisible o primer grafema enorme:
-            // «[]» no es cabecera al reimportar y el código
-            // se pegaba al truco anterior (si era master,
-            // quedaba siempre activo sin que nadie lo dijera).
+            // «[]» reimportaría como «Truco» genérico
+            // (r144, 06-2) y el nombre se perdía; se
+            // escribe «Truco» ya aquí, explícito.
             let corto = ModsYTrucosAplicados.nombreTrucoCorto(nombre)
             let nombreCorto = corto.isEmpty ? "Truco" : corto
-            var texto = esMaster(truco)
+            if !primero { salida += "\n"; bytesSalida += 1 }
+            let cabecera = esMaster(truco)
                 ? "{\(nombreCorto)}\n" : "[\(nombreCorto)]\n"
+            // r184 (06-4): cabecera.utf8.count se contaba
+            // dos veces por truco exportado.
+            let bytesCabecera = cabecera.utf8.count
+            let bytesCodigo = codigo.utf8.count // r192 (06-10)
+            if primero {
+                // r179 (06-9): 1 MiB reservado aunque la
+                // exportacion fuera un truco pequeno; segun
+                // el primer bloque, misma salida.
+                salida.reserveCapacity(min(
+                    1 << 20,
+                    bytesSalida + bytesCabecera
+                        + bytesCodigo + 4096))
+            }
+            primero = false
+            salida += cabecera
+            bytesSalida += bytesCabecera
             if !codigo.isEmpty {
-                texto += codigo + "\n"
+                // r173 (06-7): codigo + salto copiaba el
+                // código entero (hasta 256 KiB por
+                // truco) antes de anexarlo a la salida.
+                salida += codigo
+                salida += "\n"
+                bytesSalida += bytesCodigo + 1 // r192 (06-10)
             } else if !truco.valorNumerico.isEmpty {
                 // El valor guardado no inyecta cabeceras ni
                 // código en lo exportado: una línea de prosa,
@@ -8207,32 +15481,46 @@ struct ModsJuegoView: View {
                 // megas se mapeaba escalar a escalar
                 // —una cadena por escalar— y salía
                 // entero en lo exportado.
-                let valor = ModsYTrucosAplicados
-                    .nombreVisibleSeguro(textoAcotado(
-                        truco.valorNumerico, maximo: 4096))
-                    .replacingOccurrences(of: "[", with: "_")
-                    .replacingOccurrences(of: "]", with: "_")
-                    .replacingOccurrences(of: "{", with: "_")
-                    .replacingOccurrences(of: "}", with: "_")
-                texto += "Valor: " + valor + "\n"
+                let valor = sinCorchetes(
+                    ModsYTrucosAplicados.nombreVisibleSeguro(
+                        textoAcotado(truco.valorNumerico,
+                                     maximo: 4096)))
+                // r184 (06-5): el temporal copiaba el valor
+                // entero antes de anexarlo; por piezas.
+                salida += "Valor: "
+                salida += valor
+                salida += "\n"
+                bytesSalida += 8 + valor.utf8.count
             }
-            return texto
-        }.joined(separator: "\n")
+        }
+        if truncado {
+            salida += "\nNota: la exportación se ha cortado a "
+                + "64 MiB; quedan trucos sin exportar.\n"
+        }
+        return salida
     }
 
     /// El archivo fusionado y DM_CHEATS los sincroniza
     /// ModsYTrucosAplicados, la misma vía que usa el menú en
     /// juego al tocar un interruptor.
+    @MainActor // r205 (06-7)
     private func sincronizarTrucos() {
-        estadoTrucos = ModsYTrucosAplicados.sincronizarTrucos(
+        // r193 (06-5): el @State se reasignaba con el mismo
+        // texto en cada onAppear y cada interruptor,
+        // re-renderizando el formulario; solo si cambia.
+        let nuevo = ModsYTrucosAplicados.sincronizarTrucos(
             tienda: tienda, juegoID: juegoID)
+        if nuevo != estadoTrucos { estadoTrucos = nuevo }
     }
 
+    @MainActor // r205 (06-6)
     private func sincronizarMods() {
-        estadoMods = ModsYTrucosAplicados.sincronizarMods(
+        let nuevo = ModsYTrucosAplicados.sincronizarMods(
             tienda: tienda, juegoID: juegoID)
+        if nuevo != estadoMods { estadoMods = nuevo }
     }
 
+    @MainActor // r205 (06-6): toca Tienda y sincronizarMods
     private func moverMods(_ origen: IndexSet, _ destino: Int) {
         // Índices y una sola construcción (r94):
         // filter de este juego, filter de otros y
@@ -8242,7 +15530,18 @@ struct ModsJuegoView: View {
         // primero y los demás en su orden.
         var deEsteJuego: [Int] = []
         var otros: [Int] = []
-        for (i, mod) in tienda.superficie.mods.enumerated() {
+        // r176 (06-6): cada lista reservaba para los
+        // 10.000 mods y la concatenacion creaba otro
+        // array de indices; reservas acotadas y
+        // resultado directo, mismo orden.
+        // r203 (06-10): la lista de mods se releia en
+        // las dos reservas, el recorrido y la foto
+        // final al reordenar; una vez (CoW).
+        let modsSuperficie = tienda.superficie.mods
+        let reservaMods = min(modsSuperficie.count, 1024)
+        deEsteJuego.reserveCapacity(reservaMods)
+        otros.reserveCapacity(reservaMods)
+        for (i, mod) in modsSuperficie.enumerated() {
             if mod.juegoID == juegoID {
                 deEsteJuego.append(i)
             } else {
@@ -8251,9 +15550,15 @@ struct ModsJuegoView: View {
         }
         deEsteJuego.move(fromOffsets: origen,
                          toOffset: destino)
-        let todos = tienda.superficie.mods
-        tienda.superficie.mods =
-            (deEsteJuego + otros).map { todos[$0] }
+        let todos = modsSuperficie // r203 (06-10)
+        var reordenados: [ModJuego] = []
+        reordenados.reserveCapacity(todos.count)
+        for indice in deEsteJuego { reordenados.append(todos[indice]) }
+        for indice in otros { reordenados.append(todos[indice]) }
+        tienda.superficie.mods = reordenados
+        // r206 (06-9): el orden nuevo se vuelca antes de
+        // emitir el overlay en ese orden.
+        tienda.guardarEstadoAhora()
         sincronizarMods()
     }
 }

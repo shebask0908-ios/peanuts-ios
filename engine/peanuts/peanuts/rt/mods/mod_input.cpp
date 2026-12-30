@@ -22,6 +22,7 @@
 // writes), tap_mutex (pending_taps, also fed by the console tap command).
 
 #include <algorithm>
+#include <charconv> // r185 (05-7): std::to_chars below
 #include <array>
 #include <cmath>
 #include <format>
@@ -29,6 +30,20 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <ios> // r130 (05-5): std::ios below, not via transitive headers
+#include <atomic> // r130 (05-5): std::memory_order below, not via transitive headers
+#include <chrono> // r127 (05-4): direct, not via transitive headers
+#include <mutex>
+#include <optional>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <unordered_set> // r147 (05-5)
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#include <stddef.h> // r131 (05-2): size_t below, not via transitive headers
+#include <cstddef> // r209 (05-5): std::ptrdiff_t below, not via transitive headers
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
 #include "core/core.h"
@@ -42,6 +57,32 @@
 namespace Core::Mods {
 
 namespace {
+// r122 (05-10): package strings (widget ids, action names,
+// payloads, scroll ids/binds) were logged whole here, per
+// tap/gesture -- a megabyte id with newlines flooded and
+// spoofed the log on every touch, as BoundedForLog already
+// prevents in mod_actions/mod_settings (r116/r120).
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    // r140 (05-2): cota exacta del recorte más el sufijo de bytes.
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += std::format("... ({} bytes)", text.size());
+    }
+    return out;
+}
+// r174 (05-5): la fuente háptica se concatenaba con el
+// nombre entero del paquete (de megas) por toque, antes
+// de que QueueHaptic juzgara si vibra, y FlushHaptic lo
+// volcaba entero al log; nombre acotado como el resto
+// de logs de este archivo, misma línea si es corto.
+std::string BoundedHapticSource(std::string_view prefix, std::string_view name) {
+    return std::format("{} '{}'", prefix, BoundedForLog(name));
+}
 /// A widget's identity for remembering its pan across frames: whatever the package called it, or
 /// its position on the page when it went unnamed.
 std::string WidgetKey(const Page& page, size_t index) {
@@ -49,7 +90,16 @@ std::string WidgetKey(const Page& page, size_t index) {
     if (!widget.id.empty()) {
         return widget.id;
     }
-    return page.id + "#" + std::to_string(index);
+    // r185 (05-7): page.id+"#"+to_string creaba dos temporales
+    // por clave sin id; reserva y digitos en pila, misma clave.
+    std::string key;
+    key.reserve(page.id.size() + 21);
+    key += page.id;
+    key.push_back('#');
+    char digits[20];
+    const auto conv = std::to_chars(digits, digits + sizeof(digits), index);
+    key.append(digits, conv.ptr);
+    return key;
 }
 } // namespace
 
@@ -59,8 +109,39 @@ const Widget* ModRuntime::FindWidgetByKey(const std::string& key) const {
     }
     const auto& page = manifest.pages[current_page];
     for (size_t i = 0; i < page.widgets.size(); ++i) {
-        if (WidgetKey(page, i) == key) {
-            return &page.widgets[i];
+        // r164 (05-4): WidgetKey construía la clave
+        // (copia del id o page#índice) por widget en
+        // cada búsqueda; comparar sin construirla,
+        // misma clave y mismo widget.
+        const Widget& w = page.widgets[i];
+        if (!w.id.empty()) {
+            if (w.id == key) {
+                return &w;
+            }
+            continue;
+        }
+        if (key.size() > page.id.size() + 1 &&
+            key.compare(0, page.id.size(), page.id) == 0 &&
+            key[page.id.size()] == '#') {
+            size_t n = 0;
+            bool digits = true;
+            for (size_t k = page.id.size() + 1; k < key.size(); ++k) {
+                if (key[k] < '0' || key[k] > '9') {
+                    digits = false;
+                    break;
+                }
+                n = n * 10 + static_cast<size_t>(key[k] - '0');
+                if (n > i) {
+                    break;
+                }
+            }
+            // Sin ceros a la izquierda: to_string no los
+            // pone, así que «page#01» no es la clave de 1.
+            if (digits && n == i &&
+                (key.size() == page.id.size() + 2 ||
+                 key[page.id.size() + 1] != '0')) {
+                return &w;
+            }
         }
     }
     return nullptr;
@@ -91,7 +172,13 @@ std::pair<float, float> ModRuntime::ZoomLimits(const std::string& key) const {
         // A map with a bound view rect (runtime 14): the renderer publishes how far out the pinch
         // may go -- down to the whole-area fit -- as "<key>#zmin". The caller holds view_mutex.
         if (w->map_extras != nullptr && w->map_extras->HasViewRect()) {
-            if (const auto it = map_follow_state.find(key + "#zmin");
+            // r184 (05-4): key + "#zmin" asignaba en cada
+            // llamada del pinch; buffer reutilizado, misma
+            // clave (find no reentra en ZoomLimits).
+            static thread_local std::string zmin_key;
+            zmin_key.assign(key);
+            zmin_key += "#zmin";
+            if (const auto it = map_follow_state.find(zmin_key);
                 it != map_follow_state.end() && it->second[0] > 0.0f) {
                 lo = it->second[0];
             }
@@ -314,7 +401,12 @@ void ModRuntime::UpdateWheel(const StateSnapshot& snapshot,
         float& other = horizontal ? wheel_dy : wheel_dx;
         other = 0.0f;
         const float delta = horizontal ? event.dx : event.dy;
-        if (delta == 0.0f) {
+        // r230 (05-1): un delta NaN no es 0 ni invierte el
+        // signo: clamp lo dejaba en el residuo y la rueda
+        // quedaba muerta para ese objetivo (fabs(NaN) >= 1
+        // nunca, y el siguiente delta finito sumaba sobre
+        // NaN), como el offset de scroll antes de r122.
+        if (!std::isfinite(delta) || delta == 0.0f) {
             continue;
         }
         const std::string& action = horizontal
@@ -450,7 +542,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
                 const Widget& b = expanded[static_cast<size_t>(block)];
                 LOG_INFO(Core, "DSMod gesture at ({},{}) blocked by input_block widget '{}'",
                          gesture_down_x, gesture_down_y,
-                         b.id.empty() ? std::format("#{}", block) : b.id);
+                         b.id.empty() ? std::format("#{}", block) : BoundedForLog(b.id));
             }
             if (!gesture_blocked) {
                 const s64 callback = CallbackAt(expanded, snapshot, gesture_down_x, gesture_down_y);
@@ -483,7 +575,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
                     gesture_target.clear();
                 } else {
                     LOG_WARNING(Core, "DSMod: draggable widget has no usable payload '{}'",
-                                picked.payload);
+                                BoundedForLog(picked.payload));
                 }
             }
         }
@@ -566,7 +658,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
                     st.velocity_x = 0.0f;
                     scroll_caught = true;
                     LOG_INFO(Core, "DSMod: scroll '{}' caught at offset {:.0f},{:.0f}",
-                             scroll_target, st.offset_x, st.offset);
+                             BoundedForLog(scroll_target), st.offset_x, st.offset);
                 }
             }
         }
@@ -576,7 +668,13 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
         }
     }
 
-    if (callback_target.index >= 0 && !now.empty()) {
+    // r229 (05-2): unico pages[current_page] sin la guarda
+    // de sus gemelos; una recarga a un manifiesto sin
+    // paginas (o con current_page fuera) con el dedo aun
+    // puesto y callback armado leia fuera del vector
+    // antes de que CallbackValid pudiera cancelar.
+    if (callback_target.index >= 0 && !now.empty() &&
+        current_page < manifest.pages.size()) {
         const auto expanded = ExpandWidgets(manifest.pages[current_page], snapshot);
         const auto cancel = [&] {
             callback_target = {};
@@ -655,7 +753,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
 
     if (now.size() >= 2 && drag_state.candidate) {
         // A second finger turns a drag into a pinch; the drag is abandoned.
-        LOG_INFO(Core, "DSMod: drag of {} cancelled by a second finger", drag_state.payload);
+        LOG_INFO(Core, "DSMod: drag of {} cancelled by a second finger", drag_state.payload /* r178 (05-10): payload numerico, BoundedForLog no compilaba */);
         drag_state = {};
     }
     if (now.size() >= 2 && callback_target.index < 0) {
@@ -721,7 +819,11 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
     if (!now.empty()) {
         const float dx = static_cast<float>(now.front().x - gesture_down_x);
         const float dy = static_cast<float>(now.front().y - gesture_down_y);
-        if (std::sqrt(dx * dx + dy * dy) > TapSlop) {
+        // r187 (05-9): sqrt por movimiento solo para
+        // compararla con TapSlop; dx/dy son diferencias
+        // enteras, así que el cuadrado decide igual
+        // (144 exacto no pasa, 145 sí).
+        if (dx * dx + dy * dy > TapSlop * TapSlop) {
             gesture_moved = true;
         }
     }
@@ -753,10 +855,10 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
                             current_page)) {
         PendingTap hold{gesture_down_x, gesture_down_y, hold_action};
         hold.hold_payload = hold_tracker.Payload();
-        LOG_INFO(Core, "DSMod: aux hold at canvas({},{}) -> '{}'", hold.x, hold.y, hold_action);
+        LOG_INFO(Core, "DSMod: aux hold at canvas({},{}) -> '{}'", hold.x, hold.y, BoundedForLog(hold_action));
         if (drag_state.candidate) {
             // Runtime 16: the hold fired first, so this touch does not drag.
-            LOG_INFO(Core, "DSMod: drag of {} given up for the hold", drag_state.payload);
+            LOG_INFO(Core, "DSMod: drag of {} given up for the hold", drag_state.payload /* r178 (05-10): payload numerico, BoundedForLog no compilaba */);
             drag_state = {};
         }
         std::scoped_lock lk{tap_mutex};
@@ -771,7 +873,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
             if (!drag_state.widget.select_group.empty() && drag_state.payload != -1) {
                 last_selection[drag_state.widget.select_group] = drag_state.payload;
             }
-            LOG_INFO(Core, "DSMod: drag of payload {} started at canvas({},{})", drag_state.payload,
+            LOG_INFO(Core, "DSMod: drag of payload {} started at canvas({},{})", drag_state.payload /* r178 (05-10): payload numerico, BoundedForLog no compilaba */,
                      gesture_down_x, gesture_down_y);
             QueueHaptic(HapticKind::Drag, drag_state.widget.haptic, -1,
                         std::format("drag of payload {}", drag_state.payload));
@@ -806,13 +908,14 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
             }
             if (!action.empty()) {
                 LOG_INFO(Core, "DSMod: drag of {} dropped at canvas({},{}) -> '{}'",
-                         drag_state.payload, drag_state.x, drag_state.y, action);
+                         drag_state.payload /* r178 (05-10): payload numerico, BoundedForLog no compilaba */, drag_state.x, drag_state.y,
+                         BoundedForLog(action));
                 pending_drops.push_back({action, drag_state.payload, target_haptic,
                                          drag_state.widget.select_group, drag_state.x, drag_state.y,
                                          target});
             } else {
                 LOG_INFO(Core, "DSMod: drag of {} cancelled (released at canvas({},{}))",
-                         drag_state.payload, drag_state.x, drag_state.y);
+                         drag_state.payload /* r178 (05-10): payload numerico, BoundedForLog no compilaba */, drag_state.x, drag_state.y);
                 if (const char* const p = Common::DSMod::DevEnvironment("EDEN_DSMOD_CMD")) {
                     std::ofstream f(std::string(p) + ".out", std::ios::app);
                     if (f) {
@@ -844,7 +947,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
                 swipe.swipe_action = swipe_down_action;
             }
             LOG_INFO(Core, "DSMod: aux swipe {} from canvas({},{}) -> '{}'", dir_name, swipe.x,
-                     swipe.y, swipe.swipe_action);
+                     swipe.y, BoundedForLog(swipe.swipe_action));
             std::scoped_lock lk{tap_mutex};
             pending_taps.push_back(std::move(swipe));
         } else if (!gesture_moved) {
@@ -859,7 +962,7 @@ void ModRuntime::UpdateGestures(const StateSnapshot& snapshot,
             std::scoped_lock lk{view_mutex};
             const auto& v = view_state[gesture_target];
             LOG_INFO(Core, "DSMod: aux gesture on '{}' ended: zoom {:.2f} pan ({:.0f},{:.0f})",
-                     gesture_target, v.zoom, v.pan_x, v.pan_y);
+                     BoundedForLog(gesture_target), v.zoom, v.pan_x, v.pan_y);
         }
         hold_tracker.Up();
         hold_action.clear();
@@ -920,7 +1023,7 @@ void ModRuntime::ReturnIdleViews() {
         LOG_INFO(Core,
                  "DSMod: view '{}' idle for {} ms, gliding home from zoom {:.2f} pan "
                  "({:.0f},{:.0f})",
-                 key, widget->view_idle_ms, view.zoom, view.pan_x, view.pan_y);
+                 BoundedForLog(key), widget->view_idle_ms, view.zoom, view.pan_x, view.pan_y); // r177 (05-6)
     }
 }
 
@@ -947,7 +1050,7 @@ void ModRuntime::ApplyViewDefaults(const StateSnapshot& snapshot) {
         auto& view = view_state[key];
         if (ApplyViewDefault(view, home, reset, held)) {
             LOG_DEBUG(Core, "DSMod: view '{}' home zoom {:.3f} pan ({:.0f},{:.0f}), view zoom {:.3f}",
-                      key, view.home_zoom, view.home_pan_x, view.home_pan_y, view.zoom);
+                      BoundedForLog(key), view.home_zoom, view.home_pan_x, view.home_pan_y, view.zoom);
         }
     }
 }
@@ -1039,7 +1142,7 @@ void ModRuntime::UpdateScrollGesture(const StateSnapshot& snapshot, size_t finge
             if (st.flinging || st.flinging_x) {
                 fling = std::format(", fling {:.0f},{:.0f} px/s", st.velocity_x, st.velocity);
             }
-            LOG_INFO(Core, "DSMod: scroll '{}' released at offset {:.0f},{:.0f}{}", scroll_target,
+            LOG_INFO(Core, "DSMod: scroll '{}' released at offset {:.0f},{:.0f}{}", BoundedForLog(scroll_target),
                      st.offset_x, st.offset, fling);
         }
         scroll_axis_lock = 0;
@@ -1051,9 +1154,18 @@ void ModRuntime::UpdateScrollGesture(const StateSnapshot& snapshot, size_t finge
         return;
     }
     scroll_samples.push_back({now, x, y});
-    while (scroll_samples.size() > 2 &&
-           now - scroll_samples.front().t > std::chrono::milliseconds{200}) {
-        scroll_samples.erase(scroll_samples.begin());
+    // r152 (05-9): erasing the front one sample at a time
+    // shifted the whole vector per expired sample; count the
+    // expired prefix (keeping the last two, as before) and
+    // erase it in one shift.
+    size_t expired = 0;
+    while (scroll_samples.size() - expired > 2 &&
+           now - scroll_samples[expired].t > std::chrono::milliseconds{200}) {
+        ++expired;
+    }
+    if (expired > 0) {
+        scroll_samples.erase(scroll_samples.begin(),
+                             scroll_samples.begin() + static_cast<std::ptrdiff_t>(expired));
     }
     if (!moved) {
         return; // inside the tap slop: still a tap on the row
@@ -1075,7 +1187,7 @@ void ModRuntime::UpdateScrollGesture(const StateSnapshot& snapshot, size_t finge
             const s32 dy = std::abs(y - gesture_down_y);
             scroll_axis_lock = dx > dy ? ScrollRegion::AxisX : ScrollRegion::AxisY;
         }
-        LOG_INFO(Core, "DSMod: scroll '{}' drag from offset {:.0f},{:.0f}{}", scroll_target,
+        LOG_INFO(Core, "DSMod: scroll '{}' drag from offset {:.0f},{:.0f}{}", BoundedForLog(scroll_target),
                  st.offset_x, st.offset,
                  scroll_axis_lock == ScrollRegion::AxisX   ? " (x only)"
                  : scroll_axis_lock == ScrollRegion::AxisY ? " (y only)"
@@ -1135,8 +1247,8 @@ void ModRuntime::PublishScroll(StateSnapshot& snapshot, bool advance) {
             const s64 v = snapshot.GetInt(region.reset_bind);
             was_reset = st.has_reset && v != st.reset_value;
             if (was_reset && (st.offset != 0.0f || st.offset_x != 0.0f)) {
-                LOG_INFO(Core, "DSMod: scroll '{}' reset ({} {} -> {})", region.id,
-                         region.reset_bind, st.reset_value, v);
+                LOG_INFO(Core, "DSMod: scroll '{}' reset ({} {} -> {})", BoundedForLog(region.id),
+                         BoundedForLog(region.reset_bind), st.reset_value, v);
                 st.offset = 0.0f;
                 st.flinging = false;
                 st.velocity = 0.0f;
@@ -1152,6 +1264,19 @@ void ModRuntime::PublishScroll(StateSnapshot& snapshot, bool advance) {
             }
             st.has_reset = true;
             st.reset_value = v;
+        }
+        // r122 (05-7): a non-finite stored offset (corrupt
+        // dt/friction arithmetic) survived every clamp and
+        // comparison below and the list never moved again.
+        if (!std::isfinite(st.offset)) {
+            st.offset = 0.0f;
+            st.flinging = false;
+            st.velocity = 0.0f;
+        }
+        if (!std::isfinite(st.offset_x)) {
+            st.offset_x = 0.0f;
+            st.flinging_x = false;
+            st.velocity_x = 0.0f;
         }
         const ScrollMetrics m = MeasureScroll(page, region, snapshot);
         const float max_offset = static_cast<float>(m.max_offset);
@@ -1181,16 +1306,23 @@ void ModRuntime::PublishScroll(StateSnapshot& snapshot, bool advance) {
                 const float to = FollowOffset(m, region.rect[3], *index, st.offset);
                 if (std::fabs(to - st.offset) >= 0.5f) {
                     LOG_INFO(Core, "DSMod: scroll '{}' follows {} = {} (offset {:.0f} -> {:.0f})",
-                             region.id, region.follow_bind, *index, st.offset, to);
+                             BoundedForLog(region.id), BoundedForLog(region.follow_bind), *index, st.offset, to);
                     st.offset = to;
                     st.flinging = false;
                     st.velocity = 0.0f;
                 }
             }
         }
+        // r187 (05-8): pow(friction, dt) se pagaba dos
+        // veces por región y tick con los dos ejes en
+        // vuelo; el factor, una vez, mismas velocidades.
+        const float friction_factor =
+            dt > 0.0f && (st.flinging || st.flinging_x)
+                ? std::pow(region.friction, dt)
+                : 1.0f;
         if (st.flinging && dt > 0.0f) {
             st.offset += st.velocity * dt;
-            st.velocity *= std::pow(region.friction, dt);
+            st.velocity *= friction_factor;
             if (std::fabs(st.velocity) < 20.0f) {
                 st.flinging = false;
                 st.velocity = 0.0f;
@@ -1207,7 +1339,7 @@ void ModRuntime::PublishScroll(StateSnapshot& snapshot, bool advance) {
         const float max_offset_x = static_cast<float>(m.max_offset_x);
         if (st.flinging_x && dt > 0.0f) {
             st.offset_x += st.velocity_x * dt;
-            st.velocity_x *= std::pow(region.friction, dt);
+            st.velocity_x *= friction_factor;
             if (std::fabs(st.velocity_x) < 20.0f) {
                 st.flinging_x = false;
                 st.velocity_x = 0.0f;
@@ -1226,16 +1358,20 @@ void ModRuntime::PublishScroll(StateSnapshot& snapshot, bool advance) {
             static_cast<s32>(std::clamp<s64>(RoundedSaturating(st.offset_x), 0, max_offset_x));
         const bool on = (m.max_offset > 0 || m.max_offset_x > 0) &&
                         (region.show.Empty() || GateOpen(region.show, snapshot));
-        snapshot.ints[ScrollOffsetKey(region.id)] = offset;
-        snapshot.ints["@scroll_max:" + region.id] = m.max_offset;
+        // r175 (05-3): operator[] copiaba la clave temporal
+        // (prefijo + id sin cota) dentro del mapa por region y
+        // tick; insert_or_assign la mueve si es nueva.
+        snapshot.ints.insert_or_assign(ScrollOffsetKey(region.id), offset);
+        snapshot.ints.insert_or_assign("@scroll_max:" + region.id, m.max_offset);
         if ((region.axes & ScrollRegion::AxisX) != 0) {
-            snapshot.ints[ScrollOffsetXKey(region.id)] = offset_x;
-            snapshot.ints["@scroll_max_x:" + region.id] = m.max_offset_x;
+            snapshot.ints.insert_or_assign(ScrollOffsetXKey(region.id), offset_x);
+            snapshot.ints.insert_or_assign("@scroll_max_x:" + region.id, m.max_offset_x);
         }
-        snapshot.ints["@scroll_on:" + region.id] = on ? 1 : 0;
-        snapshot.ints["@scroll_count:" + region.id] = m.count;
-        snapshot.ints["@scroll_first:" + region.id] =
-            m.row_h > 0 ? static_cast<s64>(offset / m.row_h) * m.cols : 0;
+        snapshot.ints.insert_or_assign("@scroll_on:" + region.id, on ? 1 : 0);
+        snapshot.ints.insert_or_assign("@scroll_count:" + region.id, m.count);
+        snapshot.ints.insert_or_assign(
+            "@scroll_first:" + region.id,
+            m.row_h > 0 ? static_cast<s64>(offset / m.row_h) * m.cols : 0);
     }
 }
 
@@ -1286,15 +1422,15 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                                s32 x, s32 y, const std::array<s32, 4>* origin = nullptr) -> Ran {
         const auto it = manifest.actions.find(name);
         if (it == manifest.actions.end()) {
-            LOG_WARNING(Core, "DSMod: widget references unknown action '{}'", name);
+            LOG_WARNING(Core, "DSMod: widget references unknown action '{}'", BoundedForLog(name));
             return {};
         }
         const std::string carried = payload ? std::format(" payload {}", *payload) : std::string{};
-        LOG_INFO(Core, "DSMod: {} ({},{}) -> action '{}'{}", how, x, y, name, carried);
+        LOG_INFO(Core, "DSMod: {} ({},{}) -> action '{}'{}", how, x, y, BoundedForLog(name), carried);
         if (const char* const p = Common::DSMod::DevEnvironment("EDEN_DSMOD_CMD")) {
             std::ofstream f(std::string(p) + ".out", std::ios::app);
             if (f) {
-                f << std::format("DSMod {} ({},{}) -> action '{}'{}\n", how, x, y, name, carried);
+                f << std::format("DSMod {} ({},{}) -> action '{}'{}\n", how, x, y, BoundedForLog(name), carried); // r174 (05-5)
             }
         }
         return Ran{RunAction(it->second, snapshot, payload, origin), &it->second};
@@ -1315,7 +1451,7 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
     };
     for (const auto& drop : drops) {
         const Ran ran = run_named(drop.action, drop.payload, "drop", drop.x, drop.y);
-        tap_haptic(ran, drop.haptic, HapticKind::Drop, "drop '" + drop.action + "'");
+        tap_haptic(ran, drop.haptic, HapticKind::Drop, BoundedHapticSource("drop", drop.action));
         if (!drop.group.empty()) {
             selections.erase(drop.group);
         }
@@ -1350,7 +1486,7 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
             const bool nonzero = v.has_value() && v->f.value_or(static_cast<f64>(v->i)) != 0.0;
             if (!v.has_value() || nonzero == ex.tap_enabled.negate) {
                 out_line(std::format("DSMod map tap ({},{}) ignored: view only ({}{} = {})", tap.x,
-                                     tap.y, ex.tap_enabled.negate ? "!" : "", ex.tap_enabled.point,
+                                     tap.y, ex.tap_enabled.negate ? "!" : "", BoundedForLog(ex.tap_enabled.point), // r178 (05-9)
                                      v ? std::format("{}", v->f.value_or(static_cast<f64>(v->i)))
                                        : std::string{"missing"}));
                 return;
@@ -1378,9 +1514,32 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
             return;
         }
         const auto area = manifest.map_areas.find(rec->area);
+        // r147 (05-5): find lineal por hit sobre la lista
+        // del manifiesto; conjunto una vez por toque si la
+        // lista es grande, mismo veredicto.
+        const bool tap_indexed = ex.marker_tap_groups.size() > 64;
+        // r182 (05-9): tap_set perezoso, en el primer
+        // group_tappable que lo necesite (sin accion de
+        // marcador, sin hits y sin marcadores dinamicos no
+        // se construye); mismo veredicto por grupo.
+        std::unordered_set<std::string_view> tap_set;
+        bool tap_set_ready = false;
         const auto group_tappable = [&](const std::string& g) {
-            return ex.marker_tap_groups.empty() ||
-                   std::ranges::find(ex.marker_tap_groups, g) != ex.marker_tap_groups.end();
+            if (ex.marker_tap_groups.empty()) {
+                return true;
+            }
+            if (!tap_indexed) {
+                return std::ranges::find(ex.marker_tap_groups, g) !=
+                       ex.marker_tap_groups.end();
+            }
+            if (!tap_set_ready) {
+                tap_set_ready = true;
+                tap_set.reserve(ex.marker_tap_groups.size());
+                for (const auto& group : ex.marker_tap_groups) {
+                    tap_set.insert(group);
+                }
+            }
+            return tap_set.contains(g);
         };
         if (!ex.on_marker_tap.empty()) {
             const MapDrawRecord::Hit* best = nullptr;
@@ -1405,16 +1564,24 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                 QueueHaptic(HapticKind::Marker, w.haptic,
                             marker_action != manifest.actions.end() ? marker_action->second.haptic
                                                                     : HapticOverride{-1},
-                            std::format("marker {} slot {}", best->group, best->index));
+                            std::format("marker {} slot {}", BoundedForLog(best->group), best->index)); // r179 (05-1): el comentario se comia el cierre
                 if (clear) {
                     map_selections.erase(sel);
                 } else {
-                    map_selections[best->group] = best->index;
+                    // r186 (05-8): find y operator[]
+                    // hasheaban el grupo dos veces al
+                    // reseleccionar; el iterador basta
+                    // si ya estaba, inserción si no.
+                    if (sel != map_selections.end()) {
+                        sel->second = best->index;
+                    } else {
+                        map_selections[best->group] = best->index;
+                    }
                     map_selection_tick[best->group] = tick_count;
                 }
                 out_line(std::format("DSMod map marker tap ({},{}) group '{}' slot {} at "
                                      "({:.3f},{:.3f}) -> {}",
-                                     tap.x, tap.y, best->group, best->index, best->vx, best->vy,
+                                     tap.x, tap.y, BoundedForLog(best->group), best->index, best->vx, best->vy, // r174 (05-5)
                                      clear ? "deselected" : "selected"));
                 map_tap_ctx = {true,     best->vx,    best->vy,   best->wx,
                                best->wy, best->index, best->group};
@@ -1422,7 +1589,7 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                                           "marker tap", tap.x, tap.y, &w.rect);
                 if (ran.action != nullptr && TapHapticKind(*ran.action) == HapticKind::Write) {
                     tap_haptic(ran, w.haptic, std::nullopt,
-                               "marker action '" + ex.on_marker_tap + "'");
+                               BoundedHapticSource("marker action", ex.on_marker_tap));
                 }
                 map_tap_ctx = {};
                 return;
@@ -1472,7 +1639,7 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                              tap.x, tap.y, wx, wy, vx, vy));
         map_tap_ctx = {true, vx, vy, wx, wy, -1, {}};
         const Ran ran = run_named(ex.on_map_tap, std::nullopt, "map tap", tap.x, tap.y, &w.rect);
-        tap_haptic(ran, w.haptic, std::nullopt, "map tap '" + ex.on_map_tap + "'");
+        tap_haptic(ran, w.haptic, std::nullopt, BoundedHapticSource("map tap", ex.on_map_tap));
         map_tap_ctx = {};
     };
     for (const auto& tap : taps) {
@@ -1494,9 +1661,9 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
             const Ran ran = run_named(tap.hold_action, tap.hold_payload, "hold", tap.x, tap.y);
             if (ran.result == ActionResult::Done) {
                 // The hold's own strength (not the action's tap haptic): stronger than a tap.
-                QueueHaptic(HapticKind::Hold, -1, -1, "hold '" + tap.hold_action + "'");
+                QueueHaptic(HapticKind::Hold, -1, -1, BoundedHapticSource("hold", tap.hold_action));
             } else if (ran.result == ActionResult::Refused) {
-                QueueHaptic(HapticKind::Refused, -1, -1, "hold '" + tap.hold_action + "'");
+                QueueHaptic(HapticKind::Refused, -1, -1, BoundedHapticSource("hold", tap.hold_action));
             }
             continue;
         }
@@ -1505,9 +1672,9 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
             // (manifest haptics "swipe", strength "light" by default) when it ran.
             const Ran ran = run_named(tap.swipe_action, std::nullopt, "swipe", tap.x, tap.y);
             if (ran.result == ActionResult::Done) {
-                QueueHaptic(HapticKind::Swipe, -1, -1, "swipe '" + tap.swipe_action + "'");
+                QueueHaptic(HapticKind::Swipe, -1, -1, BoundedHapticSource("swipe", tap.swipe_action));
             } else if (ran.result == ActionResult::Refused) {
-                QueueHaptic(HapticKind::Refused, -1, -1, "swipe '" + tap.swipe_action + "'");
+                QueueHaptic(HapticKind::Refused, -1, -1, BoundedHapticSource("swipe", tap.swipe_action));
             }
             continue;
         }
@@ -1527,7 +1694,8 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                     w.drop_action.empty()) {
                     out_line(
                         std::format("DSMod tap ({},{}) swallowed by an input_block widget '{}'",
-                                    tap.x, tap.y, w.id.empty() ? std::format("#{}", hit) : w.id));
+                                    tap.x, tap.y,
+                                    w.id.empty() ? std::format("#{}", hit) : BoundedForLog(w.id))); // r174 (05-5)
                     continue;
                 }
             }
@@ -1548,7 +1716,7 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                     selections.erase(sel);
                     const Ran ran =
                         run_named(w.drop_action, carried, "tap-drop", tap.x, tap.y, &w.rect);
-                    tap_haptic(ran, w.haptic, HapticKind::Drop, "tap-drop '" + w.drop_action + "'");
+                    tap_haptic(ran, w.haptic, HapticKind::Drop, BoundedHapticSource("tap-drop", w.drop_action));
                     continue;
                 }
             }
@@ -1559,17 +1727,23 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
                     if (clear) {
                         selections.erase(sel);
                     } else {
-                        selections[w.select_group] = *carried;
+                        // r186 (05-8): gemelo en selections.
+                        if (sel != selections.end()) {
+                            sel->second = *carried;
+                        } else {
+                            selections[w.select_group] = *carried;
+                        }
                         if (*carried >= 0) {
                             last_selection[w.select_group] = *carried;
                         }
                     }
                     const std::string line =
                         std::format("DSMod select ({},{}) group '{}' = {}", tap.x, tap.y,
-                                    w.select_group, clear ? -1 : *carried);
+                                    BoundedForLog(w.select_group), clear ? -1 : *carried); // r174 (05-5)
                     QueueHaptic(
                         HapticKind::Select, w.haptic, -1,
-                        std::format("select {} = {}", w.select_group, clear ? -1 : *carried));
+                        std::format("select {} = {}", BoundedForLog(w.select_group),
+                                    clear ? -1 : *carried)); // r174 (05-5)
                     LOG_INFO(Core, "{}", line);
                     if (const char* const p = Common::DSMod::DevEnvironment("EDEN_DSMOD_CMD")) {
                         std::ofstream f(std::string(p) + ".out", std::ios::app);
@@ -1582,7 +1756,7 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
             if (!w.on_tap.empty()) {
                 const Ran ran = run_named(w.on_tap, TapPayload(page, w, snapshot, tap.x, tap.y),
                                           "tap", tap.x, tap.y, &w.rect);
-                tap_haptic(ran, w.haptic, std::nullopt, "tap '" + w.on_tap + "'");
+                tap_haptic(ran, w.haptic, std::nullopt, BoundedHapticSource("tap", w.on_tap));
             }
             continue;
         }
@@ -1596,23 +1770,23 @@ void ModRuntime::DrainTaps(const StateSnapshot& snapshot) {
         const std::string& action_name = tapped.on_tap;
         const auto it = manifest.actions.find(action_name);
         if (it == manifest.actions.end()) {
-            LOG_WARNING(Core, "DSMod: widget references unknown action '{}'", action_name);
+            LOG_WARNING(Core, "DSMod: widget references unknown action '{}'", BoundedForLog(action_name));
             continue;
         }
         // A widget with a payload hands it to its on_tap action (a picker cell -> set_value);
         // "$tap" carries the content-relative tap point instead (TapPayload).
         const auto carried = TapPayload(page, tapped, snapshot, tap.x, tap.y);
         const std::string suffix = carried ? std::format(" payload {}", *carried) : std::string{};
-        LOG_INFO(Core, "DSMod: tap ({},{}) -> action '{}'{}", tap.x, tap.y, action_name, suffix);
+        LOG_INFO(Core, "DSMod: tap ({},{}) -> action '{}'{}", tap.x, tap.y, BoundedForLog(action_name), suffix);
         if (const char* const p = Common::DSMod::DevEnvironment("EDEN_DSMOD_CMD")) {
             std::ofstream f(std::string(p) + ".out", std::ios::app);
             if (f) {
-                f << std::format("DSMod tap ({},{}) -> action '{}'{}\n", tap.x, tap.y, action_name,
-                                 suffix);
+                f << std::format("DSMod tap ({},{}) -> action '{}'{}\n", tap.x, tap.y,
+                                 BoundedForLog(action_name), suffix); // r174 (05-5)
             }
         }
         tap_haptic(Ran{RunAction(it->second, snapshot, carried, &tapped.rect), &it->second},
-                   tapped.haptic, std::nullopt, "tap '" + action_name + "'");
+                   tapped.haptic, std::nullopt, BoundedHapticSource("tap", action_name));
     }
 }
 
@@ -1753,7 +1927,12 @@ std::optional<s64> FlagHostValueFrom(std::string_view name,
     if (!name.starts_with(Prefix) || name.size() <= Prefix.size()) {
         return std::nullopt;
     }
-    const auto it = flags.find(std::string{name.substr(Prefix.size())});
+    // r167 (05-4): la clave se copiaba a un string
+    // nuevo por valor de host en vivo; buffer
+    // reutilizado, misma clave y mismo hash.
+    static thread_local std::string flag_key;
+    flag_key.assign(name.substr(Prefix.size()));
+    const auto it = flags.find(flag_key);
     if (it == flags.end()) {
         return std::nullopt;
     }
@@ -1771,31 +1950,68 @@ std::optional<f64> PanZoomViewHostValueFrom(std::string_view name, const ViewSta
     constexpr std::string_view TouchX = "@view_touch_x:";
     constexpr std::string_view TouchY = "@view_touch_y:";
     constexpr std::string_view TouchDown = "@view_touch_down:";
-    const std::string_view prefix = name.starts_with(Zoom)        ? Zoom
-                                    : name.starts_with(PanX)       ? PanX
-                                    : name.starts_with(PanY)       ? PanY
-                                    : name.starts_with(TouchX)     ? TouchX
-                                    : name.starts_with(TouchY)     ? TouchY
-                                    : name.starts_with(TouchDown)  ? TouchDown
-                                                                   : std::string_view{};
+    // r162 (05-3): seis starts_with en orden y luego el
+    // prefijo se re-comparaba entero para elegir el campo,
+    // por nombre en vivo. La letra tras «@view_» (z/p/t) y
+    // la que distingue x/y/down dejan un solo candidato;
+    // kind elige el campo sin re-comparar, mismo valor.
+    std::string_view prefix{};
+    int kind = 0; // 1 zoom, 2 pan_x, 3 pan_y, 4 touch_x, 5 touch_y, 6 touch_down
+    if (name.size() > 6) {
+        switch (name[6]) {
+        case 'z':
+            prefix = Zoom;
+            kind = 1;
+            break;
+        case 'p':
+            if (name.size() > 10 && name[10] == 'x') {
+                prefix = PanX;
+                kind = 2;
+            } else if (name.size() > 10 && name[10] == 'y') {
+                prefix = PanY;
+                kind = 3;
+            }
+            break;
+        case 't':
+            if (name.size() > 12 && name[12] == 'x') {
+                prefix = TouchX;
+                kind = 4;
+            } else if (name.size() > 12 && name[12] == 'y') {
+                prefix = TouchY;
+                kind = 5;
+            } else if (name.size() > 12 && name[12] == 'd') {
+                prefix = TouchDown;
+                kind = 6;
+            }
+            break;
+        default:
+            break;
+        }
+        if (kind != 0 && !name.starts_with(prefix)) {
+            prefix = {};
+            kind = 0;
+        }
+    }
     if (prefix.empty() || name.size() <= prefix.size()) {
         return std::nullopt;
     }
-    const std::string key{name.substr(prefix.size())};
-    const auto it = states.find(key);
+    // r167 (05-4): gemelo en la vista pan/zoom.
+    static thread_local std::string view_key;
+    view_key.assign(name.substr(prefix.size()));
+    const auto it = states.find(view_key);
     if (it == states.end()) {
         return std::nullopt;
     }
-    if (prefix == TouchDown) {
+    if (kind == 6) { // r162 (05-3)
         return it->second.touch_down ? 1.0 : 0.0;
     }
-    if (prefix == TouchX || prefix == TouchY) {
+    if (kind == 4 || kind == 5) {
         if (!it->second.touch_down) {
             return std::nullopt;
         }
-        return prefix == TouchX ? it->second.touch_x : it->second.touch_y;
+        return kind == 4 ? it->second.touch_x : it->second.touch_y;
     }
-    return prefix == Zoom ? it->second.zoom : prefix == PanX ? it->second.pan_x : it->second.pan_y;
+    return kind == 1 ? it->second.zoom : kind == 2 ? it->second.pan_x : it->second.pan_y;
 }
 
 std::optional<f64> ModRuntime::PanZoomViewHostValue(std::string_view name) const {
@@ -1870,22 +2086,39 @@ void ModRuntime::PublishMapState(StateSnapshot& snapshot, bool with_flags) {
     // way the map draws it (screen = rect centre + (world - c) * ppw, y up), one tick behind.
     if (records_current) {
         std::scoped_lock rlk{map_records_mutex};
+        // r176 (05-3): ocho claves temporales (prefijo + area sin
+        // cota) se construian y hasheaban por registro y tick;
+        // buffer reutilizado y asignacion en el sitio si ya
+        // existe, mismas claves y valores.
+        static thread_local std::string map_view_key;
+        const auto publish_float = [&snapshot](const char* prefix, const std::string& area,
+                                               f64 value) {
+            map_view_key.assign(prefix);
+            map_view_key += area;
+            if (const auto slot = snapshot.floats.find(map_view_key);
+                slot != snapshot.floats.end()) {
+                slot->second = value;
+            } else {
+                snapshot.floats.emplace(map_view_key, value);
+            }
+        };
         for (const auto& rec : map_draw_records_published) {
-            snapshot.floats["@map_view_cx:" + rec.area] = rec.cx;
-            snapshot.floats["@map_view_cy:" + rec.area] = rec.cy;
-            snapshot.floats["@map_view_ppw:" + rec.area] = rec.ppw;
-            snapshot.floats["@map_view_x:" + rec.area] = rec.rect[0];
-            snapshot.floats["@map_view_y:" + rec.area] = rec.rect[1];
-            snapshot.floats["@map_view_w:" + rec.area] = rec.rect[2];
-            snapshot.floats["@map_view_h:" + rec.area] = rec.rect[3];
+            publish_float("@map_view_cx:", rec.area, rec.cx);
+            publish_float("@map_view_cy:", rec.area, rec.cy);
+            publish_float("@map_view_ppw:", rec.area, rec.ppw);
+            publish_float("@map_view_x:", rec.area, rec.rect[0]);
+            publish_float("@map_view_y:", rec.area, rec.rect[1]);
+            publish_float("@map_view_w:", rec.area, rec.rect[2]);
+            publish_float("@map_view_h:", rec.area, rec.rect[3]);
             // Runtime 22: the turn (view_rotate_bind), degrees clockwise; 0 = north-up.
-            snapshot.floats["@map_view_rot:" + rec.area] = rec.rotation;
+            publish_float("@map_view_rot:", rec.area, rec.rotation);
         }
     }
     if (!map_selections.empty() && !manifest.pages.empty()) {
         const Page& page = manifest.pages[std::min(current_page, manifest.pages.size() - 1)];
         // Pin mode off: a map whose taps are gated drops its selections.
         std::vector<std::string> drop;
+        drop.reserve(map_selections.size()); // r137 (05-2): cota inferior, puede repetir grupo
         for (size_t i = 0; i < page.widgets.size(); ++i) {
             const Widget& w = page.widgets[i];
             if (w.type != WidgetType::Map || !w.map_extras || w.map_extras->tap_enabled.Empty() ||
@@ -1898,36 +2131,83 @@ void ModRuntime::PublishMapState(StateSnapshot& snapshot, bool with_flags) {
             if (v.has_value() && nonzero != w.map_extras->tap_enabled.negate) {
                 continue;
             }
+            // r150 (05-8): every gated map widget pushed every
+            // selection again (widgets x selections string copies
+            // per tick, erased once). One gated map drops them all:
+            // collect once and stop looking.
             for (const auto& [group, idx] : map_selections) {
                 drop.push_back(group);
             }
+            break;
         }
         // A selected slot that is gone (removed pin) is no longer selected.
-        if (records_current) {
-            for (const auto& [group, idx] : map_selections) {
-                if (const auto t = map_selection_tick.find(group);
-                    t != map_selection_tick.end() && t->second >= tick_count) {
-                    continue; // made this tick: the snapshot predates the write
-                }
+        // r150 (05-6): selections x records x dynamic_markers per
+        // tick (the same area's definitions re-scanned per selection
+        // and per record of that area, building the kind key each
+        // time). Index the definitions of the distinct recorded
+        // areas by group once: each definition belongs to one group
+        // and each group has one selection, so the judging is linear
+        // in definitions + selections. Same verdicts; a group is
+        // dropped once, as the erase below already left it.
+        if (records_current && drop.size() < map_selections.size()) {
+            struct SlotDef {
+                const std::string* kind;
+                s64 count;
+                bool has_hide_kind;
+                s64 hide_when_kind;
+            };
+            // r180 (05-1): las claves copiaban grupo y area
+            // por definicion/registro y tick; vistas sobre
+            // el manifiesto (vive toda la llamada) y los
+            // registros publicados (bajo el cerrojo), mismo
+            // juicio por grupo.
+            std::unordered_map<std::string_view, std::vector<SlotDef>> defs_by_group;
+            {
                 std::scoped_lock rlk{map_records_mutex};
+                std::unordered_set<std::string_view> areas_seen;
                 for (const auto& rec : map_draw_records_published) {
+                    if (!areas_seen.insert(rec.area).second) {
+                        continue;
+                    }
                     const auto area = manifest.map_areas.find(rec.area);
                     if (area == manifest.map_areas.end()) {
                         continue;
                     }
                     for (const auto& dm : area->second.dynamic_markers) {
-                        if (dm.group != group || dm.kind.empty()) {
-                            continue;
+                        if (!dm.kind.empty()) {
+                            defs_by_group[dm.group].push_back(
+                                {&dm.kind, static_cast<s64>(dm.count), dm.has_hide_kind,
+                                 static_cast<s64>(dm.hide_when_kind)});
                         }
-                        std::string key = dm.kind;
-                        if (const size_t at = key.find("{i}"); at != std::string::npos) {
-                            key.replace(at, 3, std::to_string(idx));
+                    }
+                }
+            }
+            for (const auto& [group, idx] : map_selections) {
+                if (const auto t = map_selection_tick.find(group);
+                    t != map_selection_tick.end() && t->second >= tick_count) {
+                    continue; // made this tick: the snapshot predates the write
+                }
+                const auto defs = defs_by_group.find(group);
+                if (defs == defs_by_group.end()) {
+                    continue;
+                }
+                // r166 (05-10): to_string(idx) por definición del
+                // grupo y tick; una vez por grupo, solo si algún
+                // kind trae «{i}», misma clave.
+                std::string idx_text;
+                for (const SlotDef& dm : defs->second) {
+                    std::string key = *dm.kind;
+                    if (const size_t at = key.find("{i}"); at != std::string::npos) {
+                        if (idx_text.empty()) {
+                            idx_text = std::to_string(idx);
                         }
-                        const auto kv = snapshot.ints.find(key);
-                        if (idx >= dm.count || kv == snapshot.ints.end() ||
-                            (dm.has_hide_kind && kv->second == dm.hide_when_kind)) {
-                            drop.push_back(group);
-                        }
+                        key.replace(at, 3, idx_text);
+                    }
+                    const auto kv = snapshot.ints.find(key);
+                    if (idx >= dm.count || kv == snapshot.ints.end() ||
+                        (dm.has_hide_kind && kv->second == dm.hide_when_kind)) {
+                        drop.push_back(group);
+                        break;
                     }
                 }
             }
@@ -1935,7 +2215,32 @@ void ModRuntime::PublishMapState(StateSnapshot& snapshot, bool with_flags) {
         for (const auto& group : drop) {
             if (map_selections.erase(group) > 0) {
                 LOG_INFO(Core, "DSMod: map selection '{}' cleared (pin mode off or slot gone)",
-                         group);
+                         BoundedForLog(group));
+            }
+        }
+    }
+    // r150 (05-7): groups x records x hits per tick (hits up to the
+    // 262144 slot budget per map widget). One pass over the hits,
+    // keeping the last hit of each selected slot in record order,
+    // exactly what the per-group scan left in sx/sy.
+    std::unordered_map<std::string, std::pair<s64, s64>> selected_xy;
+    if (records_current && !map_selections.empty()) {
+        std::scoped_lock rlk{map_records_mutex};
+        for (const auto& rec : map_draw_records_published) {
+            for (const auto& h : rec.hits) {
+                const auto sel = map_selections.find(h.group);
+                if (sel != map_selections.end() && sel->second >= 0 &&
+                    h.index == sel->second) {
+                    // r166 (05-10): operator[] copiaba el grupo por
+                    // hit que casa; try_emplace solo copia al
+                    // insertar y el último hit sigue mandando.
+                    const std::pair<s64, s64> xy{static_cast<s64>(std::lround(h.sx)),
+                                                 static_cast<s64>(std::lround(h.sy))};
+                    const auto [slot, inserted] = selected_xy.try_emplace(h.group, xy);
+                    if (!inserted) {
+                        slot->second = xy;
+                    }
+                }
             }
         }
     }
@@ -1944,21 +2249,24 @@ void ModRuntime::PublishMapState(StateSnapshot& snapshot, bool with_flags) {
         const s64 idx = sel == map_selections.end() ? -1 : sel->second;
         snapshot.ints[map_sel_keys(group)] = idx;
         s64 sx = -1, sy = -1;
-        if (idx >= 0 && records_current) {
-            std::scoped_lock rlk{map_records_mutex};
-            for (const auto& rec : map_draw_records_published) {
-                for (const auto& h : rec.hits) {
-                    if (h.index == idx && h.group == group) {
-                        sx = static_cast<s64>(std::lround(h.sx));
-                        sy = static_cast<s64>(std::lround(h.sy));
-                    }
-                }
+        if (idx >= 0) {
+            if (const auto xy = selected_xy.find(group); xy != selected_xy.end()) {
+                sx = xy->second.first;
+                sy = xy->second.second;
             }
         }
         snapshot.ints[map_sel_sx_keys(group)] = sx;
         snapshot.ints[map_sel_sy_keys(group)] = sy;
     }
     PublishMapTap(snapshot);
+    // r227 (05-3): acciones topadas a 4096 y count de
+    // slot_write a 4096 (r226), pero el producto no: 4096
+    // acciones x 4096 elementos eran 16,7M busquedas por
+    // pasada, y PublishMapState va dos veces por tick.
+    // Presupuesto total por pasada, como el muestreo de
+    // r146; al agotarse no se publica used/full de esa
+    // accion (ausente), no un parcial falso.
+    s64 slot_budget = 262144;
     for (const auto& [name, action] : manifest.actions) {
         if (action.kind != ActionKind::SlotWrite) {
             continue;
@@ -1968,6 +2276,10 @@ void ModRuntime::PublishMapState(StateSnapshot& snapshot, bool with_flags) {
             continue;
         }
         const s64 n = action.count > 0 ? action.count : std::max<s64>(1, slot->second.count);
+        if (n > slot_budget) {
+            continue;
+        }
+        slot_budget -= n;
         const s64 free_value = NormaliseToType(slot->second.type, action.free_value);
         const bool plain = slot->second.count <= 1 && slot->second.count_bind.empty();
         s64 used = 0;
@@ -2015,16 +2327,35 @@ void ModRuntime::PublishInteraction(StateSnapshot& snapshot, bool before_taps) {
         snapshot.ints[sel_keys(group)] = -1;
         snapshot.ints[last_keys(group)] = -1;
     }
+    // r151 (05-9): each dynamic key was built twice per pass
+    // (once for the snapshot, once for the early list), two
+    // passes a tick, group names uncapped. Build once, move.
+    // r166 (05-5): el mismo grupo se sondaba en interact_groups
+    // dos veces por pasada (selections y last_selection, dos
+    // pasadas por tick); veredicto cacheado por grupo en la
+    // pasada, mismas claves tempranas en el mismo orden.
+    std::unordered_map<std::string_view, bool> group_dynamic;
+    const auto is_dynamic = [&](const std::string& group) {
+        const auto seen = group_dynamic.find(group);
+        if (seen != group_dynamic.end()) {
+            return seen->second;
+        }
+        const bool dynamic = !interact_groups.contains(group);
+        group_dynamic.emplace(group, dynamic);
+        return dynamic;
+    };
     for (const auto& [group, value] : selections) {
-        snapshot.ints[sel_keys(group)] = value;
-        if (before_taps && !interact_groups.contains(group)) {
-            early_dynamic_sel_keys.push_back(sel_keys(group));
+        std::string key = sel_keys(group);
+        snapshot.ints[key] = value;
+        if (before_taps && is_dynamic(group)) {
+            early_dynamic_sel_keys.push_back(std::move(key));
         }
     }
     for (const auto& [group, value] : last_selection) {
-        snapshot.ints[last_keys(group)] = value;
-        if (before_taps && !interact_groups.contains(group)) {
-            early_dynamic_sel_keys.push_back(last_keys(group));
+        std::string key = last_keys(group);
+        snapshot.ints[key] = value;
+        if (before_taps && is_dynamic(group)) {
+            early_dynamic_sel_keys.push_back(std::move(key));
         }
     }
     const bool active = drag_state.active && drag_state.page == current_page;

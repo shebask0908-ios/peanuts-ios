@@ -1,10 +1,13 @@
+import CoreGraphics // r134 (06-1): CGFloat abajo, no via SwiftUI
+import Foundation // r134 (06-1): FileManager abajo
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Asistente de configuración inicial del original (Peanuts Native
-/// 0.2.3, `ui/SetupPage` + `setup/SetupSteps`): bienvenida y 5 pasos
-/// —acceso a archivos, claves, firmware, carpeta de juegos y buscar
-/// kits nuevos— y el final. Una pregunta por pantalla, pasos
+/// 0.2.3-1, `ui/SetupPage` + `setup/SetupSteps`): bienvenida y 5 pasos
+/// —acceso a archivos, claves, carpeta de juegos, firmware y buscar
+/// kits nuevos— y el final, en el orden del original. Una pregunta
+/// por pantalla, el cacahuete se va abriendo al avanzar, pasos
 /// numerados, pastilla verde al completar cada paso y botón amarillo
 /// «Continuar» abajo a la derecha. «Más tarde» solo en claves y
 /// firmware, como el original; harán falta antes de la primera
@@ -64,7 +67,12 @@ struct ConfiguracionInicialView: View {
     }
 
     var body: some View {
-        ZStack {
+        // Tema una vez (r159-07.4): cabecera,
+        // cacahuete, indicadores (por paso),
+        // tarjetas y botones lo releían en
+        // cada acceso y render.
+        let tema = self.tema
+        return ZStack {
             tema.fondo.ignoresSafeArea()
             // Al cambiar de paso se vuelve arriba (r93):
             // «Continuar» vive abajo y el paso nuevo
@@ -75,13 +83,13 @@ struct ConfiguracionInicialView: View {
             ScrollViewReader { lector in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    cabecera
+                    cabecera(tema: tema)
                     if enBienvenida {
-                        tarjetaBienvenida
+                        tarjetaBienvenida(tema: tema)
                     } else {
-                        indicadoresPasos
-                        tarjetaPaso
-                        botones
+                        indicadoresPasos(tema: tema)
+                        tarjetaPaso(tema: tema)
+                        botones(tema: tema)
                     }
                 }
                 .padding(20)
@@ -95,8 +103,19 @@ struct ConfiguracionInicialView: View {
                     .Announcement("Paso \(nuevo) de 5: "
                                   + tituloPaso).post()
             }
-            .onChange(of: enBienvenida) { _, _ in
+            .onChange(of: enBienvenida) { _, ahora in
                 lector.scrollTo("arriba", anchor: .top)
+                // «Configurar» desaparece al tocarlo
+                // (r240-07.2): sin anuncio, VoiceOver
+                // perdía el foco sin decir a qué paso
+                // se había llegado, como sí hace el
+                // cambio de paso de arriba.
+                if !ahora {
+                    AccessibilityNotification
+                        .Announcement(
+                            "Paso \(paso) de 5: "
+                                + tituloPaso).post()
+                }
             }
             }
         }
@@ -139,16 +158,16 @@ struct ConfiguracionInicialView: View {
 
     // MARK: Cabecera
 
-    private var cabecera: some View {
+    private func cabecera(tema: TemaPeanuts) -> some View {
         HStack(spacing: 16) {
-            // Logo grande en círculo, como en el original.
-            ZStack {
-                Circle().fill(tema.primario)
-                Image(systemName: "leaf.fill")
-                    .font(.system(size: 34))
-                    .foregroundStyle(tema.hoja)
-            }
-            .frame(width: 84, height: 84)
+            // El cacahuete del original, que se va
+            // abriendo («cracking») al avanzar de paso:
+            // dos mitades que se separan y giran un poco
+            // más en cada paso (adaptación visual iOS
+            // del mismo recurso).
+            cacahuete(tema: tema)
+                .frame(width: 84, height: 84)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Peanuts Native")
                     .font(.title2.bold())
@@ -163,30 +182,64 @@ struct ConfiguracionInicialView: View {
         }
     }
 
-    private var indicadoresPasos: some View {
+    /// Dos mitades de cacahuete que se abren con el
+    /// paso: cerradas en la bienvenida y del todo
+    /// abiertas en el último paso.
+    private func cacahuete(tema: TemaPeanuts) -> some View {
+        let apertura = enBienvenida
+            ? 0.0 : Double(paso - 1) / 4.0
+        return ZStack {
+            Circle().fill(tema.primario)
+            HStack(spacing: CGFloat(2 + apertura * 14)) {
+                Capsule()
+                    .fill(tema.tarjeta)
+                    .frame(width: 22, height: 44)
+                    .rotationEffect(
+                        .degrees(-8 - apertura * 22))
+                Capsule()
+                    .fill(tema.tarjeta)
+                    .frame(width: 22, height: 44)
+                    .rotationEffect(
+                        .degrees(8 + apertura * 22))
+            }
+            .animation(.easeInOut(duration: 0.35),
+                       value: apertura)
+        }
+    }
+
+    private func indicadoresPasos(tema: TemaPeanuts) -> some View {
         HStack(spacing: 8) {
             ForEach(1...5, id: \.self) { numero in
+                // Hecho/actual una vez
+                // (r190-07.4): pasoHecho se
+                // juzgaba tres veces por paso y
+                // render (el 5 lee UserDefaults
+                // en cada juicio). Mismos
+                // indicadores.
+                let hecho =
+                    tienda.configuracion.pasoHecho(numero)
+                let actual = numero == paso
                 HStack(spacing: 6) {
                     ZStack {
                         Circle()
-                            .fill(tienda.configuracion.pasoHecho(numero)
+                            .fill(hecho
                                   ? tema.hoja
-                                  : (numero == paso ? tema.primario : tema.tinte))
-                        if tienda.configuracion.pasoHecho(numero) {
+                                  : (actual ? tema.primario : tema.tinte))
+                        if hecho {
                             Image(systemName: "checkmark")
                                 .font(.caption.bold())
                                 .foregroundStyle(tema.tarjeta)
                         } else {
                             Text("\(numero)")
                                 .font(.caption.bold())
-                                .foregroundStyle(numero == paso ? tema.sobrePrimario : tema.texto2)
+                                .foregroundStyle(actual ? tema.sobrePrimario : tema.texto2)
                         }
                     }
                     .frame(width: 26, height: 26)
                     .accessibilityLabel(
                         "Paso \(numero)"
-                        + (tienda.configuracion.pasoHecho(numero)
-                           ? ", hecho" : numero == paso
+                        + (hecho
+                           ? ", hecho" : actual
                                ? ", actual" : ""))
                     if numero < 5 {
                         Rectangle()
@@ -198,15 +251,15 @@ struct ConfiguracionInicialView: View {
         }
     }
 
-    private var tarjetaBienvenida: some View {
+    private func tarjetaBienvenida(tema: TemaPeanuts) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Tus propios juegos de Switch, construidos para este dispositivo. Cinco pasos cortos: acceso a archivos, tus claves, tu firmware, tus juegos y sus actualizaciones.")
+            Text("Tus propios juegos de Switch, construidos para este dispositivo. Cinco pasos cortos: acceso a archivos, tus claves, tus juegos, tu firmware y sus actualizaciones.")
                 .foregroundStyle(tema.texto2)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                botonCerrarReabierta
+                botonCerrarReabierta(tema: tema)
                 Spacer()
-                botonAmarillo("Configurar") { bienvenidaVista = true }
+                botonAmarillo("Configurar", tema: tema) { bienvenidaVista = true }
             }
             Text("Las claves, el firmware y las carpetas se quedan en este dispositivo.")
                 .font(.caption)
@@ -220,8 +273,19 @@ struct ConfiguracionInicialView: View {
 
     // MARK: Tarjeta del paso
 
-    private var tarjetaPaso: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func tarjetaPaso(tema: TemaPeanuts) -> some View {
+        // Efectivo una vez (r193-07.10):
+        // el get del interruptor, el
+        // texto bajo él y la pastilla
+        // releían respondido/permitido
+        // de UserDefaults en cada
+        // render del paso 5. Se liga
+        // aquí y la pastilla lo recibe;
+        // Continuar sigue leyendo lo
+        // vigente al tocar, como antes.
+        let efectivoKits = paso == 5
+            ? buscarKitsEfectivo : false
+        return VStack(alignment: .leading, spacing: 12) {
             Label(tituloPaso, systemImage: iconoPaso)
                 .font(.title3.bold())
                 .foregroundStyle(tema.texto)
@@ -230,22 +294,22 @@ struct ConfiguracionInicialView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if paso == 5 && !tienda.configuracion.carpetaElegida {
                 // Sin carpeta no se puede terminar: se dice aquí,
-                // no se salta al paso 4 sin explicación al tocar
+                // no se salta al paso 3 sin explicación al tocar
                 // Continuar.
                 Text("Falta tu carpeta de juegos: sin ella no se puede "
-                     + "terminar. Vuelve al paso 4 y elígela.")
+                     + "terminar. Vuelve al paso 3 y elígela.")
                     .font(.subheadline.bold())
                     .foregroundStyle(tema.peligro)
             }
             if paso == 5 {
                 Toggle(isOn: Binding(
-                    get: { buscarKitsEfectivo },
+                    get: { efectivoKits },
                     set: { buscarKits = $0
                            buscarKitsTocado = true })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Buscar kits nuevos").bold()
                             .foregroundStyle(tema.texto)
-                        Text("Una vez al día en Wi-Fi, desde peanuts-kits en GitHub")
+                        Text("Una vez al día en una red sin coste ni datos reducidos, desde peanuts-kits en GitHub")
                             .font(.caption)
                             .foregroundStyle(tema.texto2)
                     }
@@ -257,13 +321,18 @@ struct ConfiguracionInicialView: View {
                             || FeedKits.permitido
                     }
                 }
-                Text(buscarKitsEfectivo
-                     ? "Cada kit viene firmado y la app lo comprueba antes de usarlo."
+                // Sin prometer firma (r246-08.1): el
+                // feed puede traer un kit sin firmar
+                // (tier 2) y entonces pide otro sí, como
+                // ya dice la nota de Ajustes › App.
+                Text(efectivoKits
+                     ? "Cada kit se comprueba antes de usarlo; si no viene firmado, te pedirá otro sí antes de instalarlo."
                      : "No se descarga nada. Puedes encenderlo luego en Ajustes, en App.")
                     .font(.caption)
                     .foregroundStyle(tema.texto2)
             }
-            if let pastilla = pastillaPaso {
+            if let pastilla = pastillaPaso(
+                efectivoKits: efectivoKits) {
                 Label(pastilla, systemImage: "checkmark.circle.fill")
                     .font(.subheadline.bold())
                     .foregroundStyle(tema.hoja)
@@ -282,8 +351,8 @@ struct ConfiguracionInicialView: View {
         switch paso {
         case 1: return "Permitir el acceso a archivos"
         case 2: return "Añade tus claves"
-        case 3: return "Añade tu firmware"
-        case 4: return "¿Dónde están tus juegos?"
+        case 3: return "¿Dónde están tus juegos?"
+        case 4: return "Añade tu firmware"
         default: return "¿Mantener tus juegos al día?"
         }
     }
@@ -292,8 +361,8 @@ struct ConfiguracionInicialView: View {
         switch paso {
         case 1: return "folder"
         case 2: return "key.fill"
-        case 3: return "cpu"
-        case 4: return "folder.fill"
+        case 3: return "folder.fill"
+        case 4: return "cpu"
         default: return "arrow.triangle.2.circlepath"
         }
     }
@@ -309,33 +378,51 @@ struct ConfiguracionInicialView: View {
             return "El prod.keys de tu propia consola. La app abre con él tus archivos "
                  + "NSP y XCI; nunca sale de este dispositivo."
         case 3:
-            return "Los juegos toman de él sus fuentes y los Miis sus piezas. "
-                 + "La misma versión que tus claves. Puede ser una carpeta o un .zip."
-        case 4:
             return "La carpeta con archivos NSP, NSZ, XCI, XCZ, .nup o carpetas volcadas. "
                  + "Esta traducción guarda una carpeta de juegos (el original "
-                 + "admite varias); mete ahí también actualizaciones y DLC."
+                 + "admite varias); mete ahí también actualizaciones y DLC. "
+                 + "Si el selector no te muestra tu carpeta, usa la de la "
+                 + "app en Archivos y copia ahí tus juegos."
+        case 4:
+            return "Los juegos toman de él sus fuentes y los Miis sus piezas. "
+                 + "La misma versión que tus claves. Puede ser una carpeta o un .zip."
         default:
             return "Los juegos nuevos y las correcciones llegan como kits de construcción "
                  + "pequeños, sin actualizar la app. La app pregunta antes de cambiar un juego."
         }
     }
 
-    private var pastillaPaso: String? {
+    private func pastillaPaso(
+        efectivoKits: Bool) -> String? {
         let c = tienda.configuracion
         switch paso {
         case 1: return c.accesoConfirmado ? "Acceso a archivos permitido" : nil
         case 2: return c.nombreClaves.map { "Claves añadidas: \($0)" }
-        case 3: return c.nombreFirmware.map { "Firmware añadido: \($0)" }
-        case 4: return c.nombreCarpetaJuegos.map { "Carpeta elegida: \($0)" }
+        case 3: return c.nombreCarpetaJuegos.map { "Carpeta elegida: \($0)" }
+        case 4: return c.nombreFirmware.map { "Firmware añadido: \($0)" }
         default:
             // La pastilla es lo guardado, no el interruptor
             // sin guardar: si el jugador lo cambió y aún no
             // tocó Continuar, decir «Buscará/No buscará»
             // según el valor viejo mentía (r34).
-            return FeedKits.respondido
-                && buscarKitsEfectivo == FeedKits.permitido
-                ? (FeedKits.permitido
+            // Leídos una vez (r190-07.4):
+            // respondido/permitido son
+            // UserDefaults y se leían hasta
+            // cinco veces por render entre
+            // la guarda, el efectivo y la
+            // rama. Con respondido, el
+            // efectivo sin tocar es el
+            // permitido. Misma pastilla.
+            guard FeedKits.respondido else { return nil }
+            let permitido = FeedKits.permitido
+            // El efectivo ligado en la
+            // tarjeta (r193-07.10): con
+            // respondido, sin tocar es el
+            // permitido y tocado es lo del
+            // jugador, como se recalculaba.
+            let efectivo = efectivoKits
+            return efectivo == permitido
+                ? (permitido
                    ? "Buscará kits nuevos"
                    : "No buscará kits nuevos")
                 : nil
@@ -344,12 +431,12 @@ struct ConfiguracionInicialView: View {
 
     // MARK: Botones
 
-    private var botones: some View {
+    private func botones(tema: TemaPeanuts) -> some View {
         VStack(spacing: 12) {
             HStack {
-                botonCerrarReabierta
+                botonCerrarReabierta(tema: tema)
                 if paso > 1 {
-                    Button("Atrás") { tienda.retrocederPaso() }
+                    Button("Atrás") { tienda.retrocederPaso(desde: paso) }
                         .foregroundStyle(tema.acento)
                         // Objetivo 44 pt (r90): texto plano
                         // fuera de Form, ~22 pt de alto.
@@ -357,8 +444,8 @@ struct ConfiguracionInicialView: View {
                         .contentShape(Rectangle())
                 }
                 Spacer()
-                if (paso == 2 || paso == 3) && !tienda.configuracion.pasoHecho(paso) {
-                    Button("Más tarde") { tienda.avanzarPaso() }
+                if (paso == 2 || paso == 4) && !tienda.configuracion.pasoHecho(paso) {
+                    Button("Más tarde") { tienda.avanzarPaso(desde: paso) }
                         .foregroundStyle(tema.acento)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -370,58 +457,74 @@ struct ConfiguracionInicialView: View {
             // en el primer arranque.
             if tamanoTexto.isAccessibilitySize {
                 VStack(alignment: .trailing, spacing: 10) {
-                    botonPrincipal
+                    botonPrincipal(tema: tema)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
                 HStack {
                     Spacer()
-                    botonPrincipal
+                    botonPrincipal(tema: tema)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var botonPrincipal: some View {
+    private func botonPrincipal(tema: TemaPeanuts) -> some View {
         switch paso {
         case 1:
-            botonAmarillo("Continuar") { tienda.confirmarAccesoArchivos() }
+            botonAmarillo("Continuar", tema: tema) { tienda.confirmarAccesoArchivos() }
         case 2:
             botonAmarillo(tienda.configuracion.clavesImportadas
                           ? "Elegir otro prod.keys" : "Elegir prod.keys",
-                          icono: "key.fill") { abrir(.claves) }
+                          icono: "key.fill", tema: tema) { abrir(.claves) }
             if tienda.configuracion.clavesImportadas {
-                botonAmarillo("Continuar") { tienda.avanzarPaso() }
+                botonAmarillo("Continuar", tema: tema) { tienda.avanzarPaso(desde: paso) }
             }
         case 3:
-            botonAmarillo(tienda.configuracion.firmwareImportado
-                          ? "Elegir otro" : "Elegir firmware") { abrir(.firmware) }
-            if tienda.configuracion.firmwareImportado {
-                botonAmarillo("Continuar") { tienda.avanzarPaso() }
-            }
-        case 4:
             botonAmarillo(tienda.configuracion.carpetaElegida
                           ? "Usar otra carpeta" : "Añadir una carpeta",
-                          icono: "folder") { abrir(.carpetaJuegos) }
+                          icono: "folder", tema: tema) { abrir(.carpetaJuegos) }
+            // Salida alternativa del original si el
+            // selector no muestra nada: la carpeta de
+            // la app en Archivos (Documents/Peanuts/
+            // juegos), visible para copiar ahí los
+            // juegos y volver a escanear.
+            Button("Usar la carpeta de la app en Archivos") {
+                usarCarpetaDeLaApp()
+            }
+            .foregroundStyle(tema.acento)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
             if tienda.configuracion.carpetaElegida {
-                botonAmarillo("Continuar") { tienda.avanzarPaso() }
+                botonAmarillo("Continuar", tema: tema) { tienda.avanzarPaso(desde: paso) }
+            }
+        case 4:
+            botonAmarillo(tienda.configuracion.firmwareImportado
+                          ? "Elegir otro" : "Elegir firmware", tema: tema) { abrir(.firmware) }
+            if tienda.configuracion.firmwareImportado {
+                botonAmarillo("Continuar", tema: tema) { tienda.avanzarPaso(desde: paso) }
             }
         default:
-            botonAmarillo("Continuar") {
+            botonAmarillo("Continuar", tema: tema) {
                 // La respuesta se guarda solo si el setup
                 // termina: sin carpeta, Continuar vuelve al
-                // paso 4 y guardar el sí aquí encendía la
+                // paso 3 y guardar el sí aquí encendía la
                 // búsqueda diaria (y su descarga) con el
                 // asistente aún sin terminar, contra el
                 // «se guarda con Continuar» de este paso.
-                if tienda.configuracion.carpetaElegida {
+                // Completar primero (r217-07.3): guardar
+                // el permiso antes dejaba un intermedio
+                // con la búsqueda encendida y el
+                // asistente sin terminar si la app moría
+                // entre los dos guardados.
+                tienda.completarConfiguracion()
+                if tienda.configuracion.completada {
                     // Sin tocar el interruptor manda
                     // lo guardado ahora, no el espejo
                     // de cuando nació la vista.
                     FeedKits.permitir(buscarKitsEfectivo)
                 }
-                tienda.completarConfiguracion()
             }
         }
     }
@@ -438,7 +541,8 @@ struct ConfiguracionInicialView: View {
     /// Continuar no guarda su interruptor, como
     /// antes. En el primer arranque no sale: ahí
     /// terminar sí exige la carpeta.
-    @ViewBuilder private var botonCerrarReabierta: some View {
+    @ViewBuilder private func botonCerrarReabierta(
+        tema: TemaPeanuts) -> some View {
         if tienda.configuracion.reabiertaManual {
             Button("Cerrar") {
                 tienda.configuracion.completada = true
@@ -452,12 +556,39 @@ struct ConfiguracionInicialView: View {
         }
     }
 
+    /// Carpeta de juegos dentro de la carpeta visible
+    /// de la app (Archivos › Peanuts › juegos): se
+    /// crea si falta y se registra como la elegida,
+    /// igual que una del selector.
+    private func usarCarpetaDeLaApp() {
+        guard let visible = RutasJuego.visible else {
+            tienda.aviso = "iOS no dio la carpeta de "
+                + "documentos de la app. Elige tu carpeta "
+                + "de juegos con el selector."
+            return
+        }
+        let carpeta = visible.appendingPathComponent(
+            "juegos", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: carpeta,
+                withIntermediateDirectories: true)
+        } catch {
+            tienda.aviso = "No se pudo crear la carpeta "
+                + "de la app en Archivos. Elige tu carpeta "
+                + "de juegos con el selector."
+            return
+        }
+        tienda.registrarCarpetaJuegos(carpeta)
+    }
+
     private func abrir(_ nuevo: Selector) {
         destino = nuevo
         selector = nuevo
     }
 
     private func botonAmarillo(_ titulo: String, icono: String? = nil,
+                               tema: TemaPeanuts,
                                accion: @escaping () -> Void) -> some View {
         Button(action: accion) {
             HStack(spacing: 6) {

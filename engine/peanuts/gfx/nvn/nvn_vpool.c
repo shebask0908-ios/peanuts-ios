@@ -18,6 +18,7 @@
 // vp_host_page() (getpagesize; the harness simulates 16 KiB), the Peanuts pc_use/shp_bind census in MapVirtual, and the
 // stale-pool-safe vpool_at. vpool_taken/vshadow_drop_phys are called from the pool/texture/event/command-memory paths.
 #include "nvn_internal.h"
+uint64_t nvn_pool_live(const void *pool, unsigned *flags, int *sparse);   /* r149 (03-4): nvn_pool.c */
 typedef void (*nvn_buffer_range_fn)(uint64_t addr, uint64_t size);
 typedef int (*nvn_buffer_range_test)(uint64_t addr, uint64_t size);
 #ifndef MIN
@@ -58,11 +59,14 @@ VP_WEAK uint64_t mtl_gpu_write_fence_since(uint64_t, uint64_t, uint64_t);
 #define mtl_last_fence() (mtl_last_fence ? mtl_last_fence() : 0)
 #define mtl_active_fence() (mtl_active_fence ? mtl_active_fence() : 0)
 #define mtl_gpu_write_fence_since(lo, n, s) (mtl_gpu_write_fence_since ? mtl_gpu_write_fence_since(lo, n, s) : 0)
+/* r146 (03-3): la tabla de shadow copies crecia con die() ante
+ * mappings guest sin fin. NULL = sin crecer (la tabla vieja queda
+ * intacta); el llamante descarta la entrada nueva. */
 static void *grow_pool_table(void *table, size_t *cap, size_t elem_size, size_t initial, const char *name) {
-    if (*cap > SIZE_MAX / elem_size / 2) die("%s table capacity overflow", name);
+    if (*cap > SIZE_MAX / elem_size / 2) { LOG("[RED] %s table: capacity overflow; the entry is dropped", name); return NULL; }
     size_t next = *cap ? 2 * *cap : initial;
     void *grown = realloc(table, next * elem_size);
-    if (!grown) die("%s table allocation failed", name);
+    if (!grown) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] %s table: no host memory to grow; the entry is dropped", name); return NULL; }
     *cap = next;
     return grown;
 }
@@ -138,7 +142,7 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
 struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np, snap_n; uint64_t snap_fence, snap_sub, map_done, map_active; uint8_t untracked, map_check; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only while GPU-written, reclaimed once idle behind g_done; map_check: recheck src on submit thread when mapped while GPU work was active
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, run_cap, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; uintptr_t sh_src_lo, sh_src_hi; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table; sh_src_*: bbox (sobreaproximada) de los src de sh, r148 (03-6)
 struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp, g_nvp_oversized;   // the pools with a range of their own, sorted by base, under g_vp_mu
@@ -170,6 +174,49 @@ static inline int vpool_outside_bbox(uint64_t lo, uint64_t hi) {
     return s1 == s2 && (hi <= min_lo || lo >= max_hi);
 }
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
+/* r149 (03-4): conjunto de vpool vivos por puntero, para validar un
+ * vp leido de un objeto pool guest sin desreferenciarlo: antes un vp
+ * forjado se escribia (vpool_taken), se liberaba (vpool_release) o
+ * se mapeaba sobre el (MapVirtual) solo con el magic POOL. Hash
+ * abierto con tumbas; sin memoria para crecer se apaga y la
+ * validacion escanea g_vp comparando punteros. */
+static struct vpool **g_vp_known; static size_t g_vp_known_cap, g_vp_known_used; static int g_vp_known_off; static uint64_t g_vp_known_seed;
+static size_t vpool_known_slot(const struct vpool *v) { uint64_t x=(uint64_t)(uintptr_t)v ^ g_vp_known_seed; x^=x>>30; x*=0xbf58476d1ce4e5b9ull; x^=x>>27; x*=0x94d049bb133111ebull; x^=x>>31; return (size_t)x & (g_vp_known_cap-1); }
+static void vpool_known_add(struct vpool *v) {   // caller holds g_vp_mu
+    if (g_vp_known_off) return;
+    if (!g_vp_known_cap || (g_vp_known_used+1)*10 >= g_vp_known_cap*7) {
+        size_t ncap = g_vp_known_cap ? g_vp_known_cap*2 : 128;
+        struct vpool **nt = calloc(ncap, sizeof *nt);
+        if (!nt) { g_vp_known_off = 1; LOG8("[RED] virtual pool table: no memory to grow; validation scans the live pools"); return; }   /* r188 (03-6): apagado mudo */
+        if (!g_vp_known_seed) arc4random_buf(&g_vp_known_seed, sizeof g_vp_known_seed);
+        struct vpool **ot = g_vp_known; size_t ocap = g_vp_known_cap, live = 0;
+        g_vp_known = nt; g_vp_known_cap = ncap;
+        for (size_t k = 0; k < ocap; k++) if (ot[k] && ot[k] != (struct vpool *)1) { size_t i = vpool_known_slot(ot[k]); while (g_vp_known[i]) i = (i+1) & (g_vp_known_cap-1); g_vp_known[i] = ot[k]; live++; }
+        g_vp_known_used = live; free(ot);
+    }
+    size_t i = vpool_known_slot(v), tomb = SIZE_MAX;
+    for (size_t k = 0; k < g_vp_known_cap; k++) {
+        if (g_vp_known[i] == (struct vpool *)1) { if (tomb == SIZE_MAX) tomb = i; }
+        else if (!g_vp_known[i]) { size_t at = tomb != SIZE_MAX ? tomb : i; g_vp_known[at] = v; if (tomb == SIZE_MAX) g_vp_known_used++; return; }
+        else if (g_vp_known[i] == v) return;
+        i = (i+1) & (g_vp_known_cap-1);
+    }
+    if (tomb != SIZE_MAX) g_vp_known[tomb] = v; else { g_vp_known_off = 1; LOG8("[RED] virtual pool table full: validation scans the live pools"); }   /* r188 (03-6) */
+}
+static void vpool_known_del(struct vpool *v) {   // caller holds g_vp_mu
+    if (g_vp_known_off || !g_vp_known_cap) return;
+    size_t i = vpool_known_slot(v);
+    for (size_t k = 0; k < g_vp_known_cap; k++) { if (!g_vp_known[i]) return; if (g_vp_known[i] == v) { g_vp_known[i] = (struct vpool *)1; return; } i = (i+1) & (g_vp_known_cap-1); }
+}
+static int vpool_known_locked(const struct vpool *v, const pool_t *identity) {   // caller holds g_vp_mu; no desreferencia v hasta probarlo vivo
+    if (!v) return 0;
+    int found = 0;
+    if (!g_vp_known_off && g_vp_known_cap) {
+        size_t i = vpool_known_slot(v);
+        for (size_t k = 0; k < g_vp_known_cap; k++) { if (!g_vp_known[i]) break; if (g_vp_known[i] == v) { found = 1; break; } i = (i+1) & (g_vp_known_cap-1); }
+    } else for (int k = 0; k < g_nvp; k++) if (g_vp[k] == v) { found = 1; break; }
+    return found && (!identity || v->pool == identity);
+}
 static int vpool_first_ending_after(uint64_t lo) {   // caller holds g_vp_mu: first pool with base + len > lo (g_vp reservations are disjoint and sorted by base)
     int l = 0, r = g_nvp;
     while (l < r) {
@@ -192,8 +239,15 @@ _Atomic uint64_t g_nvn_vp_gen;   // bumped per mapping request (also read inline
 typedef struct { uint64_t lo, hi; } vp_backing_span;
 static vp_backing_span *g_vp_backing;
 static int g_vp_backing_n, g_vp_backing_cap;
+/* r147 (03-3): spans fisicos disjuntos en orden descendente
+ * insertaban desplazando la cola y se retenian para siempre:
+ * O(n^2) con n de mapeos guest. Tope con fusion de pares: el uso
+ * es conservador (solape = camino seguro), sobreaproximar solo
+ * degrada a ese camino. */
+enum { VP_BACKING_MAX = 8192 };
 static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_vp_mu
     if (g_vp_backing_n < 0 || lo >= hi) return;
+    for (;;) {
     int first = 0, hi_i = g_vp_backing_n;
     while (first < hi_i) {
         int mid = first + (hi_i - first) / 2;
@@ -212,9 +266,18 @@ static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_v
         g_vp_backing = nb;
         g_vp_backing_cap = ncap;
     }
+    if (first == end && g_vp_backing_n >= VP_BACKING_MAX) {
+        int w = 0;
+        for (int r = 0; r < g_vp_backing_n; r += 2)
+            g_vp_backing[w++] = (vp_backing_span){g_vp_backing[r].lo, g_vp_backing[r + 1 < g_vp_backing_n ? r + 1 : r].hi};
+        g_vp_backing_n = w;
+        continue;   // reintentar sobre la tabla fusionada
+    }
     memmove(g_vp_backing + first + 1, g_vp_backing + end, (size_t)(g_vp_backing_n - end) * sizeof *g_vp_backing);
     g_vp_backing[first] = (vp_backing_span){lo, hi};
     g_vp_backing_n += 1 - (end - first);
+    return;
+    }
 }
 // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)
 enum { VNOTE_N = 8192 };
@@ -226,11 +289,15 @@ static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
 // An address in the pool's own range has left the host before its first mapping: an object keeps it (a texture's or event's storage, command memory) or the game was given it (a buffer
 // or texture address, a map). The range then stays, so the first mapping makes the pool sparse rather than giving the range back for an alias (MapVirtual)
 void vpool_taken(const pool_t *o) {
-    if (!o || !o->vp || o->vmode != 0) return;
-    pthread_mutex_lock(&g_vp_mu); if (o->vp && o->vmode == 0) o->vp->taken = 1; pthread_mutex_unlock(&g_vp_mu);
+    /* r131 (03-7): vp/vmode del pool guest en sitio, con llamantes
+     * que solo traen la identidad desde una foto de otro objeto. */
+    pool_t oh; if (!o || plat_mem_read((uint64_t)(uintptr_t)o, &oh, sizeof oh) || oh.magic != MAGIC('P', 'O', 'O', 'L') || !oh.vp || oh.vmode != 0) return;
+    pthread_mutex_lock(&g_vp_mu);
+    pool_t oh2; if (!plat_mem_read((uint64_t)(uintptr_t)o, &oh2, sizeof oh2) && oh2.vp == oh.vp && oh2.vmode == 0 && vpool_known_locked(oh.vp, o)) oh.vp->taken = 1;   /* r149 (03-4): vp forjado no se escribe */
+    pthread_mutex_unlock(&g_vp_mu);
 }
 enum { VRUN_SEG_SHIFT = 22, VRUN_SEG = 1u << VRUN_SEG_SHIFT };   // 4 MiB (= 2 x 2 MiB DMSH_GMEM_HINT_SHIFT): bounds sparse run replacement, dead-predecessor retention, and residency-set churn
-uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
+uint8_t *vpool_reserve(pool_t *o, const pool_t *identity) {   // → the reserved range, or NULL; r132 (03-6): o foto host, v->pool = identidad guest
     if (!(o->flags & 0x200)) return NULL;
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE   // 1 GB: Monster Hunter Rise's buffers stay under 0x20100000 through its opening, its textures (32 GB in) are read through the page table, and 4 GB guest + 1 GB stays near the 5 GB proven on a phone
     uint64_t len = o->size < (1ull << 30) ? o->size : 1ull << 30;
@@ -244,28 +311,49 @@ uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
         void *raw = mmap(NULL, len + align, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (raw != MAP_FAILED) {
             uintptr_t r = (uintptr_t)raw, al = (r + align - 1) & ~((uintptr_t)align - 1);
-            if (al > r) munmap((void *)r, (size_t)(al - r));
+            if (al > r && munmap((void *)r, (size_t)(al - r))) LOG8("[RED] virtual pool alignment head could not be unmapped (errno %d)", errno);   /* r200 (03-9) */
             uintptr_t tail = (r + len + align) - (al + len);
-            if (tail) munmap((void *)(al + len), (size_t)tail);
+            if (tail && munmap((void *)(al + len), (size_t)tail)) LOG8("[RED] virtual pool alignment tail could not be unmapped (errno %d)", errno);   /* r200 (03-9) */
             a = (void *)al;
         }
     }
     if (a == MAP_FAILED) a = mmap(NULL, len, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (a == MAP_FAILED) { LOG("[RED] virtual pool %p: cannot reserve %#llx bytes of address space (errno %d)", (const void *)o, (unsigned long long)len, errno); return NULL; }
+    if (a == MAP_FAILED) { LOG8("[RED] virtual pool %p: cannot reserve %#llx bytes of address space (errno %d)", (const void *)identity, (unsigned long long)len, errno); return NULL; }   /* r162 (03-8): logs de reserva por pool guest sin acotar (este y los tres siguientes) */
+    /* r145 (03-2): el size guest manda en la tabla de paginas: uno
+     * enorme (o que envuelve al sumar 2 MiB) hacia calloc imposible y
+     * die(), aunque el llamante ya acepta NULL (reserva fallida).
+     * Entradas sin envolver; sin memoria = deshacer la reserva y NULL. */
+    uint64_t pt_n = (o->size >> 21) + ((o->size & ((2u << 20) - 1)) != 0);
     struct vpool *v = calloc(1, sizeof *v);
-    if (!v || !(v->pt = calloc((o->size + (2u << 20) - 1) >> 21, sizeof *v->pt))) die("sparse pool allocation failed");
-    v->pool = o; v->base = a; v->len = len; v->size = o->size;
+    if (!v || !(v->pt = calloc(pt_n ? (size_t)pt_n : 1, sizeof *v->pt))) {
+        LOG8("[RED] virtual pool %p: cannot allocate the page table for %#llx bytes; no sparse range", (const void *)identity, (unsigned long long)o->size);
+        if (v) { free(v->pt); free(v); }
+        if (len && munmap(a, (size_t)len)) LOG8("[RED] virtual pool reservation could not be unmapped on failure (errno %d)", errno);   /* r200 (03-9) */
+        return NULL;
+    }
+    v->pool = identity; v->base = a; v->len = len; v->size = o->size;
     pthread_mutex_lock(&g_vp_mu);
-    if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
+    if (g_nvp == g_cvp) {
+        int cap = g_cvp ? 2 * g_cvp : 64;
+        struct vpool **grown = realloc(g_vp, (size_t)cap * sizeof *g_vp);
+        if (!grown) {   /* r145 (03-2): tabla llena/OOM no es die(); la tabla vieja queda intacta */
+            pthread_mutex_unlock(&g_vp_mu);
+            LOG8("[RED] virtual pool %p: cannot grow the sparse pool table; no sparse range", (const void *)identity);
+            free(v->pt); free(v);
+            if (len && munmap(a, (size_t)len)) LOG8("[RED] virtual pool reservation could not be unmapped on failure (errno %d)", errno);   /* r200 (03-9) */
+            return NULL;
+        }
+        g_vp = grown; g_cvp = cap;
+    }
     int ins = vpool_first_ending_after((uint64_t)(uintptr_t)v->base);
     memmove(g_vp + ins + 1, g_vp + ins, (size_t)(g_nvp - ins) * sizeof *g_vp);
-    g_vp[ins] = v; g_nvp++; o->vp = v;
+    g_vp[ins] = v; g_nvp++; o->vp = v; vpool_known_add(v);   /* r149 (03-4) */
     if (v->size > v->len) g_nvp_oversized++;
     vpool_bbox_update_locked();
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     pthread_mutex_unlock(&g_vp_mu);
-    if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
+    if (o->vmode == 2) LOG8("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)identity, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
     return a;
 }
 static void vshadow_free(struct vshadow *e);
@@ -280,7 +368,10 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     mtl_vbuf_drop_range(v->base, v->len);
     mtl_pool_unaddress(v->base, v->len);
     atomic_fetch_add_explicit(&g_unaddr_gen, 1, memory_order_relaxed);
-    munmap(v->base, v->len);
+    /* r200 (03-9): munmap sin comprobar: si fallaba, la reserva
+     * seguia mapeada y accesible con su metadata ya liberada, en
+     * silencio. No se puede deshacer el drop; se dice acotado. */
+    if (munmap(v->base, v->len)) LOG8("[RED] virtual pool %p+%#llx could not be unmapped (errno %d); the range stays mapped", v->base, (unsigned long long)v->len, errno);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
     int idx = vpool_first_ending_after((uint64_t)(uintptr_t)v->base);
     if (idx < g_nvp && g_vp[idx] == v) {
@@ -294,65 +385,113 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
     if (v->nsh) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
-    free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
+    vpool_known_del(v); free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;   /* r149 (03-4) */
 }
 static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
 // Pool finalize: the reservation goes (munmap) with its runs' buffers. The GPU finishes the work submitted so far first: the buffers' deferred release keeps them alive for that
 // work, but not the pages under them, and inaccessible pages under a buffer still in submitted work or in the residency set are a GPU page fault (see vunmap_defer)
-void vpool_release(pool_t *o) { if (o->vp && o->vp->nrun) mtl_finish(); pthread_mutex_lock(&g_vp_mu); if (g_nvun) vunmap_run(0); vpool_drop(o); pthread_mutex_unlock(&g_vp_mu); }
+void vpool_release(pool_t *o, const pool_t *identity) {
+    /* r149 (03-4): vp viene de la foto de un objeto guest; sin probar
+     * que es un vpool vivo de este pool no se desreferencia ni se
+     * libera (antes o->vp->nrun ya leia el puntero forjado). */
+    pthread_mutex_lock(&g_vp_mu);
+    int known = vpool_known_locked(o->vp, identity), nrun = known ? o->vp->nrun : 0;
+    pthread_mutex_unlock(&g_vp_mu);
+    if (!known) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8 /* r164 (03-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] virtual pool %p: vp is not a live sparse pool of it; not released", (const void *)identity); o->vp = NULL; return; }
+    if (nrun) mtl_finish();
+    pthread_mutex_lock(&g_vp_mu);
+    if (vpool_known_locked(o->vp, identity)) { if (g_nvun) vunmap_run(0); vpool_drop(o); }
+    else o->vp = NULL;
+    pthread_mutex_unlock(&g_vp_mu);
+}
 // Mapped runs of a sparse pool: [lo, hi) sorted, disjoint, each lying inside one absolute VRUN_SEG (4 MiB) bucket so adjacent mappings or unmaps replace only the touched segment(s)
 // rather than churning a gigabyte-scale run buffer in g_res and leaving multi-hundred-MB predecessors in the deferred-release queue (GitHub issue #3940). Adjacent runs inside the same
 // 4 MiB bucket still merge, and every bucket boundary aligns with the 2 MiB gmem_map hint chunk so raw global memory keeps O(1) hint hits. Cross-segment direct lookups resolve via
 // REACH_SPAN in nvn_mtl.m. Caller holds g_vp_mu. The runs' pools change in one step (mtl_pool_replace): an address that stays mapped must stay in a pool
 static uint64_t vrun_seg_of(uintptr_t vbase, uint64_t off) { return ((uint64_t)vbase + off) >> VRUN_SEG_SHIFT; }
-static void vrun_set(struct vpool *v, uint64_t lo, uint64_t hi, int mapped) {
-    if (lo >= hi) return;
+/* r147 (03-4): antes cada MapVirtual/Unmap reconstruia la lista
+ * entera de runs (asignaciones de nrun+nseg y copia de todos):
+ * mapear k runs disjuntos uno a uno era O(k^2), y sin memoria era
+ * die(). Ahora solo se toca el tramo afectado (busqueda binaria,
+ * fusion por segmento como antes) y se empalma en la lista con
+ * capacidad geometrica; sin memoria se devuelve 0 sin tocar la
+ * lista ni el replay. El desplazamiento de la cola en inserciones
+ * descendentes sigue siendo O(nrun) por operacion (memmove de
+ * 16 B/run), declarado parcial en el informe. */
+static int vrun_set(struct vpool *v, uint64_t lo, uint64_t hi, int mapped) {
+    if (lo >= hi) return 1;
     uintptr_t vbase = (uintptr_t)v->base;
     uint64_t s0 = vrun_seg_of(vbase, lo), s1 = vrun_seg_of(vbase, hi - 1);
     size_t nseg = mapped ? (size_t)(s1 - s0 + 1) : 2;
-    struct vrun *nl = malloc(((size_t)v->nrun + nseg + 2) * sizeof *nl);
-    const void **del = malloc(((size_t)v->nrun + 1) * sizeof *del);
+    // tramo afectado [k0, k1): runs que se fusionan (mapped) o se parten/borran (unmap)
+    int k0 = 0, k1 = v->nrun;
+    {   int l = 0, r = v->nrun;
+        while (l < r) { int m = l + (r - l) / 2; if (v->run[m].hi < lo || (!mapped && v->run[m].hi == lo)) l = m + 1; else r = m; }
+        k0 = l;
+        if (mapped) while (k0 < v->nrun && v->run[k0].hi == lo && vrun_seg_of(vbase, v->run[k0].lo) != s0) k0++;
+        l = k0; r = v->nrun;
+        while (l < r) { int m = l + (r - l) / 2; if (v->run[m].lo < hi || (mapped && v->run[m].lo == hi && vrun_seg_of(vbase, v->run[m].lo) == s1)) l = m + 1; else r = m; }
+        k1 = l;
+    }
+    int naff = k1 - k0;
+    struct vrun *mid = malloc((nseg + 2) * sizeof *mid);
+    const void **del = malloc((size_t)(naff + 1) * sizeof *del);
     const void **add = malloc((nseg + 2) * sizeof *add);
     uint64_t *asz = malloc((nseg + 2) * sizeof *asz);
-    if (!nl || !del || !add || !asz) die("sparse pool run list allocation failed");
-    int nn = 0, nd = 0, na = 0;
+    if (!mid || !del || !add || !asz) {
+        free(mid); free(del); free(add); free(asz);
+        LOG8("[RED] virtual pool %p: no host memory for the sparse run list; mapping not registered", (const void *)v->pool);   /* r162 (03-9): logs de runs/sombra por llamada guest sin acotar (este y los dos siguientes) */
+        return 0;
+    }
+    int nmid = 0, nd = 0, na = 0;
     if (!mapped) {
-        for (int k = 0; k < v->nrun; k++) {
+        for (int k = k0; k < k1; k++) {
             uint64_t a = v->run[k].lo, b = v->run[k].hi;
-            if (b <= lo || a >= hi) { nl[nn++] = (struct vrun){a, b}; continue; }
             del[nd++] = v->base + a;
-            if (a < lo) { nl[nn++] = (struct vrun){a, lo}; add[na] = v->base + a; asz[na++] = lo - a; }
-            if (b > hi) { nl[nn++] = (struct vrun){hi, b}; add[na] = v->base + hi; asz[na++] = b - hi; }
+            if (a < lo) { mid[nmid++] = (struct vrun){a, lo}; add[na] = v->base + a; asz[na++] = lo - a; }
+            if (b > hi) { mid[nmid++] = (struct vrun){hi, b}; add[na] = v->base + hi; asz[na++] = b - hi; }
         }
-        mtl_vbuf_drop_range(v->base + lo, hi - lo);
     } else {
-        int k = 0;
+        int k = k0;
         for (uint64_t s = s0; s <= s1; s++) {
             uint64_t slo = (s << VRUN_SEG_SHIFT) > (uint64_t)vbase ? (s << VRUN_SEG_SHIFT) - (uint64_t)vbase : 0;
             uint64_t shi = ((s + 1) << VRUN_SEG_SHIFT) - (uint64_t)vbase;
             uint64_t clo = lo > slo ? lo : slo, chi = hi < shi ? hi : shi;
             uint64_t mlo = clo, mhi = chi;
-            while (k < v->nrun) {
+            while (k < k1) {
                 uint64_t a = v->run[k].lo, b = v->run[k].hi;
-                uint64_t sa = vrun_seg_of(vbase, a);
-                if (sa > s || (sa == s && a > chi)) break;
-                if (sa < s || b < clo) { nl[nn++] = (struct vrun){a, b}; k++; continue; }
+                if (vrun_seg_of(vbase, a) > s) break;
                 del[nd++] = v->base + a;
                 if (a < mlo) mlo = a;
                 if (b > mhi) mhi = b;
                 k++;
             }
-            nl[nn++] = (struct vrun){mlo, mhi};
+            mid[nmid++] = (struct vrun){mlo, mhi};
             add[na] = v->base + mlo;
             asz[na++] = mhi - mlo;
         }
-        while (k < v->nrun) nl[nn++] = v->run[k++];
     }
+    int nn = v->nrun - naff + nmid;
+    if (nn > v->run_cap) {
+        int cap = v->run_cap ? v->run_cap : 64;
+        while (cap < nn) cap *= 2;
+        struct vrun *grown = realloc(v->run, (size_t)cap * sizeof *grown);
+        if (!grown) {
+            free(mid); free(del); free(add); free(asz);
+            LOG8("[RED] virtual pool %p: no host memory to grow the sparse run list; mapping not registered", (const void *)v->pool);
+            return 0;
+        }
+        v->run = grown; v->run_cap = cap;
+    }
+    if (!mapped) mtl_vbuf_drop_range(v->base + lo, hi - lo);
     if (nd || na) mtl_pool_replace(del, nd, add, asz, na);
+    memmove(v->run + k0 + nmid, v->run + k1, (size_t)(v->nrun - k1) * sizeof *v->run);
+    memcpy(v->run + k0, mid, (size_t)nmid * sizeof *mid);
+    free(mid); free(del); free(add); free(asz);
     if (nn && !v->alias_reg) { mtl_sparse_alias_delta(1); v->alias_reg = 1; }
-    free(del); free(add); free(asz);
     if (nn > v->nrun && nn >= 1024 && !(nn & (nn - 1))) LOG("[nvn] virtual pool %p: %d separate mapped runs", (const void *)v->pool, nn);
-    free(v->run); v->run = nl; v->nrun = nn;
+    v->nrun = nn;
+    return 1;
 }
 // Page table of a sparse pool (see above). Caller holds g_vp_mu
 static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
@@ -400,6 +539,19 @@ int nvn_vpool_unmapped(uint64_t a) {
     }
     pthread_mutex_unlock(&g_vp_mu); return r;
 }
+/* r147 (03-8): un MapVirtual guest enorme asignaba leaves de la
+ * tabla de paginas dentro de vpt_set y sin memoria era die(), con
+ * el alias ya puesto. Las leaves se pre-reservan antes de tocar
+ * nada (vpool_map) y vpt_set ya no muere: sin leaf, la pagina
+ * queda sin mapear en la tabla y se loguea una vez. */
+static int vpt_ensure(struct vpool *v, uint64_t voff, uint64_t size) {
+    for (uint64_t o = voff & ~0x1FFFFFull; o < voff + size; o += 2u << 20) {
+        vpte **l = &v->pt[o >> 21];
+        if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) return 0;
+        if (o > UINT64_MAX - (2u << 20)) break;
+    }
+    return 1;
+}
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
     if (phys) vpool_note_backing((uint64_t)(uintptr_t)phys, (uint64_t)(uintptr_t)phys + size);
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
@@ -409,7 +561,12 @@ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t
     for (uint64_t o = 0; o < size; o += 0x1000) {
         vpte **l = &v->pt[(voff + o) >> 21];
         if (!*l && !phys) continue;   // never mapped: stays unmapped
-        if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
+        if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) {
+            static _Atomic int said;
+            if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+                LOG("[RED] sparse pool page table: no host memory for a leaf; those pages stay unmapped in the table");
+            continue;
+        }
         vpte *e = &(*l)[((voff + o) >> 12) & (VPT_LEAF - 1)]; *e = (vpte){phys ? phys + o : NULL, gen, phys ? 1u : e->live};
     }
 }
@@ -425,7 +582,7 @@ static struct { struct vpool *v; uint64_t off, len, gen, fence; } g_vun[VUNMAP_N
 static _Atomic uint64_t g_vp_kept, g_vp_waits, g_vp_released, g_vp_unmap_lost;
 static void vunmap_defer(struct vpool *v, uint64_t off, uint64_t len) {
     if (g_nvun == VUNMAP_N) { atomic_fetch_add(&g_vp_unmap_lost, 1); return; }   // full: these pages stay kept (safe; a later mapping over them waits)
-    g_vun[g_nvun++] = (typeof(g_vun[0])){v, off, len, atomic_load(&g_vp_gen), mtl_last_fence() + 1};
+    g_vun[g_nvun++] = (__typeof__(g_vun[0])){v, off, len, atomic_load(&g_vp_gen), mtl_last_fence() + 1};
 }
 static void vunmap_run(int all) {   // caller holds g_vp_mu; all: the pool is going (the GPU has finished, see vpool_release)
     uint64_t done = mtl_completed_fence(), pg = vp_host_page();
@@ -462,11 +619,11 @@ static uint8_t *vshadow_phys_alias(const uint8_t *src, uint64_t size, uint8_t **
         // unclaimed. Fall back to the source itself, as when the remap
         // failed, and drop the alias.
         static _Atomic int nred;
-        if (atomic_fetch_add(&nred, 1) < 8) LOG("[RED] shadow alias of %#lx+%#zx is not writable (errno %d): writeback goes to the source", (unsigned long)lo, (size_t)(hi - lo), errno);
+        if (atomic_load(&nred) < 8 && atomic_fetch_add(&nred, 1) < 8 /* r164 (03-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] shadow alias of %#lx+%#zx is not writable (errno %d): writeback goes to the source", (unsigned long)lo, (size_t)(hi - lo), errno);
 #if defined(__APPLE__)
-        vm_deallocate(mach_task_self(), (vm_address_t)to, (vm_size_t)(hi - lo));
+        if (vm_deallocate(mach_task_self(), (vm_address_t)to, (vm_size_t)(hi - lo)) != KERN_SUCCESS) LOG8("[RED] shadow alias could not be deallocated");   /* r200 (03-9) */
 #else
-        munmap(to, hi - lo);
+        if (munmap(to, hi - lo)) LOG8("[RED] shadow alias could not be unmapped (errno %d)", errno);   /* r200 (03-9) */
 #endif
         *base_out = NULL; *len_out = 0; return (uint8_t *)src;
     }
@@ -491,7 +648,7 @@ static void vshadow_free(struct vshadow *e) {
     if (e->untracked) { atomic_fetch_sub(&g_sh_untracked, 1); e->untracked = 0; }
     if (e->map_check) { atomic_fetch_sub_explicit(&g_sh_map_check, 1, memory_order_release); e->map_check = 0; }
     vshadow_snap_drop(e, vp_host_page());
-    if (e->alias_base) { munmap(e->alias_base, e->alias_len); e->alias_base = NULL; e->alias_len = 0; }
+    if (e->alias_base) { if (munmap(e->alias_base, e->alias_len)) LOG8("[RED] shadow alias %p+%#zx could not be unmapped (errno %d); the range stays mapped", e->alias_base, e->alias_len, errno); e->alias_base = NULL; e->alias_len = 0; }   /* r200 (03-9): idem el alias */
 }
 static struct vshadow vshadow_slice(const struct vshadow *orig, uint64_t voff, uint64_t size) {
     uint64_t pg = vp_host_page();
@@ -505,8 +662,11 @@ static struct vshadow vshadow_slice(const struct vshadow *orig, uint64_t voff, u
         for (uint32_t p = 0; p < np; p++) {
             uint32_t op = (uint32_t)((nbase + (uintptr_t)p * pg - obase) / pg);
             if (op < orig->np && orig->snap[op]) {
-                if (!snap && !(snap = calloc(np, sizeof *snap))) die("sparse pool shadow snapshot table allocation failed");
-                if (!(snap[p] = malloc(pg))) die("sparse pool shadow snapshot page allocation failed");
+                /* r146 (03-4): snapshot sin memoria era die() en un
+                 * MapVirtual guest; la pieza queda sin snapshot
+                 * (como una nunca armada), no muere el proceso. */
+                if (!snap && !(snap = calloc(np, sizeof *snap))) break;
+                if (!(snap[p] = malloc(pg))) continue;
                 memcpy(snap[p], orig->snap[op], pg);
                 snap_n++;
             }
@@ -529,15 +689,29 @@ static size_t vshadow_first(const struct vpool *v, uint64_t lo) {
     }
     return first;
 }
-static void vshadow_room(struct vpool *v) {
-    if (v->nsh == v->csh) v->sh = grow_pool_table(v->sh, &v->csh, sizeof *v->sh, 64, "sparse pool copy");
+static int vshadow_room(struct vpool *v) {   /* r146 (03-3): 0 = sin hueco ni memoria */
+    if (v->nsh < v->csh) return 1;
+    struct vshadow *grown = grow_pool_table(v->sh, &v->csh, sizeof *v->sh, 64, "sparse pool copy");
+    if (!grown) return 0;
+    v->sh = grown;
+    return 1;
 }
 static void vshadow_add(struct vpool *v, struct vshadow entry) {
     size_t at = vshadow_first(v, entry.voff);
-    vshadow_room(v);
+    if (!vshadow_room(v)) { vshadow_free(&entry); return; }   /* r146 (03-3): sin registro, no die(); el alias/snapshot de la entrada se suelta */
+    /* r148 (03-6): insercion ordenada con memmove de la cola: runs
+     * shadow disjuntos en orden descendente de voff era O(nsh^2)
+     * movimientos de 128 B sin tope (cada MapVirtual ya paga mmap+
+     * memcpy, pero el memmove crece sin cota). Queda parcial: la
+     * bbox de src de abajo si evita el escaneo global al soltar el
+     * pool fisico. */
     memmove(v->sh + at + 1, v->sh + at, (v->nsh - at) * sizeof *v->sh);
     v->sh[at] = entry;
     v->nsh++;
+    uintptr_t slo = (uintptr_t)entry.src, shi = slo + (uintptr_t)entry.size;
+    if (shi < slo) shi = UINTPTR_MAX;
+    if (!v->sh_src_hi || slo < v->sh_src_lo) v->sh_src_lo = slo;
+    if (shi > v->sh_src_hi) v->sh_src_hi = shi;
 }
 static void vshadow_cut(struct vpool *v, uint64_t lo, uint64_t hi) {   // drop or trim shadow entries overlapping [lo, hi)
     if (lo >= hi) return;
@@ -560,7 +734,9 @@ static void vshadow_cut(struct vpool *v, uint64_t lo, uint64_t hi) {   // drop o
         vshadow_free(&v->sh[i]);
     }
     size_t np = keep_head + keep_tail;
-    if (np > end - first) vshadow_room(v);
+    if (np > end - first && !vshadow_room(v)) {   /* r146 (03-3): sin hueco para las dos piezas queda la de cabeza; la de cola se suelta */
+        if (keep_tail) { vshadow_free(&right); right.size = 0; keep_tail = 0; np = keep_head; }
+    }
     memmove(v->sh + first + np, v->sh + end, (v->nsh - end) * sizeof *v->sh);
     if (keep_head) v->sh[first] = left;
     if (keep_tail) v->sh[first + keep_head] = right;
@@ -570,18 +746,30 @@ static void vshadow_cut(struct vpool *v, uint64_t lo, uint64_t hi) {   // drop o
 }
 void vshadow_drop_phys(const uint8_t *mem, uint64_t size) {   // physical pool Finalize: release any shadow entries still pointing into [mem, mem + size)
     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed) || !size) return;
-    uintptr_t plo = (uintptr_t)mem, phi = plo + size;
+    /* r148 (03-6): phi y e.src+e.size podian envolver con un size
+     * guest extremo y el solape salia al reves; y se escaneaban
+     * todos los vpools x todos sus shadows en cada Finalize fisico
+     * bajo g_vp_mu (finalizar k pools con n shadows: O(k*n)). La
+     * bbox de src por vpool salta los que no solapan; solo se
+     * recalcula en los escaneados. */
+    uintptr_t plo = (uintptr_t)mem, phi = plo + (uintptr_t)size;
+    if (phi < plo) phi = UINTPTR_MAX;
     int dropped = 0;
     pthread_mutex_lock(&g_vp_mu);
     for (int i = 0; i < g_nvp; i++) { struct vpool *v = g_vp[i];
+        if (!v->nsh || (v->sh_src_hi && (v->sh_src_hi <= plo || v->sh_src_lo >= phi))) continue;
         size_t kept = 0;
+        uintptr_t klo = UINTPTR_MAX, khi = 0;
         for (size_t k = 0; k < v->nsh; k++) { struct vshadow e = v->sh[k];
-            if ((uintptr_t)e.src + e.size <= plo || (uintptr_t)e.src >= phi) { v->sh[kept++] = e; continue; }
+            uintptr_t elo = (uintptr_t)e.src, ehi = elo + (uintptr_t)e.size;
+            if (ehi < elo) ehi = UINTPTR_MAX;
+            if (ehi <= plo || elo >= phi) { v->sh[kept++] = e; if (elo < klo) klo = elo; if (ehi > khi) khi = ehi; continue; }
             atomic_fetch_sub(&g_sh_bytes, e.size);
             for (uint64_t o = 0; o < e.size; o += 0x1000) { vpte *pt = (vpte *)vpt_get(v, e.voff + o); if (pt) pt->shadow = 0; }
             vshadow_free(&e); dropped = 1;
         }
         v->nsh = kept;
+        v->sh_src_lo = kept ? klo : 0; v->sh_src_hi = khi;
     }
     if (dropped) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_vp_mu);
@@ -603,7 +791,7 @@ static int vshadow_map(struct vpool *v, const map_req *r, const uint8_t *src) { 
     // still describe the same virtual range. Replace the bytes and source only.
     const int reuse = vshadow_covers(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
     if (!reuse && mmap(to, r->size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) {
-        LOG("[RED] virtual pool %p: cannot make %#llx+%#llx a shadow copy (errno %d)", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, errno); return 0;
+        LOG8("[RED] virtual pool %p: cannot make %#llx+%#llx a shadow copy (errno %d)", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, errno); return 0;
     }
     vpt_set(v, (uint64_t)r->voff, r->size, src);
     if (v->nsh) vshadow_cut(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
@@ -622,7 +810,7 @@ static int vshadow_map(struct vpool *v, const map_req *r, const uint8_t *src) { 
     atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
     for (uint64_t o = 0; o < r->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, (uint64_t)r->voff + o); if (e) e->shadow = 1; }
     vshadow_written(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
-    if (!reuse) vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1);
+    if (!reuse) (void)vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1);   /* r147 (03-4): sin memoria queda logueado; la sombra ya esta puesta */
     uint64_t end = (uint64_t)r->voff + r->size;
     if (end > v->top) v->top = end;
     uint64_t tot = atomic_fetch_add(&g_sh_bytes, r->size) + r->size;
@@ -657,12 +845,14 @@ static void vshadow_arm_entry(const struct vpool *v, struct vshadow *e, uint64_t
     uint32_t p0 = (uint32_t)(((uintptr_t)e->src + (s0 - e->voff) - sbase) / pg);
     uint32_t p1 = (uint32_t)(((uintptr_t)e->src + (s1 - 1 - e->voff) - sbase) / pg);
     if (!e->snap) {
-        if (!(e->snap = calloc(e->np, sizeof *e->snap))) die("sparse pool shadow snapshot table allocation failed");
+        /* r146 (03-4): armar el snapshot sin memoria era die() en
+         * una escritura GPU guest; sin armar, como nunca tocada. */
+        if (!(e->snap = calloc(e->np, sizeof *e->snap))) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] sparse pool shadow snapshot: no host memory; pages go unarmed"); return; }
         atomic_fetch_add_explicit(&g_sh_snap_bytes, (uint64_t)e->np * sizeof *e->snap, memory_order_relaxed);
     }
     for (uint32_t p = p0; p <= p1 && p < e->np; p++) {
         if (e->snap[p]) continue;
-        if (!(e->snap[p] = malloc(pg))) die("sparse pool shadow snapshot page allocation failed");
+        if (!(e->snap[p] = malloc(pg))) continue;   /* r146 (03-4): esa pagina queda sin armar */
         e->snap_n++;
         atomic_fetch_add_explicit(&g_sh_snap_bytes, pg, memory_order_relaxed);
         uintptr_t plo = sbase + (uintptr_t)p * pg, phi = plo + pg;
@@ -903,6 +1093,13 @@ void nvn_shadow_sync(void) {
 static int req_range_ok(int64_t off, uint64_t size, uint64_t total) {
     return off >= 0 && size <= total && (uint64_t)off <= total - size;
 }
+/* r150 (03-1): foto del pool fisico con mem/size/flags registrados
+ * de pool vivo; la foto guest sola dejaba mapear desde un mem
+ * mutado/forjado de un pool vivo o finalizado. */
+static const pool_t *phys_snap(const void *phys, pool_t *h) {
+    return phys && !plat_mem_read((uint64_t)(uintptr_t)phys, h, sizeof *h) && h->magic == MAGIC('P', 'O', 'O', 'L') &&
+           nvn_pool_registered(phys, &h->mem, &h->size, &h->flags) ? h : NULL;
+}
 static int vpool_overwrites(const struct vpool *v, const map_req *r) {   // does a mapping request put new pages over pages mapped before? Caller holds g_vp_mu
     if (!r->phys || !req_range_ok(r->voff, r->size, v->size)) return 0;
     for (uint64_t o = 0; o < r->size; o += 0x1000) { const vpte *e = vpt_get(v, (uint64_t)r->voff + o); if (e && e->live) return 1; }
@@ -910,7 +1107,7 @@ static int vpool_overwrites(const struct vpool *v, const map_req *r) {   // does
 }
 static int vpool_changes_mapping(const struct vpool *v, const map_req *r) {   // does a remap replace any currently mapped page with a different physical page? Caller holds g_vp_mu
     if (!r->phys || !req_range_ok(r->voff, r->size, v->size)) return 0;
-    const pool_t *ph = (const pool_t *)r->phys;
+    pool_t phh; const pool_t *ph = phys_snap(r->phys, &phh); if (!ph) return 0;   /* r131 (03-4); r150 (03-1) */
     if (!ph->mem || !req_range_ok(r->poff, r->size, ph->size)) return 0;
     const uint8_t *src = ph->mem + r->poff;
     for (uint64_t o = 0; o < r->size; o += 0x1000) {
@@ -923,7 +1120,7 @@ static int vpool_changes_mapping(const struct vpool *v, const map_req *r) {   //
 // advance through the same physical pool. Each request must fit on its own.
 static int vshadow_batch(const struct vpool *v, const map_req *r, int n, map_req *span) {
     if (n < 2 || r->voff < 0 || r->poff < 0 || !r->size) return 1;
-    const pool_t *ph = (const pool_t *)r->phys;
+    pool_t phh; const pool_t *ph = phys_snap(r->phys, &phh);   /* r131 (03-4); r150 (03-1) */
     if (!ph || !ph->mem || !(ph->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return 1;
     uint64_t pg = vp_host_page(), va = r->voff, pa = r->poff;
     if (((va | r->size) & (pg - 1)) || (pa & 0xFFF) || !(((uintptr_t)ph->mem + pa) & (pg - 1))) return 1;
@@ -946,15 +1143,30 @@ static int vshadow_batch(const struct vpool *v, const map_req *r, int n, map_req
 }
 static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp_mu; → 0 on failure
     uint64_t pg = vp_host_page();
-    if (!req_range_ok(r->voff, r->size, v->size)) { LOG("[RED] virtual pool %p: request at %#llx+%#llx is beyond the pool's %#llx", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->size); return 0; }
-    if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG("[RED] virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
-    const pool_t *ph = (const pool_t *)r->phys;
-    if (ph && (!ph->mem || !req_range_ok(r->poff, r->size, ph->size))) { LOG("[RED] virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (const void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
+    if (!req_range_ok(r->voff, r->size, v->size)) { LOG8("[RED] virtual pool %p: request at %#llx+%#llx is beyond the pool's %#llx", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->size); return 0; }
+    if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG8("[RED] virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
+    /* r131 (03-4): el pool fisico guest se leia en sitio (mem/size):
+     * foto host; ilegible/sin magic = no puede suministrar. */
+    pool_t phh; const pool_t *ph = phys_snap(r->phys, &phh);   /* r150 (03-1) */
+    if (r->phys && (!ph || !ph->mem || !req_range_ok(r->poff, r->size, ph->size))) { LOG8("[RED] virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (const void *)v->pool, (const void *)r->phys, (unsigned long long)(ph ? ph->size : 0), (void *)(ph ? ph->mem : NULL), (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
+    if (r->phys && !vpt_ensure(v, (uint64_t)r->voff, r->size)) { LOG8("[RED] virtual pool %p: no host memory for the page table of %#llx+%#llx; mapping refused", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size); return 0; }   /* r147 (03-8) */
     uint8_t *to = v->base + r->voff;
     // Not directly vm_remap-able (beyond reservation, or misaligned to host page): misaligned physical sources with host-page-aligned virtual ranges become per-run shadow copies; others stay in the page table only
     int misaligned = (uint64_t)r->voff + r->size > v->len || (((uintptr_t)to | r->size | (uint64_t)r->voff) & (pg - 1)) ||
                      (ph && (((uintptr_t)ph->mem + (uintptr_t)r->poff) & (pg - 1)));
     if (misaligned && ph && vshadow_map(v, r, ph->mem + r->poff)) return 1;
+    /* r121 (03-2): el alias y su mprotect van antes de tocar la tabla
+     * de paginas y las sombras: si vm_remap/mprotect fallaba, la tabla
+     * ya decia «mapeado» (sparse_copy leia el fisico, unmapped decia
+     * que no) sin run registrado en el replay. */
+    if (!misaligned && r->phys) {
+        uintptr_t from = (uintptr_t)ph->mem + (uintptr_t)r->poff;
+        if (!vp_alias_fixed(to, (const uint8_t *)from, r->size)) { LOG8("[RED] virtual pool remap %#lx -> %p (%#llx bytes) failed (vm_remap/alias backend)", (unsigned long)from, (void *)to, (unsigned long long)r->size); return 0; }
+        if (mprotect(to, r->size, PROT_READ | PROT_WRITE)) {
+            LOG8("[RED] virtual pool alias %p+%#llx is not writable (errno %d): mapping refused", (void *)to, (unsigned long long)r->size, errno);
+            return 0;
+        }
+    }
     vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL);
     if (v->nsh) vshadow_cut(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
     if (misaligned) {
@@ -964,19 +1176,10 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     }
     if (!r->phys) {   // unmap: the pages stay until the work that may use them has completed (see vunmap_defer); the page table says unmapped, so textures read 0 at once
         atomic_fetch_add(&g_vp_kept, 1);
-        vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 0);
-        vunmap_defer(v, (uint64_t)r->voff, r->size); return 1;
+        int rok = vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 0);
+        vunmap_defer(v, (uint64_t)r->voff, r->size); return rok;   /* r147 (03-4) */
     }
-    uintptr_t from = (uintptr_t)ph->mem + (uintptr_t)r->poff;
-    if (!vp_alias_fixed(to, (const uint8_t *)from, r->size)) { LOG("[RED] virtual pool remap %#lx -> %p (%#llx bytes) failed (vm_remap/alias backend)", (unsigned long)from, (void *)to, (unsigned long long)r->size); return 0; }
-    if (mprotect(to, r->size, PROT_READ | PROT_WRITE)) {   // the source may be write-protected by the dirty tracker at this moment; the alias itself is plain memory
-        // A read-only alias would fault guest writes through the virtual
-        // address with no dirty range claiming them: refuse the mapping
-        // truthfully instead of registering a run that cannot be written.
-        LOG("[RED] virtual pool alias %p+%#llx is not writable (errno %d): mapping refused", (void *)to, (unsigned long long)r->size, errno);
-        return 0;
-    }
-    vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1);
+    if (!vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1)) return 0;   /* r147 (03-4): paginas puestas, run sin registrar: fallo declarado, no die() */
     uint64_t end = (uint64_t)r->voff + r->size;
     if (end >> 27 > v->top >> 27) LOG("[nvn] virtual pool %p: mapped up to %#llx (%d runs)", (const void *)v->pool, (unsigned long long)end, v->nrun);
     if (end > v->top) v->top = end;
@@ -984,23 +1187,85 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
 }
 NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappingRequest *rq) {
     if (!p || n < 0 || (n > 0 && !rq)) return 0;   /* r98 */
-    pool_t *o = (pool_t *)p; const map_req *r = (const map_req *)rq;
-    pthread_mutex_lock(&g_vp_mu);
-    if (o->vp && o->vmode == 0 && n > 0) {   // the first mapping decides (see the sparse pools above)
-        int whole = r[0].phys && r[0].voff == 0 && r[0].size == o->size;
-        if (whole && !o->vp->taken) { vpool_drop(o); o->mem = NULL; o->vmode = 1; }
-        else {
-            o->vmode = 2;
-            if (whole) LOG("[nvn] MapVirtual: virtual pool %p (%#llx bytes) gave out addresses of its own range before this first mapping: sparse, its physical pool %p's pages remapped into that range, not aliased",
-                           (void *)o, (unsigned long long)o->size, (const void *)r[0].phys);
+    pool_t *o = (pool_t *)p;
+    /* r121 (03-1): el array rq guest se leia en sitio (n x 0x28) y los
+     * pools virtual/fisico se desreferenciaban sin magic: un rq al final
+     * de una pagina o un phys finalizado/ajeno tumbaba el host o mapeaba
+     * sobre memoria rancia, y la primera llamada decidia vmode (y tiraba
+     * la reserva en la ruta alias) antes de validar ninguna peticion.
+     * Copia acotada, magic de ambos pools y rangos de todas
+     * las peticiones antes de tocar estado. */
+    /* r131 (03-4): magic/size/mem/asked/flags de los pools guest se
+     * leian en sitio: fotos host acotadas (la mutacion de identidad
+     * o->mem/vmode queda como residual de pool probado en
+     * Initialize, r130). */
+    pool_t oh; if (plat_mem_read((uint64_t)(uintptr_t)o, &oh, sizeof oh) || oh.magic != MAGIC('P', 'O', 'O', 'L')) { LOG8("[RED] MapVirtual: pool %p is not an initialized memory pool", (void *)p); return 0; }
+    /* r151 (03-1): el pool virtual propio seguia con mem/size/flags
+     * de la foto guest (r150 registro los fisicos): mutar size/flags
+     * validaba peticiones fuera del pool y anunciaba un rango
+     * forjado en mtl_pool_addressed. Campos registrados. */
+    if (!nvn_pool_registered(p, &oh.mem, &oh.size, &oh.flags)) { LOG8("[RED] MapVirtual: pool %p is not a live pool", (void *)p); return 0; }   /* r149 (03-4): magic forjado no mapea */
+    /* r152 (03-1): no se exigia el flag VIRTUAL registrado: un pool
+     * fisico vivo entraba por la ruta alias, su mem registrado se
+     * movia al storage prestado y Finalize desregistraba ese rango
+     * ajeno (dirty/gpb/flushed/reback del dueno). MapVirtual es solo
+     * de pools virtuales. */
+    if (!(oh.flags & 0x200)) { static _Atomic unsigned said_nv; if (atomic_load_explicit(&said_nv, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said_nv,1,memory_order_relaxed)<8 /* r164 (03-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] MapVirtual: pool %p is not a virtual pool (flags %#x); refused", (void *)p, oh.flags); return 0; }
+    map_req stack_r[16], *heap_r = NULL;
+    map_req *r = stack_r;
+    if (n > 16) { heap_r = malloc((size_t)n * sizeof *heap_r); if (!heap_r) { LOG8("[RED] MapVirtual: %d requests do not fit host memory", n); return 0; } r = heap_r; }
+    if (n && plat_mem_read((uint64_t)(uintptr_t)rq, r, (size_t)n * sizeof *r)) { LOG8("[RED] MapVirtual: the %d mapping requests at %p are not readable", n, (const void *)rq); free(heap_r); return 0; }
+    for (int i = 0; i < n; i++) {
+        pool_t phh; const pool_t *ph = NULL;
+        ph = phys_snap(r[i].phys, &phh);   /* r150 (03-1) */
+        if (r[i].phys && !ph) { LOG8("[RED] MapVirtual: request %d names physical pool %p, not an initialized memory pool", i, (const void *)r[i].phys); free(heap_r); return 0; }
+        if (r[i].phys && !nvn_pool_live(r[i].phys, NULL, NULL)) { LOG8("[RED] MapVirtual: request %d names physical pool %p, not a live pool", i, (const void *)r[i].phys); free(heap_r); return 0; }   /* r149 (03-4) */
+        if (ph && (!ph->mem || !req_range_ok(r[i].voff, r[i].size, oh.size) || !req_range_ok(r[i].poff, r[i].size, ph->size))) {
+            LOG8("[RED] MapVirtual: request %d out of range (virtual %#llx+%#llx / pool %#llx, physical %#llx / pool %#llx)", i,
+                (unsigned long long)r[i].voff, (unsigned long long)r[i].size, (unsigned long long)oh.size, (unsigned long long)r[i].poff, (unsigned long long)ph->size);
+            free(heap_r); return 0;
         }
     }
-    struct vpool *v = o->vmode == 2 ? vpool_of(o) : NULL; int ok = 1, over = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    /* r132 (03-7): la identidad se mutaba en sitio (o->vp/vmode/mem
+     * tras la foto r131): decisiones sobre la foto oh y writeback
+     * acotado por campos; objeto desmapeado a mitad no tumba. */
+    { pool_t fresh; if (!plat_mem_read((uint64_t)(uintptr_t)o, &fresh, sizeof fresh) && fresh.magic == MAGIC('P', 'O', 'O', 'L')) { oh = fresh; (void)nvn_pool_registered(p, &oh.mem, &oh.size, &oh.flags); } }   /* r151 (03-1): vp/vmode/asked de la foto, mem/size/flags registrados */
+    if ((oh.vp && !vpool_known_locked(oh.vp, o)) || (oh.vmode == 2 && !oh.vp)) {   /* r149 (03-4): vp forjado/ausente no se desreferencia ni cae a la ruta alias */
+        pthread_mutex_unlock(&g_vp_mu); free(heap_r);
+        static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8 /* r164 (03-10): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] MapVirtual: virtual pool %p has no live sparse state", (void *)p);
+        return 0;
+    }
+    if (oh.vp && oh.vmode == 0 && n > 0) {   // the first mapping decides (see the sparse pools above)
+        int whole = r[0].phys && r[0].voff == 0 && r[0].size == oh.size;
+        /* r150 (03-5): si una peticion posterior no es contigua con
+         * la primera, soltar la reserva y fallar en alias dejaba el
+         * pool mutado; ese caso es sparse de verdad, no alias. */
+        if (whole && !oh.vp->taken) {
+            pool_t ph0; const pool_t *p0 = phys_snap(r[0].phys, &ph0);
+            uintptr_t base0 = p0 && p0->mem ? (uintptr_t)p0->mem + (uintptr_t)r[0].poff - (uintptr_t)r[0].voff : 0;
+            for (int i = 1; base0 && i < n; i++) {
+                if (!r[i].phys) continue;
+                pool_t phh; const pool_t *ph = phys_snap(r[i].phys, &phh);
+                if (!ph || !ph->mem || (uintptr_t)ph->mem + (uintptr_t)r[i].poff - (uintptr_t)r[i].voff != base0) whole = 0;
+            }
+            if (!base0) whole = 0;
+        }
+        if (whole && !oh.vp->taken) { vpool_drop(&oh); oh.mem = NULL; oh.vmode = 1; nvn_pool_set_mem(p, NULL);   /* r150 (03-1) */
+            if (plat_mem_write((uint64_t)(uintptr_t)o + offsetof(pool_t, vp), &oh.vp, sizeof oh.vp) | plat_mem_write((uint64_t)(uintptr_t)o + offsetof(pool_t, mem), &oh.mem, sizeof oh.mem) | plat_mem_write((uint64_t)(uintptr_t)o + offsetof(pool_t, vmode), &oh.vmode, sizeof oh.vmode)) LOG8("[RED] MapVirtual: the alias vp/mem/vmode writeback is not writable: the guest pool keeps its sparse state"); }   /* r162 (03-1): writeback mudo */
+        else {
+            oh.vmode = 2;
+            if (plat_mem_write((uint64_t)(uintptr_t)o + offsetof(pool_t, vmode), &oh.vmode, sizeof oh.vmode)) LOG8("[RED] MapVirtual: the sparse vmode writeback is not writable: the guest pool still reads undecided");   /* r162 (03-2): writeback mudo */
+            if (whole) LOG8("[nvn] MapVirtual: virtual pool %p (%#llx bytes) gave out addresses of its own range before this first mapping: sparse, its physical pool %p's pages remapped into that range, not aliased",
+                           (void *)o, (unsigned long long)oh.size, (const void *)r[0].phys);   /* r162 (03-10): log por pool guest sin acotar */
+        }
+    }
+    struct vpool *v = oh.vmode == 2 ? vpool_of(&oh) : NULL; int ok = 1, over = 0;
     if (g_nvun) vunmap_run(0);   // pages kept by earlier unmaps whose work has completed
     if (v) {   // new pages over ones mapped before: the GPU may still use the old ones through a buffer made over them, so the submitted work finishes first (see vunmap_defer)
         for (int i = 0; i < n && !over; i++) over = vpool_overwrites(v, &r[i]);
         if (over) {
-            pthread_mutex_unlock(&g_vp_mu); mtl_finish(); uint64_t w = atomic_fetch_add(&g_vp_waits, 1) + 1; pthread_mutex_lock(&g_vp_mu); v = o->vmode == 2 ? vpool_of(o) : NULL;
+            pthread_mutex_unlock(&g_vp_mu); mtl_finish(); uint64_t w = atomic_fetch_add(&g_vp_waits, 1) + 1; pthread_mutex_lock(&g_vp_mu); v = oh.vmode == 2 ? vpool_of(&oh) : NULL;
             if (g_nvun) vunmap_run(0);
             if (w == 1 || !(w & (w - 1))) LOG("[nvn] sparse pools: %llu mapping requests over pages that may be under a live buffer waited for the GPU first (%llu unmaps deferred, %llu host pages released after their work, %d still queued, %llu kept for good: queue full)",
                                              (unsigned long long)w, (unsigned long long)atomic_load(&g_vp_kept), (unsigned long long)atomic_load(&g_vp_released), g_nvun, (unsigned long long)atomic_load(&g_vp_unmap_lost));
@@ -1019,11 +1284,11 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
                 if (ndrop == drop_cap) { \
                     int nc_ = drop_cap * 2; \
                     struct vrun *nb_ = drops == drop_stack ? malloc((size_t)nc_ * sizeof *nb_) : realloc(drops, (size_t)nc_ * sizeof *nb_); \
-                    if (!nb_) die("sparse pool unmap drop list allocation failed"); \
+                    if (!nb_) { static _Atomic int said_drop; if (!atomic_exchange(&said_drop, 1)) LOG("[RED] sparse pool unmap: no host memory for the drop list; a range goes undropped"); } else {   /* r146 (03-5) */ \
                     if (drops == drop_stack) memcpy(nb_, drop_stack, (size_t)ndrop * sizeof *nb_); \
-                    drops = nb_; drop_cap = nc_; \
+                    drops = nb_; drop_cap = nc_; } \
                 } \
-                drops[ndrop++] = (struct vrun){dlo_, dhi_}; \
+                if (ndrop < drop_cap) drops[ndrop++] = (struct vrun){dlo_, dhi_};   /* r146 (03-5): sin hueco, el rango no se anota */ \
             } \
         } \
     } while (0)
@@ -1031,9 +1296,9 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
         map_req span;
         int count = vshadow_batch(v, r + i, n - i, &span);
         if (count > 1) {
-            const pool_t *ph = (const pool_t *)span.phys;
+            pool_t phh; const pool_t *ph = phys_snap(span.phys, &phh);   /* r131 (03-4); r150 (03-1) */
             int chg = over && vpool_changes_mapping(v, &span);
-            if (vshadow_map(v, &span, ph->mem + span.poff)) {
+            if (ph && ph->mem && vshadow_map(v, &span, ph->mem + span.poff)) {
                 if (chg) DROP_ADD((uint64_t)span.voff, (uint64_t)span.voff + span.size);
                 i += count;
                 continue;
@@ -1051,27 +1316,41 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
     if (v) {
         for (int d = 0; d < ndrop; d++) mtl_alias_drop_range(o, vbase, drops[d].lo, drops[d].hi - drops[d].lo);
         if (drops != drop_stack) free(drops);
-        for (int i = 0; i < n; i++) if (r[i].phys && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);   /* r98: no censar rangos inválidos */
-        for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);
-        return (NVNboolean)ok;
+        for (int i = 0; i < n; i++) { pool_t phh; const pool_t *ph = phys_snap(r[i].phys, &phh); if (ph && req_range_ok(r[i].poff, r[i].size, ph->size)) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size); }   /* r151 (03-1): campos registrados, no la foto guest */
+        for (int i = 0; i < n; i++) { pool_t phh; const pool_t *ph = phys_snap(r[i].phys, &phh); if (ph && ph->mem && req_range_ok(r[i].poff, r[i].size, ph->size)) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)ph->mem + r[i].poff, r[i].size); }   /* r151 (03-1) */
+        free(heap_r); return (NVNboolean)ok;
     }
     if (drops != drop_stack) free(drops);
-    for (int i = 0; i < n; i++) {
-        const pool_t *ph = (const pool_t *)r[i].phys;
-        if (!ph) continue;   // Unmapping (null physical pool): the host keeps the storage as is
-        if (!ph->mem) { LOG("[RED] MapVirtual: physical pool %p has no storage", (const void *)ph); return 0; }
-        if (!req_range_ok(r[i].voff, r[i].size, o->size) || !req_range_ok(r[i].poff, r[i].size, ph->size)) { LOG("[RED] MapVirtual: request out of range (virtual %#llx+%#llx / pool %#llx, physical %#llx / pool %#llx)", (unsigned long long)r[i].voff, (unsigned long long)r[i].size, (unsigned long long)o->size, (unsigned long long)r[i].poff, (unsigned long long)ph->size); return 0; }
-        uint8_t *base = ph->mem + r[i].poff - r[i].voff;
-        if (o->mem && o->mem != base) { LOG("[RED] MapVirtual: non-contiguous mapping (true sparse) not implemented: virtual pool %p already maps to %p, this request wants %p", (void *)o, (void *)o->mem, (void *)base); return 0; }
-        if (!o->mem) LOG("[nvn] MapVirtual: the storage of virtual pool %p (%#llx bytes) points at physical pool %p + %#llx", (void *)o, (unsigned long long)o->size, (const void *)ph, (unsigned long long)(r[i].poff - r[i].voff));
-        o->mem = base;
-        // An address may have been given out before it had storage (in the pool's own reserved range). Where none was and the CPU cannot reach the pool, it holds only textures whose
-        // content Metal keeps apart (tex_bytes_elsewhere), so the mapping does not put the physical pool into the raw pool table; a buffer or the pool's address given out later does.
-        if (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) mtl_pool_addressed(o->mem, o->size);
+    /* r150 (03-5): la ruta alias aplicaba peticion a peticion
+     * (oh.mem, writeback y mtl_pool_addressed) y solo despues
+     * descubria una base no contigua: una llamada que devolvia 0
+     * dejaba el pool parcialmente remapeado y anunciado. Primera
+     * pasada de consistencia sin tocar nada; la base se calcula en
+     * uintptr_t (voff > poff formaba un puntero antes del objeto
+     * fisico, UB en C). */
+    uint8_t *cur_mem = oh.mem;
+    for (int pass = 0; pass < 2; pass++) {
+        uint8_t *want = cur_mem;
+        for (int i = 0; i < n; i++) {
+            if (!r[i].phys) continue;   // Unmapping (null physical pool): the host keeps the storage as is
+            pool_t phh; const pool_t *ph = phys_snap(r[i].phys, &phh);
+            if (!ph || !ph->mem) { LOG8("[RED] MapVirtual: physical pool %p has no storage", (const void *)r[i].phys); free(heap_r); return 0; }
+            if (!req_range_ok(r[i].voff, r[i].size, oh.size) || !req_range_ok(r[i].poff, r[i].size, ph->size)) { LOG8("[RED] MapVirtual: request out of range (virtual %#llx+%#llx / pool %#llx, physical %#llx / pool %#llx)", (unsigned long long)r[i].voff, (unsigned long long)r[i].size, (unsigned long long)oh.size, (unsigned long long)r[i].poff, (unsigned long long)ph->size); free(heap_r); return 0; }
+            uint8_t *base = (uint8_t *)((uintptr_t)ph->mem + (uintptr_t)r[i].poff - (uintptr_t)r[i].voff);
+            if (want && want != base) { LOG8("[RED] MapVirtual: non-contiguous mapping (true sparse) not implemented: virtual pool %p already maps to %p, this request wants %p", (void *)o, (void *)want, (void *)base); free(heap_r); return 0; }
+            want = base;
+            if (!pass) continue;
+            if (!cur_mem) LOG8("[nvn] MapVirtual: the storage of virtual pool %p (%#llx bytes) points at physical pool %p + %#llx", (void *)o, (unsigned long long)oh.size, (const void *)r[i].phys, (unsigned long long)(r[i].poff - r[i].voff));
+            oh.mem = base; cur_mem = base; if (plat_mem_write((uint64_t)(uintptr_t)o + offsetof(pool_t, mem), &oh.mem, sizeof oh.mem)) LOG8("[RED] MapVirtual: the alias mem writeback is not writable: the guest pool keeps its old storage");   /* r132 (03-7); r162 (03-3): writeback mudo */
+            nvn_pool_set_mem(p, base);   /* r150 (03-1): el registro sigue al alias */
+            // An address may have been given out before it had storage (in the pool's own reserved range). Where none was and the CPU cannot reach the pool, it holds only textures whose
+            // content Metal keeps apart (tex_bytes_elsewhere), so the mapping does not put the physical pool into the raw pool table; a buffer or the pool's address given out later does.
+            if (oh.asked || !(oh.flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) mtl_pool_addressed(cur_mem, oh.size);   /* r131 (03-4) */
+        }
     }
-    for (int i = 0; i < n; i++) if (r[i].phys && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);
-    for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);
-    return 1;
+    for (int i = 0; i < n; i++) { pool_t phh; const pool_t *ph = phys_snap(r[i].phys, &phh); if (ph && req_range_ok(r[i].poff, r[i].size, ph->size)) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size); }   /* r151 (03-1): campos registrados, no la foto guest */
+    for (int i = 0; i < n; i++) { pool_t phh; const pool_t *ph = phys_snap(r[i].phys, &phh); if (ph && ph->mem && req_range_ok(r[i].poff, r[i].size, ph->size)) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)ph->mem + r[i].poff, r[i].size); }   /* r151 (03-1) */
+    free(heap_r); return 1;
 }
 
 // Whether the host can read n bytes at a guest address: outside a sparse virtual pool always; inside one only where pages are mapped (nvn_mtl.m reads multi-draw counts there)
@@ -1169,7 +1448,18 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {   // caller holds 
     for (int k = 0; k < g_nvp; k++) { v = g_vp[k]; if ((const void *)v->pool == pool && a >= (uint64_t)(uintptr_t)v->base && a < (uint64_t)(uintptr_t)v->base + v->size) return v; }
     return hit;
 }
-int nvn_sparse_pool(const void *pool) { return pool && ((const pool_t *)pool)->vp; }   // no lock: set at Initialize, cleared at the first mapping (an aliased pool) or Finalize; called per texture lookup
+/* r221 (03-1): sparse_pool/log_seq/log_read leian vp en sitio del
+ * objeto guest y lo desreferenciaban (log_seq hasta escribia el
+ * calloc del log en v->log) sin el registro de vivos de r149: un
+ * pool forjado con magic POOL y vp arbitrario era dereferencia y
+ * escritura host. Foto acotada + vpool_known_locked, como
+ * vpool_taken; el vp solo se compara hasta casar. */
+static struct vpool *vpool_live_of_locked(const void *pool) {   // caller holds g_vp_mu
+    pool_t oh;
+    if (!pool || plat_mem_read((uint64_t)(uintptr_t)pool, &oh, sizeof oh) || oh.magic != MAGIC('P', 'O', 'O', 'L')) return NULL;
+    return vpool_known_locked(oh.vp, (const pool_t *)pool) ? oh.vp : NULL;
+}
+int nvn_sparse_pool(const void *pool) { pthread_mutex_lock(&g_vp_mu); int r = vpool_live_of_locked(pool) != NULL; pthread_mutex_unlock(&g_vp_mu); return r; }   /* r221 (03-1): era dereferencia en sitio sin lock ni registro */
 uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
 // The host ranges of the mapping requests after generation *seen, up to the current one, which *seen moves on to: → their count, or -1 when there are more than max or the record
 // no longer holds them all (the caller then takes every sparse texture as changed). Under g_vp_mu, as a request's generation and range are written together
@@ -1384,7 +1674,7 @@ const uint8_t **nvn_sparse_buffer_pages(uint64_t a, uint64_t *n, uint64_t direct
                 for (uint64_t p = (off + direct_end) & ~0xFFFull, run = 0; p < off + *n;) {
                     const vpte *e = vpt_get(v, p);
                     if (e && e->phys) {
-                        if (!pages && !(pages = calloc((size_t)count, sizeof *pages))) die("sparse storage page table allocation failed");
+                        if (!pages && !(pages = calloc((size_t)count, sizeof *pages))) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] sparse storage page table: no host memory; no table"); pthread_mutex_unlock(&g_vp_mu); return NULL; }   /* r146 (03-5): NULL ya es "sin tabla" para el llamante */
                         while (run < (uint64_t)v->nrun && v->run[run].hi <= p) run++;
                         pages[(p - start) >> 12] = run < (uint64_t)v->nrun && v->run[run].lo <= p ? v->base + p : e->phys;
                     }
@@ -1439,13 +1729,15 @@ int nvn_sparse_copy_tbuf(const void *pool, uint64_t a, uint64_t n, uint8_t *dst,
 // g_vp_mu against the game's own mapping calls, and the dirty-page generation it was gated on moves with any guest write. The log starts at the first call. How many requests the pool has had
 // (no lock, called at each look of a texture)
 uint64_t nvn_sparse_log_seq(const void *pool) {
-    struct vpool *v = pool ? ((const pool_t *)pool)->vp : NULL; if (!v) return 0;
-    if (!v->log) { pthread_mutex_lock(&g_vp_mu); if (!v->log && !(v->log = calloc(VLOG_N, sizeof *v->log))) die("sparse pool change log allocation failed"); pthread_mutex_unlock(&g_vp_mu); }
-    return atomic_load_explicit(&v->nlog, memory_order_acquire);
+    pthread_mutex_lock(&g_vp_mu);   /* r221 (03-1): vp vivo probado y usado bajo el lock (un Finalize concurrente lo liberaba tras soltarlo) */
+    struct vpool *v = vpool_live_of_locked(pool); if (!v) { pthread_mutex_unlock(&g_vp_mu); return 0; }
+    if (!v->log && !(v->log = calloc(VLOG_N, sizeof *v->log))) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] sparse pool change log: no host memory; the texture scans instead"); pthread_mutex_unlock(&g_vp_mu); return 0; }   /* r146 (03-5): log_read ya responde -1 sin log */
+    uint64_t n = atomic_load_explicit(&v->nlog, memory_order_acquire);
+    pthread_mutex_unlock(&g_vp_mu); return n;
 }
 // The requests from number *seq on as guest address ranges (lo, hi pairs, at most max); *seq moves past them. -1 when the log no longer holds them or there are more than max: scan the texture
 int nvn_sparse_log_read(const void *pool, uint64_t *seq, uint64_t (*out)[2], int max) {
-    pthread_mutex_lock(&g_vp_mu); struct vpool *v = pool ? ((const pool_t *)pool)->vp : NULL; int n = 0;
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_live_of_locked(pool); int n = 0;   /* r221 (03-1) */
     uint64_t end = v ? atomic_load_explicit(&v->nlog, memory_order_relaxed) : 0;
     if (!v || !v->log || end - *seq > VLOG_N || end - *seq > (uint64_t)max) n = -1;
     else for (uint64_t k = *seq; k < end; k++, n++) { const struct vlog_ent *e = &v->log[k % VLOG_N]; out[n][0] = (uint64_t)(uintptr_t)v->base + e->off; out[n][1] = out[n][0] + e->len; }

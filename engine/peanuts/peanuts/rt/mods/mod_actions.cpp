@@ -23,12 +23,25 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv> // r167 (05-5): std::to_chars below
+#include <cmath> // r116 (05-9): std::isfinite
 #include <format>
 #include <limits>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <ios> // r130 (05-5): std::ios below, not via transitive headers
+#include <mutex> // r127 (05-1): direct, not via transitive headers
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
+#include <vector>
+#include <stddef.h> // r131 (05-1): size_t below, not via transitive headers
+#include <cstddef> // r131 (05-1): std::size_t below, not via transitive headers
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
 #include "core/core.h"
@@ -44,40 +57,48 @@ namespace Core::Mods {
 InputCommon::VirtualGamepad::VirtualButton ParseButton(const std::string& name, bool& ok) {
     using VB = InputCommon::VirtualGamepad::VirtualButton;
     ok = true;
-    if (name == "A")
-        return VB::ButtonA;
-    if (name == "B")
-        return VB::ButtonB;
-    if (name == "X")
-        return VB::ButtonX;
-    if (name == "Y")
-        return VB::ButtonY;
-    if (name == "L")
-        return VB::TriggerL;
-    if (name == "R")
-        return VB::TriggerR;
-    if (name == "ZL")
-        return VB::TriggerZL;
-    if (name == "ZR")
-        return VB::TriggerZR;
-    if (name == "Plus")
-        return VB::ButtonPlus;
-    if (name == "Minus")
-        return VB::ButtonMinus;
-    if (name == "DUp")
-        return VB::ButtonUp;
-    if (name == "DDown")
-        return VB::ButtonDown;
-    if (name == "DLeft")
-        return VB::ButtonLeft;
-    if (name == "DRight")
-        return VB::ButtonRight;
-    // Runtime 25: stick clicks. "L3"/"R3" match the other tokens' short controller-button
-    // naming; "StickL"/"StickR" alias the enum's own names.
-    if (name == "L3" || name == "StickL")
-        return VB::StickL;
-    if (name == "R3" || name == "StickR")
-        return VB::StickR;
+    /* r161 (05-8): diecisiete comparaciones en cadena
+     * por token (cada pulsación retenida, cada frame);
+     * el largo decide el grupo y dentro manda el
+     * primer carácter, mismo botón y mismo ok.
+     * Runtime 25: L3/R3 y StickL/StickR, clics de stick. */
+    switch (name.size()) {
+    case 1:
+        switch (name[0]) {
+        case 'A': return VB::ButtonA;
+        case 'B': return VB::ButtonB;
+        case 'X': return VB::ButtonX;
+        case 'Y': return VB::ButtonY;
+        case 'L': return VB::TriggerL;
+        case 'R': return VB::TriggerR;
+        default: break;
+        }
+        break;
+    case 2:
+        if (name == "ZL") return VB::TriggerZL;
+        if (name == "ZR") return VB::TriggerZR;
+        if (name == "L3") return VB::StickL;
+        if (name == "R3") return VB::StickR;
+        break;
+    case 3:
+        if (name == "DUp") return VB::ButtonUp;
+        break;
+    case 4:
+        if (name == "Plus") return VB::ButtonPlus;
+        break;
+    case 5:
+        if (name == "Minus") return VB::ButtonMinus;
+        if (name == "DDown") return VB::ButtonDown;
+        if (name == "DLeft") return VB::ButtonLeft;
+        break;
+    case 6:
+        if (name == "DRight") return VB::ButtonRight;
+        if (name == "StickL") return VB::StickL;
+        if (name == "StickR") return VB::StickR;
+        break;
+    default:
+        break;
+    }
     ok = false;
     return VB::ButtonA;
 }
@@ -101,14 +122,22 @@ std::optional<ModRuntime::ActionScalar> ModRuntime::ResolveActionRef(
         return payload ? std::optional<ActionScalar>{ActionScalar{*payload, std::nullopt}}
                        : std::nullopt;
     }
-    if (ref == "map_x" || ref == "map_y" || ref == "world_x" || ref == "world_y") {
+    /* r161 (05-6): las cuatro referencias de mapa se
+     * comparaban enteras y otra vez en el ternario;
+     * largo+prefijo+última letra deciden cuál es,
+     * mismo valor. */
+    if ((ref.size() == 5 && ref.starts_with("map_") &&
+         (ref[4] == 'x' || ref[4] == 'y')) ||
+        (ref.size() == 7 && ref.starts_with("world_") &&
+         (ref[6] == 'x' || ref[6] == 'y'))) {
         if (!map_tap_ctx.active) {
             return std::nullopt;
         }
-        return from_float(ref == "map_x"     ? map_tap_ctx.map_x
-                          : ref == "map_y"   ? map_tap_ctx.map_y
-                          : ref == "world_x" ? map_tap_ctx.world_x
-                                             : map_tap_ctx.world_y);
+        return from_float(ref.size() == 5
+                              ? (ref[4] == 'x' ? map_tap_ctx.map_x
+                                               : map_tap_ctx.map_y)
+                              : (ref[6] == 'x' ? map_tap_ctx.world_x
+                                               : map_tap_ctx.world_y));
     }
     if (ref == "marker_index") {
         if (!map_tap_ctx.active || map_tap_ctx.marker_index < 0) {
@@ -123,21 +152,38 @@ std::optional<ModRuntime::ActionScalar> ModRuntime::ResolveActionRef(
         if (!ref.starts_with(prefix)) {
             return std::nullopt;
         }
-        const auto it = table.find(ref.substr(prefix.size()));
+        // r167 (05-3): substr copiaba la clave por
+        // referencia viva; buffer reutilizado, misma
+        // clave y mismo hash.
+        static thread_local std::string live_key;
+        live_key.assign(ref, prefix.size(), std::string::npos);
+        const auto it = table.find(live_key);
         return ActionScalar{it == table.end() ? missing : it->second, std::nullopt};
     };
-    if (auto v = live("@flag:", flags, 0)) {
-        return v;
-    }
-    if (auto v = live("@map_sel:", map_selections, -1)) {
-        return v;
-    }
-    if (auto v = live("@sel:", selections, -1)) {
-        return v;
-    }
-    if (ref.starts_with("@last:")) {
-        if (auto v = live("@last:", last_selection, -1); v && v->i != -1) {
-            return v;
+    /* r161 (05-7): los cuatro prefijos vivos se
+     * probaban en orden por referencia (y «@last:»
+     * dos veces, fuera y dentro de live); la segunda
+     * letra decide cuál puede casar, mismo valor y
+     * mismo paso al snapshot si «@last:» no resuelve. */
+    if (ref.size() >= 2 && ref[0] == '@') {
+        switch (ref[1]) {
+        case 'f':
+            if (auto v = live("@flag:", flags, 0)) return v;
+            break;
+        case 'm':
+            if (auto v = live("@map_sel:", map_selections, -1)) return v;
+            break;
+        case 's':
+            if (auto v = live("@sel:", selections, -1)) return v;
+            break;
+        case 'l':
+            if (auto v = live("@last:", last_selection, -1);
+                v && v->i != -1) {
+                return v;
+            }
+            break;
+        default:
+            break;
         }
     }
     if (const auto f = snapshot.floats.find(ref); f != snapshot.floats.end()) {
@@ -153,6 +199,7 @@ std::optional<std::string> ModRuntime::ExpandActionName(const std::string& text,
                                                         const StateSnapshot& snapshot,
                                                         std::optional<s64> payload) const {
     std::string out;
+    out.reserve(text.size()); // r140 (05-1): el texto literal ya se conoce
     size_t pos = 0;
     while (true) {
         const size_t open = text.find("{$", pos);
@@ -164,16 +211,27 @@ std::optional<std::string> ModRuntime::ExpandActionName(const std::string& text,
         if (close == std::string::npos) {
             return std::nullopt;
         }
-        const std::string name = text.substr(open + 2, close - open - 2);
+        // r167 (05-5): substr y "@"+name copiaban por
+        // marcador y to_string asignaba por valor;
+        // buffers reutilizados y dígitos en pila,
+        // mismos bytes. ResolveActionRef no reentra
+        // en ExpandActionName.
+        static thread_local std::string name;
+        name.assign(text, open + 2, close - open - 2);
         auto v = ResolveActionRef(name, snapshot, payload);
         if (!v && !name.starts_with('@')) {
-            v = ResolveActionRef("@" + name, snapshot, payload); // {$map_sel:pins}
+            static thread_local std::string at_name;
+            at_name.assign(1, '@');
+            at_name += name;
+            v = ResolveActionRef(at_name, snapshot, payload); // {$map_sel:pins}
         }
         if (!v || v->i < 0) {
             return std::nullopt;
         }
         out.append(text, pos, open - pos);
-        out += std::to_string(v->i);
+        char digits[24];
+        const auto conv = std::to_chars(digits, digits + sizeof digits, v->i);
+        out.append(digits, conv.ptr);
         pos = close + 1;
     }
 }
@@ -190,11 +248,21 @@ const DataPoint* ModRuntime::ResolveElementPoint(const std::string& name, s64& i
     if (digits == 0 || digits == name.size() || name.size() - digits > 9) {
         return nullptr;
     }
-    const auto base = manifest.points.find(name.substr(0, digits));
+    // r167 (05-7): substr copiaba la base por punto
+    // indexado; buffer reutilizado, misma clave.
+    static thread_local std::string base_key;
+    base_key.assign(name, 0, digits);
+    const auto base = manifest.points.find(base_key);
     if (base == manifest.points.end()) {
         return nullptr;
     }
-    const s64 i = std::stoll(name.substr(digits));
+    // r164 (05-9): stoll(substr) copiaba los dígitos
+    // (<=9, ya juzgados) y parseaba con locale; a mano,
+    // mismo índice (ceros a la izquierda incluidos).
+    s64 i = 0;
+    for (size_t k = digits; k < name.size(); ++k) {
+        i = i * 10 + (name[k] - '0');
+    }
     if (i >= std::max<s64>(1, base->second.count)) { // PNRT: also with a count_bind: the index stays within the parsed count
         return nullptr;
     }
@@ -236,8 +304,16 @@ bool ModRuntime::PressToken(const std::string& name, u32 frames) {
             for (const std::size_t pl : {std::size_t{0}, std::size_t{8}}) {
                 pad->SetButtonState(pl, button, true);
             }
+            // r225 (05-1): L3/StickL (y R3/StickR) son el
+            // mismo boton con dos nombres; por nombre
+            // nacian dos retenidos y el primero que
+            // expiraba soltaba el boton con el otro aun
+            // retenido. La identidad es el boton.
             if (auto it = std::find_if(held_buttons.begin(), held_buttons.end(),
-                                      [&](const HeldButton& held) { return held.name == token.name; });
+                                      [&](const HeldButton& held) {
+                                          bool held_ok{};
+                                          return ParseButton(held.name, held_ok) == button && held_ok;
+                                      });
                 it != held_buttons.end()) {
                 it->ticks_left = std::max(it->ticks_left, hold);
             } else {
@@ -301,13 +377,25 @@ void ModRuntime::UpdateHeldButtons() {
         auto* const pad = system.GetInputSubsystem() != nullptr
                               ? system.GetInputSubsystem()->GetVirtualGamepad()
                               : nullptr;
-        for (auto it = press_queue.begin(); it != press_queue.end();) {
-            if (it->at_tick > tick_count) {
-                ++it;
-                continue;
+        // r150 (05-10): erase(it) shifted the rest of the queue per
+        // due press (4096 queued, all due one tick: ~8M moves).
+        // Collect the due presses in order, drop them in one pass,
+        // then press: PressToken never queues, so the order and the
+        // surviving queue are the same.
+        std::vector<ScheduledPress> due;
+        for (const auto& press : press_queue) {
+            if (press.at_tick <= tick_count) {
+                due.push_back(press);
             }
-            PressToken(it->button, it->frames);
-            it = press_queue.erase(it);
+        }
+        if (!due.empty()) {
+            std::erase_if(press_queue,
+                          [this](const ScheduledPress& press) {
+                              return press.at_tick <= tick_count;
+                          });
+            for (const auto& press : due) {
+                PressToken(press.button, press.frames);
+            }
         }
     }
     if (!held_sticks.empty()) {
@@ -358,6 +446,27 @@ std::optional<std::array<s32, 4>> ModRuntime::FindWidgetRect(size_t page_index,
     return WidgetRectById(ExpandWidgets(manifest.pages[page_index], snapshot), id);
 }
 
+namespace {
+// r121 (05-8): action/point/slot/counter/button/flag names
+// from the package went to the log and the trace file whole --
+// controls spoofed lines and a megabyte name flooded them, as
+// BoundedTextForLog (mod_manifest.cpp) already prevents there.
+// Bounded, controls out; only what is printed changes.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    // r140 (05-2): cota exacta del recorte más el sufijo de bytes.
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
+} // namespace
+
 ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const StateSnapshot& snapshot,
                                                std::optional<s64> payload,
                                                const std::array<s32, 4>* tap_origin) {
@@ -382,8 +491,8 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         const bool open = gate.has_value() && (*gate != 0.0) != action.enabled.negate;
         if (!open) {
             const std::string line =
-                std::format("DSMod: action '{}' refused: enabled_bind '{}{}' = {}", action.name,
-                            action.enabled.negate ? "!" : "", action.enabled.point,
+                std::format("DSMod: action '{}' refused: enabled_bind '{}{}' = {}", BoundedForLog(action.name),
+                            action.enabled.negate ? "!" : "", BoundedForLog(action.enabled.point),
                             gate ? std::format("{}", *gate) : std::string{"missing"});
             LOG_INFO(Core, "{}", line);
             trace(line);
@@ -392,9 +501,9 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
     }
     if (action.value_from_payload && !payload.has_value()) {
         LOG_WARNING(Core, "DSMod: action '{}' wants $payload but none was carried",
-                    action.name.empty()
+                    BoundedForLog(action.name.empty()
                         ? (action.kind == ActionKind::Module ? action.module_action : action.point)
-                        : action.name);
+                        : action.name));
         return ActionResult::Skipped;
     }
     // The value a write / flag / select names: payload, a "$" source, or the constant.
@@ -405,8 +514,8 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         if (!action.value_ref.empty()) {
             auto v = ResolveActionRef(action.value_ref, snapshot, payload);
             if (!v) {
-                LOG_WARNING(Core, "DSMod: action '{}': value '${}' is not available", action.name,
-                            action.value_ref);
+                LOG_WARNING(Core, "DSMod: action '{}': value '${}' is not available", BoundedForLog(action.name),
+                            BoundedForLog(action.value_ref));
             }
             return v;
         }
@@ -416,7 +525,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
     case ActionKind::SlotWrite: {
         const auto slot = manifest.points.find(action.slot);
         if (slot == manifest.points.end()) {
-            LOG_WARNING(Core, "DSMod: slot_write '{}': no point '{}'", action.name, action.slot);
+            LOG_WARNING(Core, "DSMod: slot_write '{}': no point '{}'", BoundedForLog(action.name), BoundedForLog(action.slot));
             return ActionResult::Skipped;
         }
         const s64 n = action.count > 0 ? action.count : std::max<s64>(1, slot->second.count);
@@ -439,7 +548,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         if (found < 0) {
             const std::string line =
                 std::format("DSMod: slot_write '{}' refused: no free slot in '{}' ({} of {} used)",
-                            action.name, action.slot, used, n);
+                            BoundedForLog(action.name), BoundedForLog(action.slot), used, n);
             LOG_INFO(Core, "{}", line);
             trace(line);
             return ActionResult::Refused;
@@ -451,23 +560,63 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             std::string name;
         };
         std::vector<Planned> plan;
+        plan.reserve(action.writes.size()); // r137 (05-1)
         // The slot must still be free when the writes land (checked with the guest stopped).
         std::vector<GuestExpect> expects;
         if (const auto still_free = ExpectUnchanged(slot->second, found)) {
             expects.push_back(*still_free);
         }
+        // r167 (05-6): to_string(found) se pagaba por
+        // escritura (found es el mismo slot); una vez
+        // y solo si alguna escritura lo pide.
+        std::optional<std::string> found_text;
+        const auto found_str = [&]() -> const std::string& {
+            if (!found_text) {
+                found_text = std::to_string(found);
+            }
+            return *found_text;
+        };
         for (const auto& [pattern, source] : action.writes) {
             std::string name = pattern;
             bool indexed = false;
-            if (const size_t at = name.find("{i}"); at != std::string::npos) {
-                name.replace(at, 3, std::to_string(found));
+            // r162 (05-5): find("{i}") y find("{$") recorrían
+            // el patrón dos veces por escritura. Una pasada
+            // de llave en llave deja ambos: sustituir {i}
+            // por dígitos no crea un "{$" (ni dentro ni a
+            // caballo de los bordes), así que el juicio del
+            // original vale tras la sustitución.
+            size_t at_i = std::string::npos;
+            bool has_dollar = false;
+            for (size_t at = name.find('{'); at != std::string::npos;
+                 at = name.find('{', at + 1)) {
+                if (at + 1 < name.size() && name[at + 1] == '$') {
+                    has_dollar = true;
+                }
+                if (at_i == std::string::npos && name.compare(at, 3, "{i}") == 0) {
+                    at_i = at;
+                }
+                if (has_dollar && at_i != std::string::npos) {
+                    break;
+                }
+            }
+            if (at_i != std::string::npos) {
+                // r225 (05-2): solo el primer {i} se
+                // sustituia; un patron con dos (como los
+                // campos de plantilla, que sustituyen
+                // todas las apariciones) quedaba con el
+                // segundo literal y no nombraba punto.
+                const std::string& slot_text = found_str();
+                for (size_t at = at_i; at != std::string::npos;
+                     at = name.find("{i}", at + slot_text.size())) {
+                    name.replace(at, 3, slot_text);
+                }
                 indexed = true;
             }
-            if (name.find("{$") != std::string::npos) {
+            if (has_dollar) {
                 const auto expanded = ExpandActionName(name, snapshot, payload);
                 if (!expanded) {
                     LOG_WARNING(Core, "DSMod: slot_write '{}': '{}' has no usable index",
-                                action.name, pattern);
+                                BoundedForLog(action.name), BoundedForLog(pattern));
                     return ActionResult::Skipped;
                 }
                 name = *expanded;
@@ -479,10 +628,10 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                 point = ResolveElementPoint(name, index);
             } else if (const auto it = manifest.points.find(name); it != manifest.points.end()) {
                 point = &it->second;
-                name += std::to_string(found);
+                name += found_str();
             }
             if (point == nullptr) {
-                LOG_WARNING(Core, "DSMod: slot_write '{}': no point '{}'", action.name, name);
+                LOG_WARNING(Core, "DSMod: slot_write '{}': no point '{}'", BoundedForLog(action.name), BoundedForLog(name));
                 return ActionResult::Skipped;
             }
             std::optional<ActionScalar> value = ActionScalar{source.value, source.as_float};
@@ -491,7 +640,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             }
             if (!value) {
                 LOG_WARNING(Core, "DSMod: slot_write '{}': value '${}' is not available",
-                            action.name, source.ref);
+                            BoundedForLog(action.name), BoundedForLog(source.ref));
                 return ActionResult::Skipped;
             }
             plan.push_back({point, index, *value, name});
@@ -504,17 +653,19 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         for (const auto& p : plan) {
             const auto store = PlanPointWrite(*p.point, p.value.i, p.index, p.value.f);
             if (!store) {
-                LOG_WARNING(Core, "DSMod: slot_write '{}': writing '{}' failed", action.name,
-                            p.name);
+                LOG_WARNING(Core, "DSMod: slot_write '{}': writing '{}' failed", BoundedForLog(action.name),
+                            BoundedForLog(p.name));
                 return ActionResult::Skipped;
             }
             stores.push_back(*store);
-            written += p.value.f ? std::format(" {}={:.3f}", p.name, *p.value.f)
-                                 : std::format(" {}={}", p.name, p.value.i);
+            if (written.size() <= 4096) { // r121 (05-8): the line, not only each name
+                written += p.value.f ? std::format(" {}={:.3f}", BoundedForLog(p.name), *p.value.f)
+                                     : std::format(" {}={}", BoundedForLog(p.name), p.value.i);
+            }
         }
         if (!ApplyGuestStores(expects, stores)) {
             LOG_WARNING(Core, "DSMod: slot_write '{}': slot {} changed while writing; nothing written",
-                        action.name, found);
+                        BoundedForLog(action.name), found);
             return ActionResult::Skipped;
         }
         if (!action.select.empty()) {
@@ -522,7 +673,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             map_selection_tick[action.select] = tick_count;
         }
         const std::string line =
-            std::format("DSMod: slot_write '{}' slot {}:{}", action.name, found, written);
+            std::format("DSMod: slot_write '{}' slot {}:{}", BoundedForLog(action.name), found, written);
         LOG_INFO(Core, "{}", line);
         trace(line);
         return ActionResult::Done;
@@ -538,7 +689,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             map_selections[action.group] = v->i;
             map_selection_tick[action.group] = tick_count;
         }
-        LOG_INFO(Core, "DSMod: map selection '{}' = {}", action.group, v->i < 0 ? -1 : v->i);
+        LOG_INFO(Core, "DSMod: map selection '{}' = {}", BoundedForLog(action.group), v->i < 0 ? -1 : v->i);
         return ActionResult::Done;
     }
     case ActionKind::Module:
@@ -548,7 +699,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                             action.value_from_payload ? *payload : action.value) ==
             ModuleActionOutcome::Declined) {
             const std::string line = std::format("DSMod: action '{}' refused: module declined '{}'",
-                                                 action.name, action.module_action);
+                                                 BoundedForLog(action.name), BoundedForLog(action.module_action));
             LOG_INFO(Core, "{}", line);
             trace(line);
             return ActionResult::Refused;
@@ -560,8 +711,8 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             const auto expanded = ExpandActionName(point_name, snapshot, payload);
             if (!expanded) {
                 const std::string line =
-                    std::format("DSMod: action '{}' skipped: '{}' has no usable index", action.name,
-                                action.point);
+                    std::format("DSMod: action '{}' skipped: '{}' has no usable index", BoundedForLog(action.name),
+                                BoundedForLog(action.point));
                 LOG_INFO(Core, "{}", line);
                 trace(line);
                 return ActionResult::Skipped;
@@ -604,10 +755,10 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                     const std::array stores{*other_store, *target_store};
                     if (!ApplyGuestStores(expects, stores)) {
                         LOG_INFO(Core, "DSMod: swap {} skipped: a slot changed while writing",
-                                 action.swap_point);
+                                 BoundedForLog(action.swap_point));
                         return ActionResult::Skipped;
                     }
-                    LOG_INFO(Core, "DSMod: swap {} = {} (it held {})", action.swap_point, previous,
+                    LOG_INFO(Core, "DSMod: swap {} = {} (it held {})", BoundedForLog(action.swap_point), previous,
                              other_value);
                     swapped = true;
                 }
@@ -617,11 +768,11 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             return ActionResult::Skipped;
         }
         if (resolved->f) {
-            LOG_INFO(Core, "DSMod: wrote {} = {:.3f}", point_name, *resolved->f);
-            trace(std::format("DSMod: wrote {} = {:.3f}", point_name, *resolved->f));
+            LOG_INFO(Core, "DSMod: wrote {} = {:.3f}", BoundedForLog(point_name), *resolved->f);
+            trace(std::format("DSMod: wrote {} = {:.3f}", BoundedForLog(point_name), *resolved->f));
         } else {
-            LOG_INFO(Core, "DSMod: wrote {} = {}", point_name, value);
-            trace(std::format("DSMod: wrote {} = {}", point_name, value));
+            LOG_INFO(Core, "DSMod: wrote {} = {}", BoundedForLog(point_name), value);
+            trace(std::format("DSMod: wrote {} = {}", BoundedForLog(point_name), value));
         }
         break;
     }
@@ -630,7 +781,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             system.GetInputSubsystem() ? system.GetInputSubsystem()->GetVirtualGamepad() : nullptr;
         if (!pad) {
             LOG_WARNING(Core, "DSMod: button action '{}' ignored: no input subsystem",
-                        action.button);
+                        BoundedForLog(action.button));
             return ActionResult::Skipped;
         }
         if (!ParseInputChord(action.button) ||
@@ -642,6 +793,10 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         // is however many presses the game needs -- nothing is written to the game's memory.
         u32 times = std::max(1u, action.repeat);
         std::string token = action.button;
+        // r220 (05-1): a modulo counter advances after the presses
+        // below, by how many were actually sent/queued.
+        bool modulo_counter = false;
+        u64 modulo_from = 0;
         if (!action.counter.empty()) {
             const auto known = counters.find(action.counter);
             const s64 current = known == counters.end() ? 0 : known->second;
@@ -670,12 +825,23 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                 const u64 distance =
                     backward ? static_cast<u64>(current) - static_cast<u64>(want)
                              : static_cast<u64>(want) - static_cast<u64>(current);
-                counters[action.counter] = want;
                 if (distance == 0) {
-                    LOG_INFO(Core, "DSMod: '{}' already at {}", action.counter, want);
+                    counters[action.counter] = want;
+                    LOG_INFO(Core, "DSMod: '{}' already at {}", BoundedForLog(action.counter), want);
                     return ActionResult::Done;
                 }
-                if (backward && !action.button_neg.empty()) {
+                // r220 (05-1): going back with no button_neg pressed the
+                // forward button the whole distance while the counter
+                // moved back, and a retry then read "already at". No
+                // press and no counter move: the manifest is missing
+                // its reverse token.
+                if (backward && action.button_neg.empty()) {
+                    LOG_WARNING(Core,
+                                "DSMod: '{}' cannot walk back to {}: no button_neg",
+                                BoundedForLog(action.counter), want);
+                    return ActionResult::Skipped;
+                }
+                if (backward) {
                     token = action.button_neg;
                 }
                 times = static_cast<u32>(std::min<u64>(distance, 255));
@@ -684,42 +850,81 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                     const size_t idx = static_cast<size_t>(
                         std::min<u64>(distance, action.hold_map.size() - 1));
                     const u32 burst = std::max(2u, action.hold_map[idx]);
+                    counters[action.counter] = want;
                     PressToken(token, burst);
                     LOG_INFO(Core, "DSMod: '{}' -> {} via {} burst {} ticks ({} steps)",
-                             action.counter, want, token, burst, distance);
+                             BoundedForLog(action.counter), want, BoundedForLog(token), burst, distance);
                     return ActionResult::Done;
                 }
                 const u32 hold0 = std::max(2u, action.frames);
                 PressToken(token, hold0);
                 times = std::min(times, 255u); // PNRT: a press queue of at most 255 presses (a counter's distance was any u32)
-                for (u32 i = 1; i < times; ++i) {
+                // r113 (05-9): each action queued up to 254 more and
+                // nothing capped the queue: a repeating action with a
+                // long gap grew it without bound (and every tick's
+                // scan/erase over it with it). Past the cap the extra
+                // presses are dropped, the first still lands.
+                u32 delivered = 1;
+                for (u32 i = 1; i < times && press_queue.size() < 4096; ++i) {
                     press_queue.push_back(ScheduledPress{
                         token, tick_count + static_cast<u64>(i) * action.gap, hold0});
+                    ++delivered;
                 }
-                LOG_INFO(Core, "DSMod: '{}' -> {} via {} x{}", action.counter, want, token, times);
+                // r220 (05-1): the counter used to jump to want before
+                // the 255 cap / a full queue dropped the rest, so the
+                // walk never converged and a retry read "already at".
+                // Advance only by the presses actually sent/queued;
+                // repeating the action walks the remainder. In the
+                // normal case delivered == distance and this is want.
+                const s64 reached = backward ? current - static_cast<s64>(delivered)
+                                             : current + static_cast<s64>(delivered);
+                counters[action.counter] = reached;
+                LOG_INFO(Core, "DSMod: '{}' -> {} via {} x{}", BoundedForLog(action.counter), reached, BoundedForLog(token), delivered);
                 return ActionResult::Done;
             }
             const s64 want = saturating_want();
-            // r84: want - current desbordaba; la distancia modular sale de los restos
-            const s64 steps = ((want % action.modulo - current % action.modulo) % action.modulo +
-                               action.modulo) %
-                              action.modulo;
-            counters[action.counter] = ((want % action.modulo) + action.modulo) % action.modulo;
+            // r84: want - current desbordaba; la distancia modular sale de los restos.
+            // r124 (05-6): with modulo near INT64_MAX (ParseNumber
+            // takes it whole) the remainders' difference -- and
+            // remainder + modulo -- overflowed s64. Normalise
+            // each remainder into [0, modulo) first (that sum
+            // fits: a negative remainder is > -modulo), then
+            // the step count in u64.
+            const auto normalised = [modulo = action.modulo](s64 v) {
+                const s64 r = v % modulo;
+                return static_cast<u64>(r < 0 ? r + modulo : r);
+            };
+            const u64 want_norm = normalised(want);
+            const u64 current_norm = normalised(current);
+            const s64 steps = static_cast<s64>(
+                want_norm >= current_norm
+                    ? want_norm - current_norm
+                    : want_norm + static_cast<u64>(action.modulo) - current_norm);
             if (steps == 0) {
-                LOG_INFO(Core, "DSMod: '{}' already at {}", action.counter, action.target);
+                counters[action.counter] = static_cast<s64>(want_norm);
+                LOG_INFO(Core, "DSMod: '{}' already at {}", BoundedForLog(action.counter), action.target);
                 return ActionResult::Done;
             }
+            modulo_counter = true;
+            modulo_from = current_norm;
             times = static_cast<u32>(std::min<s64>(steps, 255));
         }
         const u32 hold = std::max(2u, action.frames);
         PressToken(token, hold);
         times = std::min(times, 255u); // PNRT: as above
-        for (u32 i = 1; i < times; ++i) {
+        u32 delivered = 1;
+        for (u32 i = 1; i < times && press_queue.size() < 4096; ++i) { // r113 (05-9): as above
             press_queue.push_back(
                 ScheduledPress{token, tick_count + static_cast<u64>(i) * action.gap, hold});
+            ++delivered;
         }
-        LOG_INFO(Core, "DSMod: pressed virtual button '{}' x{} ({} ticks each)", action.button,
-                 times, hold);
+        if (modulo_counter) {
+            // r220 (05-1): as the non-modulo walk above.
+            counters[action.counter] = static_cast<s64>(
+                (modulo_from + delivered) % static_cast<u64>(action.modulo));
+        }
+        LOG_INFO(Core, "DSMod: pressed virtual button '{}' x{} ({} ticks each)", BoundedForLog(action.button),
+                 delivered, hold);
         break;
     }
     case ActionKind::Sequence: {
@@ -760,8 +965,9 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                         LOG_WARNING(Core,
                                     "DSMod: page transition origin widget '{}' not found on '{}' "
                                     "or '{}'",
-                                    action.origin, manifest.pages[current_page].id,
-                                    manifest.pages[before].id);
+                                    BoundedForLog(action.origin),
+                                    BoundedForLog(manifest.pages[current_page].id),
+                                    BoundedForLog(manifest.pages[before].id));
                     }
                 } else if (tap_origin != nullptr) {
                     origin = *tap_origin; // default: the widget that was tapped
@@ -782,16 +988,20 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         auto& view = view_state[action.view];
         GlideViewHome(view); // its bound default view, else zoom 1 / no pan (mod_view_default.h)
         LOG_INFO(Core, "DSMod: view '{}' gliding home from zoom {:.2f} pan ({:.0f},{:.0f})",
-                 action.view, view.zoom, view.pan_x, view.pan_y);
+                 BoundedForLog(action.view), view.zoom, view.pan_x, view.pan_y);
         break;
     }
     case ActionKind::ViewZoomStep: {
         // Runtime 25: a generic +/- zoom step on a map or image pan_zoom widget, centred on
         // whatever the view is showing now -- a button's answer to the pinch, not a touch.
-        if (!(action.zoom_factor > 0.0)) {
+        // r116 (05-9): positive is not enough -- a factor finite
+        // as f64 but inf as float (1e300) reached GlideViewZoomStep
+        // unchecked. Refuse anything not finite as float.
+        if (!(action.zoom_factor > 0.0) ||
+            !std::isfinite(static_cast<float>(action.zoom_factor))) {
             const std::string line = std::format(
                 "DSMod: action '{}' refused: view_zoom_step factor {:.3g} must be positive",
-                action.name, action.zoom_factor);
+                BoundedForLog(action.name), action.zoom_factor);
             LOG_INFO(Core, "{}", line);
             trace(line);
             return ActionResult::Refused;
@@ -801,7 +1011,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
             const std::string line = std::format(
                 "DSMod: action '{}' refused: view_zoom_step view '{}' is not a pan_zoom widget "
                 "on the current page",
-                action.name, action.view);
+                BoundedForLog(action.name), BoundedForLog(action.view));
             LOG_INFO(Core, "{}", line);
             trace(line);
             return ActionResult::Refused;
@@ -816,7 +1026,7 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
                           limits.second);
         LOG_INFO(Core,
                  "DSMod: view '{}' stepping zoom x{:.3g}, {:.2f} -> {:.2f}, pan -> ({:.0f},{:.0f})",
-                 action.view, action.zoom_factor, view.zoom, view.goal_zoom, view.goal_pan_x,
+                 BoundedForLog(action.view), action.zoom_factor, view.zoom, view.goal_zoom, view.goal_pan_x,
                  view.goal_pan_y);
         break;
     }
@@ -824,23 +1034,49 @@ ModRuntime::ActionResult ModRuntime::RunAction(const Action& action, const State
         if (action.flag.empty()) {
             return ActionResult::Skipped;
         }
-        s64& current = flags[action.flag];
-        if (action.cycle > 0) {
-            current = current < 0 ? 0 : (current + 1) % action.cycle;
-        } else if (action.flag_has_int) {
+        // r226 (05-2): el valor se resuelve antes de
+        // tocar flags: una accion saltada por valor
+        // no disponible creaba la flag a 0 y se
+        // publicaba como @flag:<nombre>=0.
+        std::optional<s64> set_value;
+        if (action.cycle <= 0 && action.flag_has_int) {
             const auto v = action_value();
             if (!v) {
                 return ActionResult::Skipped;
             }
-            current = v->i;
+            set_value = v->i;
+        }
+        s64& current = flags[action.flag];
+        const s64 before = current;
+        if (action.cycle > 0) {
+            // Modulo first (r111, 05-5): a flag at INT64_MAX (a
+            // default or a restored persisted value) overflowed
+            // current + 1 before the modulo could wrap it.
+            // r188 (05-10): el segundo % (variable) solo
+            // envolvia r + 1 == cycle a 0; un % basta.
+            if (current < 0) {
+                current = 0;
+            } else {
+                const s64 r = current % action.cycle;
+                current = r + 1 == action.cycle ? 0 : r + 1;
+            }
+        } else if (set_value) {
+            current = *set_value;
         } else if (action.flag_value >= 0) {
             current = action.flag_value;
         } else {
             current = current != 0 ? 0 : 1;
         }
-        LOG_INFO(Core, "DSMod: flag '{}' = {}", action.flag, current);
-        trace(std::format("DSMod: flag '{}' = {}", action.flag, current));
-        flag_persistence.SaveIfChanged(flags); // only "persist_flags", only when one changed
+        LOG_INFO(Core, "DSMod: flag '{}' = {}", BoundedForLog(action.flag), current);
+        trace(std::format("DSMod: flag '{}' = {}", BoundedForLog(action.flag), current));
+        // r151 (05-7): an enforce rule re-running a flag action
+        // that sets the value it already has called
+        // SaveIfChanged every tick: Pick hashed all 4096
+        // persist keys (256 bytes each) to learn nothing
+        // changed. Only a real change can change the file.
+        if (current != before) {
+            flag_persistence.SaveIfChanged(flags); // only "persist_flags", only when one changed
+        }
         break;
     }
     case ActionKind::None:
@@ -922,7 +1158,7 @@ void ModRuntime::DriveLiveInput() {
         }
     }
     assert_input(true); // press this frame
-    LOG_INFO(Core, "DSMod live input: {}", tok);
+    LOG_INFO(Core, "DSMod live input: {}", BoundedForLog(tok)); // r178 (05-9)
 #endif
 }
 

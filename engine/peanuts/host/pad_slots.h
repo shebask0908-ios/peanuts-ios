@@ -24,12 +24,34 @@ static int pad_slot_take(pad_slots *s, const void *owner, const char *name) {
     if (!s) return -1;
     int p = pad_slot_of(s, owner); if (p >= 0 || !owner) return p;
     if (!name) name = "";
-    for (int i = 0; p < 0 && *name && i < DM_PLAYERS; i++) if (!s->owner[i] && !strncmp(s->last[i], name, sizeof s->last[i]) && strlen(name) < sizeof s->last[i]) p = i;
+    /* r138 (04-1): el nombre viajaba crudo a last[] (identidad y
+     * log) y el truncado a 63 partia un UTF-8; el gemelo apple
+     * (pad_slot_take_lowest, r119/r124) ya saneaba y recortaba.
+     * Se sanea una copia y es la que casa y la que se guarda, para
+     * que la reconexion siga encontrando su slot. */
+    char clean[64]; size_t name_len = strnlen(name, sizeof clean);   /* r193 (04-2): snprintf+strlen escaneaban un nombre enorme entero por 63 bytes */
+    memcpy(clean, name, name_len < sizeof clean - 1 ? name_len : sizeof clean - 1); clean[name_len < sizeof clean - 1 ? name_len : sizeof clean - 1] = 0;
+    for (char *q = clean; *q; q++)
+        if ((unsigned char)*q < 0x20 || (unsigned char)*q == 0x7f) *q = ' ';
+    { size_t ln = strlen(clean), k = ln;
+      while (k > 0 && ln - k < 3 && ((unsigned char)clean[k - 1] & 0xC0) == 0x80) k--;
+      if (k > 0 && ((unsigned char)clean[k - 1] & 0xC0) == 0xC0) {
+          unsigned char lead = (unsigned char)clean[k - 1];
+          size_t want = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+          if (ln - (k - 1) < want) clean[k - 1] = 0;
+      } }
+    /* r121 (04-10): last[64] trunca nombres de 64+ a 63; un mando cuyo
+     * nombre es exactamente ese prefijo de 63 casaba con el slot del
+     * nombre largo (pad_slot_back ya evitaba el truncado, take no).
+     * No casar por nombre si el guardado pudo estar truncado. */
+    for (int i = 0; p < 0 && *name && i < DM_PLAYERS; i++)
+        if (!s->owner[i] && strnlen(s->last[i], sizeof s->last[i]) < sizeof s->last[i] - 1 &&
+            !strncmp(s->last[i], clean, sizeof s->last[i]) && name_len < sizeof s->last[i]) p = i;   /* r193 (04-2) */
     if (p < 0 && !s->owner[0]) p = 0;
     for (int i = 0; p < 0 && i < DM_PLAYERS; i++) if (!s->owner[i] && !s->last[i][0]) p = i;
     for (int i = 0; p < 0 && i < DM_PLAYERS; i++) if (!s->owner[i]) p = i;
     if (p < 0) return -1;
-    s->owner[p] = owner; snprintf(s->last[p], sizeof s->last[p], "%s", name); s->pressed[p] = 0;
+    s->owner[p] = owner; snprintf(s->last[p], sizeof s->last[p], "%s", clean); s->pressed[p] = 0;   /* r138 (04-1) */
     return p;
 }
 static int pad_slot_free(pad_slots *s, const void *owner) {
@@ -38,7 +60,7 @@ static int pad_slot_free(pad_slots *s, const void *owner) {
     return p;
 }
 static void pad_slot_press(pad_slots *s, const void *owner, uint64_t t) {   // a button press of the controller at time t (any clock that only goes forward)
-    int p = pad_slot_of(s, owner); if (p >= 0) s->pressed[p] = t ? t : 1;
+    int p = pad_slot_of(s, owner); if (p >= 0 && (t ? t : 1) > s->pressed[p]) s->pressed[p] = t ? t : 1;   /* r231 (04-1): una pulsacion vieja/fuera de orden rebobinaba pressed y pad_slot_fill elegia a otro como el ultimo en pulsar */
 }
 static int pad_slot_first(pad_slots *s, const void *owner, const char *name, int *moved_from) {   // 0, or -1 with every slot held; *moved_from: the slot player 1's old holder went to (-1: none moved)
     if (moved_from) *moved_from = -1;
@@ -72,9 +94,9 @@ static int pad_slot_fill(pad_slots *s, uint32_t usable, const void *only, int *f
 // there (an Xbox controller: device 18 on player 2, device 19 on player 3, then device 18 went), and Android's descriptor does not tell them apart: a controller without a
 // unique id gets a new one while the old device is listed. Returns the slot it came from, -1 when none; its name and press time go with it, slot p's since is its
 static int pad_slot_back(pad_slots *s, int p, uint64_t *since, uint64_t now, uint64_t window) {
-    if (!s || !since || p < 0 || p >= DM_PLAYERS || s->owner[p] || !s->last[p][0] || strnlen(s->last[p], sizeof s->last[p]) == sizeof s->last[p] - 1) return -1;
+    if (!s || !since || p < 0 || p >= DM_PLAYERS || s->owner[p] || !s->last[p][0] || strnlen(s->last[p], sizeof s->last[p]) >= sizeof s->last[p] - 1) return -1;   /* r195 (04-4): un last sin NUL (strnlen 64) pasaba la guarda de truncado ==63 */
     int q = -1;
-    for (int i = p + 1; q < 0 && i < DM_PLAYERS; i++) if (s->owner[i] && !strncmp(s->last[i], s->last[p], sizeof s->last[i]) && since[i] <= now && now - since[i] < window) q = i;
+    for (int i = p + 1; i < DM_PLAYERS; i++) if (s->owner[i] && !strncmp(s->last[i], s->last[p], sizeof s->last[i]) && since[i] <= now && now - since[i] < window && (q < 0 || since[i] > since[q])) q = i;   /* r231 (04-2): con dos del mismo nombre ganaba el slot mas bajo, no el duplicado recien conectado (since mayor); empate: el mas bajo */
     if (q < 0) return -1;
     s->owner[p] = s->owner[q]; s->pressed[p] = s->pressed[q]; since[p] = since[q];
     s->owner[q] = NULL; s->last[q][0] = 0; s->pressed[q] = 0;

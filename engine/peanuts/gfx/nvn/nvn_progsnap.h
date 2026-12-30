@@ -23,6 +23,7 @@ static inline const prog_t *nvn_prog_snap(prog_snap_t *s, const prog_t *p, const
 }
 // The key of stage st from a record's copy: 1 when the copy carries it; 0 when p is no copy or SetShaders did not make that key (prog_key then makes it as before)
 static inline int nvn_prog_snap_key(const prog_t *p, unsigned st, uint8_t out[8]) {
+    if (out) memset(out, 0, 8);   /* r196 (03-1): un fallo dejaba la clave del stage anterior en out */
     if (!p || !out || p->magic != PROG_SNAP_MAGIC || st >= p->nstage || st >= 6) return 0;
     const prog_snap_t *s = (const prog_snap_t *)p;
     if (!(s->ok >> st & 1)) return 0;
@@ -61,13 +62,13 @@ static inline const prog_t *nvn_prog_own(prog_snap_t *pool, unsigned npool, cons
     if (!p || p->magic != PROG_SNAP_MAGIC || !pool || (n && !refs)) return p;   // r32
     for (unsigned k = 0; k < npool; k++) {
         unsigned i = 0; while (i < n && refs[i] != &pool[k].p) i++;
-        if (i == n) { memcpy(&pool[k], (const prog_snap_t *)p, sizeof pool[k]); return &pool[k].p; }
+        if (i == n) { if (&pool[k].p != p) memcpy(&pool[k], (const prog_snap_t *)p, sizeof pool[k]); return &pool[k].p; }   /* r194 (03-6): p ya era ese slot libre: memcpy sobre si mismo (UB) */
     }
     return p;   // (npool > n: not reached)
 }
 // A binding b of a queue state that was copied whole from one whose pool is from: the same slot in the copy's own pool to (vka_exec.c, after each struct copy)
 static inline const prog_t *nvn_prog_moved(const prog_t *b, const prog_snap_t *from, prog_snap_t *to, unsigned npool) {
-    if (!b || !from || !to || !npool) return b;   // r32: from+npool on NULL wrapped the range over everything
+    if (!b || !from || !to || !npool || npool > UINTPTR_MAX / sizeof *from) return b;   // r32: from+npool on NULL wrapped the range over everything; r192 (03-5): npool*sizeof envolvia y el rango forjado indexaba to[] fuera
     uintptr_t a = (uintptr_t)b, lo = (uintptr_t)from, hi = lo + (uintptr_t)npool * sizeof *from;
     if (hi < lo) return b;
     return a >= lo && a < hi && !((a - lo) % sizeof *from) ? &to[(a - lo) / sizeof *from].p : b;   // r79

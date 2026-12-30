@@ -12,7 +12,13 @@
 // (0 = failed) and the decoded bytes.
 #include "hle.h"
 #include <errno.h>
+#include <stdatomic.h>   /* r181 (04-7) */
+#include <fcntl.h>   /* r154 (04-1) */
+#include <sys/stat.h>
 #include <unistd.h>
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r227 (04-2): idem hle_uecvar */
+#endif
 
 // OodleLZ_Decompress is found in main by the name its profiler scope passes: the one function whose code takes the address of the NUL-terminated string "OodleLZ_Decompress" (adrp + add),
 // with its start from the module's .eh_frame_hdr. The string belongs to the Oodle library itself, so the rule holds whatever the engine: Octopath Traveler 0 1.0.5 (Unreal) main+0x4f77e10,
@@ -61,10 +67,16 @@ static int str_fns(const module_t *m, const char *needle, int whole, uint64_t *f
     const uint8_t *b = m->base, *ro = b + m->ro_off, *re = b + m->data_off; size_t len = strlen(needle);
     if (!len) return 0;
     uint64_t strs[16]; int ns = 0, nf = 0;
-    for (const uint8_t *p = ro; ns < 16 && p < re && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
+    /* r120 (04-3): con mas de 16 apariciones la busqueda paraba en
+     * silencio y la funcion buena podia quedar fuera: oodle_find
+     * devolvia 0/otra y el job moria por el camino streaming. Se
+     * sigue contando y se dice; las 16 primeras siguen valiendo. */
+    int extra = 0;
+    for (const uint8_t *p = ro; p < re && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
         const uint8_t *s = p; while (s > ro && s[-1]) s--;
-        if (!whole || (s == p && p + len < re && p[len] == 0)) strs[ns++] = (uint64_t)(s - b);
+        if (!whole || (s == p && p + len < re && p[len] == 0)) { if (ns < 16) strs[ns++] = (uint64_t)(s - b); else extra++; }
     }
+    if (extra) LOG("[RED] DM_OODLE_JOB: %d more strings hold \"%s\" past the first 16; the decoder search only sees those", extra, needle);
     for (uint64_t pc = 0; ns && pc + 4 <= m->text_end; pc += 4) {
         uint32_t w; memcpy(&w, b + pc, 4);
         if ((w & 0x9F000000) != 0x90000000) continue;   // adrp xd, page
@@ -168,35 +180,72 @@ static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scr
 static uint32_t rd32(FILE *f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) die("DM_OODLE_JOB: the job file ends early"); return v; }
 
 void dm_oodle_job_maybe(void) {
-    const char *job = getenv("DM_OODLE_JOB");
-    if (!job || !*job) return;
+    const char *job_env = getenv("DM_OODLE_JOB");
+    /* r146 (04-9): ruta con espacios/CRLF de env.txt abria otro
+     * fichero (o moria ecoandola cruda); recorte con cota, como el
+     * resto de rutas de env. Solo-espacios = no puesto. */
+    static char job_buf[1024];
+    const char *job = NULL;
+    if (job_env && strnlen(job_env, 1281) > 1280) die("DM_OODLE_JOB: job path too long");   /* r227 (04-2): recorte/strlen escaneaban un env enorme entero para rechazarlo por largo (ruta < 1024 y margen) */
+    if (job_env) {
+        while (*job_env == ' ' || *job_env == '\t' || *job_env == '\r' || *job_env == '\n') job_env++;
+        size_t jn = strlen(job_env);
+        while (jn && (job_env[jn - 1] == ' ' || job_env[jn - 1] == '\t' || job_env[jn - 1] == '\r' || job_env[jn - 1] == '\n')) jn--;
+        if (jn && jn < sizeof job_buf) { memcpy(job_buf, job_env, jn); job_buf[jn] = 0; job = job_buf; }
+        else if (jn) die("DM_OODLE_JOB: job path too long");
+    }
+    if (!job) return;
     dec_find("DM_OODLE_JOB");
     LOG("DM_OODLE_JOB: %s at main+%#llx", g_dec.name, (unsigned long long)g_dec.off);
-    FILE *in = fopen(job, "rb"); if (!in) die("DM_OODLE_JOB: cannot open %s", job);
-    if (rd32(in) != 0x4a4f4d44) die("DM_OODLE_JOB: %s is not a job file", job);
+    /* r154 (04-1): fopen sobre un FIFO plantado como job colgaba el
+     * proceso antes de leer la cabecera. O_NONBLOCK + regular. */
+    int infd = open(job, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat ist; FILE *in = infd >= 0 && !fstat(infd, &ist) && S_ISREG(ist.st_mode) ? fdopen(infd, "rb") : NULL;
+    if (!in) { if (infd >= 0) close(infd); die("DM_OODLE_JOB: cannot open the job file"); }
+    if (rd32(in) != 0x4a4f4d44) die("DM_OODLE_JOB: not a job file");
     uint32_t n = rd32(in);
+    /* r120 (04-3): n sin cota: la salida se truncaba y se escribia
+     * la cabecera antes de saber si el job traia esos records; un
+     * count corrupto dejaba un .out que parecia de n records. */
+    if (n > 1000000) die("DM_OODLE_JOB: %u records, past any shader job", n);
     char outp[1024]; if (snprintf(outp, sizeof outp, "%s.out", job) >= (int)sizeof outp) die("DM_OODLE_JOB: job path too long");
-    FILE *out = fopen(outp, "wb"); if (!out) die("DM_OODLE_JOB: cannot write %s", outp);
+    /* r126 (04-10): el .out se truncaba (siguiendo symlinks) antes de
+     * validar los records: un job corrupto destruia la salida buena
+     * anterior. Temporal impredecible junto al destino y rename solo
+     * al terminar entero. */
+    char tmpp[1040]; if (snprintf(tmpp, sizeof tmpp, "%s.tmpXXXXXX", outp) >= (int)sizeof tmpp) die("DM_OODLE_JOB: job path too long");
+    int outfd = mkstemp(tmpp); FILE *out = outfd >= 0 ? fdopen(outfd, "wb") : NULL;
+    if (!out) { if (outfd >= 0) { close(outfd); remove(tmpp); } die("DM_OODLE_JOB: cannot write the output file"); }
     uint32_t hdr[2] = {0x524f4d44, n};
-    if (fwrite(hdr, 4, 2, out) != 2) die("DM_OODLE_JOB: cannot write %s", outp);   // r88: unchecked
+    if (fwrite(hdr, 4, 2, out) != 2) die("DM_OODLE_JOB: cannot write the output file");   // r88: unchecked
     size_t scratch_n = 16u << 20; void *scratch = malloc(scratch_n);   // the decoder's work memory, so Oodle never calls its allocator
     if (!scratch) die("DM_OODLE_JOB: decoder memory");
     uint32_t bad = 0; uint64_t raw_total = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t cl = rd32(in), rl = rd32(in);
+        /* r126 (04-10): cl/rl sin cota pedian hasta ~4 GiB por lado de
+         * un record corrupto (jetsam en iOS antes que malloc fallido).
+         * Ningun record de shader pasa de 256 MiB por lado. */
+        if (cl > (256u << 20) || rl > (256u << 20)) { remove(tmpp); die("DM_OODLE_JOB: record %u (%u -> %u bytes) is past any shader record", i, cl, rl); }
         uint8_t *c = malloc(cl ? cl : 1), *r = malloc(rl ? rl : 1);
         if (!c || !r) die("DM_OODLE_JOB: record %u (%u → %u bytes) does not fit in memory", i, cl, rl);
         if (fread(c, 1, cl, in) != cl) die("DM_OODLE_JOB: record %u ends early", i);
         int64_t got = dec_run(c, cl, r, rl, scratch, (int64_t)scratch_n);
         uint32_t ol = got == (int64_t)rl ? rl : 0;
-        if (!ol && bad++ < 8) LOG("[RED] DM_OODLE_JOB: record %u (%u → %u bytes) failed (decoder returned %lld)", i, cl, rl, (long long)got);
-        if (fwrite(&ol, 4, 1, out) != 1 || (ol && fwrite(r, 1, ol, out) != ol)) die("DM_OODLE_JOB: cannot write %s", outp);
+        /* r106: un record vacio (rl 0, got 0) contaba como fallido y el
+         * job salia con error aunque todo decodifico. */
+        if (got != (int64_t)rl && bad++ < 8) LOG("[RED] DM_OODLE_JOB: record %u (%u → %u bytes) failed (decoder returned %lld)", i, cl, rl, (long long)got);
+        if (fwrite(&ol, 4, 1, out) != 1 || (ol && fwrite(r, 1, ol, out) != ol)) die("DM_OODLE_JOB: cannot write the output file");
         raw_total += ol; free(c); free(r);
     }
+    /* r236 (04-3): bytes tras el ultimo record (o un error de
+     * lectura al buscarlos) se ignoraban y el .out se publicaba
+     * como de un job entero que no era el del archivo. */
+    if (fgetc(in) != EOF || ferror(in)) { fclose(in); fclose(out); remove(tmpp); die("DM_OODLE_JOB: trailing bytes after the %u records", n); }
     fclose(in);
-    if (fclose(out) != 0) die("DM_OODLE_JOB: cannot finish %s", outp);   // r88: a full disk on flush read as success
+    if (fclose(out) != 0 || rename(tmpp, outp)) { remove(tmpp); die("DM_OODLE_JOB: cannot finish the output file"); }   // r88: a full disk on flush read as success; r126 (04-10): rename al final
     free(scratch);
-    LOG("DM_OODLE_JOB: %u records decoded with the game's %s (%u failed, %.1f MB out) → %s", n - bad, g_dec.name, bad, raw_total / 1048576.0, outp);
+    LOG("DM_OODLE_JOB: %u records decoded with the game's %s (%u failed, %.1f MB out)", n - bad, g_dec.name, bad, raw_total / 1048576.0);   /* r146 (04-9): sin eco de ruta */
     fflush(stderr); _exit(bad ? 1 : 0);
 }
 
@@ -213,7 +262,22 @@ static void write_all(int fd, const void *p, size_t n) {
 // host. LZ5 at the second: LZ5_decompress_safe takes 512 KB of work memory from the game's malloc on every call, a StandardAllocator that nninitStartup sets up (DRAGON QUEST XI S main+0x4530440),
 // and returns -1 before that
 void dm_oodle_serve_maybe(int late) {
-    if (!getenv("DM_OODLE_SERVE")) return;
+    /* r120 (04-2): DM_OODLE_SERVE=0/off tambien servia (solo miraba
+     * que existiera): el proceso se quedaba en el bucle de stdin en
+     * vez de arrancar el juego. */
+    const char *serve = getenv("DM_OODLE_SERVE");
+    /* r146 (04-9): " 0\r\n" servia igual (strcmp crudo) y el proceso
+     * se quedaba en el bucle de stdin; recorte como el resto. */
+    if (serve && strnlen(serve, 257) > 256) serve = "largo";   /* r227 (04-2): idem por un 0/1; cae al [RED] de solo-1 como la basura */
+    if (serve) { while (*serve == ' ' || *serve == '\t' || *serve == '\r' || *serve == '\n') serve++; }
+    size_t sn = serve ? strlen(serve) : 0;
+    while (sn && (serve[sn - 1] == ' ' || serve[sn - 1] == '\t' || serve[sn - 1] == '\r' || serve[sn - 1] == '\n')) sn--;
+    if (!sn || (sn == 1 && serve[0] == '0') || (sn == 3 && !strncmp(serve, "off", 3)) || (sn == 5 && !strncmp(serve, "false", 5))) return;
+    /* r181 (04-7): cualquier otro valor (2, yes, banana) tambien
+     * servia y al final hacia _exit: un error de tecleo convertia
+     * el arranque en servidor Oodle. Solo 1 sirve, como el resto
+     * de env con valor exacto; lo demas se dice una vez. */
+    if (!(sn == 1 && serve[0] == '1')) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] DM_OODLE_SERVE: only 1 serves; the value given is ignored and the game starts"); return; }
     dec_find("DM_OODLE_SERVE");
     if (late != (g_dec.lz5 != NULL)) return;
     enum { SLACK = 0x10000 };
@@ -223,8 +287,14 @@ void dm_oodle_serve_maybe(int late) {
     for (;;) {
         uint64_t hdr[2];
         if (!read_all(0, hdr, sizeof hdr)) break;
-        if (hdr[0] > (1ull << 32) || hdr[1] > (1ull << 32)) die("DM_OODLE_SERVE: request too large (%#llx → %#llx)", (unsigned long long)hdr[0], (unsigned long long)hdr[1]);
-        if (hdr[0] > comp_cap) { free(comp); comp_cap = hdr[0]; if (!(comp = malloc(comp_cap))) die("DM_OODLE_SERVE: input buffer"); }
+        /* r120 (04-2): el tope dejaba pasar 2^32 exactos y el
+         * raw+SLACK pedia mas de 4 GiB de una peticion corrupta. */
+        /* r126 (04-10): la misma cota que el job; ~4 GiB por lado de
+         * una peticion corrupta era jetsam, no un error del protocolo. */
+        if (hdr[0] > (256ull << 20) || hdr[1] > (256ull << 20)) die("DM_OODLE_SERVE: request too large (%#llx → %#llx)", (unsigned long long)hdr[0], (unsigned long long)hdr[1]);
+        /* r236 (04-4): la primera peticion con cl=0 dejaba comp
+         * NULL y el decodificador guest recibia NULL como entrada. */
+        if (hdr[0] > comp_cap || !comp) { free(comp); comp_cap = hdr[0]; if (!(comp = malloc(comp_cap ? comp_cap : 1))) die("DM_OODLE_SERVE: input buffer"); }
         if (hdr[1] + SLACK > raw_cap) { free(raw); raw_cap = hdr[1] + SLACK; if (!(raw = malloc(raw_cap))) die("DM_OODLE_SERVE: output buffer"); }
         if (!read_all(0, comp, hdr[0])) die("DM_OODLE_SERVE: request cut short");
         int64_t got = dec_run(comp, (int64_t)hdr[0], raw, (int64_t)hdr[1], scratch, (int64_t)scratch_n);

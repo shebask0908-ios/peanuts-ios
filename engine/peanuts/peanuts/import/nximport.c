@@ -3,8 +3,15 @@
 // files 0x50, children u32, string pool), blob of 16-byte-aligned raw extents (codec 0), equal files sharing one extent, then each package's meta block
 // (SPEC §5: main.npdm, the control data, the icon) as the nup packer places them.
 #define _FILE_OFFSET_BITS 64
+#ifndef _GNU_SOURCE   /* r210 (06-1): el proyecto ya lo define (-D_GNU_SOURCE=1); sin guarda, aviso de macro redefinida en cada compilacion, como en las demas TU de importacion */
 #define _GNU_SOURCE
+#endif
 #include "nximport.h"
+/* r208 (06-1): buscados por ctypes/dlsym sobre el binario (pack_ios.py) y raices -exported_symbol; sin visibilidad por defecto quedaban private-extern con -fvisibility=hidden y ctypes no los encontraba. */
+/* r209 (06-1): si nximport.h ya lo define (otra expansion), redefinirlo sin guarda era aviso de macro redefinida en cada TU. */
+#ifndef NXIMPORT_API
+#define NXIMPORT_API __attribute__((visibility("default")))
+#endif
 #include "nx_internal.h"
 #include "nx_zip.h"
 #include <dirent.h>
@@ -12,10 +19,14 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h> /* r213 (06-4): size_t/NULL abajo, no de rebote por nx_internal.h */
+#include <stdint.h> /* r213 (06-4): uint8_t/uint64_t/UINT32_MAX/SIZE_MAX abajo */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h> /* r213 (06-4): strcasecmp abajo, no de rebote por nx_internal.h */
 #include <sys/stat.h>
+#include <sys/types.h> /* r213 (06-4): off_t/ssize_t abajo */
 #include <unistd.h>
 #include <zlib.h>
 
@@ -128,7 +139,7 @@ typedef struct Job {
 } Job;
 
 _Atomic int nx_stop;
-void nximport_cancel(int on) { atomic_store(&nx_stop, on ? 1 : 0); }
+NXIMPORT_API void nximport_cancel(int on) { atomic_store(&nx_stop, on ? 1 : 0); }
 
 static const char *leaf_of(const char *p) { const char *s = strrchr(p, '/'), *b = strrchr(p, '\\'); if (b && (!s || b > s)) s = b; return s ? s + 1 : p; }
 
@@ -608,7 +619,10 @@ static int write_nup(Job *j, const char *out) {
     rc = 0;
 out:
 fail:
-    if (fd >= 0) close(fd); if (rc) unlink(out);
+    // r217 (06-2): the close after the fsync was dropped; a .nup whose
+    // close failed was handed back as written whole.
+    if (fd >= 0 && close(fd) && !rc) { nx_err("close %s failed: %s", out, strerror(errno)); rc = -1; }
+    if (rc) unlink(out);
     free(toc); free(steps); free(stepnames); return rc;
 }
 
@@ -620,7 +634,7 @@ static int taken(const NxTake *k, const NxTitle *t) {
     return 1;
 }
 
-int nximport_write_nup(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id,
+NXIMPORT_API int nximport_write_nup(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id,
                        void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
     return nximport_write_nup_take(out_nup, inputs, n_inputs, base_title_id, NULL, progress, user);
 }
@@ -1131,7 +1145,13 @@ static int ext_cb(void *u, const char *path, unsigned long long size, unsigned l
     int in = open(x->nup, O_RDONLY | O_CLOEXEC), out = open(x->out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); uint8_t *buf = malloc(NX_CHUNK);
     if (in < 0 || out < 0 || !buf) { nx_err("cannot open files for extraction"); x->rc = -1; }
     else { x->rc = 0; for (unsigned long long at = 0; at < size && !x->rc; ) { size_t k = size - at > NX_CHUNK ? NX_CHUNK : (size_t)(size - at); if (nx_pread_all(in, buf, k, off + at) || write_all(out, buf, k, at)) x->rc = -1; at += k; } }
-    if (in >= 0) close(in); if (out >= 0) close(out); free(buf); return 1;
+    if (in >= 0) close(in);
+    // r217 (06-2): close judged, and a failed extraction does not leave
+    // its truncated output standing as the extracted file (only the
+    // file this call opened/truncated goes).
+    if (out >= 0 && close(out) && !x->rc) { nx_err("cannot close %s: %s", x->out, strerror(errno)); x->rc = -1; }
+    if (out >= 0 && x->rc) unlink(x->out);
+    free(buf); return 1;
 }
 int nximport_nup_extract(const char *nup, const char *path, const char *out_file) {
     Ext x = { path, out_file, 0, -1, nup };

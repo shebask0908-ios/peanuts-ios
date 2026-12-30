@@ -12,8 +12,10 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
+#include <stddef.h> // r131 (05-8): size_t below, not via transitive headers
 
 #include "core/mods/mod_ui.h"
 #include "core/mods/mod_ui_internal.h"
@@ -21,12 +23,18 @@
 namespace Core::Mods {
 
 namespace {
+// r169 (05-4): Tint y el alfa de máscara/relleno dividían
+// por 255 por canal y píxel; Div255 exacto en [0,65025]
+// (canal y factor son bytes), como en transiciones r168.
+inline u32 Div255(u32 x) {
+    return (x + 1 + (x >> 8)) >> 8;
+}
 /// Multiply a texel by a tint, channel by channel (alpha included): a white skin piece drawn with
 /// the panel's line colour comes out in that colour, not just fainter.
 u32 Tint(u32 texel, u32 tint) {
     u32 out = 0;
     for (u32 shift = 0; shift < 32; shift += 8) {
-        const u32 c = (((texel >> shift) & 0xFF) * ((tint >> shift) & 0xFF)) / 255;
+        const u32 c = Div255(((texel >> shift) & 0xFF) * ((tint >> shift) & 0xFF)); // r169 (05-4)
         out |= c << shift;
     }
     return out;
@@ -34,6 +42,26 @@ u32 Tint(u32 texel, u32 tint) {
 /// r87: Valid() only says w/h nonzero and some pixels: an image whose pixels fall short of w*h (a
 /// truncated decode, a package-built Image) was indexed at src_y*w+src_x past the vector in every
 /// entry below. Whole means the buffer really holds the picture the dimensions claim.
+/// r189 (05-5): Tint (4 Div255) por pixel en los caminos
+/// girados/transformados, que pueden cubrir el canvas entero
+/// en cada render; tabla por canal en area grande, como la
+/// region. Mismos texels.
+bool BuildTintLut(u32 tint, s64 area, std::array<std::array<u32, 256>, 4>& lut) {
+    if (area < 4096) {
+        return false;
+    }
+    for (u32 ch = 0; ch < 4; ++ch) {
+        const u32 t = (tint >> (ch * 8)) & 0xFF;
+        for (u32 v = 0; v < 256; ++v) {
+            lut[ch][v] = Div255(v * t) << (ch * 8);
+        }
+    }
+    return true;
+}
+u32 ApplyTintLut(const std::array<std::array<u32, 256>, 4>& lut, u32 texel) {
+    return lut[0][texel & 0xFF] | lut[1][(texel >> 8) & 0xFF] | lut[2][(texel >> 16) & 0xFF] |
+           lut[3][(texel >> 24) & 0xFF];
+}
 bool WholeImage(const Image& image) {
     return image.Valid() && image.w <= 0x7FFFFFFFu && image.h <= 0x7FFFFFFFu &&
            static_cast<u64>(image.pixels.size()) >= static_cast<u64>(image.w) * image.h;
@@ -75,30 +103,48 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     // Precompute column -> source-x once instead of a 64-bit divide per pixel (~480x fewer divides
     // for a full-panel map blit). Same floor formula and bounds, so the output is bit-identical;
     // -1 marks a column sampling outside the image / off-canvas, skipped in the row loop.
+    // r168 (05-3): las filas visibles se juzgaban tras
+    // construir tabla de columnas, spans y LUT; un blit
+    // fuera del clip en vertical pagaba todo eso para no
+    // pintar nada. Mismo veredicto: sin filas/columnas
+    // visibles no se pinta ningún píxel.
+    // r169 (05-7): clip_y0-y desbordaba s32 con y extremo
+    // (la máscara ya clampaba en s64); y el run se buscaba
+    // en una segunda pasada sobre la tabla, con un juicio
+    // de clip por columna que c0/c1 ya garantizan (y cuyo
+    // x+col también desbordaba). Run al construir, mismos
+    // píxeles donde el cálculo anterior estaba definido.
+    const s32 row0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_y0) - y, 0, rh));
+    const s32 row1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_y1) - y, row0, rh));
+    if (row1 <= row0) {
+        return;
+    }
     static thread_local std::vector<s32> col_src;
     const s32 c0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x0) - x, 0, rw));
     const s32 c1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x1) - x, c0, rw));
-    col_src.assign(static_cast<size_t>(c1 - c0), -1);
-    const s32 iw = static_cast<s32>(image.w);
-    for (s32 col = c0; col < c1; ++col) {
-        const s32 px = x + col;
-        if (px < clip_x0 || px >= clip_x1) {
-            continue;
-        }
-        const s32 off = static_cast<s32>(static_cast<s64>(col) * sw / rw);
-        const s32 src_x = flip_x ? sx + (sw - 1) - off : sx + off;
-        if (src_x < 0 || src_x >= iw) {
-            continue;
-        }
-        col_src[static_cast<size_t>(col - c0)] = src_x;
+    if (c1 <= c0) {
+        return; // r168 (05-3)
     }
+    // r135 (05-5): reserva + push_back; el assign a -1 se
+    // sobrescribia en cada columna valida de cada blit.
+    col_src.clear();
+    col_src.reserve(static_cast<size_t>(c1 - c0));
+    const s32 iw = static_cast<s32>(image.w);
     // The drawn columns form one run (clipping and the image edge only cut the ends).
     s32 run0 = rw, run1 = 0;
     for (s32 col = c0; col < c1; ++col) {
-        if (col_src[static_cast<size_t>(col - c0)] >= 0) {
+        const s32 off = static_cast<s32>(static_cast<s64>(col) * sw / rw);
+        // sx+off en s64: en s32 desbordaba con sx extremo.
+        const s64 candidate = flip_x ? static_cast<s64>(sx) + (sw - 1) - off
+                                     : static_cast<s64>(sx) + off;
+        const s32 src_x = candidate >= 0 && candidate < iw
+                              ? static_cast<s32>(candidate)
+                              : -1;
+        if (src_x >= 0) {
             run0 = std::min(run0, col);
             run1 = col + 1;
         }
+        col_src.push_back(src_x);
     }
     // An upscaled blit repeats source rows: a row drawn only with opaque texels does not depend on
     // what was under it, so the next row from the same source row is a copy of it.
@@ -118,7 +164,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     if (alpha_only) {
         const u32 ta = tint >> 24;
         for (u32 v = 0; v < 256; ++v) {
-            alpha_lut[v] = ((v * ta) / 255) << 24;
+            alpha_lut[v] = Div255(v * ta) << 24; // r190 (05-8)
         }
     }
     std::array<std::array<u32, 256>, 4> tint_lut;
@@ -126,7 +172,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
         for (u32 ch = 0; ch < 4; ++ch) {
             const u32 t = (tint >> (ch * 8)) & 0xFF;
             for (u32 v = 0; v < 256; ++v) {
-                tint_lut[ch][v] = ((v * t) / 255) << (ch * 8);
+                tint_lut[ch][v] = Div255(v * t) << (ch * 8); // r190 (05-8): 1024 divisiones por blit grande
             }
         }
     }
@@ -141,6 +187,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     spans.clear();
     const bool use_spans = plain && !flip_x;
     if (use_spans) {
+        spans.reserve(static_cast<size_t>(std::max(0, run1 - run0))); // r138 (05-9)
         for (s32 col = run0; col < run1; ++col) {
             const s32 src_x = col_src[static_cast<size_t>(col - c0)];
             if (src_x < 0) {
@@ -154,9 +201,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
             }
         }
     }
-    const s32 row0 = std::max(0, clip_y0 - y);
-    const s32 row1 = std::min(rh, clip_y1 - y);
-    for (s32 row = row0; row < row1; ++row) {
+    for (s32 row = row0; row < row1; ++row) { // r168 (05-3): row0/row1 arriba
         const s32 py = y + row;
         const s32 off_y = static_cast<s32>(static_cast<s64>(row) * sh / rh);
         const s32 src_y = flip_y ? sy + (sh - 1) - off_y : sy + off_y;
@@ -166,7 +211,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
         u32* const dst = pixels.data() + static_cast<size_t>(py) * w;
         const u32* const src = image.pixels.data() + static_cast<size_t>(src_y) * image.w;
         if (!full_opacity) {
-            for (s32 col = c0; col < c1; ++col) {
+            for (s32 col = run0; col < run1; ++col) { // r169 (05-7): fuera del run no se pinta
                 const s32 src_x = col_src[static_cast<size_t>(col - c0)];
                 if (src_x < 0) {
                     continue;
@@ -214,7 +259,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
             reuse_row = opaque_row ? dst : nullptr;
             continue;
         }
-        for (s32 col = c0; col < c1; ++col) {
+        for (s32 col = run0; col < run1; ++col) { // r169 (05-7)
             const s32 src_x = col_src[static_cast<size_t>(col - c0)];
             if (src_x < 0) {
                 continue;
@@ -290,7 +335,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     if (alpha_only) {
         const u32 ta = tint >> 24;
         for (u32 v = 0; v < 256; ++v) {
-            alpha_lut[v] = ((v * ta) / 255) << 24;
+            alpha_lut[v] = Div255(v * ta) << 24; // r190 (05-8)
         }
     }
     std::array<std::array<u32, 256>, 4> tint_lut;
@@ -298,7 +343,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
         for (u32 ch = 0; ch < 4; ++ch) {
             const u32 t = (tint >> (ch * 8)) & 0xFF;
             for (u32 v = 0; v < 256; ++v) {
-                tint_lut[ch][v] = ((v * t) / 255) << (ch * 8);
+                tint_lut[ch][v] = Div255(v * t) << (ch * 8); // r190 (05-8): 1024 divisiones por blit grande
             }
         }
     }
@@ -313,6 +358,7 @@ void Canvas::DrawImageRegion(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     spans.clear();
     const bool use_spans = plain && !flip_x;
     if (use_spans) {
+        spans.reserve(static_cast<size_t>(std::max(0, run1 - run0))); // r138 (05-9)
         for (s32 col = run0; col < run1; ++col) {
             const s32 src_x = col_src[static_cast<size_t>(col)];
             if (src_x < 0) {
@@ -422,23 +468,53 @@ void Canvas::DrawImageMask(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s32
     const u32 rgb = argb & 0x00FFFFFFu;
     const s32 iw = static_cast<s32>(image.w);
     const s32 ih = static_cast<s32>(image.h);
-    for (s32 row = 0; row < rh; ++row) {
+    // r168 (05-4): se recorría el rect entero (con su
+    // división por píxel) aunque el clip lo dejara fuera
+    // o recortado; rangos visibles como en la región
+    // PNRT, mismas fórmulas y mismos píxeles.
+    const s32 row0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_y0) - y, 0, rh));
+    const s32 row1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_y1) - y, row0, rh));
+    const s32 col0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x0) - x, 0, rw));
+    const s32 col1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x1) - x, col0, rw));
+    // r169 (05-2): la columna origen se dividía por píxel
+    // (glifo a glifo, en las dos pasadas del contorno);
+    // tabla por columna como en la región, -1 fuera de la
+    // imagen. sx+off en s64 (en s32 desbordaba). Y
+    // ApplyDrawOpacity pedía EffectiveOpacity por píxel:
+    // a opacidad plena es la identidad, como en el
+    // transformado. Mismos píxeles.
+    static thread_local std::vector<s32> col_src;
+    col_src.clear();
+    col_src.reserve(static_cast<size_t>(std::max(0, col1 - col0)));
+    for (s32 col = col0; col < col1; ++col) {
+        const s64 candidate =
+            static_cast<s64>(sx) + static_cast<s64>(col) * sw / rw;
+        col_src.push_back(candidate >= 0 && candidate < iw
+                              ? static_cast<s32>(candidate)
+                              : -1);
+    }
+    const bool full_opacity = EffectiveOpacity() >= 1.0f;
+    for (s32 row = row0; row < row1; ++row) {
         const s32 py = y + row;
-        const s32 src_y = sy + static_cast<s32>(static_cast<s64>(row) * sh / rh);
-        if (py < clip_y0 || py >= clip_y1 || src_y < 0 || src_y >= ih) {
+        const s64 src_y64 =
+            static_cast<s64>(sy) + static_cast<s64>(row) * sh / rh;
+        if (src_y64 < 0 || src_y64 >= ih) {
             continue;
         }
+        const s32 src_y = static_cast<s32>(src_y64);
         u32* const dst = pixels.data() + static_cast<size_t>(py) * w;
         const u32* const src = image.pixels.data() + static_cast<size_t>(src_y) * image.w;
-        for (s32 col = 0; col < rw; ++col) {
-            const s32 px = x + col;
-            const s32 src_x = sx + static_cast<s32>(static_cast<s64>(col) * sw / rw);
-            if (px < clip_x0 || px >= clip_x1 || src_x < 0 || src_x >= iw) {
+        for (s32 col = col0; col < col1; ++col) {
+            const s32 src_x = col_src[static_cast<size_t>(col - col0)];
+            if (src_x < 0) {
                 continue;
             }
-            const u32 a = ((src[src_x] >> 24) * color_alpha) / 255;
+            const u32 a = Div255((src[src_x] >> 24) * color_alpha); // r169 (05-4)
             if (a != 0) {
-                dst[px] = Blend(dst[px], ApplyDrawOpacity((a << 24) | rgb));
+                const u32 texel = (a << 24) | rgb;
+                dst[x + col] =
+                    Blend(dst[x + col],
+                          full_opacity ? texel : ApplyDrawOpacity(texel));
             }
         }
     }
@@ -466,26 +542,43 @@ void Canvas::DrawImageRegionRotated(s32 x, s32 y, s32 rw, s32 rh, const Image& i
     const float su = static_cast<float>(sw) / static_cast<float>(rw);
     const float sv = static_cast<float>(sh) / static_cast<float>(rh);
     const s32 iw = static_cast<s32>(image.w), ih = static_cast<s32>(image.h);
+    const bool full_opacity = EffectiveOpacity() >= 1.0f;
+    std::array<std::array<u32, 256>, 4> tint_lut; // r189 (05-5)
+    const bool use_tint_lut =
+        !plain && BuildTintLut(tint, static_cast<s64>(std::max(0, x1 - x0 + 1)) *
+                                         std::max(0, y1 - y0 + 1),
+                               tint_lut);
     for (s32 py = y0; py <= y1; ++py) {
         u32* const dst = pixels.data() + static_cast<size_t>(py) * w;
         const float dy = static_cast<float>(py) + 0.5f - cy;
+        // r169 (05-5): dy*s y dy*c son de la fila y se
+        // multiplicaban por píxel; ApplyDrawOpacity pedía
+        // EffectiveOpacity por píxel. Mismos float.
+        const float dy_s = dy * s, dy_c = dy * c;
         for (s32 px = x0; px <= x1; ++px) {
             const float dx = static_cast<float>(px) + 0.5f - cx;
-            const float ux = dx * c + dy * s;
-            const float uy = -dx * s + dy * c;
+            const float ux = dx * c + dy_s;
+            const float uy = -dx * s + dy_c;
             if (ux < -half_w || ux >= half_w || uy < -half_h || uy >= half_h) {
                 continue;
             }
-            const s32 src_x = sx + static_cast<s32>((ux + half_w) * su);
-            const s32 src_y = sy + static_cast<s32>((uy + half_h) * sv);
-            if (src_x < 0 || src_x >= iw || src_y < 0 || src_y >= ih) {
+            // r189 (05-8): sx+off desbordaba s32 con sx
+            // extremo (y el producto float podia llegar a
+            // 2^31 al castear); en s64, mismo texel donde
+            // estaba definido.
+            const s64 src_x64 = static_cast<s64>(sx) + static_cast<s64>((ux + half_w) * su);
+            const s64 src_y64 = static_cast<s64>(sy) + static_cast<s64>((uy + half_h) * sv);
+            if (src_x64 < 0 || src_x64 >= iw || src_y64 < 0 || src_y64 >= ih) {
                 continue;
             }
+            const s32 src_x = static_cast<s32>(src_x64);
+            const s32 src_y = static_cast<s32>(src_y64);
             u32 texel = image.pixels[static_cast<size_t>(src_y) * image.w + src_x];
             if (!plain) {
-                texel = Tint(texel, tint);
+                texel = use_tint_lut ? ApplyTintLut(tint_lut, texel) : Tint(texel, tint);
             }
-            dst[px] = Blend(dst[px], ApplyDrawOpacity(texel));
+            dst[px] = Blend(dst[px],
+                            full_opacity ? texel : ApplyDrawOpacity(texel)); // r169 (05-5)
         }
     }
 }
@@ -511,12 +604,35 @@ void Canvas::DrawImageFilled(s32 x, s32 y, s32 rw, s32 rh, const Image& image, u
     // Keep the sprite's own scale and simply reveal it from the bottom up. A source rect reaching
     // past the image (a src_rect outside 0..1) samples nothing there, as in DrawImageRegion.
     const s64 iw = image.w, ih = image.h;
-    const s32 top = y + rh - visible;
-    for (s32 row = 0; row < visible; ++row) {
-        const s32 py = top + row;
-        if (py < clip_y0 || py >= clip_y1) {
-            continue;
-        }
+    // r169 (05-3): y+rh-visible desbordaba s32 con y/rh
+    // extremos aunque la fila visible cayera en el clip.
+    const s64 top = static_cast<s64>(y) + rh - visible;
+    // r168 (05-5): gemelo de la máscara; filas visibles
+    // recortadas al clip y columnas solo las del clip,
+    // mismas fórmulas y mismos píxeles.
+    const s32 row0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_y0) - top, 0, visible));
+    const s32 row1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_y1) - top, row0, visible));
+    const s32 col0 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x0) - x, 0, rw));
+    const s32 col1 = static_cast<s32>(std::clamp<s64>(static_cast<s64>(clip_x1) - x, col0, rw));
+    // r169 (05-3): gemelo de la máscara: columna origen
+    // dividida por píxel, alfa del tinte extraído por
+    // píxel y EffectiveOpacity por píxel. Tabla por
+    // columna (-1 fuera), tinte y opacidad una vez.
+    static thread_local std::vector<s32> col_src;
+    col_src.clear();
+    col_src.reserve(static_cast<size_t>(std::max(0, col1 - col0)));
+    for (s32 col = col0; col < col1; ++col) {
+        const s64 candidate =
+            static_cast<s64>(sx) + static_cast<s64>(col) * sw / rw;
+        col_src.push_back(candidate >= 0 && candidate < iw
+                              ? static_cast<s32>(candidate)
+                              : -1);
+    }
+    const bool tinted = tint != 0xFFFFFFFFu;
+    const u32 tint_alpha = (tint >> 24) & 0xFF;
+    const bool full_opacity = EffectiveOpacity() >= 1.0f;
+    for (s32 row = row0; row < row1; ++row) {
+        const s32 py = static_cast<s32>(top + row); // en el clip
         const s32 src_row = rh - visible + row;
         const s64 source_y = sy + static_cast<s64>(src_row) * sh / rh;
         if (source_y < 0 || source_y >= ih) {
@@ -524,21 +640,19 @@ void Canvas::DrawImageFilled(s32 x, s32 y, s32 rw, s32 rh, const Image& image, u
         }
         u32* const dst_row = pixels.data() + static_cast<size_t>(py) * w;
         const u32* const src = image.pixels.data() + static_cast<size_t>(source_y) * image.w;
-        for (s32 col = 0; col < rw; ++col) {
-            const s32 px = x + col;
-            if (px < clip_x0 || px >= clip_x1) {
+        for (s32 col = col0; col < col1; ++col) {
+            const s32 src_x = col_src[static_cast<size_t>(col - col0)];
+            if (src_x < 0) {
                 continue;
             }
-            const s64 source_x = sx + static_cast<s64>(col) * sw / rw;
-            if (source_x < 0 || source_x >= iw) {
-                continue;
-            }
-            u32 texel = src[source_x];
-            if (tint != 0xFFFFFFFFu) {
-                const u32 a = (((texel >> 24) & 0xFF) * ((tint >> 24) & 0xFF)) / 255;
+            u32 texel = src[src_x];
+            if (tinted) {
+                const u32 a = Div255((texel >> 24) * tint_alpha); // r169 (05-4)
                 texel = (a << 24) | (texel & 0x00FFFFFF);
             }
-            dst_row[px] = Blend(dst_row[px], ApplyDrawOpacity(texel));
+            dst_row[x + col] =
+                Blend(dst_row[x + col],
+                      full_opacity ? texel : ApplyDrawOpacity(texel));
         }
     }
 }
@@ -560,11 +674,25 @@ void Canvas::DrawImageTransformed(s32 x, s32 y, s32 rw, s32 rh, const Image& ima
     if (deg == 0.0f) {
         // Unturned: the scaled rect through the classic blit (same sampling as an unscaled
         // picture of that size, so a 1x draw is DrawImageRegion itself).
-        const auto edge = [scale](float a, s32 v) {
-            return static_cast<s32>(std::lround(a + (static_cast<float>(v) - a) * scale));
+        // r121 (05-1): as TransformedImageBounds -- a finite
+        // huge pivot overflowed float here and lround(inf/NaN)
+        // is UB. Double, saturated to s32; the width is the
+        // difference of two saturated edges, in s64.
+        const auto edge = [scale](float a, double v) {
+            const double e = static_cast<double>(a) + (v - static_cast<double>(a)) * scale;
+            return static_cast<s64>(std::llround(std::clamp(
+                e, static_cast<double>(std::numeric_limits<s32>::min()),
+                static_cast<double>(std::numeric_limits<s32>::max()))));
         };
-        const s32 nx = edge(ax, x), ny = edge(ay, y);
-        const s32 nw = edge(ax, x + rw) - nx, nh = edge(ay, y + rh) - ny;
+        const s64 ex0 = edge(ax, x), ey0 = edge(ay, y);
+        const s64 ex1 = edge(ax, static_cast<double>(x) + rw);
+        const s64 ey1 = edge(ay, static_cast<double>(y) + rh);
+        const auto sat32 = [](s64 v) {
+            return static_cast<s32>(std::clamp<s64>(
+                v, std::numeric_limits<s32>::min(), std::numeric_limits<s32>::max()));
+        };
+        const s32 nx = sat32(ex0), ny = sat32(ey0);
+        const s32 nw = sat32(ex1 - ex0), nh = sat32(ey1 - ey0);
         DrawImageRegion(nx, ny, nw, nh, image, sx, sy, sw, sh, tint, flip_x, flip_y);
         return;
     }
@@ -583,6 +711,9 @@ void Canvas::DrawImageTransformed(s32 x, s32 y, s32 rw, s32 rh, const Image& ima
     const auto box = TransformedImageBounds(x, y, rw, rh, deg, scale, pivot_x, pivot_y);
     const s32 x0 = std::max(clip_x0, box[0]), x1 = std::min(clip_x1, box[2]);
     const s32 y0 = std::max(clip_y0, box[1]), y1 = std::min(clip_y1, box[3]);
+    if (x1 <= x0 || y1 <= y0) {
+        return; // r168 (05-6): sin caja visible no hay tablas col_of/row_of que construir
+    }
     const float rad = deg * 3.14159265f / 180.0f;
     const float c = std::cos(rad), s = std::sin(rad);
     const float inv = 1.0f / scale;
@@ -610,16 +741,23 @@ void Canvas::DrawImageTransformed(s32 x, s32 y, s32 rw, s32 rh, const Image& ima
         to = std::min(to, t1);
     };
     const bool full_opacity = EffectiveOpacity() >= 1.0f; // ApplyDrawOpacity's no-op case
+    std::array<std::array<u32, 256>, 4> tint_lut; // r189 (05-5)
+    const bool use_tint_lut =
+        !plain && BuildTintLut(tint, static_cast<s64>(x1 - x0) * (y1 - y0), tint_lut);
     // The rect-to-source column / row of every whole rect pixel, the same integer formula as
     // before, looked up instead of divided per canvas pixel.
     thread_local std::vector<s32> col_of, row_of;
-    col_of.resize(static_cast<size_t>(rw));
-    row_of.resize(static_cast<size_t>(rh));
+    // r133 (05-6): clear + reserva + push_back reutiliza la
+    // capacidad; resize ponía a cero la cola nueva sobrescrita.
+    col_of.clear();
+    row_of.clear();
+    col_of.reserve(static_cast<size_t>(rw));
+    row_of.reserve(static_cast<size_t>(rh));
     for (s32 i = 0; i < rw; ++i) {
-        col_of[static_cast<size_t>(i)] = static_cast<s32>(static_cast<s64>(i) * sw / rw);
+        col_of.push_back(static_cast<s32>(static_cast<s64>(i) * sw / rw));
     }
     for (s32 i = 0; i < rh; ++i) {
-        row_of[static_cast<size_t>(i)] = static_cast<s32>(static_cast<s64>(i) * sh / rh);
+        row_of.push_back(static_cast<s32>(static_cast<s64>(i) * sh / rh));
     }
     for (s32 py = y0; py < y1; ++py) {
         u32* const dst = pixels.data() + static_cast<size_t>(py) * w;
@@ -643,14 +781,18 @@ void Canvas::DrawImageTransformed(s32 x, s32 y, s32 rw, s32 rh, const Image& ima
             // lx in [0, rw) and ly in [0, rh): the truncation indexes the tables.
             const s32 off_x = col_of[static_cast<size_t>(std::min(static_cast<s32>(lx), rw - 1))];
             const s32 off_y = row_of[static_cast<size_t>(std::min(static_cast<s32>(ly), rh - 1))];
-            const s32 src_x = flip_x ? sx + (sw - 1) - off_x : sx + off_x;
-            const s32 src_y = flip_y ? sy + (sh - 1) - off_y : sy + off_y;
-            if (src_x < 0 || src_x >= iw || src_y < 0 || src_y >= ih) {
+            const s64 src_x64 = // r189 (05-8)
+                flip_x ? static_cast<s64>(sx) + (sw - 1) - off_x : static_cast<s64>(sx) + off_x;
+            const s64 src_y64 =
+                flip_y ? static_cast<s64>(sy) + (sh - 1) - off_y : static_cast<s64>(sy) + off_y;
+            if (src_x64 < 0 || src_x64 >= iw || src_y64 < 0 || src_y64 >= ih) {
                 continue;
             }
+            const s32 src_x = static_cast<s32>(src_x64);
+            const s32 src_y = static_cast<s32>(src_y64);
             u32 texel = image.pixels[static_cast<size_t>(src_y) * image.w + src_x];
             if (!plain) {
-                texel = Tint(texel, tint);
+                texel = use_tint_lut ? ApplyTintLut(tint_lut, texel) : Tint(texel, tint);
             }
             dst[px] = Blend(dst[px], full_opacity ? texel : ApplyDrawOpacity(texel));
         }
@@ -683,56 +825,83 @@ void Canvas::DrawImageQuarterTurned(s32 x, s32 y, s32 rw, s32 rh, const Image& i
             return -1;
         }
         const s32 off = static_cast<s32>(static_cast<s64>(std::min(static_cast<s32>(lx), rw - 1)) * sw / rw);
-        const s32 col = flip_x ? sx + (sw - 1) - off : sx + off;
-        return col >= 0 && col < iw ? col : -1;
+        const s64 col = flip_x ? static_cast<s64>(sx) + (sw - 1) - off // r189 (05-8)
+                               : static_cast<s64>(sx) + off;
+        return col >= 0 && col < iw ? static_cast<s32>(col) : -1;
     };
     const auto src_row = [&](float ly) -> s32 {
         if (!(ly >= 0.0f && ly < fh)) {
             return -1;
         }
         const s32 off = static_cast<s32>(static_cast<s64>(std::min(static_cast<s32>(ly), rh - 1)) * sh / rh);
-        const s32 row = flip_y ? sy + (sh - 1) - off : sy + off;
-        return row >= 0 && row < ih ? row : -1;
+        const s64 row = flip_y ? static_cast<s64>(sy) + (sh - 1) - off // r189 (05-8)
+                               : static_cast<s64>(sy) + off;
+        return row >= 0 && row < ih ? static_cast<s32>(row) : -1;
     };
     // by_px[i]: what canvas column x0 + i selects; by_py[j]: what canvas row y0 + j selects.
     thread_local std::vector<s32> by_px, by_py;
-    by_px.resize(static_cast<size_t>(x1 - x0));
-    by_py.resize(static_cast<size_t>(y1 - y0));
+    // r133 (05-6): como col_of/row_of de arriba.
+    by_px.clear();
+    by_py.clear();
+    by_px.reserve(static_cast<size_t>(x1 - x0));
+    by_py.reserve(static_cast<size_t>(y1 - y0));
     const bool swap_axes = deg != 180.0f;
     for (s32 px = x0; px < x1; ++px) {
         const float dx = static_cast<float>(px) + 0.5f - ax;
         // 90: ly = -dx + pivot_y; 180: lx = -dx + pivot_x; 270: ly = dx + pivot_y
-        by_px[static_cast<size_t>(px - x0)] =
-            deg == 90.0f    ? src_row(-dx + pivot_y)
-            : deg == 180.0f ? src_col(-dx + pivot_x)
-                            : src_row(dx + pivot_y);
+        by_px.push_back(deg == 90.0f    ? src_row(-dx + pivot_y)
+                        : deg == 180.0f ? src_col(-dx + pivot_x)
+                                        : src_row(dx + pivot_y));
     }
     for (s32 py = y0; py < y1; ++py) {
         const float dy = static_cast<float>(py) + 0.5f - ay;
         // 90: lx = dy + pivot_x; 180: ly = -dy + pivot_y; 270: lx = -dy + pivot_x
-        by_py[static_cast<size_t>(py - y0)] =
-            deg == 90.0f    ? src_col(dy + pivot_x)
-            : deg == 180.0f ? src_row(-dy + pivot_y)
-                            : src_col(-dy + pivot_x);
+        by_py.push_back(deg == 90.0f    ? src_col(dy + pivot_x)
+                        : deg == 180.0f ? src_row(-dy + pivot_y)
+                                        : src_col(-dy + pivot_x));
     }
+    std::array<std::array<u32, 256>, 4> tint_lut; // r189 (05-5)
+    const bool use_tint_lut =
+        !plain && BuildTintLut(tint, static_cast<s64>(x1 - x0) * (y1 - y0), tint_lut);
+    // r169 (05-6): swap_axes se juzgaba por píxel y la
+    // fila origen se recalculaba (src_y*image.w) por
+    // píxel; dos bucles, y sin giro de ejes la fila
+    // origen es de la fila. Mismos texels.
     for (s32 py = y0; py < y1; ++py) {
         const s32 from_py = by_py[static_cast<size_t>(py - y0)];
         if (from_py < 0) {
             continue;
         }
         u32* const dst = pixels.data() + static_cast<size_t>(py) * w;
-        for (s32 px = x0; px < x1; ++px) {
-            const s32 from_px = by_px[static_cast<size_t>(px - x0)];
-            if (from_px < 0) {
-                continue;
+        if (swap_axes) {
+            for (s32 px = x0; px < x1; ++px) {
+                const s32 from_px = by_px[static_cast<size_t>(px - x0)];
+                if (from_px < 0) {
+                    continue;
+                }
+                u32 texel =
+                    image.pixels[static_cast<size_t>(from_px) * image.w + from_py];
+                if (!plain) {
+                    texel = use_tint_lut ? ApplyTintLut(tint_lut, texel) : Tint(texel, tint);
+                }
+                dst[px] = Blend(dst[px],
+                                full_opacity ? texel : ApplyDrawOpacity(texel));
             }
-            const s32 src_x = swap_axes ? from_py : from_px;
-            const s32 src_y = swap_axes ? from_px : from_py;
-            u32 texel = image.pixels[static_cast<size_t>(src_y) * image.w + src_x];
-            if (!plain) {
-                texel = Tint(texel, tint);
+        } else {
+            const u32* const src =
+                image.pixels.data() + static_cast<size_t>(from_py) * image.w;
+            for (s32 px = x0; px < x1; ++px) {
+                const s32 from_px = by_px[static_cast<size_t>(px - x0)];
+                if (from_px < 0) {
+                    continue;
+                }
+                u32 texel = src[from_px];
+                if (!plain) {
+                    texel = use_tint_lut ? ApplyTintLut(tint_lut, texel) : Tint(texel, tint);
+                }
+                dst[px] = Blend(dst[px],
+                                full_opacity ? texel : ApplyDrawOpacity(texel));
             }
-            dst[px] = Blend(dst[px], full_opacity ? texel : ApplyDrawOpacity(texel));
         }
     }
 }
@@ -746,7 +915,8 @@ void Canvas::DrawImageTurned(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     }
     const s32 iw = static_cast<s32>(image.w), ih = static_cast<s32>(image.h);
     // The source window must lie inside the picture (the map passes whole pictures or levels).
-    if (sx < 0 || sy < 0 || sx + sw > iw || sy + sh > ih) {
+    if (sx < 0 || sy < 0 || static_cast<s64>(sx) + sw > iw || // r189 (05-8)
+        static_cast<s64>(sy) + sh > ih) {
         DrawImageTransformed(x, y, rw, rh, image, sx, sy, sw, sh, tint, degrees, 1.0f, pivot_x,
                              pivot_y);
         return;
@@ -769,6 +939,9 @@ void Canvas::DrawImageTurned(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
     const double frw = static_cast<double>(rw), frh = static_cast<double>(rh);
     const bool plain = tint == 0xFFFFFFFFu;
     const bool full_opacity = EffectiveOpacity() >= 1.0f;
+    std::array<std::array<u32, 256>, 4> tint_lut; // r189 (05-5)
+    const bool use_tint_lut =
+        !plain && BuildTintLut(tint, static_cast<s64>(x1 - x0) * (y1 - y0), tint_lut);
     // Rect-local (lx, ly) of a canvas pixel centre is linear along the row: lx = lx0 + t c,
     // ly = ly0 - t s for pixel x0 + t. The inside test is on the rect (whose integer edges
     // neighbouring tiles share), the texel is (lx kx, ly ky).
@@ -811,7 +984,7 @@ void Canvas::DrawImageTurned(s32 x, s32 y, s32 rw, s32 rh, const Image& image, s
             u32 texel = image.pixels[static_cast<size_t>(sy + vi) * image.w +
                                      static_cast<size_t>(sx + ui)];
             if (!plain) {
-                texel = Tint(texel, tint);
+                texel = use_tint_lut ? ApplyTintLut(tint_lut, texel) : Tint(texel, tint);
             }
             if (!full_opacity) {
                 texel = ApplyDrawOpacity(texel);
@@ -828,7 +1001,10 @@ void ComposeImageFill(Image& out, s32 w, s32 h, const Image& src, s32 sx, s32 sy
     out.w = static_cast<u32>(w);
     out.h = static_cast<u32>(h);
     out.pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
-    if (!src.Valid() || w == 0 || h == 0 || sw <= 0 || sh <= 0) {
+    // r189 (05-3): solo Valid() y el blit indexa por w/h;
+    // una fuente truncada leia fuera del vector, como en
+    // el resto de entradas (WholeImage).
+    if (!WholeImage(src) || w == 0 || h == 0 || sw <= 0 || sh <= 0) {
         return;
     }
     const s32 iw = static_cast<s32>(src.w), ih = static_cast<s32>(src.h);
@@ -837,6 +1013,16 @@ void ComposeImageFill(Image& out, s32 w, s32 h, const Image& src, s32 sx, s32 sy
     const auto blit = [&](s32 dx, s32 dy, s32 dw, s32 dh, s32 rx, s32 ry, s32 rsw, s32 rsh) {
         if (dw <= 0 || dh <= 0 || rsw <= 0 || rsh <= 0) {
             return;
+        }
+        // r168 (05-7): la columna origen se dividía por
+        // píxel (dw*dh divisiones, hasta 8192x8192); tabla
+        // por columna como en DrawImageRegion, misma
+        // fórmula y mismos texels.
+        static thread_local std::vector<s32> cols;
+        cols.clear();
+        cols.reserve(static_cast<size_t>(dw));
+        for (s32 col = 0; col < dw; ++col) {
+            cols.push_back(rx + static_cast<s32>(static_cast<s64>(col) * rsw / dw));
         }
         for (s32 row = 0; row < dh; ++row) {
             const s32 src_y = ry + static_cast<s32>(static_cast<s64>(row) * rsh / dh);
@@ -847,7 +1033,7 @@ void ComposeImageFill(Image& out, s32 w, s32 h, const Image& src, s32 sx, s32 sy
             const u32* const in = src.pixels.data() + static_cast<size_t>(src_y) * src.w;
             u32* const o = out.pixels.data() + static_cast<size_t>(oy) * out.w;
             for (s32 col = 0; col < dw; ++col) {
-                const s32 src_x = rx + static_cast<s32>(static_cast<s64>(col) * rsw / dw);
+                const s32 src_x = cols[static_cast<size_t>(col)]; // r168 (05-7)
                 const s32 ox = dx + col;
                 if (src_x >= 0 && src_x < iw && ox >= 0 && ox < w) {
                     o[ox] = in[src_x];

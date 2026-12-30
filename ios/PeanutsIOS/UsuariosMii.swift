@@ -1,3 +1,5 @@
+import CoreGraphics // r132 (06-2): CGFloat abajo, no vía SwiftUI
+import Foundation // r132 (06-2): JSONEncoder/UUID abajo, no vía SwiftUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -28,20 +30,33 @@ struct UsuariosView: View {
         // como first(where:).
         let activoID = tienda.superficie
             .usuarioActivo()?.id
+        // Solo si algún usuario lleva Mii
+        // (r161-07.9): el diccionario recorría
+        // los hasta 100 Miis en cada render
+        // aunque ningún subtítulo lo leyera.
         var nombresMii: [String: String] = [:]
-        for mii in tienda.superficie.miis
-        where nombresMii[mii.id] == nil {
-            nombresMii[mii.id] = mii.nombre
+        if tienda.superficie.usuarios.contains(
+            where: { $0.miiID != nil }) {
+            for mii in tienda.superficie.miis
+            where nombresMii[mii.id] == nil {
+                nombresMii[mii.id] = mii.nombre
+            }
         }
+        let hojaTema = tema.hoja
         return Form {
             Section("¿Quién juega?") {
                 Toggle("Preguntar «¿Quién juega?» al abrir",
                        isOn: $tienda.superficie.preguntarQuienJuega)
                 // Identidad por posición: con id repetido
                 // SwiftUI reutilizaba la fila de otro usuario.
-                ForEach(Array(tienda.superficie.usuarios
-                                .enumerated()),
-                        id: \.offset) { _, usuario in
+                // Por índices (r159-07.7):
+                // Array(enumerated()) copiaba
+                // las tuplas en cada render,
+                // como ya se hizo en Miis.
+                ForEach(tienda.superficie.usuarios.indices,
+                        id: \.self) { indiceUsuario in
+                    let usuario = tienda.superficie
+                        .usuarios[indiceUsuario]
                     NavigationLink {
                         UsuarioEditorView(usuarioID: usuario.id).id(usuario.id) // (r67)
                     } label: {
@@ -57,19 +72,39 @@ struct UsuariosView: View {
                             Spacer()
                             if activoID == usuario.id {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(tema.hoja)
+                                    .foregroundStyle(hojaTema)
                             }
                         }
                     }
                     // Activo solo por el checkmark verde:
-                    // VoiceOver no lo decía (r44).
+                    // VoiceOver no lo decía (r44). Y el
+                    // no poder borrar (r240-07.4): el
+                    // deslizamiento apagado no dice por
+                    // qué; el primero lo explica el
+                    // texto de abajo y la operación de
+                    // partidas en curso no lo explicaba
+                    // en ninguna parte.
                     .accessibilityValue(
-                        activoID == usuario.id
-                            ? "Usuario activo" : "")
+                        [activoID == usuario.id
+                            ? "Usuario activo" : nil,
+                         tienda.operacionPartidasEnCurso
+                            ? "No se puede borrar "
+                                + "mientras hay una "
+                                + "operación con las "
+                                + "partidas en marcha"
+                            : tienda.superficie.usuarios
+                                .first?.id == usuario.id
+                                ? "No se puede borrar: "
+                                    + "es el dueño de la "
+                                    + "partida de siempre"
+                                : nil]
+                            .compactMap { $0 }
+                            .joined(separator: ". "))
                     // El primer usuario es el de la partida de siempre:
                     // no se puede borrar.
                     .deleteDisabled(
-                        tienda.superficie.usuarios.first?.id == usuario.id)
+                        tienda.superficie.usuarios.first?.id == usuario.id
+                        || tienda.operacionPartidasEnCurso)
                 }
                 .onDelete { indices in
                     // Confirmación antes de borrar, como el original.
@@ -91,12 +126,13 @@ struct UsuariosView: View {
                 // palabra con mayúscula, no solo la primera
                 // de la frase que pone SwiftUI (r58).
                 TextField("Nombre", text: $nombreNuevo)
+                    .autocorrectionDisabled()
                     .textInputAutocapitalization(.words)
                     // Intro = OK, como el Done del
                     // nameDialog original (r60).
                     .onSubmit { crearUsuario() }
                     .onChange(of: nombreNuevo) { _, nuevo in
-                        if nuevo.utf8.count > 128 {
+                        if nuevo.utf8.prefix(129).count > 128 {
                             nombreNuevo = textoAcotado(nuevo, maximo: 128)
                         }
                     }
@@ -114,7 +150,24 @@ struct UsuariosView: View {
                 }
                 Button("Crear usuario") { crearUsuario() }
                 .disabled(tienda.superficie.usuarios.count
-                          >= Self.maxUsuarios)
+                          >= Self.maxUsuarios
+                          || tienda.operacionPartidasEnCurso)
+                // Apagado con su motivo (r240-07.4):
+                // el tope se explicaba debajo y la
+                // operación de partidas en curso
+                // dejaba el botón en gris sin decir
+                // qué esperar.
+                .accessibilityLabel(
+                    tienda.operacionPartidasEnCurso
+                        ? "Crear usuario: hay una "
+                            + "operación con las "
+                            + "partidas en marcha; "
+                            + "espera a que termine"
+                        : "Crear usuario")
+                if tienda.operacionPartidasEnCurso {
+                    Text("Hay una operación con las partidas en marcha; espera a que termine para crear o borrar usuarios.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if tienda.superficie.usuarios.count >= Self.maxUsuarios {
                     Text("Tope alcanzado: "
                          + textoCantidad(tienda.superficie.usuarios.count,
@@ -161,6 +214,16 @@ struct UsuariosView: View {
     }
 
     private func crearUsuario() {
+        // Ni crear ni borrar a mitad de una operación
+        // de partidas (r103, 06-1): la operación trabaja
+        // sobre una foto y borrar al usuario dejaba su
+        // previa automática huérfana. Mismo aviso que
+        // en Partidas.
+        guard !tienda.operacionPartidasEnCurso else {
+            aviso = "Ya hay una operación con las partidas "
+                + "en marcha; espera a que termine."
+            return
+        }
         let nombre = Usuario.nombreLimpio(nombreNuevo)
         guard !nombre.isEmpty else {
             aviso = "Escribe un nombre primero."
@@ -193,6 +256,11 @@ struct UsuariosView: View {
     }
 
     private func borrar(_ usuario: Usuario) {
+        guard !tienda.operacionPartidasEnCurso else {
+            aviso = "Ya hay una operación con las partidas "
+                + "en marcha; espera a que termine."
+            return
+        }
         // El primer usuario nunca se borra, ni por esta vía.
         guard tienda.superficie.usuarios.first?.id != usuario.id else {
             aviso = "El primer usuario no se puede borrar."
@@ -252,25 +320,76 @@ struct AvatarUsuario: View {
     var tamano: CGFloat = 44
 
     var body: some View {
-        Group {
+        // Color una vez (r163-07.9): el fondo y el
+        // círculo lo leían dos veces, y cada
+        // lectura traducía el nombre guardado y
+        // escaneaba los fondos, por avatar y render.
+        let color = colorElegido
+        return Group {
             if let datos = tienda.fotosUsuarios[usuario.id],
                let imagen = AmiiboBase.imagenAcotada(
-                datos, maximoLado: 256) {
+                datos, maximoLado: 256,
+                dueno: "foto-usuario:" + usuario.id) {
                 Image(uiImage: imagen).resizable().scaledToFill()
             } else if let miiID = usuario.miiID,
                       let mii = tienda.superficie.miis.first(where: { $0.id == miiID }) {
                 MiiVista(mii: mii)
             } else {
                 ZStack {
-                    colorElegido
-                    Text(String(usuario.nombre.prefix(1)).uppercased())
+                    color
+                    // Como las iniciales de la
+                    // carátula (r179-07.10): sin
+                    // minúsculas ASCII ni no ASCII
+                    // uppercased() es la identidad y
+                    // copiaba la inicial por avatar
+                    // y render.
+                    // Marca combinada inicial y
+                    // expansión (r237-07.8): la
+                    // limpieza del nombre no retira
+                    // una marca suelta y el círculo
+                    // la enseñaba sola, y uppercased()
+                    // expandía «ß»/«ﬀ» a «SS»/«FF».
+                    // Se salta el grafema de solo
+                    // marcas y una subida que gana
+                    // escalares deja la inicial tal
+                    // cual, como el toUpperCase de
+                    // un char. Solo la inicial: el
+                    // nombre guardado no cambia.
+                    Text({
+                        let inicial = (
+                            usuario.nombre.prefix(32)
+                                .first(where: { caracter in
+                                    !caracter.unicodeScalars
+                                        .allSatisfy({
+                                            switch $0.properties
+                                                .generalCategory {
+                                            case .nonspacingMark,
+                                                 .spacingMark,
+                                                 .enclosingMark:
+                                                return true
+                                            default:
+                                                return false
+                                            }
+                                        })
+                                })
+                                ?? usuario.nombre.first
+                        ).map(String.init) ?? ""
+                        if inicial.utf8.allSatisfy({
+                            $0 < 128
+                                && !(97...122).contains($0)
+                        }) { return inicial }
+                        let alta = inicial.uppercased()
+                        return alta.unicodeScalars.count
+                            == inicial.unicodeScalars.count
+                            ? alta : inicial
+                    }())
                         .font(.headline)
                         .foregroundStyle(.white)
                 }
             }
         }
         .frame(width: tamano, height: tamano)
-        .background(colorElegido)
+        .background(color)
         .clipShape(Circle())
     }
 
@@ -279,14 +398,19 @@ struct AvatarUsuario: View {
     /// versión anterior se traduce al fondo más cercano.
     private var colorElegido: Color {
         let nombre = Usuario.colorValido(usuario.color)
-        guard let fondo = Usuario.colores.first(
-            where: { $0.nombre == nombre }) else { return .yellow }
+        guard let fondo = Usuario
+            .fondoPorNombre[nombre] else { return .yellow }
         return Color(red: fondo.rojo, green: fondo.verde,
                      blue: fondo.azul)
     }
 }
 
 struct UsuarioEditorView: View {
+    // Nombres de color una vez
+    // (r159-07.7): el map los reconstruía
+    // en cada render del editor.
+    private static let nombresColores =
+        Usuario.colores.map { $0.nombre }
     @EnvironmentObject var tienda: Tienda
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @Environment(\.scenePhase) private var faseEscena
@@ -312,10 +436,11 @@ struct UsuarioEditorView: View {
                         AvatarUsuario(usuario: tienda.superficie.usuarios[indice],
                                       tamano: 64)
                         TextField("Nombre", text: $nombreBorrador)
+                            .autocorrectionDisabled()
                             .textInputAutocapitalization(.words)
                             .onSubmit { confirmarNombre() }
                             .onChange(of: nombreBorrador) { _, nuevo in
-                                if nuevo.utf8.count > 128 {
+                                if nuevo.utf8.prefix(129).count > 128 {
                                     nombreBorrador = textoAcotado(nuevo, maximo: 128)
                                 }
                             }
@@ -333,9 +458,23 @@ struct UsuarioEditorView: View {
                                     nombreBorrador)
                                     ? TemaPeanuts.aviso : .secondary)
                     }
+                    // Ya activo no es un botón muerto
+                    // (r240-07.3): salía encendido y
+                    // tocarlo no hacía nada; apagado
+                    // con el motivo, como el
+                    // «Ya añadido» del editor táctil.
                     Button("Usar como usuario activo") {
                         tienda.superficie.usuarioActivoID = usuarioID
                     }
+                    .disabled(
+                        tienda.superficie.usuarioActivo()?.id
+                            == usuarioID)
+                    .accessibilityLabel(
+                        tienda.superficie.usuarioActivo()?.id
+                            == usuarioID
+                            ? "Usar como usuario activo: "
+                                + "ya es el usuario activo"
+                            : "Usar como usuario activo")
                     if tienda.superficie.usuarioActivo()?.id == usuarioID {
                         Label("Usuario activo", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(tema.hoja)
@@ -383,7 +522,7 @@ struct UsuarioEditorView: View {
                                     .color = nuevo
                             }
                         })) {
-                        ForEach(Usuario.colores.map { $0.nombre },
+                        ForEach(Self.nombresColores,
                                 id: \.self) { nombre in
                             Text(nombre).tag(nombre)
                         }
@@ -403,9 +542,10 @@ struct UsuarioEditorView: View {
                             }
                         })) {
                         Text("Ninguno").tag("")
-                        ForEach(Array(tienda.superficie.miis
-                                        .enumerated()),
-                                id: \.offset) { _, mii in
+                        ForEach(tienda.superficie.miis.indices,
+                                id: \.self) { indiceMii in
+                            let mii = tienda.superficie
+                                .miis[indiceMii]
                             Text(mii.nombre).tag(mii.id)
                         }
                     }
@@ -463,7 +603,14 @@ struct UsuarioEditorView: View {
                 aviso = mensajeErrorSelector(error, que: "la foto")
                 return
             }
-            guard let url = urls.first, indice != nil else {
+            // Sin índice no es el selector (r206-07.1):
+            // el usuario ya no está y el aviso culpaba
+            // al selector de no devolver archivo.
+            guard indice != nil else {
+                aviso = "Este usuario ya no existe."
+                return
+            }
+            guard let url = urls.first else {
                 aviso = "El selector no devolvió ningún "
                     + "archivo. Inténtalo de nuevo."
                 return
@@ -497,7 +644,13 @@ struct UsuarioEditorView: View {
                     error, que: "la foto del firmware")
                 return
             }
-            guard let url = urls.first, indice != nil else {
+            // Sin índice no es el selector (r206-07.1),
+            // como en la foto de arriba.
+            guard indice != nil else {
+                aviso = "Este usuario ya no existe."
+                return
+            }
+            guard let url = urls.first else {
                 aviso = "El selector no devolvió ningún "
                     + "archivo. Inténtalo de nuevo."
                 return
@@ -613,9 +766,15 @@ struct MiisView: View {
                 + "tope de la consola."
             return
         }
-        tienda.superficie.miis.append(MiiCharInfo.nuevo(
+        var nuevoMii = MiiCharInfo.nuevo(
             nombre: nombre,
-            defecto: tienda.superficie.miis.count % 6))
+            defecto: tienda.superficie.miis.count % 6)
+        while tienda.superficie.miis.contains(where: {
+            $0.createID.lowercased() == nuevoMii.createID
+        }) {
+            nuevoMii.createID = MiiCharInfo.createIDNuevo()
+        }
+        tienda.superficie.miis.append(nuevoMii)
         _ = guardarBaseYAvisar()
         nombreNuevo = ""
     }
@@ -643,7 +802,16 @@ struct MiisView: View {
         var copia = mii
         copia.id = UUID().uuidString
         copia.nombre = MiiCharInfo.nombreCopia(mii.nombre)
-        copia.createID = MiiCharInfo.createIDNuevo()
+        // r221 (06-2): como el UID de amiibo, el create ID
+        // nuevo no se juzgaba contra los Miis que ya hay;
+        // repetido, la base del motor los lista como uno.
+        var createID = MiiCharInfo.createIDNuevo()
+        while tienda.superficie.miis.contains(where: {
+            $0.createID.lowercased() == createID
+        }) {
+            createID = MiiCharInfo.createIDNuevo()
+        }
+        copia.createID = createID
         tienda.superficie.miis.append(copia)
         _ = guardarBaseYAvisar()
     }
@@ -698,11 +866,12 @@ struct MiisView: View {
             }
             Section("Añadir") {
                 TextField("Nombre del Mii", text: $nombreNuevo)
+                    .autocorrectionDisabled()
                     // Como el nombre de usuario (r84).
                     .textInputAutocapitalization(.words)
                     .onSubmit { crearMii() }
                     .onChange(of: nombreNuevo) { _, nuevo in
-                        if nuevo.utf8.count > 64 {
+                        if nuevo.utf8.prefix(65).count > 64 {
                             nombreNuevo = textoAcotado(nuevo, maximo: 64)
                         }
                     }
@@ -732,6 +901,18 @@ struct MiisView: View {
         // tiene campos y no lo hacía.
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Miis")
+        // Al abrir, la base del motor se iguala a la
+        // lista (r103, 06-7): un guardado anterior que
+        // falló dejaba al motor con la lista vieja en
+        // silencio hasta editar un Mii por casualidad.
+        .onAppear {
+            if !MiiCharInfo.sincronizarBase(
+                tienda.superficie.miis) {
+                aviso = "La lista se ha guardado en la app, pero la "
+                    + "base que lee el motor no se pudo escribir: "
+                    + "comprueba que queda espacio libre."
+            }
+        }
         .fileImporter(isPresented: $importando, allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { resultado in
             let urls: [URL]
@@ -870,7 +1051,10 @@ struct MiiEditorView: View {
     /// por cambio; el arrastre de un deslizador, una sola
     /// (r62).
     @State private var pilaDeshacer: [Mii] = []
-    @State private var ultimoEmpujeDeslizador = Date.distantPast
+    // r235 (06-2): reloj monótono (systemUptime), no de
+    // pared: un salto de hora a mitad de arrastre empujaba
+    // otra foto de Deshacer (o la negaba) sin tocar nada.
+    @State private var ultimoEmpujeDeslizador = -Double.infinity
     @State private var exportandoMii = false
 
     private func empujarDeshacer() {
@@ -959,9 +1143,20 @@ struct MiiEditorView: View {
     /// CharInfo y reescribe la base del motor. Antes solo
     /// cambiaba el dibujo y el juego seguía viendo el Mii de
     /// antes (piel, pelo, gafas, barba, favorito).
-    private func campoMii(_ clave: WritableKeyPath<Mii, String>) -> Binding<String> {
+    // Valor ligado por el llamador
+    // (r160-07.7): el get escaneaba los Miis
+    // buscando el id en cada render de cada
+    // selector de la pestaña; al cambiar un
+    // valor la tienda publica y se religa.
+    // El set sigue por índice/id.
+    private func campoMii(
+        _ clave: WritableKeyPath<Mii, String>,
+        actual: String? = nil) -> Binding<String> {
         Binding(
-            get: { tienda.superficie.miis.first { $0.id == miiID }?[keyPath: clave] ?? "" },
+            get: { actual
+                ?? tienda.superficie.miis
+                    .first { $0.id == miiID }?[keyPath: clave]
+                ?? "" },
             set: { nuevo in
                 guard let i = indice else { return }
                 if tienda.superficie.miis[i][keyPath: clave]
@@ -984,14 +1179,26 @@ struct MiiEditorView: View {
                             .campos["eyebrow_color"] = color
                     }
                 case \Mii.gafas:
+                    // Por switch (r177-07.10): el
+                    // diccionario literal se construía
+                    // y hasheaba en cada cambio.
                     tienda.superficie.miis[i].campos["glass_type"] =
-                        ["Sin gafas": 0, "Redondas": 1,
-                         "Cuadradas": 2, "De sol": 3][nuevo] ?? 1
+                        switch nuevo {
+                        case "Sin gafas": 0
+                        case "Redondas": 1
+                        case "Cuadradas": 2
+                        case "De sol": 3
+                        default: 1
+                        }
                 case \Mii.barba:
                     // «Bigote» es mustache_type, no barba.
                     tienda.superficie.miis[i].campos["beard_type"] =
-                        ["Sin barba": 0, "Bigote": 0,
-                         "Barba corta": 1, "Barba larga": 2][nuevo] ?? 0
+                        switch nuevo {
+                        case "Sin barba", "Bigote": 0
+                        case "Barba corta": 1
+                        case "Barba larga": 2
+                        default: 0
+                        }
                     tienda.superficie.miis[i].campos["mustache_type"] =
                         nuevo == "Bigote" ? 1 : 0
                 case \Mii.colorFavorito:
@@ -1007,9 +1214,14 @@ struct MiiEditorView: View {
             })
     }
 
-    private func campoMiiDoble(_ clave: WritableKeyPath<Mii, Double>) -> Binding<Double> {
+    private func campoMiiDoble(
+        _ clave: WritableKeyPath<Mii, Double>,
+        actual: Double? = nil) -> Binding<Double> {
         Binding(
-            get: { tienda.superficie.miis.first { $0.id == miiID }?[keyPath: clave] ?? 0.5 },
+            get: { actual
+                ?? tienda.superficie.miis
+                    .first { $0.id == miiID }?[keyPath: clave]
+                ?? 0.5 },
             set: { nuevo in
                 guard let i = indice else { return }
                 // NaN no se acota con min/max (r85): en
@@ -1020,18 +1232,18 @@ struct MiiEditorView: View {
                 let limitado = nuevo.isFinite
                     ? min(max(nuevo, 0), 1) : 0.5
                 // Un arrastre, una foto de Deshacer (r62);
-                // sin cambio no hay foto (r65). Edad
-                // negativa (reloj movido atrás, r96)
-                // también empuja: si no, el primer
-                // arrastre tras el cambio de hora no
-                // dejaba foto y no se podía deshacer.
-                let desdeEmpuje = Date().timeIntervalSince(
-                    ultimoEmpujeDeslizador)
+                // sin cambio no hay foto (r65). Monótono
+                // desde r235: la edad negativa de r96 ya
+                // no puede darse por un cambio de hora.
+                let ahoraEmpuje =
+                    ProcessInfo.processInfo.systemUptime
+                let desdeEmpuje = ahoraEmpuje
+                    - ultimoEmpujeDeslizador
                 if limitado != tienda.superficie.miis[i][keyPath: clave],
-                   desdeEmpuje > 0.8 || desdeEmpuje < 0 {
+                   desdeEmpuje > 0.8 {
                     empujarDeshacer()
                 }
-                ultimoEmpujeDeslizador = Date()
+                ultimoEmpujeDeslizador = ahoraEmpuje
                 tienda.superficie.miis[i][keyPath: clave] = limitado
                 MiiCharInfo.asegurarCharInfo(
                     &tienda.superficie.miis[i])
@@ -1070,10 +1282,11 @@ struct MiiEditorView: View {
                             .frame(width: 88, height: 88)
                             .clipShape(Circle())
                         TextField("Nombre", text: $nombreBorrador)
+                            .autocorrectionDisabled()
                             .textInputAutocapitalization(.words)
                             .onSubmit { confirmarNombreMii() }
                             .onChange(of: nombreBorrador) { _, nuevo in
-                                if nuevo.utf8.count > 64 {
+                                if nuevo.utf8.prefix(65).count > 64 {
                                     nombreBorrador = textoAcotado(nuevo, maximo: 64)
                                 }
                             }
@@ -1201,7 +1414,7 @@ struct MiiEditorView: View {
                 guardarBaseYAvisar(alSalir: true)
             }
             pilaDeshacer = []
-            ultimoEmpujeDeslizador = .distantPast
+            ultimoEmpujeDeslizador = -Double.infinity // r235 (06-2)
             aviso = nil
             nombreBorrador = tienda.superficie.miis
                 .first { $0.id == nuevo }?.nombre ?? ""
@@ -1268,66 +1481,123 @@ struct MiiEditorView: View {
     /// Los selectores rápidos de la vista previa, en su
     /// pestaña: la piel en Cara, el estilo y color en Pelo,
     /// gafas y barba en Extras y el cuerpo en Cuerpo.
+    // Opciones de vista previa fijas una vez
+    // (r160-07.7): los literales se
+    // reconstruían en cada render del editor
+    // (cada arrastre de deslizador).
+    private static let opcionesPiel =
+        ["Muy clara", "Clara", "Media", "Morena", "Oscura"]
+    private static let opcionesOjos =
+        ["Normales", "Grandes", "Pequeños", "Cerrados", "Guiño"]
+    private static let opcionesBoca =
+        ["Sonrisa", "Abierta", "Seria", "Pequeña"]
+    private static let opcionesCejas =
+        ["Normales", "Gruesas", "Finas", "Arqueadas"]
+    private static let opcionesNariz =
+        ["Normal", "Pequeña", "Grande", "Redonda"]
+    private static let opcionesGafas =
+        ["Sin gafas", "Redondas", "Cuadradas", "De sol"]
+    private static let opcionesBarba =
+        ["Sin barba", "Bigote", "Barba corta", "Barba larga"]
+    private static let opcionesPeloEstilo =
+        ["Corto", "Largo", "Rizado", "Cresta", "Calvo", "Coleta"]
+    private static let opcionesPeloColor =
+        ["Negro", "Castaño", "Rubio", "Rojo", "Gris", "Azul", "Rosa"]
+
     @ViewBuilder private var contenidoPestana: some View {
+        // Mii una vez (r160-07.7), no un escaneo
+        // por selector y deslizador.
+        let miiActual = indice.map {
+            tienda.superficie.miis[$0]
+        }
         switch pestana {
         case "Cara":
             Section("Vista previa") {
-                selector("Piel", campoMii(\.piel),
-                         ["Muy clara", "Clara", "Media", "Morena", "Oscura"])
+                selector("Piel",
+                         campoMii(\.piel,
+                                  actual: miiActual?.piel),
+                         Self.opcionesPiel)
             }
         case "Ojos":
             Section("Vista previa") {
-                selector("Ojos", campoMii(\.ojos),
-                         ["Normales", "Grandes", "Pequeños", "Cerrados", "Guiño"])
+                selector("Ojos",
+                         campoMii(\.ojos,
+                                  actual: miiActual?.ojos),
+                         Self.opcionesOjos)
             }
         case "Boca":
             Section("Vista previa") {
-                selector("Boca", campoMii(\.boca),
-                         ["Sonrisa", "Abierta", "Seria", "Pequeña"])
+                selector("Boca",
+                         campoMii(\.boca,
+                                  actual: miiActual?.boca),
+                         Self.opcionesBoca)
             }
         case "Cejas":
             Section("Vista previa") {
-                selector("Cejas", campoMii(\.cejas),
-                         ["Normales", "Gruesas", "Finas", "Arqueadas"])
+                selector("Cejas",
+                         campoMii(\.cejas,
+                                  actual: miiActual?.cejas),
+                         Self.opcionesCejas)
             }
         case "Nariz":
             Section("Vista previa") {
-                selector("Nariz", campoMii(\.nariz),
-                         ["Normal", "Pequeña", "Grande", "Redonda"])
+                selector("Nariz",
+                         campoMii(\.nariz,
+                                  actual: miiActual?.nariz),
+                         Self.opcionesNariz)
             }
         case "Extras":
             Section("Vista previa") {
-                selector("Gafas", campoMii(\.gafas),
-                         ["Sin gafas", "Redondas", "Cuadradas", "De sol"])
-                selector("Barba", campoMii(\.barba),
-                         ["Sin barba", "Bigote", "Barba corta", "Barba larga"])
+                selector("Gafas",
+                         campoMii(\.gafas,
+                                  actual: miiActual?.gafas),
+                         Self.opcionesGafas)
+                selector("Barba",
+                         campoMii(\.barba,
+                                  actual: miiActual?.barba),
+                         Self.opcionesBarba)
             }
         case "Cuerpo":
             Section("Vista previa") {
-                selector("Color favorito", campoMii(\.colorFavorito),
+                selector("Color favorito",
+                         campoMii(\.colorFavorito,
+                                  actual: miiActual?
+                                      .colorFavorito),
                          MiiCharInfo.coloresFavoritos)
                 HStack {
                     Text("Altura")
                     // SeekBar 0…127 de 1 en 1 (r61).
-                    Slider(value: campoMiiDoble(\.altura), in: 0...1, step: 1.0 / 127)
+                    Slider(value: campoMiiDoble(
+                               \.altura,
+                               actual: miiActual?.altura),
+                           in: 0...1, step: 1.0 / 127)
                         .accessibilityLabel("Altura")
                         .accessibilityValue(
-                            "\(Int((campoMiiDoble(\.altura).wrappedValue * 127).rounded())) de 127")
+                            "\(Int(((miiActual?.altura ?? 0.5) * 127).rounded())) de 127")
                 }
                 HStack {
                     Text("Complexión")
-                    Slider(value: campoMiiDoble(\.complexion), in: 0...1, step: 1.0 / 127)
+                    Slider(value: campoMiiDoble(
+                               \.complexion,
+                               actual: miiActual?.complexion),
+                           in: 0...1, step: 1.0 / 127)
                         .accessibilityLabel("Complexión")
                         .accessibilityValue(
-                            "\(Int((campoMiiDoble(\.complexion).wrappedValue * 127).rounded())) de 127")
+                            "\(Int(((miiActual?.complexion ?? 0.5) * 127).rounded())) de 127")
                 }
             }
         default:
             Section("Vista previa") {
-                selector("Estilo", campoMii(\.peloEstilo),
-                         ["Corto", "Largo", "Rizado", "Cresta", "Calvo", "Coleta"])
-                selector("Color", campoMii(\.peloColor),
-                         ["Negro", "Castaño", "Rubio", "Rojo", "Gris", "Azul", "Rosa"])
+                selector("Estilo",
+                         campoMii(\.peloEstilo,
+                                  actual: miiActual?
+                                      .peloEstilo),
+                         Self.opcionesPeloEstilo)
+                selector("Color",
+                         campoMii(\.peloColor,
+                                  actual: miiActual?
+                                      .peloColor),
+                         Self.opcionesPeloColor)
             }
         }
     }
@@ -1545,13 +1815,21 @@ struct QuienJuegaView: View {
     @Environment(\.dismiss) private var cerrar
 
     var body: some View {
-        NavigationStack {
+        // Activo y tema una vez (r159-07.7):
+        // usuarioActivo() escaneaba los
+        // usuarios dos veces por fila y el
+        // tema se releía en la marcada.
+        let activoID = tienda.superficie
+            .usuarioActivo()?.id
+        let tema = self.tema
+        return NavigationStack {
             // Identidad por posición, como la lista de
             // usuarios: con id repetido en datos viejos
             // SwiftUI reutilizaba la fila de otro.
-            List(Array(tienda.superficie.usuarios
-                           .enumerated()),
-                 id: \.offset) { _, usuario in
+            List(tienda.superficie.usuarios.indices,
+                 id: \.self) { indiceUsuario in
+                let usuario = tienda.superficie
+                    .usuarios[indiceUsuario]
                 Button {
                     tienda.superficie.usuarioActivoID = usuario.id
                     cerrar()
@@ -1560,15 +1838,14 @@ struct QuienJuegaView: View {
                         AvatarUsuario(usuario: usuario, tamano: 52)
                         Text(usuario.nombre).foregroundStyle(.primary)
                         Spacer()
-                        if tienda.superficie.usuarioActivo()?.id == usuario.id {
+                        if activoID == usuario.id {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(tema.hoja)
                         }
                     }
                 }
                 .accessibilityAddTraits(
-                    tienda.superficie.usuarioActivo()?.id
-                        == usuario.id
+                    activoID == usuario.id
                         ? AccessibilityTraits(
                             [.isButton, .isSelected])
                         : .isButton)

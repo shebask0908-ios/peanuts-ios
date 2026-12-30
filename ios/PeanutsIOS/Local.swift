@@ -1,3 +1,4 @@
+import Foundation // r132 (06-4): FileManager abajo, no vía SwiftUI
 import SwiftUI
 
 // Peanuts Local, traducción de `local/*` del original 0.2.3: juego
@@ -366,6 +367,7 @@ struct LocalView: View {
                     Text("Tu nombre")
                     Spacer()
                     TextField("Tu nombre", text: $nombreBorrador)
+                        .autocorrectionDisabled()
                         // Renombrar usuario: CAP_WORDS, como
                         // el nameDialog del original (r58).
                         .textInputAutocapitalization(.words)
@@ -373,7 +375,11 @@ struct LocalView: View {
                         .frame(maxWidth: 180)
                         .onSubmit { confirmarNombreJugador() }
                         .onChange(of: nombreBorrador) { _, nuevo in
-                            if nuevo.utf8.count > 256 {
+                            // Tope por prefijo (r246-07.2),
+                            // como los demás campos: contar
+                            // entero un pegado de megas
+                            // antes de acotarlo a 256.
+                            if nuevo.utf8.prefix(257).count > 256 {
                                 nombreBorrador = textoAcotado(
                                     nuevo, maximo: 256)
                             }
@@ -444,11 +450,17 @@ struct LocalView: View {
                            + "de invitados separan los dispositivos.")
                         .foregroundStyle(.secondary)
                 }
+                // Hoja del tema una vez
+                // (r159-07.10): cada fila de
+                // sala releía el tema entero
+                // para pintar su compatibilidad.
+                let hojaTema = tema.hoja
                 ForEach(red.salas) { sala in
                     filaSala(sala, huella: huellaActual,
                              build: buildActual,
                              construido: construidoActual,
-                             contexto: contextoCompatibilidad)
+                             contexto: contextoCompatibilidad,
+                             hojaTema: hojaTema)
                 }
                 Button(red.buscando ? "Buscando…" : "Buscar salas en esta Wi-Fi") {
                     red.buscar()
@@ -472,7 +484,9 @@ struct LocalView: View {
                     .onSubmit { unirseConCodigo() }
                     .onChange(of: tienda.superficie.local.codigoUnion) {
                         _, nuevo in
-                        if nuevo.utf8.count > 64 {
+                        // Tope por prefijo (r246-07.2),
+                        // como el nombre de arriba.
+                        if nuevo.utf8.prefix(65).count > 64 {
                             tienda.superficie.local.codigoUnion =
                                 textoAcotado(nuevo, maximo: 64)
                         }
@@ -523,7 +537,7 @@ struct LocalView: View {
                          + "puede volver a unirse.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if preparadaEste {
-                    Label("\(nombreJugador) (anfitrión)",
+                    Label("\(nombreActual) (anfitrión)",
                           systemImage: "crown")
                     Text("Todavía solo estás tú. Los jugadores aparecen "
                          + "cuando entren en la sala del juego.")
@@ -722,7 +736,8 @@ struct LocalView: View {
         _ sala: LocalRed.SalaAnunciada,
         huella: String, build: String?,
         construido: Bool,
-        contexto: LocalRed.ContextoCompatibilidad?
+        contexto: LocalRed.ContextoCompatibilidad?,
+        hojaTema: Color
     ) -> some View {
         let compatibilidad = contexto.map {
             LocalRed.compatibilidad(
@@ -747,7 +762,7 @@ struct LocalView: View {
                          : "Sala aún no abierta")
                         .font(.caption)
                         .foregroundStyle(compatibilidad == .bien
-                                         ? tema.hoja : .secondary)
+                                         ? hojaTema : .secondary)
                 }
             }
         }

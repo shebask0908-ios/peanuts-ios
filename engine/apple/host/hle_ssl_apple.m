@@ -20,6 +20,34 @@
 #include <time.h>
 #include <unistd.h>
 
+/* r125 (04-1/04-2): copias guest acotadas (plat_apple.c), como el
+ * resto de HLE; el buffer de certificados y los de ALPN son guest. */
+int plat_mem_read(uint64_t addr, void *out, size_t len);
+int plat_mem_write(uint64_t addr, const void *src, size_t len);
+void dm_guest_write_prepare(void *addr, size_t len);
+static int ssl_gread(const void *g, void *out, size_t n) {
+    return g && !plat_mem_read((uint64_t)(uintptr_t)g, out, n);
+}
+static int ssl_gwrite(void *g, const void *in, size_t n) {
+    if (!g) return 0;
+    dm_guest_write_prepare(g, n);
+    return !plat_mem_write((uint64_t)(uintptr_t)g, in, n);
+}
+/* r132 (04-3..04-7): el resto de entradas SSL seguia con guest en
+ * sitio (outs escalares, certificados/password/hostname/events de
+ * entrada, buffer de certificados/cipher/hostname de salida y
+ * SSLRead/SSLWrite directos sobre el buffer guest): r125 solo cerro
+ * ALPN y cert_detail. Todo por ssl_gread/ssl_gwrite o staging host;
+ * exito solo si el out/buffer aterriza entero. */
+static int ssl_put_u64(uint64_t *g, uint64_t v) { return ssl_gwrite(g, &v, sizeof v); }
+static int ssl_put_u32(unsigned *g, unsigned v) { return ssl_gwrite(g, &v, sizeof v); }
+static int ssl_put_int(int *g, int v) { return ssl_gwrite(g, &v, sizeof v); }
+static void *ssl_snap(const void *g, size_t n) {
+    void *h = malloc(n ? n : 1);
+    if (!h || (n && !ssl_gread(g, h, n))) { free(h); return NULL; }
+    return h;
+}
+
 // SecureTransport remains public on the macOS and iOS deployment targets; Network.framework has no public API to adopt a guest's connected BSD descriptor.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -235,8 +263,7 @@ uint32_t dm_ssl_context_id(void *object, uint64_t *out) { @autoreleasepool {
     if (!out || !object) return DM_SSL_BAD_POINTER;
     // The SDK getter succeeds before Create and after Destroy, with ID 0, without allocating a context.
     DmTlsContext *c = get_context(object);
-    *out = c ? c.identifier : 0;
-    return 0;
+    return ssl_put_u64(out, c ? c.identifier : 0) ? 0 : DM_SSL_BAD_POINTER;   /* r132 (04-3) */
 } }
 
 static NSArray *parse_certificates(const void *bytes, unsigned size, int format) {
@@ -275,10 +302,13 @@ static NSArray *parse_certificates(const void *bytes, unsigned size, int format)
 
 uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, unsigned size, int format) { @autoreleasepool {
     if (!object || !id || !bytes) return DM_SSL_BAD_POINTER;
-    *id = 0;
+    if (!ssl_put_u64(id, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-3/04-4) */
     DmTlsContext *c = get_context(object);
-    if (!c) return DM_SSL_FAIL;
-    NSArray *certificates = parse_certificates(bytes, size, format);
+    if (!c || !size || size > 4 * 1024 * 1024) return DM_SSL_FAIL;
+    void *host = ssl_snap(bytes, size);   /* r132 (04-4): foto acotada, parse_certificates ya solo ve host */
+    if (!host) return DM_SSL_FAIL;
+    NSArray *certificates = parse_certificates(host, size, format);
+    free(host);
     if (!certificates) return DM_SSL_FAIL;
     dm_host_mutex_lock(&registry);
     uint64_t identifier = ++nextIdentifier;
@@ -288,9 +318,9 @@ uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, uns
     NSUInteger total = certificates.count;
     for (NSArray *a in c.anchors.allValues) total += a.count;
     if (c.anchors.count >= 71 || total > 512) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
+    if (!ssl_put_u64(id, identifier)) { pthread_mutex_unlock(&c->lock); return DM_SSL_BAD_POINTER; }
     c.anchors[@(identifier)] = certificates;
     pthread_mutex_unlock(&c->lock);
-    *id = identifier;
     return 0;
 } }
 
@@ -313,15 +343,19 @@ uint32_t dm_ssl_remove_pki(void *object, uint64_t identifier) { @autoreleasepool
 } }
 
 uint32_t dm_ssl_import_client(void *object, uint64_t *out, const void *bytes, unsigned size, const char *password, unsigned password_size) { @autoreleasepool {
-    if (out) *out = 0;
+    if (out && !ssl_put_u64(out, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-3/04-4) */
     if (!object || !bytes || (!password && password_size)) return DM_SSL_BAD_POINTER;
     // Only offline context setup uses this identity. Client authentication is unsupported by the online transport.
     if (enabled() || !size || size > 4 * 1024 * 1024 || password_size > 4096) return DM_SSL_FAIL;
     DmTlsContext *c = get_context(object);
     if (!c) return DM_SSL_FAIL;
-    NSString *passphrase = password_size ? [[NSString alloc] initWithBytes:password length:password_size encoding:NSASCIIStringEncoding] : @"";
+    void *host_pass = password_size ? ssl_snap(password, password_size) : NULL;
+    void *host_bytes = ssl_snap(bytes, size);
+    if ((password_size && !host_pass) || !host_bytes) { free(host_pass); free(host_bytes); return DM_SSL_FAIL; }
+    NSString *passphrase = password_size ? [[NSString alloc] initWithBytes:host_pass length:password_size encoding:NSASCIIStringEncoding] : @"";
+    NSData *data = [NSData dataWithBytes:host_bytes length:size];
+    free(host_pass); free(host_bytes);
     if (!passphrase) return DM_SSL_FAIL;
-    NSData *data = [NSData dataWithBytes:bytes length:size];
     NSDictionary *options = @{(__bridge NSString *)kSecImportExportPassphrase: passphrase,
                               (__bridge NSString *)kSecImportToMemoryOnly: @YES};
     CFArrayRef imported = NULL;
@@ -340,10 +374,10 @@ uint32_t dm_ssl_import_client(void *object, uint64_t *out, const void *bytes, un
     pthread_mutex_unlock(&registry);
     dm_host_mutex_lock(&c->lock);
     if (c.clientIdentity) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
+    if (out && !ssl_put_u64(out, identifier)) { pthread_mutex_unlock(&c->lock); return DM_SSL_BAD_POINTER; }
     c.clientIdentity = identity;
     c.clientIdentifier = identifier;
     pthread_mutex_unlock(&c->lock);
-    if (out) *out = identifier;
     return 0;
 } }
 
@@ -381,8 +415,7 @@ uint32_t dm_ssl_connection_destroy(void *object) { @autoreleasepool {
 uint32_t dm_ssl_connection_id(void *object, uint64_t *out, bool context) { @autoreleasepool {
     if (!object || !out) return DM_SSL_BAD_POINTER;
     DmTlsConnection *c = get_connection(object);
-    *out = c ? (context ? c.context.identifier : c.identifier) : 0;
-    return 0;
+    return ssl_put_u64(out, c ? (context ? c.context.identifier : c.identifier) : 0) ? 0 : DM_SSL_BAD_POINTER;   /* r132 (04-3) */
 } }
 
 uint32_t dm_ssl_set_socket(void *object, int guest) { @autoreleasepool {
@@ -424,13 +457,15 @@ uint32_t dm_ssl_get_socket(void *object, int *out) { @autoreleasepool {
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     if (atomic_load(&c->descriptor) < 0) return error(c, DM_SSL_NO_SOCKET);
-    *out = atomic_load(&c->guestDescriptor);
-    return 0;
+    return ssl_put_int(out, atomic_load(&c->guestDescriptor)) ? 0 : DM_SSL_BAD_POINTER;   /* r132 (04-3) */
 } }
 
 uint32_t dm_ssl_set_hostname(void *object, const char *name, unsigned size) { @autoreleasepool {
     if (!object || !name) return DM_SSL_BAD_POINTER;
     if (!size || size > 255) return DM_SSL_FAIL;
+    char snap[255];   /* r132 (04-4): hostname guest fotografiado acotado */
+    if (!ssl_gread(name, snap, size)) return DM_SSL_FAIL;
+    name = snap;
     if (!name[size - 1]) size--;
     if (!size) return DM_SSL_FAIL;
     for (unsigned i = 0; i < size; i++) {
@@ -455,12 +490,11 @@ uint32_t dm_ssl_get_hostname(void *object, char *out, unsigned *size, unsigned c
     dm_host_mutex_lock(&c->lock);
     const char *name = c.hostname.UTF8String ?: "";
     size_t length = strlen(name);
-    *size = (unsigned)length;
+    if (!ssl_put_u32(size, (unsigned)length)) { pthread_mutex_unlock(&c->lock); return DM_SSL_BAD_POINTER; }   /* r132 (04-3/04-5) */
     if (capacity <= length) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
-    dm_guest_write_prepare(out, length + 1);
-    memcpy(out, name, length + 1);
+    int ok = ssl_gwrite(out, name, length + 1);
     pthread_mutex_unlock(&c->lock);
-    return 0;
+    return ok ? 0 : DM_SSL_BAD_POINTER;
 } }
 
 uint32_t dm_ssl_set_value(void *object, int property, unsigned value) { @autoreleasepool {
@@ -483,14 +517,15 @@ uint32_t dm_ssl_get_value(void *object, int property, unsigned *out) { @autorele
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
-    uint32_t result = 0;
+    uint32_t result = 0; unsigned value = 0; int known = 1;
     switch (property) {
-        case DM_SSL_IO_MODE: *out = c.ioMode; break;
-        case DM_SSL_VERIFY_OPTIONS: *out = c.verifyOptions; break;
-        case DM_SSL_SESSION_CACHE: *out = c.sessionCache; break;
-        case DM_SSL_IO_TIMEOUT: *out = c.timeout; break;
-        default: result = DM_SSL_FAIL;
+        case DM_SSL_IO_MODE: value = c.ioMode; break;
+        case DM_SSL_VERIFY_OPTIONS: value = c.verifyOptions; break;
+        case DM_SSL_SESSION_CACHE: value = c.sessionCache; break;
+        case DM_SSL_IO_TIMEOUT: value = c.timeout; break;
+        default: known = 0; result = DM_SSL_FAIL;
     }
+    if (known && !ssl_put_u32(out, value)) result = DM_SSL_BAD_POINTER;   /* r132 (04-3) */
     pthread_mutex_unlock(&c->lock);
     return result;
 } }
@@ -524,9 +559,9 @@ uint32_t dm_ssl_get_option(void *object, void *out, int option) { @autoreleasepo
         case 3: value = c.enableAlpn ? 1 : 0; break;
         default: pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL;
     }
-    memcpy(out, &value, 1);
+    int ok = ssl_gwrite(out, &value, 1);   /* r132 (04-3): entrega acotada, no memcpy en sitio */
     pthread_mutex_unlock(&c->lock);
-    return 0;
+    return ok ? 0 : DM_SSL_BAD_POINTER;
 } }
 
 static bool is_ip_literal(const char *host) {
@@ -661,44 +696,44 @@ static uint32_t copy_certificates(DmTlsConnection *c, unsigned *size, unsigned *
     size_t needed = c.certificateChain ? 16 + 8 * certificates.count : 0;
     for (NSData *data in certificates) needed += data.length;
     if (needed > UINT32_MAX) return DM_SSL_FAIL;
-    *size = (unsigned)needed;
+    *size = (unsigned)needed;   /* size/count son temporales host del llamante (r132 04-5) */
     *count = (unsigned)certificates.count;
     if (!buffer || capacity < needed) return DM_SSL_FAIL;
-    dm_guest_write_prepare(buffer, needed);
+    NSMutableData *host = [NSMutableData dataWithLength:needed];
+    if (!host) return DM_SSL_FAIL;
+    char *dst = host.mutableBytes;
     if (!c.certificateChain) {
-        memcpy(buffer, certificates[0].bytes, needed);
+        memcpy(dst, certificates[0].bytes, needed);
     } else {
         uint64_t magic = 0x4e4d684374726543ull;   // "CertChMN"
         uint32_t total = *count;
-        memset(buffer, 0, 16);
-        memcpy(buffer, &magic, 8);
-        memcpy((char *)buffer + 8, &total, 4);
+        memcpy(dst, &magic, 8);
+        memcpy(dst + 8, &total, 4);
         size_t offset = 16 + 8 * certificates.count;
         for (NSUInteger i = 0; i < certificates.count; i++) {
             NSData *data = certificates[i];
             uint32_t entry[2] = {(uint32_t)data.length, (uint32_t)offset};
-            memcpy((char *)buffer + 16 + i * 8, entry, 8);
-            memcpy((char *)buffer + offset, data.bytes, data.length);
+            memcpy(dst + 16 + i * 8, entry, 8);
+            memcpy(dst + offset, data.bytes, data.length);
             offset += data.length;
         }
     }
-    return 0;
+    return ssl_gwrite(buffer, dst, needed) ? 0 : DM_SSL_BAD_POINTER;
 }
 
 uint32_t dm_ssl_handshake_certs(void *object, unsigned *size, unsigned *count, void *buffer, unsigned capacity, bool registered_buffer) { @autoreleasepool {
     if (!object) return DM_SSL_BAD_POINTER;
-    unsigned ignored_size = 0, ignored_count = 0;
-    if (!size) size = &ignored_size;
-    if (!count) count = &ignored_count;
-    *size = *count = 0;
+    if ((size && !ssl_put_u32(size, 0)) || (count && !ssl_put_u32(count, 0))) return DM_SSL_BAD_POINTER;   /* r132 (04-3/04-5) */
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
+    unsigned host_size = 0, host_count = 0;
     dm_host_mutex_lock(&c->lock);
     uint32_t result = handshake_locked(c);
     void *output = registered_buffer ? c.certificateBuffer : buffer;
     unsigned available = registered_buffer ? c.certificateCapacity : capacity;
     // The SDK overload delegates to ordinary DoHandshake when either the certificate buffer or its capacity is zero; peer verification remains mandatory.
-    if (!result && output && available) result = copy_certificates(c, size, count, output, available);
+    if (!result && output && available) result = copy_certificates(c, &host_size, &host_count, output, available);
+    if ((size && !ssl_put_u32(size, host_size)) || (count && !ssl_put_u32(count, host_count))) result = DM_SSL_BAD_POINTER;
     pthread_mutex_unlock(&c->lock);
     return error(c, result);
 } }
@@ -716,14 +751,15 @@ uint32_t dm_ssl_set_cert_buffer(void *object, void *buffer, unsigned capacity) {
 
 uint32_t dm_ssl_needed_cert_size(void *object, unsigned *out) { @autoreleasepool {
     if (!object || !out) return DM_SSL_BAD_POINTER;
-    *out = 0;
+    if (!ssl_put_u32(out, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-3/04-5) */
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
-    unsigned count = 0;
+    unsigned count = 0, needed = 0;
     dm_host_mutex_lock(&c->lock);
-    copy_certificates(c, out, &count, NULL, 0);
+    copy_certificates(c, &needed, &count, NULL, 0);
     pthread_mutex_unlock(&c->lock);
-    return *out ? 0 : DM_SSL_FAIL;
+    if (!ssl_put_u32(out, needed)) return DM_SSL_BAD_POINTER;
+    return needed ? 0 : DM_SSL_FAIL;
 } }
 
 uint32_t dm_ssl_cipher_info(void *object, void *out) { @autoreleasepool {
@@ -739,8 +775,7 @@ uint32_t dm_ssl_cipher_info(void *object, void *out) { @autoreleasepool {
         struct { char cipher[64], protocol[8]; } info = {0};
         snprintf(info.cipher, sizeof info.cipher, "0x%04x", cipher);
         snprintf(info.protocol, sizeof info.protocol, "%s", version == kTLSProtocol12 ? "TLSv1.2" : version == kTLSProtocol11 ? "TLSv1.1" : "TLSv1.0");
-        dm_guest_write_prepare(out, sizeof info);
-        memcpy(out, &info, sizeof info);
+        if (!ssl_gwrite(out, &info, sizeof info)) status = errSecParam;   /* r132 (04-5) */
     }
     pthread_mutex_unlock(&c->lock);
     return status_result(c, status);
@@ -748,39 +783,38 @@ uint32_t dm_ssl_cipher_info(void *object, void *out) { @autoreleasepool {
 
 uint32_t dm_ssl_read(void *object, void *buffer, int *out, unsigned capacity, bool peek) { @autoreleasepool {
     if (!object || !out || (!buffer && capacity)) return DM_SSL_BAD_POINTER;
-    *out = 0;
+    if (!ssl_put_int(out, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-6) */
     if (capacity > INT_MAX) return DM_SSL_FAIL;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
     uint32_t result = !c.established ? DM_SSL_FAIL : 0;
+    int delivered = 0;
     if (!result && c.lookahead.length) {
         NSUInteger n = MIN(c.lookahead.length, capacity);
-        if (n) {
-            dm_guest_write_prepare(buffer, n);
-            memcpy(buffer, c.lookahead.bytes, n);
+        if (n && !ssl_gwrite(buffer, c.lookahead.bytes, n)) result = DM_SSL_BAD_POINTER;
+        else {
+            delivered = (int)n;
+            if (!peek && n) [c.lookahead replaceBytesInRange:NSMakeRange(0, n) withBytes:NULL length:0];
         }
-        *out = (int)n;
-        if (!peek && n) [c.lookahead replaceBytesInRange:NSMakeRange(0, n) withBytes:NULL length:0];
     } else if (!result && capacity) {
-        unsigned request = peek ? MIN(capacity, 16384u) : capacity;   // A peek may return one record; never allocate an arbitrarily large capacity.
-        NSMutableData *temporary = peek ? [NSMutableData dataWithLength:request] : nil;
-        void *destination = peek ? temporary.mutableBytes : buffer;
-        if (peek && !temporary) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
+        /* r132 (04-6): SSLRead a staging host (antes escribia directo
+         * en el buffer guest); entrega acotada y conteo solo si
+         * aterriza. Trozo acotado: el guest repite la lectura. */
+        unsigned request = peek ? MIN(capacity, 16384u) : MIN(capacity, 262144u);
+        NSMutableData *temporary = [NSMutableData dataWithLength:request];
+        if (!temporary) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
+        void *destination = temporary.mutableBytes;
         uint64_t deadline = clock_ms() + c.timeout;
         for (;;) {
             if (atomic_load(&c->closed)) { result = DM_SSL_BAD_SOCKET; break; }
-            if (!peek) dm_guest_write_prepare(buffer, request);
             c->wanted = POLLIN;
             size_t n = 0;
             OSStatus status = SSLRead(c->tls, destination, request, &n);
             if (n || !status || status == errSSLClosedGraceful) {
-                *out = (int)n;
-                if (peek && n) {
-                    [c.lookahead appendBytes:destination length:n];
-                    dm_guest_write_prepare(buffer, n);
-                    memcpy(buffer, destination, n);
-                }
+                if (peek && n) [c.lookahead appendBytes:destination length:n];
+                if (n && !ssl_gwrite(buffer, destination, n)) result = DM_SSL_BAD_POINTER;
+                else delivered = (int)n;
                 break;
             }
             if (status != errSSLWouldBlock || c.ioMode == 2) { result = status_result(c, status); break; }
@@ -788,6 +822,7 @@ uint32_t dm_ssl_read(void *object, void *buffer, int *out, unsigned capacity, bo
             if (result) break;
         }
     }
+    if (!ssl_put_int(out, delivered) && !result) result = DM_SSL_BAD_POINTER;
     error(c, result);
     pthread_mutex_unlock(&c->lock);
     return result;
@@ -795,16 +830,23 @@ uint32_t dm_ssl_read(void *object, void *buffer, int *out, unsigned capacity, bo
 
 uint32_t dm_ssl_write(void *object, const void *buffer, int *out, unsigned size) { @autoreleasepool {
     if (!object || !out || (!buffer && size)) return DM_SSL_BAD_POINTER;
-    *out = 0;
+    if (!ssl_put_int(out, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-7) */
     if (size > INT_MAX) return DM_SSL_FAIL;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
+    /* r132 (04-7): foto acotada del trozo guest antes de comparar
+     * con pending, SSLWrite o guardar pendingWrite (antes los tres
+     * leian el buffer guest en sitio). */
+    unsigned snap_n = MIN(size, 16384u);
+    void *snap = snap_n ? ssl_snap(buffer, snap_n) : NULL;
+    if (snap_n && !snap) return DM_SSL_BAD_POINTER;
     dm_host_mutex_lock(&c->lock);
     uint32_t result = !c.established ? DM_SSL_FAIL : 0;
+    int delivered = 0;
     uint64_t deadline = clock_ms() + c.timeout;
     NSData *pending = c.pendingWrite;
     NSUInteger pendingSize = pending.length;
-    if (!result && pendingSize && (size < pendingSize || !buffer || memcmp(buffer, pending.bytes, pendingSize))) result = DM_SSL_FAIL;
+    if (!result && pendingSize && (size < pendingSize || !snap || memcmp(snap, pending.bytes, pendingSize))) result = DM_SSL_FAIL;
     while (!result && size) {
         if (atomic_load(&c->closed)) { result = DM_SSL_BAD_SOCKET; break; }
         // SSLWrite encrypts a bounded single record (<= 16 KiB, with TLS 1.0 1/n-1 splitting off) into its internal write queue; on WouldBlock,
@@ -813,52 +855,57 @@ uint32_t dm_ssl_write(void *object, const void *buffer, int *out, unsigned size)
         unsigned request = flushing ? (unsigned)c.pendingWrite.length : MIN(size, 16384u);
         c->wanted = POLLOUT;
         size_t n = 0;
-        OSStatus status = SSLWrite(c->tls, flushing ? NULL : buffer, flushing ? 0 : request, &n);
-        if (!status) { *out = flushing ? (int)request : (int)n; c.pendingWrite = nil; break; }
+        OSStatus status = SSLWrite(c->tls, flushing ? NULL : snap, flushing ? 0 : request, &n);
+        if (!status) { delivered = flushing ? (int)request : (int)n; c.pendingWrite = nil; break; }
         if (status != errSSLWouldBlock) { c.pendingWrite = nil; result = status_result(c, status); break; }
         if (!flushing) {
-            c.pendingWrite = [NSData dataWithBytes:buffer length:request];
+            c.pendingWrite = [NSData dataWithBytes:snap length:request];
             if (!c.pendingWrite) { result = DM_SSL_FAIL; break; }
         }
         if (c.ioMode == 2) { result = DM_SSL_WOULD_BLOCK; break; }
         result = wait_socket(c, c->wanted, deadline);
     }
+    if (!ssl_put_int(out, delivered) && !result) result = DM_SSL_BAD_POINTER;
     error(c, result);
     pthread_mutex_unlock(&c->lock);
+    free(snap);
     return result;
 } }
 
 uint32_t dm_ssl_pending(void *object, int *out) { @autoreleasepool {
     if (!object || !out) return DM_SSL_BAD_POINTER;
-    *out = 0;
+    if (!ssl_put_int(out, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-3) */
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
     size_t pending = 0;
     OSStatus status = c->tls ? SSLGetBufferedReadSize(c->tls, &pending) : noErr;
-    if (!status) *out = (int)MIN((size_t)INT_MAX, pending + c.lookahead.length);
+    int value = !status ? (int)MIN((size_t)INT_MAX, pending + c.lookahead.length) : 0;
     pthread_mutex_unlock(&c->lock);
+    if (!status && !ssl_put_int(out, value)) return DM_SSL_BAD_POINTER;
     return status_result(c, status);
 } }
 
 uint32_t dm_ssl_poll(void *object, unsigned *out, const unsigned *events, unsigned timeout_ms) { @autoreleasepool {
     if (!object || !out || !events) return DM_SSL_BAD_POINTER;
-    *out = 0;
-    unsigned requested = *events;
+    if (!ssl_put_u32(out, 0)) return DM_SSL_BAD_POINTER;   /* r132 (04-3/04-4) */
+    unsigned requested = 0;
+    if (!ssl_gread(events, &requested, sizeof requested)) return DM_SSL_BAD_POINTER;
     if (requested & ~7u) return DM_SSL_FAIL;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
     if (atomic_load(&c->descriptor) < 0) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_NO_SOCKET); }
     size_t pending = 0;
+    unsigned ready = 0;
     if (c->tls) SSLGetBufferedReadSize(c->tls, &pending);
-    if ((requested & 1) && (pending || c.lookahead.length)) *out |= 1;
+    if ((requested & 1) && (pending || c.lookahead.length)) ready |= 1;
     uint64_t deadline = clock_ms() + timeout_ms;
     uint32_t result = 0;
     for (;;) {
         if (atomic_load(&c->closed)) { result = DM_SSL_BAD_SOCKET; break; }
         uint64_t now = clock_ms(), remaining = deadline > now ? deadline - now : 0;
-        int ms = *out ? 0 : (int)MIN(remaining, 100);
+        int ms = ready ? 0 : (int)MIN(remaining, 100);
         // Do not ask Darwin poll() for POLLPRI: Darwin sets POLLPRI on every TCP EOF, which would falsely report Except on an orderly TLS close.
         struct pollfd p = {.fd = atomic_load(&c->descriptor), .events = (short)(((requested & 1) ? POLLIN : 0) | ((requested & 2) ? POLLOUT : 0))};
         dm_thread_native_wait(1);
@@ -866,11 +913,16 @@ uint32_t dm_ssl_poll(void *object, unsigned *out, const unsigned *events, unsign
         dm_thread_native_wait(0);
         if (n < 0 && e == EINTR) continue;
         if (n < 0) { result = DM_SSL_BAD_SOCKET; break; }
-        if ((requested & 1) && (p.revents & (POLLIN | POLLHUP))) *out |= 1;
-        if ((requested & 2) && (p.revents & POLLOUT)) *out |= 2;
-        if (p.revents & (POLLERR | POLLNVAL)) *out |= 4;
-        if (*out || clock_ms() >= deadline) break;
+        if ((requested & 1) && (p.revents & (POLLIN | POLLHUP))) ready |= 1;
+        if ((requested & 2) && (p.revents & POLLOUT)) ready |= 2;
+        /* r123 (04-7): Except se anunciaba sin pedirlo, y un
+         * POLLHUP con solo Write/Except pedidos no despertaba
+         * hasta el timeout. Except solo si se pidio; HUP cuenta. */
+        if ((requested & 4) && (p.revents & (POLLERR | POLLNVAL | POLLHUP))) ready |= 4;
+        if ((requested & 2) && (p.revents & (POLLERR | POLLNVAL | POLLHUP))) ready |= 2;
+        if (ready || clock_ms() >= deadline) break;
     }
+    if (!ssl_put_u32(out, ready) && !result) result = DM_SSL_BAD_POINTER;
     pthread_mutex_unlock(&c->lock);
     return error(c, result);
 } }
@@ -879,7 +931,9 @@ uint32_t dm_ssl_last_error(void *object, uint32_t *out, bool verify) { @autorele
     if (!object || !out) return DM_SSL_BAD_POINTER;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
-    *out = verify ? atomic_exchange(&c->verifyError, 0) : atomic_load(&c->lastError);
+    uint32_t value = verify ? atomic_load(&c->verifyError) : atomic_load(&c->lastError);
+    if (!ssl_gwrite(out, &value, sizeof value)) return DM_SSL_BAD_POINTER;   /* r132 (04-3) */
+    if (verify) atomic_exchange(&c->verifyError, 0);
     return 0;
 } }
 
@@ -888,10 +942,19 @@ uint32_t dm_ssl_set_alpn(void *object, const uint8_t *data, unsigned size) { @au
     if (size < 2 || size > 4096) return DM_SSL_FAIL;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
+    /* r125 (04-2): la lista ALPN guest se leia en sitio; snapshot
+     * acotado (size ya esta capado a 4096). */
+    uint8_t host[4096];
+    if (!ssl_gread(data, host, size)) return DM_SSL_FAIL;
+    data = host;
     NSMutableArray *protocols = [NSMutableArray new];
     for (unsigned pos = 0; pos < size;) {
         unsigned n = data[pos++];
         if (!n || n > size - pos) return DM_SSL_FAIL;
+        /* r123 (04-6): NUL/controles/espacio en el nombre ALPN
+         * llegaban a SecureTransport y truncaban o rechazaban
+         * de forma inconsistente. Token imprimible sin espacios. */
+        for (unsigned i = 0; i < n; i++) if (data[pos + i] < 0x21 || data[pos + i] > 0x7e) return DM_SSL_FAIL;
         NSString *p = [[NSString alloc] initWithBytes:data + pos length:n encoding:NSASCIIStringEncoding];
         if (!p) return DM_SSL_FAIL;
         [protocols addObject:p];
@@ -906,7 +969,11 @@ uint32_t dm_ssl_set_alpn(void *object, const uint8_t *data, unsigned size) { @au
 
 uint32_t dm_ssl_get_alpn(void *object, unsigned *state, uint8_t *buffer, unsigned *size, unsigned capacity) { @autoreleasepool {
     if (!object || !state || !size || (!buffer && capacity)) return DM_SSL_BAD_POINTER;
-    *state = *size = 0;
+    /* r125 (04-2): state/size/buffer se escribian en sitio; un out al
+     * borde de pagina o un buffer mas corto que su capacity tumbaba
+     * el host. Todo acotado, y exito solo si aterriza. */
+    unsigned zero = 0;
+    if (!ssl_gwrite(state, &zero, sizeof zero) || !ssl_gwrite(size, &zero, sizeof zero)) return DM_SSL_BAD_POINTER;
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
@@ -916,10 +983,11 @@ uint32_t dm_ssl_get_alpn(void *object, unsigned *state, uint8_t *buffer, unsigne
         NSString *selected = (__bridge NSString *)CFArrayGetValueAtIndex(protocols, 0);
         NSData *data = [selected dataUsingEncoding:NSASCIIStringEncoding];
         NSUInteger length = data.length;
-        *size = (unsigned)length;
-        *state = 1;
-        if (capacity < length || (length && !buffer)) status = errSecParam;
-        else if (length) { dm_guest_write_prepare(buffer, length); memcpy(buffer, data.bytes, length); }
+        unsigned out_size = (unsigned)length, out_state = 1;
+        if (!ssl_gwrite(size, &out_size, sizeof out_size) || !ssl_gwrite(state, &out_state, sizeof out_state))
+            status = errSecParam;
+        else if (capacity < length || (length && !buffer)) status = errSecParam;
+        else if (length && !ssl_gwrite(buffer, data.bytes, length)) status = errSecParam;
     }
     if (protocols) CFRelease(protocols);
     pthread_mutex_unlock(&c->lock);
@@ -928,19 +996,20 @@ uint32_t dm_ssl_get_alpn(void *object, unsigned *state, uint8_t *buffer, unsigne
 
 uint32_t dm_ssl_cert_detail(void *out, const void *buffer, unsigned index) {
     if (!out || !buffer) return DM_SSL_BAD_POINTER;
+    /* r125 (04-1): cabecera y entry del buffer guest se leian en
+     * sitio: un buffer corto o al borde de pagina tumbaba el host
+     * antes de validar magic/count. Copia acotada. */
     uint64_t magic;
     uint32_t count;
-    memcpy(&magic, buffer, 8);
-    memcpy(&count, (const char *)buffer + 8, 4);
+    if (!ssl_gread(buffer, &magic, sizeof magic) ||
+        !ssl_gread((const char *)buffer + 8, &count, sizeof count)) return DM_SSL_FAIL;
     if (magic != 0x4e4d684374726543ull || index >= count || count > 64) return DM_SSL_FAIL;
     uint32_t entry[2];
-    memcpy(entry, (const char *)buffer + 16 + index * 8, 8);
+    if (!ssl_gread((const char *)buffer + 16 + index * 8, entry, sizeof entry)) return DM_SSL_FAIL;
     /* Sin capacidad conocida del buffer: cotas de cordura, un certificado no pasa de 1 MB
      * ni la cadena de 16 MB; fuera de ahí el puntero devuelto apuntaba fuera del guest. */
     if (entry[1] < 16 + count * 8 || entry[1] > UINT32_MAX - entry[0] || entry[0] > (1u << 20) || entry[1] > (16u << 20)) return DM_SSL_FAIL;
     struct { uint32_t size, pad; const void *data; } detail = {entry[0], 0, (const char *)buffer + entry[1]};
-    dm_guest_write_prepare(out, sizeof detail);
-    memcpy(out, &detail, sizeof detail);
-    return 0;
+    return ssl_gwrite(out, &detail, sizeof detail) ? 0 : DM_SSL_BAD_POINTER;   /* r125 (04-1) */
 }
 #pragma clang diagnostic pop

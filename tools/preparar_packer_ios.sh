@@ -56,7 +56,10 @@ comprueba_macho() { # archivo simbolo
     MINOS=$(xcrun vtool -show-build "$1" | awk '$1 == "minos" {print $2}')
     echo "$1: arm64, minos $MINOS"
     # 26.0 exacto o anterior: 26.1 ya no arrancaría en iOS 26.0.
-    case "$MINOS" in 26.0|2[0-5].*|1[0-9].*|[0-9].*) ;; *) falla "$1 minos $MINOS > 26.0";; esac
+    # r120-9: [0-9].* casaba «27.0»/«99.0» (digito +
+    # resto): un minos mayor que 26.0 pasaba la puerta
+    # que existe para rechazarlo. Forma exacta <= 26.0.
+    case "$MINOS" in 26|26.0|26.0.0|2[0-5]|2[0-5].[0-9][0-9]*|2[0-5].[0-9][0-9]*.[0-9][0-9]*|1[0-9]|1[0-9].[0-9][0-9]*|1[0-9].[0-9][0-9]*.[0-9][0-9]*|[0-9]|[0-9].[0-9][0-9]*|[0-9].[0-9][0-9]*.[0-9][0-9]*) ;; *) falla "$1 minos $MINOS > 26.0";; esac
     if [ -n "${2:-}" ]; then
         nm -gU "$1" | grep -q " _$2\$" || falla "$1 no exporta $2"
     fi
@@ -74,9 +77,19 @@ cp_seguro() { # destino_dir fuentes...
         || falla "destino $_dir no es carpeta real"
     for _src in "$@"; do
         _tmp=$(mktemp "$_dir/.cp.XXXXXX") || falla "sin temporal en $_dir"
-        cp "$_src" "$_tmp"
-        chmod 644 "$_tmp"
-        mv_seguro "$_tmp" "$_dir/$(basename "$_src")"
+        # r119-10: cp/chmod/mv fallando con set -e dejaba
+        # el .cp.XXXXXX a medias dentro del destino
+        # (app_packages/stage): el siguiente preparar o
+        # el empaquetado lo veia como un archivo mas.
+        # Retirar el temporal y nombrar la fuente.
+        if ! cp "$_src" "$_tmp" || ! chmod 644 "$_tmp"; then
+            rm -f "$_tmp"
+            falla "no se pudo copiar $_src a $_dir"
+        fi
+        mv_seguro "$_tmp" "$_dir/$(basename "$_src")" || {
+            rm -f "$_tmp"
+            falla "no se pudo publicar $_src en $_dir"
+        }
     done
 }
 mkdir_seguro() { # destino
@@ -748,6 +761,13 @@ descarga() { # url sha256|-
         # A stderr: stdout es la ruta que captura quien llama.
         echo "$2  $f" | shasum -a 256 -c - >&2 || falla "SHA-256 de $f no coincide"
     else
+        # Ronda 102, abierto: descarga SIN sha256 fijado (hoy
+        # solo el tarball CPython de abajo; su utils.sh se
+        # ejecuta en CI y Python.framework entra en la IPA).
+        # El hash oficial no se localizó en python.org y no se
+        # inventa: se imprime etiquetado para fijarlo en
+        # cuanto conste de fuente oficial, como capstone/lz4.
+        echo "AVISO r102: descarga sin SHA-256 fijado: $1" >&2
         shasum -a 256 "$f" >&2
     fi
     DESCARGA_RUTA=$f
@@ -763,12 +783,15 @@ if ! valida_tar "$XCF_TAR" "$STAGE/xcf"; then
     rm -f "$XCF_TAR"
     falla "tarball de CPython no válido; caché borrada, vuelve a correr para rebajarlo"
 fi
-tar -xzf "$XCF_TAR" -C "$STAGE/xcf"
+tar -xzf "$XCF_TAR" -C "$STAGE/xcf" || falla "no se pudo extraer el tarball de CPython"  # r121-10
 # El slice de dispositivo manda (ronda 26)
 XCF=
 # Por archivo, no $(find …)
 XCF_TXT=$(mktemp "$STAGE/.xcf.XXXXXX") || falla "sin temporal en $STAGE"
-find "$STAGE/xcf" -maxdepth 3 -name Python.xcframework -type d > "$XCF_TXT"
+# r120-10: temporales mktemp que un fallo (set -e)
+# dejaba en stage/app_packages/ios (gemelo de
+# r119-10 en cp_seguro): retirar y nombrar.
+find "$STAGE/xcf" -maxdepth 3 -name Python.xcframework -type d > "$XCF_TXT" || { rm -f "$XCF_TXT"; falla "find del XCFramework fallo"; }
 while IFS= read -r candidato; do
     if [ -f "$candidato/ios-arm64/Python.framework/Headers/Python.h" ]; then
         [ -z "$XCF" ] || falla "el tarball trae dos Python.xcframework con slice ios-arm64"
@@ -795,9 +818,9 @@ descarga "https://files.pythonhosted.org/packages/57/51/f1b86d93029f418033dddf9b
 LZ4_TAR=$DESCARGA_RUTA
 mkdir_seguro "$STAGE/src"
 valida_tar "$CAP_TAR" "$STAGE/src"
-tar -xzf "$CAP_TAR" -C "$STAGE/src"
+tar -xzf "$CAP_TAR" -C "$STAGE/src" || falla "no se pudo extraer el tarball de capstone"  # r121-10
 valida_tar "$LZ4_TAR" "$STAGE/src"
-tar -xzf "$LZ4_TAR" -C "$STAGE/src"
+tar -xzf "$LZ4_TAR" -C "$STAGE/src" || falla "no se pudo extraer el tarball de lz4"  # r121-10
 
 # Capstone C, solo AArch64
 mkdir_seguro "$STAGE/build-capstone"
@@ -808,14 +831,14 @@ cmake -S "$STAGE/src/capstone-5.0.7/src" -B "$STAGE/build-capstone" \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
     -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM64_SUPPORT=ON \
     -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF \
-    -DCAPSTONE_INSTALL=OFF > "$CAP_LOG"
-cmake --build "$STAGE/build-capstone" >> "$CAP_LOG"
+    -DCAPSTONE_INSTALL=OFF > "$CAP_LOG" || falla "cmake de capstone fallo (ver $CAP_LOG)"
+cmake --build "$STAGE/build-capstone" >> "$CAP_LOG" || falla "build de capstone fallo (ver $CAP_LOG)"
 # Nombre exacto primero (ronda 26)
 CAP_LIB=$(find "$STAGE/build-capstone" -name 'libcapstone.dylib' -type f | sort | head -1)
 [ -n "$CAP_LIB" ] || CAP_LIB=$(find "$STAGE/build-capstone" -name 'libcapstone*.dylib' | sort | head -1)
 [ -n "$CAP_LIB" ] || falla "capstone no produjo libcapstone.dylib (ver $CAP_LOG)"
 CAP_NUEVO=$(mktemp "$STAGE/.libcapstone.XXXXXX") || falla "sin temporal en $STAGE"
-cp -L "$CAP_LIB" "$CAP_NUEVO"
+cp -L "$CAP_LIB" "$CAP_NUEVO" || { rm -f "$CAP_NUEVO"; falla "no se pudo copiar libcapstone.dylib"; }
 comprueba_macho "$CAP_NUEVO" cs_version
 mv_seguro "$CAP_NUEVO" "$STAGE/libcapstone.dylib"
 sync # r61
@@ -824,7 +847,7 @@ mkdir_seguro "$STAGE/app_packages"
 # Paquete Python de capstone en app_packages
 rm -rf "$STAGE/app_packages/capstone"
 CAP_PKG=$(mktemp -d "$STAGE/app_packages/.capstone.XXXXXX") || falla "sin temporal en app_packages"
-cp -R "$STAGE/src/capstone-5.0.7/capstone/." "$CAP_PKG/"
+cp -R "$STAGE/src/capstone-5.0.7/capstone/." "$CAP_PKG/" || { rm -rf "$CAP_PKG"; falla "no se pudo copiar el paquete capstone"; }
 chmod 755 "$CAP_PKG"
 rm -rf "$STAGE/app_packages/capstone"
 mv_dir_seguro "$CAP_PKG" "$STAGE/app_packages/capstone"
@@ -837,7 +860,7 @@ done
 [ "$LIC" = 1 ] || falla "capstone sin licencia en el tarball; no viaja sin aviso"
 mkdir_seguro "$STAGE/app_packages/capstone/lib"
 CAP_DEST=$(mktemp "$STAGE/app_packages/capstone/lib/.dylib.XXXXXX") || falla "sin temporal en capstone/lib"
-cp "$STAGE/libcapstone.dylib" "$CAP_DEST"
+cp "$STAGE/libcapstone.dylib" "$CAP_DEST" || { rm -f "$CAP_DEST"; falla "no se pudo copiar libcapstone.dylib al paquete"; }
 mv_seguro "$CAP_DEST" "$STAGE/app_packages/capstone/lib/libcapstone.dylib"
 
 # lz4: _version, block y frame
@@ -855,10 +878,34 @@ done
 [ "$LIC" = 1 ] || falla "python-lz4 sin licencia en el tarball; no viaja sin aviso"
 # El sufijo de extensión depende de la ABI del intérprete embebido.
 SFX=$(python3 -I -S - "$STAGE/Python.xcframework/ios-arm64" <<'PYEOF'
-import ast, pathlib, re, sys
+import ast, os, pathlib, re, stat, sys
 valores = set()
-for ruta in pathlib.Path(sys.argv[1]).rglob("_sysconfigdata*.py"):
-    for nodo in ast.parse(ruta.read_bytes(), filename=str(ruta)).body:
+# r122-8: read_bytes()+ast.parse sin tope ni identidad
+# sobre cada _sysconfigdata*.py del XCFramework (sin
+# SHA fijado): uno enorme/enlace se cargaba entero y
+# el repr de valores/sufijo salia entero al log.
+_rutas = sorted(pathlib.Path(sys.argv[1]).rglob(
+    "_sysconfigdata*.py"))
+if len(_rutas) > 64:
+    sys.exit("ERROR: mas de 64 _sysconfigdata*.py en "
+             "ios-arm64")
+for ruta in _rutas:
+    try:
+        _fd = os.open(ruta, os.O_RDONLY
+                      | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(_fd).st_mode):
+                continue
+            _datos = os.read(_fd, (1 << 20) + 1)
+        finally:
+            os.close(_fd)
+    except OSError:
+        continue
+    if len(_datos) > (1 << 20):
+        sys.exit(f"ERROR: {ruta} pasa de 1 MiB; no es "
+                 "un _sysconfigdata del XCFramework")
+    for nodo in ast.parse(_datos, filename=str(ruta)).body:
         if (isinstance(nodo, ast.Assign) and isinstance(nodo.value, ast.Dict)
                 and any(isinstance(t, ast.Name) and t.id == "build_time_vars"
                         for t in nodo.targets)):
@@ -866,10 +913,12 @@ for ruta in pathlib.Path(sys.argv[1]).rglob("_sysconfigdata*.py"):
                 if isinstance(k, ast.Constant) and k.value == "EXT_SUFFIX":
                     valores.add(ast.literal_eval(v))
 if len(valores) != 1:
-    sys.exit(f"ERROR: EXT_SUFFIX ausente o ambiguo en ios-arm64: {valores!r}")
+    sys.exit("ERROR: EXT_SUFFIX ausente o ambiguo en "
+             f"ios-arm64: {sorted(str(v)[:80] for v in valores)[:5]!r}")  # r122-8
 sufijo = valores.pop()
-if not re.fullmatch(r"\.cpython-314-(?:[a-z0-9_]+-)*(?:ios|iphoneos)\.so", sufijo):
-    sys.exit(f"ERROR: EXT_SUFFIX ajeno a CPython 3.14 iOS: {sufijo!r}")
+if not isinstance(sufijo, str) or not re.fullmatch(r"\.cpython-314-(?:[a-z0-9_]+-)*(?:ios|iphoneos)\.so", sufijo):
+    sys.exit("ERROR: EXT_SUFFIX ajeno a CPython 3.14 "
+             f"iOS: {str(sufijo)[:80]!r}")  # r122-8
 print(sufijo[1:])
 PYEOF
 )
@@ -879,7 +928,7 @@ lz4_so() { # destino nombre fuentes...
     _destino=$1; _nombre=$2; shift 2
     _tmp=$(mktemp "$(dirname "$_destino")/.so.XXXXXX") || falla "sin temporal junto a $_destino"
     # shellcheck disable=SC2086
-    $CC $EXT -Wl,-install_name,"@rpath/$_nombre.$SFX" -o "$_tmp" "$@"
+    $CC $EXT -Wl,-install_name,"@rpath/$_nombre.$SFX" -o "$_tmp" "$@" || { rm -f "$_tmp"; falla "no compilo $_nombre.$SFX"; }  # r120-10
     mv_seguro "$_tmp" "$_destino"
 }
 lz4_so "$STAGE/app_packages/lz4/_version.$SFX" _version \
@@ -900,7 +949,7 @@ cc_obj() { # destino flags... fuente
     _destino=$1; shift
     _tmp=$(mktemp "$OBJ/.o.XXXXXX") || falla "sin temporal en $OBJ"
     # shellcheck disable=SC2086
-    $CC "$@" -o "$_tmp"
+    $CC "$@" -o "$_tmp" || { rm -f "$_tmp"; falla "no compilo $_destino"; }  # r120-10
     mv_seguro "$_tmp" "$_destino"
 }
 Z=$UPSTREAM/third_party/zstd-zbic
@@ -926,7 +975,7 @@ cc_obj "$OBJ/rwspin.o" -c -O2 -std=gnu11 \
     -fvisibility=hidden -DRWS_SOURCE="\"$RW_SHA\"" \
     "$UPSTREAM/packer/rwspin_native/rwspin.c"
 PN_NUEVO=$(mktemp "$STAGE/.libpn.XXXXXX") || falla "sin temporal en $STAGE"
-xcrun libtool -static -o "$PN_NUEVO" "$OBJ"/*.o
+xcrun libtool -static -o "$PN_NUEVO" "$OBJ"/*.o || { rm -f "$PN_NUEVO"; falla "libtool de libpn_helpers fallo"; }
 for simbolo in zbic_decompress zbic_error_name cra_unscramble rws_source rws_heads; do
     nm -gU "$PN_NUEVO" | grep -q " _$simbolo\$" \
         || falla "libpn_helpers.a no trae $simbolo"
@@ -952,7 +1001,7 @@ descarga "https://files.pythonhosted.org/packages/06/7a/83dd380d74b56a57c3eafce9
     d09a2ea8ed4c71ac52e789ba9313da3e26cee3f812400d7e8a8b3a38d0f98dfe
 FT_TAR=$DESCARGA_RUTA
 valida_tar "$FT_TAR" "$STAGE/src"
-tar -xzf "$FT_TAR" -C "$STAGE/src"
+tar -xzf "$FT_TAR" -C "$STAGE/src" || falla "no se pudo extraer el tarball de fontTools"  # r121-10
 [ -d "$STAGE/src/fonttools-4.69.1/Lib/fontTools" ] \
     || falla "el sdist de fontTools no trae Lib/fontTools"
 [ ! -L ios/PeanutsIOS ] && [ -d ios/PeanutsIOS ] \
@@ -963,16 +1012,29 @@ _EXT_TMP=$_EXT_DIR/nintendo_ext.ttf
 PYTHONPATH="$STAGE/src/fonttools-4.69.1/Lib" python3 \
     "$UPSTREAM/packer/make_ext_font.py" "$_EXT_TMP" \
     "$UPSTREAM/third_party/fonts/NotoSans-Regular-subset.ttf" \
-    || falla "make_ext_font.py no generó nintendo_ext.ttf"
-python3 -I -S - "$_EXT_TMP" <<'PYEOF' || falla "nintendo_ext.ttf no es TTF usable"
+    || { rm -rf "$_EXT_DIR"; falla "make_ext_font.py no generó nintendo_ext.ttf"; }  # r120-10: el temporal caia en ios/PeanutsIOS
+python3 -I -S - "$_EXT_TMP" <<'PYEOF' || { rm -rf "$_EXT_DIR"; falla "nintendo_ext.ttf no es TTF usable"; }
 import struct, sys
-d = open(sys.argv[1], "rb").read()
+# r122-9: read() entero de la salida de make_ext_font
+# (una salida desbocada de GB se cargaba en RAM) y
+# tablas impresas enteras (n hasta 65535). Tope 16 MiB,
+# directorio que cabe en el archivo y resumen acotado.
+with open(sys.argv[1], "rb") as _f:
+    d = _f.read((16 << 20) + 1)
+if len(d) > (16 << 20):
+    sys.exit("nintendo_ext.ttf: pasa de 16 MiB; no es "
+             "la fuente de iconos")
 n = struct.unpack(">H", d[4:6])[0] if len(d) > 6 else 0
+if 12 + 16 * n > len(d):
+    sys.exit(f"nintendo_ext.ttf: {len(d)} B, directorio "
+             f"de {n} tablas truncado")
 tablas = {d[12+16*i:16+16*i].decode("latin1") for i in range(n)}
 if len(d) < 2000 or d[:4] not in (b"\x00\x01\x00\x00", b"true") \
         or not {"head", "cmap", "glyf", "loca", "maxp"} <= tablas:
-    sys.exit(f"nintendo_ext.ttf: {len(d)} B, tablas {sorted(tablas)}")
-print(f"nintendo_ext.ttf: {len(d)} B, tablas {sorted(tablas)}")
+    sys.exit(f"nintendo_ext.ttf: {len(d)} B, tablas "
+             f"{sorted(tablas)[:10]} ({len(tablas)})")
+print(f"nintendo_ext.ttf: {len(d)} B, tablas "
+      f"{sorted(tablas)[:10]} ({len(tablas)})")
 PYEOF
 chmod 644 "$_EXT_TMP"
 mv_seguro "$_EXT_TMP" ios/PeanutsIOS/nintendo_ext.ttf

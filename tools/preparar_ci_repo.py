@@ -20,6 +20,10 @@ ci_reunir_motor.py verificando hashes. Generar el parche exige
 el clon local upstream/ fijado.
 
 Uso: python3 tools/preparar_ci_repo.py   (reconstruye ci-repo/ entero)
+     python3 tools/preparar_ci_repo.py --solo-marcas
+         (r102, para CI: solo la puerta de marcas/invariantes
+         del workflow sobre el checkout, sin tocar el árbol:
+         sin staging, sin limpieza, sin cerrojo creado)
      python3 tools/preparar_ci_repo.py --check
          (valida y compara con ci-repo/ sin tocarlo; sale 1 si
          ci-repo/ falta o difiere de lo que se subiría)
@@ -29,6 +33,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import sys
 import unicodedata
 import uuid
@@ -80,8 +85,104 @@ def _bloquear(crear=True):
         fcntl.flock(_BLOQUEO, fcntl.LOCK_EX)
 
 
+def _walk_error_preparar(e):
+    # r244 (09-1): os.walk sin onerror se tragaba la subcarpeta
+    # ilegible: en copiar, sus archivos salian de ci-repo en
+    # silencio con preparar en verde (y las puertas .git/dotfile/
+    # auto-importado ni la veian); en staging/destino era
+    # traceback de listdir o fsync a medias. audit/ ausente es
+    # legitimo (no sube y en CI no existe): solo ese ENOENT de
+    # la raiz se tolera.
+    import errno as _errno
+    if e.errno == _errno.ENOENT and e.filename == "audit":
+        return
+    raise SystemExit(
+        f"carpeta ilegible al preparar ci-repo/: "
+        f"{e.filename or e}: {e.strerror or e}")
+
+
+def _rmtree_o_aviso(ruta, que):
+    # r244 (09-3): rmtree(ignore_errors=True) a secas dejaba el
+    # .old/staging sin borrar sin decirlo: cada preparar sumaba
+    # otro arbol de ~17 MB y el verde no lo contaba. El destino
+    # ya es el nuevo, asi que no es error: aviso nombrado.
+    shutil.rmtree(ruta, ignore_errors=True)
+    if os.path.lexists(ruta):
+        print(f"AVISO: no se pudo borrar {que} ({ruta}); "
+              f"queda en disco, borralo a mano")
+
+
 MAX_ARCHIVOS = 2000
 MAX_BYTES = 16 * 1024 * 1024
+
+
+# r121-3: los errores del barrido del staging se
+# guardaban e imprimian todos: un staging con millones
+# de archivos malos inundaba RAM y log antes del ERROR
+# final (gemelo de r121-1/2). Guardar 1000, contar total.
+class _Errores(list):
+    def __init__(self):
+        super().__init__()
+        self.total = 0
+    def append(self, e):
+        # r122-3: gemelo de r122-1/2, tamano guardado
+        # (r121-3 solo acoto el numero).
+        self.total += 1
+        if len(self) < 1000:
+            e = str(e)
+            super().append(e if len(e) <= 300
+                           else e[:300] + "...")
+
+
+def _leer_texto_acotado(ruta, tope, newline=None):
+    """Texto UTF-8 acotado o None (r119-1/2/4).
+
+    Varias lecturas de la puerta de marcas hacían
+    open().read() sin tope y solo cazaban OSError: un
+    workflow/guardia/verificar/marca plantado enorme se
+    cargaba entero en RAM y uno no UTF-8 moría con
+    traceback (UnicodeDecodeError no es OSError),
+    perdiendo el ERROR limpio que preparar existe para
+    dar. Leer tope+1 caracteres basta para rechazar.
+    """
+    try:
+        with open(ruta, encoding="utf-8",
+                  newline=newline) as f:
+            texto = f.read(tope + 1)
+    except (OSError, UnicodeDecodeError):
+        return None
+    return texto if len(texto) <= tope else None
+
+
+def _bytes_igual_acotado(ruta, esperado):
+    """True si ruta es regular (sin symlink) y sus bytes
+    son esperado, leyendo como mucho len(esperado)+1
+    (r120-2: la reafirmacion del staging hacia
+    open().read() sin tope ni red: un workflow/parche
+    cambiado por enorme/FIFO entre copia y recheck se
+    cargaba entero, bloqueaba o era traceback)."""
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        trozos, total = [], 0
+        while total <= len(esperado):
+            trozo = os.read(fd, min(1 << 20,
+                                    len(esperado) + 1 - total))
+            if not trozo:
+                break
+            total += len(trozo)
+            trozos.append(trozo)
+        return b"".join(trozos) == esperado
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 README = """# Peanuts Native para iOS
 
@@ -805,9 +906,15 @@ def gitignore(lista_propios):
     # Des-ignorar los directorios padre y cada archivo propio.
     dirs = set()
     for ruta in lista_propios:
-        partes = ruta.split("/")[:-1]
-        for i in range(1, len(partes) + 1):
-            dirs.add("/".join(partes[:i]))
+        # r119-7: "/".join(partes[:i]) por nivel era
+        # cuadratico en una ruta profunda del manifiesto
+        # (gemelo de r118-6 en verificar_ipa). Prefijo
+        # incremental, mismo conjunto.
+        prefijo = ""
+        for parte in ruta.split("/")[:-1]:
+            prefijo = parte if not prefijo else \
+                prefijo + "/" + parte
+            dirs.add(prefijo)
     for d in sorted(dirs):
         lineas.append(f"!{d}/")
     for ruta in sorted(lista_propios):
@@ -830,10 +937,13 @@ def gitignore(lista_propios):
     return "\n".join(lineas) + "\n"
 
 
-def _main(check=False):
+def _main(check=False, solo_marcas=False):
     os.chdir(RAIZ)
-    viejos = [] if check else [n for n in os.listdir(RAIZ)
-              if n.startswith(".ci-repo.old-")]
+    # --solo-marcas (r102): ni recuperación ni limpieza de
+    # staging; el checkout de CI no se toca, solo se valida.
+    viejos = [] if (check or solo_marcas) else [
+        n for n in os.listdir(RAIZ)
+        if n.startswith(".ci-repo.old-")]
     if not os.path.lexists(DESTINO) and viejos:
         viejos.sort(key=lambda n: os.path.getmtime(
             os.path.join(RAIZ, n)))
@@ -849,7 +959,7 @@ def _main(check=False):
     # .ci-repo.tmp-* presente es de un preparar muerto (17 MB
     # cada uno); --check no lo limpiaba y se acumulaban. El
     # .old-* solo se toca sin --check (recuperación de arriba).
-    for nombre in os.listdir(RAIZ):
+    for nombre in ([] if solo_marcas else os.listdir(RAIZ)):
         if nombre.startswith((".ci-repo.tmp-",
                                ".peanuts-secretos-cache.tmp-")) \
                 or (not check and (
@@ -858,11 +968,12 @@ def _main(check=False):
             ruta = os.path.join(RAIZ, nombre)
             if os.path.isdir(ruta) \
                     and not os.path.islink(ruta):
-                shutil.rmtree(ruta, ignore_errors=True)
+                _rmtree_o_aviso(ruta, "el staging obsoleto")
             elif os.path.lexists(ruta):
                 os.unlink(ruta)
     en_github = []
-    for dp, dn, fn in os.walk(".github"):
+    for dp, dn, fn in os.walk(
+            ".github", onerror=_walk_error_preparar):
         en_github += [os.path.join(dp, n) for n in dn + fn]
     if sorted(en_github) != [".github/workflows",
                               ".github/workflows/ios.yml"]:
@@ -870,7 +981,8 @@ def _main(check=False):
               f"{sorted(en_github)}")
         return 1
     for base in ("ios", "tools", "audit", ".github"):
-        for dp, dn, fn in os.walk(base):
+        for dp, dn, fn in os.walk(
+                base, onerror=_walk_error_preparar):
             for nombre in dn + fn:
                 if nombre.casefold() in (".git", ".gitattributes",
                               ".gitmodules"):
@@ -878,7 +990,8 @@ def _main(check=False):
                           f"{os.path.join(dp, nombre)}")
                     return 1
     for base in ("ios", "tools", "audit"):
-        for dp, dn, fn in os.walk(base):
+        for dp, dn, fn in os.walk(
+                base, onerror=_walk_error_preparar):
             for nombre in dn + fn:
                 if nombre.startswith(".") \
                         and nombre != ".DS_Store":
@@ -918,26 +1031,23 @@ def _main(check=False):
     # sobre el texto LF) pero CI hashea los bytes crudos de la
     # guardia y bash la carga con \r: falso verde local y
     # caída en el primer paso. Se lee tal cual viaja.
-    with open(".github/workflows/ios.yml", encoding="utf-8",
-              newline="") as f:
-        wf = f.read()
-    try:
-        with open("tools/guardia_ci.sh", encoding="utf-8",
-                  newline="") as f:
-            guardia = f.read()
-    except OSError:
-        guardia = ""
+    # r119-1: sin tope y el workflow sin red: uno enorme
+    # se cargaba entero y uno no UTF-8 era traceback.
+    wf = _leer_texto_acotado(
+        ".github/workflows/ios.yml", 4 << 20, newline="")
+    if wf is None:
+        print("ERROR: .github/workflows/ios.yml ilegible, "
+              "no UTF-8 o de mas de 4 MiB")
+        return 1
+    guardia = _leer_texto_acotado(
+        "tools/guardia_ci.sh", 4 << 20, newline="") or ""
     # verificar_ipa.py lleva el heredoc que vivía en el paso
     # Empaquetar IPA: el run: con expresiones pasaba de
     # 21000 caracteres (límite de expresión de GitHub
     # Actions) y el workflow ni arrancaba. Sus marcadores
     # cuentan igual que cuando vivían en el workflow.
-    try:
-        with open("tools/verificar_ipa.py", encoding="utf-8",
-                  newline="") as f:
-            verificar_ipa = f.read()
-    except OSError:
-        verificar_ipa = ""
+    verificar_ipa = _leer_texto_acotado(
+        "tools/verificar_ipa.py", 4 << 20, newline="") or ""
     texto_marcas = wf + "\n" + guardia + "\n" + verificar_ipa
     problemas_wf = []
     lineas_wf = wf.splitlines()
@@ -1107,6 +1217,10 @@ def _main(check=False):
                         "${{ !cancelled() }}",
                         # Rellenar/guardar la caché solo en miss
                         "steps.cache-rustup.outputs." "cache-hit != 'true'",
+                        # Identidad del restaurado solo en hit
+                        # (r103: en miss Rellenar instala y
+                        # afirma la versión antes de Guardar)
+                        "steps.cache-rustup.outputs." "cache-hit == 'true'",
                         # Subida de log solo con expurgado
                         "${{ always() && " "steps.expurgar-log.outcome == "
                         "'success' }}"):
@@ -1350,15 +1464,16 @@ def _main(check=False):
         problemas_wf.append(
             "caché rustup sin exactamente un restore y un " "save explícitos")
     claves_cache = re.findall(r"(?m)^          key: (.+)$", wf)
-    if len(claves_cache) != 2 or \
-            claves_cache[0] != claves_cache[1] or \
-            not claves_cache[0].startswith("cargo-v3-") or \
-            "hashFiles('engine/kits/Cargo.lock', " \
-            "'engine/kits/rust-toolchain.toml')" \
-            not in claves_cache[0]:
+    _clave_cache = ("cargo-v3-${{ runner.os }}-"
+                    "${{ runner.arch }}-${{ hashFiles("
+                    "'engine/kits/rust-toolchain.toml') }}")
+    if claves_cache != [_clave_cache, _clave_cache]:
         problemas_wf.append(
             f"claves de caché restore/save {claves_cache} != "
-            "cargo-v3- idéntica con hash de lock+toolchain")
+            "cargo-v3- exacta e idéntica con hash solo de "
+            "rust-toolchain.toml (la caché guarda solo "
+            "~/.rustup/toolchains: Cargo.lock no cambia el "
+            "toolchain y solo invalidaba, r104-5)")
     if wf.count("          path: ~/.rustup/toolchains") != 2:
         problemas_wf.append(
             "ruta de caché != ~/.rustup/toolchains exacta en " "restore y save")
@@ -1383,11 +1498,16 @@ def _main(check=False):
         problemas_wf.append(
             "brew sin HOMEBREW_NO_AUTO_UPDATE (brew update " "en el primer paso)")
     if wf.count("  group: ${{ github.workflow }}-"
-                "${{ github.ref }}") != 1 or \
-            wf.count("  cancel-in-progress: true") != 1:
+                "${{ github.ref }}-"
+                "${{ github.event_name }}  #") != 1 or \
+            wf.count("  cancel-in-progress: "
+                     "${{ github.event_name == 'push' }}  #") != 1:
         problemas_wf.append(
-            "concurrency no es grupo workflow-ref con "
-            "cancel-in-progress: true exactos (runs del " "mismo ref en paralelo)")
+            "concurrency no es grupo workflow-ref-evento con "
+            "cancel-in-progress solo en push exactos (con "
+            "grupo único un push cancelaba el dispatch en "
+            "curso, r105; sin grupo, runs del mismo ref en "
+            "paralelo)")
     overwrites = re.findall(r"(?m)^          overwrite: "
                             r"(\w+)$", wf)
     if overwrites != ["true"] * 4:
@@ -1415,11 +1535,14 @@ def _main(check=False):
             + ["${{ always() && "
                "steps.expurgar-log.outcome == 'success' }}"] * 2
             + ["steps.cache-rustup.outputs.cache-hit "
-               "!= 'true'"] * 2):
+               "!= 'true'"] * 2
+            + ["steps.cache-rustup.outputs.cache-hit "
+               "== 'true'"]):
         problemas_wf.append(
             f"if de paso {ifs} != always x2 (resumen/expurgar) "
             "+ success x1 (IPA) + !cancelled x2 " "(verificación) + expurgar-log x2 "
-            "(subida de log) + cache-hit x2")
+            "(subida de log) + cache-hit != x2 "
+            "(rellenar/guardar) + == x1 (identidad)")
     con_coe = [(n, c) for n, _t, c in pasos if c]
     if sorted(n for n, _c in con_coe) != sorted([
             "Restaurar caché de rustup (solo toolchain)",
@@ -1450,6 +1573,7 @@ def _main(check=False):
             "Generar host_msl_gen.h con Metal toolchain",
             "Comprobar kits .pnk",
             "Restaurar caché de rustup (solo toolchain)",
+            "Identidad del toolchain restaurado (r103)",
             "Rellenar caché de rustup (antes de ejecutar kits)",
             "Guardar caché de rustup (antes de ejecutar kits)",
             "Tests Rust de kits (host)",
@@ -1516,7 +1640,8 @@ def _main(check=False):
             "path: linkmap.txt",
             "if-no-files-found: ignore",
             "path: build.log",
-            "if-no-files-found: warn",
+            "if-no-files-found: error  # r103: sin log = "
+            "fallo visible",
             "path: upstream/peanuts-native",
             "sparse-checkout: |",
             "  packer/dmsh_xlate",
@@ -1569,7 +1694,7 @@ def _main(check=False):
                     i_wf + 3] == ("          unset "
                                   "ACTIONS_RUNTIME_TOKEN"):
                 n_unset += 1
-    if n_run != 34 or n_unset != n_run:
+    if n_run != 35 or n_unset != n_run:
         problemas_wf.append(
             f"{n_unset}/{n_run} bloques run desactivan "
             "ACTIONS_RUNTIME_TOKEN en su tercera línea "
@@ -1630,9 +1755,9 @@ def _main(check=False):
              "comodín DT* sin simulador"),
             ("entrada cifrada en la IPA", 1,
              "IPA sin entradas cifradas (ZIPOPT)"),
-            ("compress_type not in (0, 8)", 1,
+            ("compress_type not in (0, 8)", 2,  # r123-1: dos sitios en verificar_ipa (IPA y tools.zip)
              "IPA solo store/deflate para LiveContainer"),
-            ("PkgInfo != APPL", 1,
+            ("PkgInfo != APPL", 2,  # r123-1: dos mensajes en verificar_ipa
              "PkgInfo con tipo APPL, no solo el nombre"),
             ("falta capstone/lib/libcapstone.dylib en la IPA", 1,
              "copia capstone/lib dentro de la IPA"),
@@ -1695,15 +1820,20 @@ def _main(check=False):
              "version.txt no vacíos", 1,
              "pack/ carpeta exacta al preparar el packer " "(subsume el test -s de ronda 23)")))
     # pn_spv_msl_main exportado + renombrado ObjC Pn*
+    # r205: 78 pares = 65 raíces + 12 importador + 1 spv (r108: 77)
+    # (frentes 07-08: +3 pnk de confianza sobre los 74 de
+    # frentes 09-10); exportados = 78 + 10 del packer.
     _marcas(24, (
-            ('(r"-Wl,-u,_", 74)', 1,
-             "74 raíces -u en project.yml (pn_spv incluido)"),
-            ('(r"-Wl,-exported_symbol,_", 84)', 1,
-             "84 exportados en project.yml (pn_spv incluido)"),
-            ('("-Wl,-u,_", 74)', 1,
-             "74 raíces -u en ajustes efectivos de Xcode"),
-            ('("-Wl,-exported_symbol,_", 84)', 1,
-             "84 exportados en ajustes efectivos de Xcode"),
+            ('(r"-Wl,-u,_", 78)', 1,
+             "78 raíces -u en project.yml (pn_spv y pnk "
+             "confianza incluidos)"),
+            ('(r"-Wl,-exported_symbol,_", 88)', 1,
+             "88 exportados en project.yml (pn_spv y pnk "
+             "confianza incluidos)"),
+            ('("-Wl,-u,_", 78)', 1,
+             "78 raíces -u en ajustes efectivos de Xcode"),
+            ('("-Wl,-exported_symbol,_", 88)', 1,
+             "88 exportados en ajustes efectivos de Xcode"),
             ("_pn_spv_msl_main", 2,
              "pn_spv en la lista de la trie y en su assert"),
             ("pn_spv_msl_main no aparece en fuentes", 1,
@@ -1716,7 +1846,7 @@ def _main(check=False):
              "las 20 Pn* renombradas definidas en el binario"),
             ("clases ObjC renombradas Pn* presentes", 1,
              "cuenta Pn* presentes en el log del primer run")))
-    # Guardia env completa, pipefail en los 34 run,
+    # Guardia env completa, pipefail en los 35 run,
     _marcas(25, (
             ("PYTHON*|HOMEBREW_*", 1,
              "PYTHONOPTIMIZE evapora los assert verificadores"),
@@ -1724,8 +1854,8 @@ def _main(check=False):
              "GIT_DIR redirige los git de clon/catálogo"),
             ("RUSTUP_*|RUSTC_*|CMAKE_*", 1,
              "RUSTFLAGS pisa la compilación de kits"),
-            ("          set -o pipefail", 34,
-             "pipefail explícito en los 34 bloques run"),
+            ("          set -o pipefail", 35,
+             "pipefail explícito en los 35 bloques run"),
             ("veraz no hay verde", 3,
              "otool/nm sin returncode no dan verde vacío"),
             ("ent.returncode", 1,
@@ -1755,7 +1885,7 @@ def _main(check=False):
              "CA por entorno desvía descargas sin SHA"),
             ("unittest discover -s tools/tests", 1,
              "paso de pruebas locales ejecutando tools/tests"),
-            ("Ran 23 tests", 3,
+            ("Ran 26 tests", 3,
              "cuenta exacta de pruebas locales, discover vacío no verde"),
             ("extensión lz4/{modulo} importable con PyInit", 1,
              "lz4 .so/.fwork importable con PyInit en el .app"),
@@ -1783,7 +1913,7 @@ def _main(check=False):
              "JSON de la IPA sin NaN/Infinity que Swift rechaza")))
     _marcas(27, (
             ('[ "$HOME" = "$HOGAR" ]', 1,
-             "HOME contra el passwd en las 29 guardias"),
+             "HOME contra el passwd en las 30 guardias"),
             ("RUBY*|DYLD_*|LD_*|XDG_*", 1, "frameworks por entorno en dyld"),
             ("CMAKE_*|GIT_*|PYTHON*", 1,
              "git redirigido por common-dir/object-dir"),
@@ -1851,10 +1981,12 @@ def _main(check=False):
     if expresiones != {
             "${{ github.workflow }}": 1,
             "${{ github.ref }}": 1,
+            "${{ github.event_name }}": 1,
+            "${{ github.event_name == 'push' }}": 1,
             "${{ runner.os }}": 2,
             "${{ runner.arch }}": 2,
-            "${{ hashFiles('engine/kits/Cargo.lock', "
-            "'engine/kits/rust-toolchain.toml') }}": 2,
+            "${{ hashFiles('engine/kits/"
+            "rust-toolchain.toml') }}": 2,
             "${{ github.run_number }}": 6,
             "${{ github.run_attempt }}": 6,
             "${{ !cancelled() }}": 2,
@@ -1935,6 +2067,9 @@ def _main(check=False):
             "id": "cache-rustup",
             "uses": "actions/cache/restore@"
                     "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"},
+        "Identidad del toolchain restaurado (r103)":
+            {"if": "steps.cache-rustup.outputs.cache-hit "
+                   "== 'true'"},
         "Rellenar caché de rustup (antes de ejecutar kits)":
             {"if": _cache_hit},
         "Guardar caché de rustup (antes de ejecutar kits)": {
@@ -2036,14 +2171,14 @@ def _main(check=False):
                 f"{_esperados29} (shell/node importados por "
                 "$GITHUB_ENV secuestran el paso)")
     if sum(1 for v in _pines_por_paso.values()
-           if v == _pines_run) != 34 or sum(
+           if v == _pines_run) != 35 or sum(
             1 for v in _pines_por_paso.values()
             if v == _pines_uses) != 11:
         problemas_wf.append(
-            "pines env r29 != 34 pasos run + 11 uses " "(un paso sin pin hereda el $GITHUB_ENV)")
+            "pines env r29 != 35 pasos run + 11 uses " "(un paso sin pin hereda el $GITHUB_ENV)")
     _marcas(29, (
-            ("builtin compgen -A function", 68,
-             "guardia de funciones importadas en la " "primera línea de los 34 run"),
+            ("builtin compgen -A function", 70,
+             "guardia de funciones importadas en la " "primera línea de los 35 run"),
             ("HOME/workspace/temp antes que PATH", 1,
              "HOME/workspace/temp/TMPDIR validados antes " "de comparar PATH contra ellos"),
             ("/usr/bin/python3 -I -S -c 'import os,pwd", 1,
@@ -2065,10 +2200,10 @@ def _main(check=False):
             ("GIT_*|PYTHON*|HOMEBREW_*", 1,
              "codificación Python por entorno")))
     _marcas(30, (
-            ("/usr/bin/printf '\\n'; /usr/bin/env", 34,
+            ("/usr/bin/printf '\\n'; /usr/bin/env", 35,
              "guardia de funciones por entorno absoluto en "
-             "la primera línea de los 34 run (builtin " "tapable dejaba la r29 en verde)"),
-            ("PEANUTS_FUNCIONES_IMPORTADAS", 68,
+             "la primera línea de los 35 run (builtin " "tapable dejaba la r29 en verde)"),
+            ("PEANUTS_FUNCIONES_IMPORTADAS", 70,
              "error fatal de expansión sin exit tapable"),
             ("BASH_COMPAT CPATH C_INCLUDE_PATH", 1,
              "compat bash y rutas clang por entorno"),
@@ -2219,11 +2354,9 @@ def _main(check=False):
              "pruebas locales presentes en la subida"),
             ("tools/tests/arranque_host.c", "int main",
              "sonda C de las pruebas locales presente")):
-        try:
-            with open(ruta_marca, encoding="utf-8") as fh:
-                texto_marca = fh.read()
-        except OSError:
-            texto_marca = ""
+        # r119-2: fh.read() sin tope ni red UTF-8.
+        texto_marca = _leer_texto_acotado(
+            ruta_marca, MAX_BYTES) or ""
         if marca not in texto_marca:
             problemas_wf.append(
                 f"marcador ronda 26 {marca!r} ausente en "
@@ -2238,6 +2371,9 @@ def _main(check=False):
     _dmsh36 = ('', '', _extra_dmsh,
                'secuestra herramientas')
     _params36 = [_def36] * 8 + [
+        ('build.log', '',
+         'RUSTUP_TOOLCHAIN CARGO_TARGET_DIR',
+         'redirige rustup/cargo'),
         ('../../build.log', 'rustup',
          'RUSTUP_TOOLCHAIN CARGO_TARGET_DIR',
          'redirige rustup/cargo'),
@@ -2285,7 +2421,7 @@ def _main(check=False):
     if _invocaciones != _esperadas:
         problemas_wf.append(
             f"invocaciones de la guardia {_invocaciones} != las "
-            "29 exactas en orden de paso (log/herramientas/"
+            "30 exactas en orden de paso (log/herramientas/"
             "extras/mensaje de un paso cambiados o guardia " "ausente en un paso)")
     _regular = ('[ -f "$GITHUB_WORKSPACE/tools/guardia_ci.sh" ] '
                 '&& [ ! -L "$GITHUB_WORKSPACE/tools/guardia_ci.sh" ]')
@@ -2299,21 +2435,21 @@ def _main(check=False):
                 lineas_wf[_i36 + 2] and \
                 lineas_wf[_i36 + 3].strip() == _carga:
             _secuencia += 1
-    if _secuencia != 29:
+    if _secuencia != 30:
         problemas_wf.append(
-            f"{_secuencia}/29 invocaciones de la guardia con "
+            f"{_secuencia}/30 invocaciones de la guardia con "
             "archivo regular + hash + carga consecutivos (sin "
             "hash, un paso anterior reescribe la guardia y el " "paso la carga en verde)")
     _hashes = re.findall(
         r'read\(262144\).*?in ([0-9a-f]{64})\)', wf, re.S)
     _hash_guardia = hashlib.sha256(
         guardia.encode("utf-8")).hexdigest()
-    if len(_hashes) != 29 or set(_hashes) != {_hash_guardia}:
+    if len(_hashes) != 30 or set(_hashes) != {_hash_guardia}:
         problemas_wf.append(
             f"sha256 fijado de la guardia x{len(_hashes)} "
             f"{sorted(set(_hashes))} != sha256 de "
             f"tools/guardia_ci.sh {_hash_guardia} (guardia "
-            "editada sin actualizar el hash x29, o hash de un " "paso distinto)")
+            "editada sin actualizar el hash x30, o hash de un " "paso distinto)")
     if os.path.islink("tools/guardia_ci.sh") or \
             not os.path.isfile("tools/guardia_ci.sh"):
         problemas_wf.append(
@@ -2341,7 +2477,7 @@ def _main(check=False):
             ("unset GUARDIA_LOG GUARDIA_HERRAMIENTAS", 1,
              "parametros de la guardia no se filtran al paso"),
             ("Pines shell/node (rondas 29/30; explicaci\u00f3n en",
-             38, "comentario de pines corto x38 + entero x1")))
+             39, "comentario de pines corto x39 + entero x1")))
     _marcas(37, (
             ("CLASS_*|CODE_*|COMMAND_*", 1,
              "símbolos exportados/orden de enlace por entorno"),
@@ -2417,7 +2553,7 @@ def _main(check=False):
              "''|26.0)", 1,
              "deployment legítimo 26.0 por valor, no por "
              "presencia (falso rojo r39 en 10 pasos)"),
-            ("|LC_ALL|IPHONEOS_DEPLOYMENT_TARGET) continue",
+            ("|LC_ALL|IPHONEOS_DEPLOYMENT_TARGET|BASH_ENV) continue",  # r123-2
              1, "allowlist del deployment afirmado por valor"),
             ("|XCODE_XCCONFIG_FILE|", 1,
              "xcconfig entero por entorno en Generar/Compilar"),
@@ -2594,7 +2730,7 @@ def _main(check=False):
             ("python3 -B -m unittest discover -s "
              "tools/tests", 1,
              "pruebas locales del port en CI"),
-            ("Ran 23 tests in", 1,
+            ("Ran 26 tests in", 1,
              "cuenta exacta de pruebas locales"),
             ('[ "$(dotnet --version)" = "10.0.405" ]', 1,
              "SDK .NET exacto, no solo impreso"),
@@ -3089,7 +3225,7 @@ def _main(check=False):
             ("Tras Reunir motor (r86)", 1,
              "pruebas locales tras reunir: test_r85 exige "
              "dmsh_chain.h de nxnative, no del checkout"),
-            ("Ran 23 tests", 3,
+            ("Ran 26 tests", 3,
              "cuenta exacta con test_r86_packer")))
     # Ronda 89: amiibo_db.tsv copiada en CI (tamaño ci-repo).
     _marcas(89, (
@@ -3143,7 +3279,7 @@ def _main(check=False):
     # entradas de la IPA sin componentes que colisionen al
     # extraer ni nombres disfrazados.
     _marcas(97, (
-            ("Ran 23 tests", 3,
+            ("Ran 26 tests", 3,
              "cuenta exacta con test_r97_packer"),
             ("componente vacío/./.. o bidi en la", 1,
              "entradas IPA sin ./, //, barra invertida ni "
@@ -3151,7 +3287,7 @@ def _main(check=False):
     # Ronda 98: cuenta con test_r98_packer (21), OK exacto
     # sin skipped en CI y checkout sin invisibles/bidi.
     _marcas(98, (
-            ("Ran 23 tests", 3,
+            ("Ran 26 tests", 3,
              "cuenta exacta con test_r98_packer"),
             ("sin OK exacto", 1,
              "pruebas locales sin skipped/expectedFailure "
@@ -3162,7 +3298,7 @@ def _main(check=False):
     # Ronda 99: cuenta con test_r99_packer (22) y resumen
     # de pruebas no falsificable por un test que imprime.
     _marcas(99, (
-            ("Ran 23 tests", 3,
+            ("Ran 26 tests", 3,
              "cuenta exacta con test_r99_packer"),
             ("sin OK exacto único", 1,
              "pruebas locales con OK único en CI (r99)"),
@@ -3186,14 +3322,33 @@ def _main(check=False):
             ("actions/setup-dotnet@"
              "0f4a354dd5547a28c70b7853dbd95d5b67886e73", 1,
              "setup-dotnet v6.1.0 node24 (r100)"),
-            ("Ran 23 tests", 3,
+            ("Ran 26 tests", 3,
              "cuenta exacta con test_r100_packer (r100)")))
+    # Ronda 102 (frente CI/enlazador): identidad símbolo→objeto
+    # en el linkmap, DEBIL del shim definidos, weak de
+    # embebidos nombrados y marcas ejecutadas también en CI.
+    _marcas(102, (
+            ("identidad símbolo→objeto (r102)", 1,
+             "stubs débiles: el linkmap afirma el objeto que "
+             "definió cada símbolo de la lista cerrada (r102)"),
+            ("DEBIL del shim Metal definidos", 1,
+             "weak_import del shim usados definidos en el "
+             "binario final (r102)"),
+            ("weak undefined de embebidos (r102)", 1,
+             "weak de Mach-O embebidos contados y nombrados, "
+             "no saltados en silencio (r102)"),
+            ("preparar_ci_repo.py --solo-marcas", 1,
+             "marcas de preparar ejecutadas en CI sobre el "
+             "checkout (r102)"),
+            ("Ran 26 tests", 3,
+             "cuenta exacta con test_r102_ci_enlazador "
+             "(r102)")))
     timeouts_paso = re.findall(
         r"(?m)^        timeout-minutes: (\d+)$", wf)
     if timeouts_paso != [
             "10", "15", "15", "10", "15", "5", "5", "5",
-            "10", "20", "10", "15", "15", "15", "30", "30",
-            "10", "30", "15", "60", "15", "10", "20", "10",
+            "10", "20", "10", "15", "5", "15", "15", "30",
+            "30", "10", "30", "15", "60", "15", "10", "20", "10",
             "20", "15", "5", "10", "10",
             "10", "5", "15", "10", "15", "5", "30", "10",
             "40", "40", "10", "20", "40", "5", "15", "5"]:
@@ -3205,6 +3360,10 @@ def _main(check=False):
         for p in problemas_wf:
             print(f"ERROR: {p}")
         return 1
+    if solo_marcas:
+        print("solo-marcas OK: marcas e invariantes del "
+              "workflow del checkout (sin tocar el árbol)")
+        return 0
     auto_import = AUTO_IMPORTADOS
     permitidos = set((
         "engine/kits/.cargo/config.toml "
@@ -3338,7 +3497,8 @@ def _main(check=False):
 
     sospechosos = []
     for base in ("ios", "tools", "audit", ".github"):
-        for dp, dn, fn in os.walk(base):
+        for dp, dn, fn in os.walk(
+                base, onerror=_walk_error_preparar):
             sospechosos += [os.path.join(dp, n) for n in dn + fn
                             if _auto_import(os.path.join(dp, n))]
     # Raíz y ancestros del csproj/cargo: no suben
@@ -3476,7 +3636,8 @@ def _main(check=False):
     excluidos_audit = 0
     excluidos_generados = excluidos_opcionales = 0
     for base in ("ios", "tools", "audit", ".github"):
-        for dp, dn, fn in os.walk(base):
+        for dp, dn, fn in os.walk(
+                base, onerror=_walk_error_preparar):
             # Artefactos locales de build
             for d in dn:
                 if os.path.islink(os.path.join(dp, d)):
@@ -3599,7 +3760,20 @@ def _main(check=False):
         return 1
     import struct as _struct
     import zlib as _zlib
-    _datos_icono = open(ICONO, "rb").read()
+    # r119-3: read() sin tope y decompress sin max_length:
+    # un icono plantado enorme (o un IDAT que expande a
+    # GB) se cargaba/descomprimia entero antes de caer
+    # por el sha fijado. El real son ~150 KB y el raw
+    # exacto 1024*3073.
+    try:
+        with open(ICONO, "rb") as _f_icono:
+            _datos_icono = _f_icono.read((4 << 20) + 1)
+    except OSError:
+        _datos_icono = b""
+    if len(_datos_icono) > (4 << 20):
+        print(f"ERROR: icono local de mas de 4 MiB: {ICONO} "
+              "(regenera con tools/generar_icono.py)")
+        return 1
     _idat, _pos, _fin = b"", 8, False
     while _pos + 8 <= len(_datos_icono):
         _tam = _struct.unpack(
@@ -3620,7 +3794,10 @@ def _main(check=False):
             _fin = True
             break
     try:
-        _raw = _zlib.decompress(_idat) if _fin else b""
+        # decompressobj: zlib.decompress no admite
+        # max_length (su segundo posicional es wbits).
+        _raw = _zlib.decompressobj().decompress(
+            _idat, 1024 * 3073 + 1) if _fin else b""  # r119-3
     except _zlib.error:
         _raw = b""
     _rgb = b"".join(
@@ -3662,9 +3839,13 @@ def _main(check=False):
         print(f"ERROR: generar_proyecto_motor: {_e}")
         return 1
     for _ruta, _contenido in _esperado.items():
+        # r119-4: open().read() sin tope ni red: un
+        # project.yml/fuentes-motor plantado enorme se
+        # cargaba entero y uno no UTF-8/ilegible entre el
+        # isfile y la lectura era traceback.
         if os.path.islink(_ruta) or not os.path.isfile(_ruta) \
-                or open(_ruta, encoding="utf-8").read() \
-                != _contenido:
+                or _leer_texto_acotado(
+                    _ruta, MAX_BYTES) != _contenido:
             print(f"ERROR: {_ruta} local caducado (en CI se "
                   "genera tras reunir; regenera con "
                   "tools/generar_proyecto_motor.py)")
@@ -3707,12 +3888,20 @@ def _main(check=False):
             # autoverificación casaban entre sí en LF y CI
             # reconstruía otro archivo (hash del manifiesto
             # distinto): preparar verde, reunir rojo.
-            with open(os.path.join(RAIZ, _base_rel),
-                      encoding="utf-8", newline="") as _f:
-                _texto_base = _f.read()
-            with open(os.path.join(RAIZ, _destino),
-                      encoding="utf-8", newline="") as _f:
-                _texto_propio = _f.read()
+            # r120-1: read() sin tope de base/propio: un
+            # propio plantado enorme se cargaba entero
+            # (y generar_parche lo duplicaba) antes del
+            # tope de subida. Acotado a MAX_BYTES.
+            _texto_base = _leer_texto_acotado(
+                os.path.join(RAIZ, _base_rel),
+                MAX_BYTES, newline="")
+            _texto_propio = _leer_texto_acotado(
+                os.path.join(RAIZ, _destino),
+                MAX_BYTES, newline="")
+            if _texto_base is None or _texto_propio is None:
+                raise ValueError(
+                    "base/propio ilegible, no UTF-8 o de "
+                    f"mas de {MAX_BYTES} bytes")
             _parche = generar_parche(
                 _destino, _texto_base, _texto_propio)
             if aplicar_parche(_destino, _texto_base, _parche) \
@@ -3788,7 +3977,7 @@ def _main(check=False):
              "LICENSE-MIT-nxnative")):
         if os.path.islink(os.path.join(RAIZ, origen)):
             print(f"ERROR: licencia es symlink: {origen}")
-            shutil.rmtree(staging, ignore_errors=True)
+            _rmtree_o_aviso(staging, "el staging descartado")
             return 1
         shutil.copyfile(os.path.join(RAIZ, origen),
                         os.path.join(staging, nombre))
@@ -3802,11 +3991,12 @@ def _main(check=False):
         f.write(gitignore(lista_propios))
 
     # Verificación: conteo, tamaño, UTF-8, binarios, secretos, juegos.
-    archivos, total, errores = [], 0, []
+    archivos, total, errores = [], 0, _Errores()  # r121-3
     cache_secretos = _cache_secretos_leer()
     limpios_secretos, aciertos_secretos = set(), 0
     barridos_secretos = 0
-    for dp, dn, fn in os.walk(staging):
+    for dp, dn, fn in os.walk(
+            staging, onerror=_walk_error_preparar):
         # Recheck sobre lo copiado (r97): la forma afirmada al
         # principio (.github exacto, sin dotfiles/parciales/
         # auto-importados) y las marcas del workflow/guardia
@@ -3823,7 +4013,50 @@ def _main(check=False):
         for nombre in fn:
             ruta = os.path.join(dp, nombre)
             rel = os.path.relpath(ruta, staging)
-            datos = open(ruta, "rb").read()
+            # r119-5: read() sin tope ni red sobre el
+            # staging ya copiado: un archivo cambiado por
+            # uno enorme (o un FIFO, que bloquea al abrir)
+            # entre la copia y este barrido se cargaba
+            # entero o colgaba preparar, pese al tope
+            # previo de la subida. O_NONBLOCK + regular +
+            # tope MAX_BYTES, como _origen_igual.
+            try:
+                _fd_d = os.open(
+                    ruta, os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    if not stat.S_ISREG(
+                            os.fstat(_fd_d).st_mode):
+                        raise OSError("no regular")
+                    _trozos_d, _total_d = [], 0
+                    while _total_d <= MAX_BYTES:
+                        _trozo_d = os.read(
+                            _fd_d, min(1 << 20,
+                                       MAX_BYTES + 1
+                                       - _total_d))
+                        if not _trozo_d:
+                            break
+                        _total_d += len(_trozo_d)
+                        _trozos_d.append(_trozo_d)
+                    datos = (b"".join(_trozos_d)
+                             if _total_d <= MAX_BYTES
+                             else None)
+                finally:
+                    os.close(_fd_d)
+            except OSError as _e_d:
+                errores.append(
+                    f"ilegible en ci-repo/: {rel} "
+                    f"({_e_d.strerror or _e_d})")
+                archivos.append(rel)
+                continue
+            if datos is None:
+                errores.append(
+                    f"de mas de {MAX_BYTES} bytes en "
+                    f"ci-repo/: {rel}")
+                archivos.append(rel)
+                total += MAX_BYTES + 1
+                continue
             archivos.append(rel)
             total += len(datos)
             _no_subible = _ruta_no_subible(rel)
@@ -3903,9 +4136,8 @@ def _main(check=False):
             (".github/workflows/ios.yml", wf),
             ("tools/guardia_ci.sh", guardia)):
         _copia_v = os.path.join(staging, _rel_v)
-        if not os.path.isfile(_copia_v) or open(
-                _copia_v, "rb").read() != _texto_v.encode(
-                "utf-8"):
+        if not _bytes_igual_acotado(
+                _copia_v, _texto_v.encode("utf-8")):  # r120-2
             errores.append(
                 f"{_rel_v} en ci-repo/ != validado por "
                 "marcas (¿cambió durante preparar?)")
@@ -3918,9 +4150,9 @@ def _main(check=False):
                     f"parcheado entero en ci-repo/: {ruta}")
             _parche_rel = PARCHES[ruta]["parche"]
             _copia_parche = os.path.join(staging, _parche_rel)
-            if not os.path.isfile(_copia_parche) \
-                    or open(_copia_parche, "rb").read() \
-                    != parches_generados[_parche_rel]:
+            if not _bytes_igual_acotado(
+                    _copia_parche,
+                    parches_generados[_parche_rel]):  # r120-2
                 errores.append(
                     f"parche en ci-repo/ != generado: "
                     f"{_parche_rel}")
@@ -3973,8 +4205,11 @@ def _main(check=False):
     if total > MAX_BYTES:
         errores.append(f"{total} bytes > {MAX_BYTES}")
     _cache_secretos_guardar(limpios_secretos)
-    for e in errores:
-        print("ERROR:", e)
+    for e in errores[:100]:  # r121-3
+        print("ERROR:", str(e)[:300])
+    if errores.total > 100:
+        print(f"ERROR: ... y {errores.total - 100} "
+              f"errores mas (total {errores.total})")
     print(f"ci-repo/: {len(archivos)} archivos, {total} bytes "
           f"({total / 1048576:.2f} MiB) de máx. {MAX_ARCHIVOS} archivos / "
           f"16 MiB; propios de engine/: {len(lista_propios)}")
@@ -3988,10 +4223,12 @@ def _main(check=False):
           f"{aciertos_secretos} en caché, "
           f"{barridos_secretos} barridos")
     if errores:
-        shutil.rmtree(staging, ignore_errors=True)
+        _rmtree_o_aviso(staging, "el staging descartado")
         print("ci-repo/ anterior intacto (staging descartado)")
         return 1
-    for _dp, _dn, _fn in os.walk(staging, topdown=False):
+    for _dp, _dn, _fn in os.walk(
+            staging, topdown=False,
+            onerror=_walk_error_preparar):
         for _n in _fn + _dn:
             _fd = os.open(os.path.join(_dp, _n), os.O_RDONLY)
             try:
@@ -4010,7 +4247,8 @@ def _main(check=False):
             en_destino = {}
         else:
             en_destino = {}
-            for dp, dn, fn in os.walk(DESTINO):
+            for dp, dn, fn in os.walk(
+                    DESTINO, onerror=_walk_error_preparar):
                 # r95: os.walk pone un symlink de carpeta en
                 # dn y no desciende: sin esto, --check daba OK
                 # con un enlace a fuera (o una carpeta vacia)
@@ -4053,7 +4291,7 @@ def _main(check=False):
                          & 0o111):
                 diferencias.append(
                     f"modo ejecutable difiere en ci-repo/: {rel}")
-        shutil.rmtree(staging, ignore_errors=True)
+        _rmtree_o_aviso(staging, "el staging descartado")
         for d in diferencias[:20]:
             print("ERROR check:", d)
         if len(diferencias) > 20:
@@ -4099,7 +4337,7 @@ def _main(check=False):
     if viejo is not None:
         if os.path.isdir(viejo) \
                 and not os.path.islink(viejo):
-            shutil.rmtree(viejo, ignore_errors=True)
+            _rmtree_o_aviso(viejo, "el ci-repo anterior")
         elif os.path.lexists(viejo):
             os.unlink(viejo)
     _fd_raiz = os.open(RAIZ, os.O_RDONLY)
@@ -4115,15 +4353,17 @@ def main(argv=None):
     if argv in (["-h"], ["--help"]):
         print(__doc__)
         return 0
-    if argv not in ([], ["--check"]):
+    if argv not in ([], ["--check"], ["--solo-marcas"]):
         print("uso: python3 tools/preparar_ci_repo.py "
-              "[--check]", file=sys.stderr)
+              "[--check|--solo-marcas]", file=sys.stderr)
         return 2
     # Cerrojo tambien en --check (r88): sin archivo de
     # cerrojo no bloqueaba nada y su limpieza de staging
     # borraba el .ci-repo.tmp-* de un preparar en marcha.
-    _bloquear()
-    return _main(check=argv == ["--check"])
+    # --solo-marcas no crea cerrojo ni toca el árbol (CI).
+    _bloquear(crear=argv != ["--solo-marcas"])
+    return _main(check=argv == ["--check"],
+                 solo_marcas=argv == ["--solo-marcas"])
 
 
 if __name__ == "__main__":

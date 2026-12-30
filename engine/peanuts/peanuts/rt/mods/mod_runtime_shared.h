@@ -25,6 +25,8 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <cstddef> // r128 (06-8): std::size_t below, not via transitive headers
+#include <ratio> // r128 (06-8): std::milli below, not via transitive headers
 
 #include "common/common_types.h"
 #include "common/dsmod_dev_tools.h"
@@ -137,7 +139,7 @@ constexpr u32 MaxTextLength = 256;
 
 constexpr std::array<const char*, 6> HapticStrengthNames{"off",     "light", "click",
                                                          "confirm", "heavy", "reject"};
-constexpr std::array<const char*, static_cast<size_t>(HapticKind::Count)> HapticKindNames{
+constexpr std::array<const char*, static_cast<std::size_t>(HapticKind::Count)> HapticKindNames{
     "tap", "write", "select", "drag", "drop", "marker", "refused", "hold", "swipe"};
 } // namespace
 

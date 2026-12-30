@@ -16,6 +16,15 @@
 // into memory it took 2.38 GiB of anonymous memory for as long as it was open, and the extent's 2.4 GiB buffer beside it while it was decompressed
 // (12.5 GB resident at boot with the placed pools, killed by the low-memory killer). Without a temporary file it falls back to memory, as before.
 #pragma once
+/* r191 (04-5): autosuficiente con -std=c11 estricto (strtok_r/
+ * pread/O_CLOEXEC no se declaran sin feature macros; residual
+ * de r190 04-6, que cubrio romfs/nsp/pack pero no esta). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -24,6 +33,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r197: si string.h entro antes sin feature macros */
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include "romfs_image.h"
@@ -75,6 +87,17 @@ static void nup_aux_free(void *p) {
 // spec that does not name a .nup.
 static int nup_split(const char *spec, char *file, size_t fn, char *sel, size_t sn) {
     if (!spec || !file || !fn || (sn && !sel)) return 0;
+    /* r142 (04-8): espacios/CRLF de env.txt alrededor del spec lo
+     * hacian no-.nup; recorte exterior (un espacio interior de la
+     * ruta se conserva). */
+    if (strnlen(spec, 1232 + 257) > 1232 + 256) return 0;   /* r197 (04-5): recorte/strlen escaneaban un spec enorme entero antes del tope de spec_buf */
+    while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;   /* r154 (04-6): CRLF inicial */
+    size_t spec_len = strlen(spec);
+    while (spec_len && (spec[spec_len - 1] == ' ' || spec[spec_len - 1] == '\t' ||
+                        spec[spec_len - 1] == '\r' || spec[spec_len - 1] == '\n')) spec_len--;
+    char spec_buf[1232];
+    if (!spec_len || spec_len >= sizeof spec_buf) return 0;
+    memcpy(spec_buf, spec, spec_len); spec_buf[spec_len] = 0; spec = spec_buf;
     const char *c = NULL;
     for (const char *p = spec; *p; p++) if (!strncmp(p, ".nup:", 5) || !strncmp(p, ".nsp:", 5)) c = p;   // a plaintext NSP is read as a NUP file (nsp_toc.h)
     size_t L = strlen(spec);
@@ -111,13 +134,38 @@ static int nup_open_file(const char *file) {
     int fd = -1, k = nup_fd_spec(file, &fd);
     if (k < 0) return -1;
     if (k) return fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    return open(file, O_RDONLY | O_CLOEXEC);
+    return open(file, O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* r173 (04-2): un FIFO como .nup colgaba antes del fstat de nup_image_open */
 }
 
 static uint32_t nup_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t nup_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 // Opens spec as an image; NULL with errno set (EINVAL for a file that is not a valid NUP or a selector naming no package) and a reason in why.
+
+/* r197 (04-6): el chequeo de paquetes repetidos era O(npk^2) en las
+ * dos vias (open y meta): un TOC artesanal con 100k paquetes (6,4 MB,
+ * sha256 valido) colgaba la carga en miles de millones de vueltas.
+ * Claves (tid, kind, ver) de kind<3 ordenadas: O(npk log npk).
+ * 1 = repetido (*di/*dj), 0 = ninguno, -1 = sin memoria. */
+typedef struct { uint64_t tid; uint32_t ver, idx; uint8_t kind; } nup_pkg_key;
+static int nup_pkg_key_cmp(const void *a, const void *b) {
+    const nup_pkg_key *x = a, *y = b;
+    if (x->tid != y->tid) return x->tid > y->tid ? 1 : -1;
+    if (x->kind != y->kind) return x->kind > y->kind ? 1 : -1;
+    if (x->ver != y->ver) return x->ver > y->ver ? 1 : -1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+static int nup_pkg_dup(const uint8_t *toc, uint32_t npk, uint32_t *di, uint32_t *dj) {
+    nup_pkg_key *k = malloc((size_t)(npk ? npk : 1) * sizeof *k); uint32_t n = 0;
+    if (!k) return -1;
+    for (uint32_t i = 0; i < npk; i++) { const uint8_t *p = toc + 0x30 + 0x40ull * i;
+        if (p[0x18] < 3) k[n++] = (nup_pkg_key){nup_u64(p), nup_u32(p + 0x14), i, p[0x18]}; }
+    qsort(k, n, sizeof *k, nup_pkg_key_cmp);
+    for (uint32_t i = 1; i < n; i++)
+        if (k[i].tid == k[i - 1].tid && k[i].kind == k[i - 1].kind && k[i].ver == k[i - 1].ver) {
+            *dj = k[i - 1].idx; *di = k[i].idx; free(k); return 1; }
+    free(k); return 0;
+}
 static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
     char file[1100], sel[128]; uint8_t sb[0x80]; uint8_t *toc = NULL; romfs_img *m = NULL; nup_aux *aux = NULL; uint32_t *queue = NULL; uint8_t *seen = NULL;
     int fd = -1, e = EINVAL; struct stat st;
@@ -167,13 +215,14 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
     else if (!strncmp(sel, "addon/", 6) && strlen(sel + 6) == 16 && strspn(sel + 6, "0123456789abcdefABCDEF") == 16) { want_kind = 2; want_tid = strtoull(sel + 6, NULL, 16); }
     else if (!strncmp(sel, "aoc/", 4) && sel[4] && strspn(sel + 4, "0123456789") == strlen(sel + 4) && strlen(sel + 4) <= 4 && atoi(sel + 4) <= 0xfff) { want_kind = 2; aoc = atoi(sel + 4); }   // r30: atoi overflow is UB; the index is 12 bits
     else NUP_BAD("unknown selector \"%s\" (base, update/<version> or addon/<title ID>)", sel);
+    { uint32_t di, dj; int dup = nup_pkg_dup(toc, npk, &di, &dj);   /* r197 (04-6) */
+      if (dup < 0) NUP_BAD("out of memory");
+      if (dup) NUP_BAD("package %u repeats package %u", di, dj); }
     int own = 15;   // the file's own program, the lowest among its base and update packages: a .nup of one program alone reads as a game
     for (uint32_t i = 0; i < npk; i++) { const uint8_t *p = toc + o_pk + 0x40ull * i; if (p[0x18] < 2 && (int)(nup_u64(p) & 0xF) < own) own = (int)(nup_u64(p) & 0xF); }
     for (uint32_t i = 0; i < npk; i++) {
         const uint8_t *p = toc + o_pk + 0x40ull * i; uint8_t kind = p[0x18];
         if (kind >= 5) NUP_BAD("package %u: unknown kind %u", i, kind);
-        for (uint32_t j = 0; j < i; j++) { const uint8_t *q = toc + o_pk + 0x40ull * j;   // r76: a repeated package made the first win in silence
-            if (kind < 3 && q[0x18] == kind && nup_u64(q) == nup_u64(p) && nup_u32(q + 0x14) == nup_u32(p + 0x14)) NUP_BAD("package %u repeats package %u", i, j); }
         if (nup_u32(p + 0x10) == NUP_NONE) continue;   // no RomFS
         uint64_t tid = nup_u64(p); uint32_t ver = nup_u32(p + 0x14);
         int prog = (int)(tid & 0xF) == own ? 0 : (int)(tid & 0xF);
@@ -203,7 +252,15 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
               uint32_t no = nup_u32(r), nl = nup_u32(r + 4);
               if ((uint64_t)no + nl > pool_size || !nl || nl > 0x300) NUP_BAD("a name is out of range");
               const uint8_t *nm = pool + no;
-              if (memchr(nm, 0, nl) || memchr(nm, '/', nl) || (nl == 1 && nm[0] == '.') || (nl == 2 && !memcmp(nm, "..", 2))) NUP_BAD("a name is not a plain file name");
+              /* r139 (04-7): un nombre con controles/ESC pasaba
+               * (nsp_plain_name los rechaza en el NSP): viajaba a
+               * listados y logs tal cual. Nombre plano, como alli. */
+              /* r189 (04-2): el backslash no se rechazaba (romfs_image
+               * y nsp_plain_name si): el guest lo convierte en '/',
+               * nombre inalcanzable que disfraza rutas. */
+              { int plain = !memchr(nm, 0, nl) && !memchr(nm, '/', nl) && !memchr(nm, '\\', nl) && !(nl == 1 && nm[0] == '.') && !(nl == 2 && !memcmp(nm, "..", 2));
+                for (uint32_t q = 0; plain && q < nl; q++) if (nm[q] < 0x20 || nm[q] == 0x7f) plain = 0;
+                if (!plain) NUP_BAD("a name is not a plain file name"); }
               if (prev) { int c = memcmp(prev, nm, plen < nl ? plen : nl); if (c > 0 || (!c && plen >= nl)) NUP_BAD("children are not sorted by name (or repeat a name)"); }
               prev = nm; plen = nl;
               if (id < nd) { if (seen[id]) NUP_BAD("a directory is reached twice"); seen[id] = 1; queue[qt++] = id; }
@@ -215,6 +272,15 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
                   if (codec == 1) { if (!xs) NUP_BAD("an empty zstd extent"); nz++; }
               }
               n++; names += nl;
+              /* r189 (04-1): cada directorio puede referenciar el
+               * mismo rango de hijos: un TOC artesanal (muchos dirs
+               * x el mismo cnt grande de archivos) amplificaba el
+               * pass 1 a nd x cnt iteraciones y el indice a GiB,
+               * con la cota de n despues del bucle y la de names
+               * tardando cientos de millones de vueltas. Cota del
+               * indice en el bucle, la misma que DMROMFS1
+               * (romfs_image.h: 256 MiB de entradas+nombres). */
+              if (n > (256ull << 20) / sizeof(img_ent) || names > (256ull << 20) - n * sizeof(img_ent)) NUP_BAD("too many entries");
               if (names > UINT32_MAX) NUP_BAD("too many name bytes");   // r30: img_ent.name is uint32; it truncated and aliased
           }
       }
@@ -232,10 +298,18 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
      * cache never trimmed, under LiveContainer's limit) and a
      * negative/NaN disk threshold cast to a huge uint64. Junk or
      * out-of-range values keep the defaults. */
+    /* r139 (04-7): "128 " de env.txt caia al defecto en silencio;
+     * recortar el final como los demas lectores de env. */
+    /* r142 (04-8): solo-espacios convertia a 0 (presupuesto 0 /
+     * todo a disco) en vez del defecto: sin conversion, defecto. */
     { const char *mb = getenv("DM_NUP_CACHE_MB"); char *end = NULL; long long v = mb && *mb ? strtoll(mb, &end, 10) : 128;
-      aux->budget = (uint64_t)(end && *end || v < 0 || v > (1ll << 20) ? 128 : v) << 20; }
+      int conv = end && end != mb;
+      while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+      aux->budget = (uint64_t)(!conv && mb && *mb || end && *end || v < 0 || v > (1ll << 20) ? 128 : v) << 20; }
     { const char *mb = getenv("DM_NUP_DISK_MB"); char *end = NULL; double v = mb && *mb ? strtod(mb, &end) : 64;
-      aux->disk_min = (uint64_t)((end && *end || !(v >= 0) || v > (double)(1u << 20) ? 64 : v) * 1048576.0); }   // (a fraction of a MiB: the unit test)
+      int conv = end && end != mb;
+      while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+      aux->disk_min = (uint64_t)((!conv && mb && *mb || end && *end || !(v >= 0) || v > (double)(1u << 20) ? 64 : v) * 1048576.0); }   // (a fraction of a MiB: the unit test)
     { const char *b = strrchr(file, '/'); snprintf(aux->what, sizeof aux->what, "%s package %s", b ? b + 1 : file, sel[0] ? sel : "(newest)"); }
     m->aux = aux; m->aux_free = nup_aux_free;
     { char *np = (char *)m->names; uint64_t at = 0, k = 1, zi = 0, qh = 0, qt = 0;
@@ -273,7 +347,27 @@ bad:
 }
 
 // Frees cached buffers no open holds, oldest first, until the cache fits its budget (or only held ones are left). Called with a->lock held
+/* r189 (04-3): se escaneaba todo a->z por cada buffer expulsado:
+ * cerrar/evictar k de nz era O(k*nz) bajo a->lock. Candidatos en
+ * una pasada, ordenados por used, y se expulsa el prefijo que
+ * basta; sin memoria para la lista, la via de antes. */
+static int nup_z_used_cmp(const void *x, const void *y) {
+    uint64_t a = (*(nup_z *const *)x)->used, b = (*(nup_z *const *)y)->used;
+    return (a > b) - (a < b);
+}
 static void nup_z_trim(nup_aux *a) {
+    if (a->held <= a->budget) return;
+    uint64_t nc = 0;
+    for (uint64_t i = 0; i < a->nz; i++) { nup_z *z = &a->z[i]; if (z->buf && !z->mapped && !z->refs && !z->loading) nc++; }
+    nup_z **cand = nc ? malloc((size_t)nc * sizeof *cand) : NULL;
+    if (cand) {
+        uint64_t k = 0;
+        for (uint64_t i = 0; i < a->nz; i++) { nup_z *z = &a->z[i]; if (z->buf && !z->mapped && !z->refs && !z->loading) cand[k++] = z; }
+        qsort(cand, (size_t)nc, sizeof *cand, nup_z_used_cmp);
+        for (uint64_t i = 0; i < nc && a->held > a->budget; i++) { free(cand[i]->buf); cand[i]->buf = NULL; a->held -= cand[i]->size; }
+        free(cand);
+        return;
+    }
     while (a->held > a->budget) {
         nup_z *old = NULL;
         for (uint64_t i = 0; i < a->nz; i++) { nup_z *z = &a->z[i]; if (z->buf && !z->mapped && !z->refs && !z->loading && (!old || z->used < old->used)) old = z; }
@@ -304,7 +398,7 @@ static uint8_t *nup_z_disk(int fd, const nup_z *z, int *bad, char *why, size_t w
             if (ZSTD_isError(r)) { LOG("[RED] fs NUP: streaming zstd refused a %llu MiB file (%s): decompressed into memory", (unsigned long long)(z->size >> 20), ZSTD_getErrorName(r)); e = EIO; break; }   // (e.g. a frame window beyond the streaming limit: the one-shot decoder has none)
             more = ib.pos < ib.size || (rd == z->stored && r != 0 && ob.pos == ob.size);
             if (done + ob.pos > z->size) { snprintf(why, wn, "zstd: the frame is longer than the file's %llu bytes", (unsigned long long)z->size); e = EIO; *bad = 1; break; }
-            for (size_t w = 0; w < ob.pos;) { ssize_t k = pwrite(t, outb + w, ob.pos - w, (off_t)(done + w)); if (k <= 0) { e = errno ? errno : EIO; break; } w += (size_t)k; }
+            for (size_t w = 0; w < ob.pos;) { ssize_t k = pwrite(t, outb + w, ob.pos - w, (off_t)(done + w)); if (k < 0 && errno == EINTR) continue; if (k <= 0) { e = errno ? errno : EIO; break; } w += (size_t)k; }   /* r167 (04-10): EINTR en pwrite se leia como EIO y la descompresion caia a memoria/fallaba */
             done += ob.pos;
         }
     }
@@ -385,10 +479,9 @@ static int64_t nup_meta_record(const char *spec, unsigned type, void *out, size_
     int want_kind = !sel[0] ? -2 : !strcmp(sel, "base") ? 0 : !strncmp(sel, "update/", 7) && sel[7] && strspn(sel + 7, "0123456789") == strlen(sel + 7) && strlen(sel + 7) <= 10 && strtoull(sel + 7, NULL, 10) <= UINT32_MAX ? 1 : -1; uint32_t want_ver = want_kind == 1 ? (uint32_t)strtoul(sel + 7, NULL, 10) : 0;
     if (want_kind == -1) goto out;   // add-ons and programs carry no control data of their own here
     int64_t pick = -1; uint32_t best = 0;
+    { uint32_t di, dj; if (nup_pkg_dup(toc, npk, &di, &dj)) goto out; }   /* r197 (04-6): repetido o sin memoria, como el bucle cuadratico */
     for (uint32_t i = 0; i < npk; i++) {
         const uint8_t *p = toc + 0x30 + 0x40ull * i; uint8_t kind = p[0x18]; uint32_t ver = nup_u32(p + 0x14);
-        for (uint32_t j = 0; j < i; j++) { const uint8_t *q = toc + 0x30 + 0x40ull * j;
-            if (kind < 3 && q[0x18] == kind && nup_u64(q) == nup_u64(p) && nup_u32(q + 0x14) == ver) { pick = -1; goto out; } }
         if (want_kind == -2) { if (kind == 1 && (pick < 0 || ver > best)) { pick = i; best = ver; } else if (kind == 0 && pick < 0) pick = i; }
         else if (kind == want_kind && (kind == 0 || ver == want_ver)) { pick = i; break; }
     }
@@ -402,7 +495,7 @@ static int64_t nup_meta_record(const char *spec, unsigned type, void *out, size_
         unsigned t = blk[o] | blk[o + 1] << 8; uint32_t n = nup_u32(blk + o + 4);
         if ((blk[o + 2] | blk[o + 3]) || n > msize - o - 8 || (have_prev && t <= prev)) { r = -1; goto out; }
         prev = t; have_prev = 1;
-        if (t + (unsigned)shifted == type) { size_t c = n < cap ? n : cap; memcpy(out, blk + o + 8, c); r = n; }
+        if (t + (unsigned)shifted == type) { size_t c = n < cap ? n : cap; if (c) memcpy(out, blk + o + 8, c); r = n; }   /* r233 (04-2): cap 0 con out NULL es valido arriba y memcpy(NULL, ..., 0) es UB */
         o += 8 + (uint64_t)n;
     }
 out:

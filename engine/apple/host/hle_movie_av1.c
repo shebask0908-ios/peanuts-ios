@@ -6,6 +6,7 @@
 // the low-overhead format WebM and the SDK's demuxer keep them in (each with its size). Decoding is synchronous and a temporal unit shows at most one frame, in presentation order, so no queue.
 // dav1d decodes several frames at once (frame threads), so its pictures come out later than their units go in, each with its unit's time (mav1_next)
 #include "hle.h"
+#include <stdatomic.h>   /* r123 (04-3) */
 #include <VideoToolbox/VideoToolbox.h>
 #include "dav1d/dav1d.h"
 #include "hle_movie_av1.h"
@@ -25,13 +26,42 @@ struct mav1 {
     movie_vt_control control;   // owned here: Peanuts' mav1_new(void) has no worker-owner control to lend (nxnative's did); lifecycle waits still gate on dm_movie_active
     movie_vt_history history;
 };
-static int hw_av1(void) { const char *e = getenv("DM_AV1_DAV1D"); return !(e && *e && *e != '0') && VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1); }
+/* r141 (04-5): recorte de env.txt (" 1" no forzaba dav1d), sin
+ * ecoar el valor crudo en el [RED], y el motivo del log de dav1d
+ * era la mera presencia de la variable ("=0" sin hardware se
+ * anunciaba como forzado). */
+static int av1_forced(int *bad) {
+    const char *e = getenv("DM_AV1_DAV1D");
+    if (bad) *bad = 0;
+    if (!e) return 0;
+    while (*e == ' ' || *e == '\t') e++;
+    size_t n = strlen(e);
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    if (!n || (n == 1 && e[0] == '0')) return 0;
+    if ((n == 1 && e[0] == '1') || (n == 2 && !strncmp(e, "fp", 2))) return 1;
+    if (bad) *bad = 1;
+    return 0;
+}
+static int hw_av1(void) {
+    /* r123 (04-3): "false" activaba dav1d y "0junk" lo apagaba.
+     * Exacto: 1/fp fuerzan dav1d, 0/ausente no; basura = no, en rojo. */
+    int bad, force = av1_forced(&bad);
+    if (bad) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) LOG("[RED] DM_AV1_DAV1D: expected 0, 1 or fp; VideoToolbox if it can");
+    }
+    return !force && VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+}
 mav1 *mav1_new(void) { mav1 *a = calloc(1, sizeof *a); if (!a) die("movie: AV1 decoder allocation failed"); a->soft = !hw_av1(); a->history.control = &a->control; return a; }
 void mav1_set_time(mav1 *a, int64_t ts) { if (a) a->next_ts = ts; }   // the next temporal unit's time; a picture that comes out later carries it (has_pts)
 int mav1_async(const mav1 *a) { (void)a; return 0; }   // no frame-parallel emit path here: dav1d already frame-threads inside mav1_decode, pictures leave through it in order
 const char *mav1_backend(const mav1 *a) { return a && a->soft ? "dav1d" : "VideoToolbox"; }
 static void unlock_picture(mav1 *a) {
     if (a->locked) { CVPixelBufferUnlockBaseAddress(a->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(a->locked); a->locked = NULL; }
+    /* r123 (04-1): un got retenido tras un submit fallido se
+     * entregaba en la llamada siguiente como frame nuevo con el
+     * timestamp nuevo si esa no producia imagen. */
+    if (a->got) { CVPixelBufferRelease(a->got); a->got = NULL; }
     if (a->has_pic) { dav1d_picture_unref(&a->pic); a->has_pic = 0; }
 }
 static void av1_close(mav1 *a) {
@@ -176,7 +206,7 @@ static int av1_open(mav1 *a, const uint8_t *seq, size_t n) {
     if (st == MOVIE_VT_CANCELLED) return -1;
     if (st) { if (!a->red++) LOG("[RED] movie: VideoToolbox cannot create an AV1 session (%d)", (int)st); a->vs = NULL; return 0; }
     if (a->seq != seq) memcpy(a->seq, seq, n); a->nseq = n;
-    static int once; if (!once++) LOG("[movie] AV1: VideoToolbox decoding %dx%d, profile %d level %d", w, h, rec[1] >> 5, rec[1] & 31);
+    static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[movie] AV1: VideoToolbox decoding %dx%d, profile %d level %d", w, h, rec[1] >> 5, rec[1] & 31);   /* r123 (04-3) */
     return 1;
 }
 // ---- dav1d ----
@@ -230,8 +260,8 @@ static int dav1d_open_once(mav1 *a) {
     st.frame_size_limit = 8192u * 8192u;
     st.logger.cookie = a; st.logger.callback = d_log;
     if (dav1d_open(&a->dav1d, &st)) { a->dav1d = NULL; if (!a->red++) LOG("[RED] movie: dav1d could not be opened"); return 0; }
-    static int once; if (!once++) LOG("[movie] AV1: dav1d %s decoding, %d threads on %d frames at once (%s)", dav1d_version(), st.n_threads, st.max_frame_delay,
-                                      hw_av1() ? "a stream VideoToolbox refused" : getenv("DM_AV1_DAV1D") ? "DM_AV1_DAV1D" : "no hardware AV1 decoder");
+    static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[movie] AV1: dav1d %s decoding, %d threads on %d frames at once (%s)", dav1d_version(), st.n_threads, st.max_frame_delay,
+                                      hw_av1() ? "a stream VideoToolbox refused" : av1_forced(NULL) ? "DM_AV1_DAV1D" : "no hardware AV1 decoder");
     return 1;
 }
 // Gives dav1d what it has not taken of the unit, then asks it for one picture: 1 with it, 0 none now, -1 the unit was refused. One dav1d_get_picture for each dav1d_send_data:
@@ -321,7 +351,19 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
     if (st) { if (!a->red++) LOG("[RED] movie: AV1 decode submission failed (%d, first case)", (int)st); return -1; }
     if (!a->got) return 0;
     CVPixelBufferRef pb = a->got; a->got = NULL; a->locked = pb;
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    /* r123 (04-2): el retorno del lock se ignoraba y los planos
+     * no se validaban: un fallo entregaba punteros nulos con
+     * dimensiones validas y el llamante copiaba de NULL. */
+    CVReturn lk = CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (lk != kCVReturnSuccess || CVPixelBufferGetPlaneCount(pb) < 2 ||
+        !CVPixelBufferGetBaseAddressOfPlane(pb, 0) || !CVPixelBufferGetBaseAddressOfPlane(pb, 1) ||
+        !CVPixelBufferGetWidthOfPlane(pb, 0) || !CVPixelBufferGetHeightOfPlane(pb, 0) ||
+        !CVPixelBufferGetBytesPerRowOfPlane(pb, 0) || !CVPixelBufferGetBytesPerRowOfPlane(pb, 1)) {
+        if (!a->red++) LOG("[RED] movie: AV1 picture cannot be locked or has no NV12 planes (%d, first case)", (int)lk);
+        if (lk == kCVReturnSuccess) CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(pb); a->locked = NULL;
+        return -1;
+    }
     CFStringRef m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
     *out = (mav1_picture){CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
                           (int)CVPixelBufferGetWidthOfPlane(pb, 0), (int)CVPixelBufferGetHeightOfPlane(pb, 0),

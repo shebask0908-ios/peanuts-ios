@@ -87,22 +87,73 @@ enum ImportarMandos {
     /// Double() lo rechazaba aquí, botón fuera) y exige
     /// exponente p en hexadecimal. NaN/Infinity los
     /// rechaza el isFinite del llamador, como allí.
-    private static func numeroJava(_ texto: String) -> Double? {
-        var t = ModKits.recortarJava(texto)
+    private static func numeroJava(_ texto: Substring) -> Double? {
+        // Por trozos (r169-07.2): recortar,
+        // quitar sufijo/signo y bajar a
+        // minúsculas copiaban el número entero
+        // (un campo desc artesanal de megas)
+        // solo para mirar «0x» y la «p». El
+        // prefijo se mira por bytes y la «p»
+        // por bytes si es ASCII; con no ASCII
+        // manda el lowercased de siempre.
+        var t = ModKits.recortarJavaTrozo(texto)
+        // Tope por prefijo (r176-07.3):
+        // utf8.count recorría el campo de
+        // megas para mirar si pasaba de 1, y
+        // bytes.count otra vez para el «0x».
         if let ultimo = t.last, "fFdD".contains(ultimo),
-           t.count > 1 {
-            t = String(t.dropLast())
+           t.utf8.prefix(2).count > 1 {
+            t = t.dropLast()
         }
         let sinSigno = t.hasPrefix("+") || t.hasPrefix("-")
-            ? String(t.dropFirst()) : t
-        if sinSigno.lowercased().hasPrefix("0x"),
-           !sinSigno.lowercased().contains("p") {
-            return nil
+            ? t.dropFirst() : t
+        let bytes = sinSigno.utf8
+        let hexASCII = bytes.prefix(2).count >= 2
+            && bytes[bytes.startIndex] == 48
+            && (bytes[bytes.index(after: bytes.startIndex)]
+                    == 120
+                || bytes[bytes.index(
+                    after: bytes.startIndex)] == 88)
+        if hexASCII {
+            // Una pasada (r177-07.3): contains «p»,
+            // contains «P» y allSatisfy ASCII
+            // recorrían el campo de megas tres veces
+            // (cuatro campos por desc, 128 desc).
+            // Con una «p»/«P» ya no hay rechazo que
+            // mirar; sin ella, la misma pasada dice
+            // si todo era ASCII.
+            var hayP = false
+            var hayNoASCII = false
+            for byte in bytes {
+                if byte == 112 || byte == 80 {
+                    hayP = true
+                    break
+                }
+                if byte >= 128 { hayNoASCII = true }
+            }
+            if !hayP {
+                if !hayNoASCII {
+                    return nil
+                }
+                if !String(sinSigno).lowercased()
+                    .contains("p") {
+                    return nil
+                }
+            }
+        } else if let primero = sinSigno.unicodeScalars.first,
+                  primero.value > 127
+                    || sinSigno.unicodeScalars.dropFirst()
+                        .first.map({ $0.value > 127 }) == true {
+            let bajado = String(sinSigno).lowercased()
+            if bajado.hasPrefix("0x"),
+               !bajado.contains("p") {
+                return nil
+            }
         }
         // Float, no Double: «1e39» desborda a Infinity
         // en parseFloat y el desc se salta; en Double era
         // finito y el botón entraba pegado al borde (r57).
-        return Float(t).map(Double.init)
+        return Float(String(t)).map(Double.init)
     }
 
     // MARK: RetroArch (overlay .cfg)
@@ -112,8 +163,15 @@ enum ImportarMandos {
         // El recorte es el trim() de Java (≤ U+0020): con
         // .whitespaces un NBSP inicial se quitaba aquí y
         // un .cfg con «{» tras NBSP se juzgaba JSON.
-        guard !ModKits.recortarJava(texto)
-            .hasPrefix("{") else { return nil }
+        // Primer escalar que no recorta el
+        // trim() de Java (r166-07.9):
+        // recortarJava copiaba el archivo
+        // entero (hasta 4 MiB) solo para mirar
+        // si empezaba por «{» cuando traía
+        // blanco delante.
+        guard texto.unicodeScalars.first(
+            where: { $0.value > 0x20 }) != "{"
+        else { return nil }
         var kv: [String: String] = [:]
         // Como keys() del original: parte solo por «\n»
         // y recorta con trim() de Java, que se lleva el
@@ -121,23 +179,62 @@ enum ImportarMandos {
         // CR suelto importaba aquí un .cfg que allí es
         // una sola línea y se rechaza; y .whitespaces
         // quitaba NBSP que allí queda en la clave.
-        for linea in texto.split(separator: "\n",
-                                 omittingEmptySubsequences: false) {
-            let t = ModKits.recortarJava(String(linea))
+        // Líneas por índices (r177-07.4): split
+        // materializaba cada línea del .cfg (hasta
+        // 4 MiB, millones de líneas mínimas) antes
+        // de mirar la primera. Mismas líneas, con
+        // vacías y la de cola tras el último salto.
+        var inicioLinea = texto.startIndex
+        var quedanLineas = true
+        while quedanLineas {
+            let corteLinea = texto[inicioLinea...]
+                .firstIndex(of: "\n")
+            let linea = corteLinea.map {
+                texto[inicioLinea..<$0]
+            } ?? texto[inicioLinea...]
+            if let corteLinea {
+                inicioLinea = texto.index(after: corteLinea)
+            } else {
+                quedanLineas = false
+            }
+            // Por trozos (r168-07.4): String(linea)
+            // y tres recortarJava copiaban cada
+            // línea del .cfg (hasta 4 MiB) y su
+            // clave/valor; solo se copia lo que
+            // entra en kv, ya recortado.
+            let t = ModKits.recortarJavaTrozo(linea)
             if t.isEmpty || t.hasPrefix("#") { continue }
             guard let eq = t.firstIndex(of: "="), eq > t.startIndex
             else { continue }
-            var v = ModKits.recortarJava(
-                String(t[t.index(after: eq)...]))
+            // Solo claves que se consultan
+            // (r169-07.1): overlays y
+            // overlay<i>_… (i<16, la más larga
+            // overlay15_normalized, 20 bytes) son
+            // las únicas que cuenta/rect/desc
+            // leen; el resto se bajaba a
+            // minúsculas, se copiaba y se retenía
+            // en kv hasta el final, con claves y
+            // valores de megas en un .cfg
+            // artesanal de 4 MiB. Última gana
+            // igual en las que quedan.
+            let claveCruda = ModKits.recortarJavaTrozo(
+                t[..<eq])
+            guard claveCruda.utf8.prefix(21).count <= 20
+            else { continue }
+            let clave = String(claveCruda).lowercased()
+            guard clave == "overlays"
+                    || clave.hasPrefix("overlay")
+            else { continue }
+            var v = ModKits.recortarJavaTrozo(
+                t[t.index(after: eq)...])
             if v.hasPrefix("\"") {
                 let resto = v.dropFirst()
-                v = resto.firstIndex(of: "\"").map { String(resto[..<$0]) }
-                    ?? String(resto)
+                v = resto.firstIndex(of: "\"")
+                    .map { resto[..<$0] } ?? resto
             } else if let hash = v.firstIndex(of: "#") {
-                v = ModKits.recortarJava(String(v[..<hash]))
+                v = ModKits.recortarJavaTrozo(v[..<hash])
             }
-            kv[ModKits.recortarJava(String(t[..<eq]))
-                .lowercased()] = v
+            kv[clave] = String(v)
         }
         func cuenta(_ clave: String, _ maximo: Int) -> Int {
             // Integer.parseInt: fuera de Int32 es 0, no
@@ -147,18 +244,83 @@ enum ImportarMandos {
             // otros alfabetos («overlays ５» vale allí);
             // Int32 solo ASCII (r58).
             guard let crudo = kv[clave] else { return 0 }
-            var ascii = ""
-            for escalar in ModKits.recortarJava(crudo)
-                .unicodeScalars {
-                if escalar.properties.generalCategory
-                    == .decimalNumber,
-                   let n = Character(escalar).wholeNumberValue {
-                    ascii += String(n)
-                } else {
-                    ascii.unicodeScalars.append(escalar)
+            // ASCII sin reconstruir (r169-07.3):
+            // el valor (de megas en un .cfg
+            // artesanal) se recortaba copiando y
+            // se reconstruía escalar a escalar
+            // antes de Int32. Parseo por bytes
+            // con el mismo veredicto (signo,
+            // ceros a la izquierda y desborde de
+            // Int32 = 0, y al desbordar ya da
+            // igual lo que siga: inválido también
+            // es 0); con un no ASCII manda el
+            // camino de dígitos Nd de siempre.
+            let recortado = ModKits.recortarJavaTrozo(
+                crudo[...])
+            var valor: Int64 = 0
+            var negativo = false
+            var digitos = 0
+            var primero = true
+            for byte in recortado.utf8 {
+                if primero, byte == 43 || byte == 45 {
+                    negativo = byte == 45
+                    primero = false
+                    continue
+                }
+                primero = false
+                if byte >= 128 {
+                    // Sin reconstruir (r171-07.4):
+                    // el camino no ASCII copiaba
+                    // el valor entero (de megas)
+                    // escalar a escalar antes de
+                    // Int32. Parseo en flujo con
+                    // el mismo veredicto: signo
+                    // solo al principio, dígitos
+                    // Nd por su valor, cualquier
+                    // otro escalar o desborde de
+                    // Int32 es 0, como Int32(ascii).
+                    var v2: Int64 = 0
+                    var neg2 = false
+                    var dig2 = 0
+                    var prim2 = true
+                    for escalar in recortado.unicodeScalars {
+                        if prim2, escalar == "+"
+                            || escalar == "-" {
+                            neg2 = escalar == "-"
+                            prim2 = false
+                            continue
+                        }
+                        prim2 = false
+                        guard escalar.properties
+                                .generalCategory
+                                == .decimalNumber,
+                              let nd = Character(escalar)
+                                  .wholeNumberValue,
+                              nd <= 9
+                        else { return 0 }
+                        dig2 += 1
+                        v2 = v2 * 10 + Int64(nd)
+                        if v2 > (neg2 ? 2_147_483_648
+                                  : 2_147_483_647) {
+                            return 0
+                        }
+                    }
+                    guard dig2 > 0 else { return 0 }
+                    let n2 = neg2 ? -v2 : v2
+                    return min(max(Int(n2), 0), maximo)
+                }
+                guard byte >= 48, byte <= 57 else {
+                    return 0
+                }
+                digitos += 1
+                valor = valor * 10 + Int64(byte - 48)
+                if valor > (negativo
+                            ? 2_147_483_648 : 2_147_483_647) {
+                    return 0
                 }
             }
-            guard let n = Int32(ascii) else { return 0 }
+            guard digitos > 0 else { return 0 }
+            let n = negativo ? -valor : valor
             return min(max(Int(n), 0), maximo)
         }
         func numeros(_ texto: String?, _ n: Int) -> [Double]? {
@@ -168,13 +330,39 @@ enum ImportarMandos {
             // son 5 allí (rect/desc fuera) y aquí el split
             // de Swift omitía el vacío y lo aceptaba como
             // 4 (gemelo de la clase split de r51-datos).
-            var partes = texto.split(
-                separator: ",", omittingEmptySubsequences: false)
-                .map(String.init)
-            while partes.last?.isEmpty == true {
-                partes.removeLast()
+            // Sin map (r169-07.4): cada parte se
+            // copiaba a String antes de contar
+            // si son n, también las de un rect
+            // artesanal con miles de comas.
+            // Por índices (r170-07.7): split
+            // materializaba todos los campos de
+            // un rect/desc artesanal con miles
+            // de comas para contar si son n.
+            // Las comas de cola son los vacíos
+            // que Java tira; tras ellas solo
+            // caben los n campos, y un resto
+            // con algo más ya son más de n.
+            var fin = texto.endIndex
+            while fin > texto.startIndex {
+                let previo = texto.index(before: fin)
+                if texto[previo] != "," { break }
+                fin = previo
             }
-            guard partes.count == n else { return nil }
+            var partes: [Substring] = []
+            var desde = texto.startIndex
+            while partes.count < n {
+                if let coma = texto[desde..<fin]
+                    .firstIndex(of: ",") {
+                    partes.append(texto[desde..<coma])
+                    desde = texto.index(after: coma)
+                } else {
+                    partes.append(texto[desde..<fin])
+                    desde = fin
+                    break
+                }
+            }
+            guard partes.count == n, desde == fin
+            else { return nil }
             var salida: [Double] = []
             for parte in partes {
                 guard let v = numeroJava(parte),
@@ -192,7 +380,21 @@ enum ImportarMandos {
         for i in 0..<overlays {
             let o = "overlay\(i)_"
             let descs = cuenta(o + "descs", 128)
-            if descs > 0, kv[o + "normalized"]?.lowercased() != "true" {
+            // Sin bajar el valor entero
+            // (r171-07.3): normalized de megas
+            // en un .cfg artesanal se copiaba
+            // en lowercased() para compararlo
+            // con «true». Bajar nunca borra
+            // escalares, así que con más de
+            // 16 bytes (4 escalares de hasta
+            // 4) no puede dar «true» y solo
+            // entonces se baja, ya acotado.
+            let normalizado = kv[o + "normalized"]
+            if descs > 0,
+               !(normalizado.map {
+                   $0.utf8.prefix(17).count <= 16
+                       && $0.lowercased() == "true"
+               } ?? false) {
                 continue
             }
             algunoNormalizado = true
@@ -201,29 +403,100 @@ enum ImportarMandos {
             var colocados: [String: (Double, Double, Double, Bool)] = [:]
             var combinados: [String] = []
             var fuera: [String] = []
+            // Espejo en conjunto (r171-07.2):
+            // fuera.contains era lineal por
+            // nombre/combo distinto y un desc
+            // artesanal con miles de tokens
+            // «|» (128 desc por overlay)
+            // pagaba el cuadrado. Mismo orden
+            // y mismos nombres listados.
+            var fueraVistos: Set<String> = []
             var tomados = 0
             var extras = 0
             var pad: (Double, Double, Double, Double)?  // l, t, r, b
             for j in 0..<descs {
                 guard let d = kv[o + "desc\(j)"] else { continue }
-                let f = d.split(separator: ",", omittingEmptySubsequences: false)
+                // Solo los seis primeros campos
+                // (r169-07.4): split materializaba
+                // todos los de un desc artesanal
+                // con miles de comas para mirar
+                // f[0], f[1], f[2], f[4] y f[5].
+                var f: [Substring] = []
+                var desdeCampo = d.startIndex
+                while f.count < 6 {
+                    if let coma = d[desdeCampo...]
+                        .firstIndex(of: ",") {
+                        f.append(d[desdeCampo..<coma])
+                        desdeCampo = d.index(after: coma)
+                    } else {
+                        f.append(d[desdeCampo...])
+                        break
+                    }
+                }
+                // Campos directos (r171-07.1):
+                // interpolar f[1], f[2], f[4] y
+                // f[5] copiaba los cuatro (de
+                // megas en un desc artesanal) a
+                // una cadena nueva para que
+                // numeros la volviera a partir
+                // por comas y copiar cada campo.
+                // numeroJava por trozo y el
+                // mismo isFinite dan los mismos
+                // cuatro números o el mismo
+                // descarte del desc.
                 guard f.count >= 6,
-                      let n = numeros("\(f[1]),\(f[2]),\(f[4]),\(f[5])", 4)
+                      let n1 = numeroJava(f[1]), n1.isFinite,
+                      let n2 = numeroJava(f[2]), n2.isFinite,
+                      let n4 = numeroJava(f[4]), n4.isFinite,
+                      let n5 = numeroJava(f[5]), n5.isFinite
                 else { continue }
+                let n = [n1, n2, n4, n5]
                 let x = rect[0] + n[0] * rect[2]
                 let y = rect[1] + n[1] * rect[3]
                 let rx = abs(n[2] * rect[2]), ry = abs(n[3] * rect[3])
                 var pulsaciones: [String] = []
                 var propio: String?
                 var direcciones = true
-                for crudo in f[0].lowercased().split(separator: "|") {
-                    let nombre = ModKits.recortarJava(String(crudo))
+                // Tokens por índices y sin bajar el
+                // campo entero (r178-07.4):
+                // lowercased()+split copiaban y
+                // partían un f[0] de megas por desc
+                // (128 por overlay) aunque el id
+                // conocido más largo mide 12 y de
+                // uno desconocido solo viaja su
+                // seguro acotado a 64. Recortar en
+                // crudo y bajar después da el mismo
+                // nombre (el blanco Java no cambia
+                // al bajar), y con más de 512 bytes
+                // recortados bastan los primeros
+                // 128 escalares bajados: dan ≥128
+                // bytes, no casan ningún id y el
+                // corte seguro a 64 (grafema que no
+                // cabe incluido) mira solo ese
+                // principio. split omitía vacías.
+                var desdeToken = f[0].startIndex
+                while desdeToken < f[0].endIndex {
+                    let corteToken = f[0][desdeToken...]
+                        .firstIndex(of: "|")
+                        ?? f[0].endIndex
+                    let crudo = f[0][desdeToken..<corteToken]
+                    desdeToken = corteToken < f[0].endIndex
+                        ? f[0].index(after: corteToken)
+                        : f[0].endIndex
+                    if crudo.isEmpty { continue }
+                    let recortado =
+                        ModKits.recortarJavaTrozo(crudo)
+                    let nombre = recortado.utf8
+                        .prefix(513).count <= 512
+                        ? String(recortado).lowercased()
+                        : String(recortado.unicodeScalars
+                            .prefix(128)).lowercased()
                     let id = idRetroArch(nombre)
                     if id == nil {
                         let seguro = textoSeguroAcotado(
                             nombre, maximo: 64)
                         if !seguro.isEmpty, seguro != "null",
-                           !fuera.contains(seguro) {
+                           fueraVistos.insert(seguro).inserted {
                             fuera.append(seguro)
                         }
                         continue
@@ -268,7 +541,8 @@ enum ImportarMandos {
                         if !combinados.contains(combo) {
                             combinados.append(combo)
                         }
-                    } else if !fuera.contains(combo) {
+                    } else if fueraVistos.insert(combo)
+                        .inserted {
                         fuera.append(combo)
                     }
                 }
@@ -376,16 +650,29 @@ enum ImportarMandos {
                 min(max(numero("y", 0.5), 0), 1),
                 numero("size", 64) / 64,
                 esBool(boton["on"]) != false)
+            // Nombre una vez (r171-07.5):
+            // hold y turbo recalculaban
+            // nombreArmsx2 (lowercased, dos
+            // reemplazos y regex sobre el id
+            // entero, de megas en un perfil
+            // artesanal) y su acotado para
+            // el mismo botón. Perezoso: sin
+            // hold ni turbo no se calcula.
+            var nombreSeguro: String?
+            func seguro() -> String {
+                if let nombreSeguro { return nombreSeguro }
+                let v = textoSeguroAcotado(
+                    nombreArmsx2(suyo), maximo: 64)
+                nombreSeguro = v
+                return v
+            }
             if esBool(boton["hold"]) == true {
                 let nota = "mantener con un toque en "
-                    + textoSeguroAcotado(nombreArmsx2(suyo),
-                                         maximo: 64)
+                    + seguro()
                 if !fuera.contains(nota) { fuera.append(nota) }
             }
             if numero("turbo", 0) > 0 {
-                let nota = "fuego rápido en "
-                    + textoSeguroAcotado(nombreArmsx2(suyo),
-                                         maximo: 64)
+                let nota = "fuego rápido en " + seguro()
                 if !fuera.contains(nota) { fuera.append(nota) }
             }
         }
@@ -426,7 +713,13 @@ enum ImportarMandos {
     }
 
     private static func nombreArmsx2(_ suyo: String) -> String {
-        if suyo.range(of: "^[LR][1-3]\\z",
+        // Sin regex si no cabe (r171-07.5):
+        // ^[LR][1-3]\\z solo casa con dos
+        // bytes y la regex se lanzaba sobre
+        // el id entero (de megas) en cada
+        // nombre. Con dos bytes manda ella.
+        if suyo.utf8.prefix(3).count == 2,
+           suyo.range(of: "^[LR][1-3]\\z",
                       options: .regularExpression) != nil {
             return suyo
         }
@@ -558,6 +851,17 @@ struct ArteMandos {
     }
 
     let clavesColor: [String]
+    // Índices una vez (r171-07.10):
+    // claveColor/claveSegura buscaban
+    // lineal en clavesColor por pintura
+    // viva y paleta, y degradadoSinLuz
+    // en nombresDegradado por elemento;
+    // un arte artesanal con miles de
+    // claves/degradados pagaba eso en
+    // cada uso. Mismos índices.
+    let indiceClave: [String: Int]
+    let indiceCap: Int
+    let indicePaddle: Int
     let colores: [[UInt32]]       // noche, día (ARGB)
     let nombresDegradado: [String]
     let degradados: [Degradado]
@@ -565,7 +869,7 @@ struct ArteMandos {
     let dibujos: [String: Dibujo]
 
     func claveColor(_ clave: String) -> Int? {
-        clavesColor.firstIndex(of: clave)
+        indiceClave[clave]
     }
 
     /// Las claves que usan las partes vivas: `analizar`
@@ -576,8 +880,8 @@ struct ArteMandos {
     }
     var claveSuelo: Int { claveSegura("floor") }
 
-    static func parte(_ nombre: String) -> Int {
-        partes.firstIndex(of: nombre) ?? -1
+    static func parte(_ nombre: Substring) -> Int {
+        partes.firstIndex(where: { $0 == nombre }) ?? -1
     }
 
     // MARK: Carga desde el bundle
@@ -608,26 +912,68 @@ struct ArteMandos {
     static func analizar(_ texto: String) -> ArteMandos? {
         let a = AnalizadorArte()
         // BufferedReader corta por LF, CRLF y CR suelto.
-        let lineas = texto
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .split(separator: "\n",
-                   omittingEmptySubsequences: false)
-        // El asset real trae 1.047 líneas y 854
-        // elementos; topes con mucho aire contra un
-        // recurso patológico generado por error.
-        guard lineas.count <= 20_000 else { return nil }
+        // r133 (06-8): sin CR no se copia el texto entero dos
+        // veces (el arte real es LF), como AmiiboBase en r132.
+        // Una pasada (r177-07.6): dos
+        // replacingOccurrences copiaban el arte
+        // entero (hasta 4 MiB) dos veces si traía
+        // un CR. CRLF y CR suelto dan LF: mismo
+        // texto normalizado.
+        let normalizado: String
+        if texto.contains("\r") {
+            var salida = ""
+            var trasCR = false
+            for escalar in texto.unicodeScalars {
+                if trasCR {
+                    trasCR = false
+                    if escalar == "\n" { continue }
+                }
+                if escalar == "\r" {
+                    salida.unicodeScalars.append("\n")
+                    trasCR = true
+                } else {
+                    salida.unicodeScalars.append(escalar)
+                }
+            }
+            normalizado = salida
+        } else {
+            normalizado = texto
+        }
+        // Líneas por índices (r168-07.5): split
+        // materializaba los trozos de las
+        // 4 MiB enteras antes de mirar el tope
+        // de 20.000 líneas; se cuentan al
+        // recorrer y se para al pasarlo. El
+        // asset real trae 1.047 líneas y 854
+        // elementos; topes con mucho aire
+        // contra un recurso patológico.
         var elementos = 0
-        for linea in lineas {
-            if linea.isEmpty || linea.first == "#" { continue }
+        var numeroLineas = 0
+        var inicioLinea = normalizado.startIndex
+        while true {
+            let corteLinea = normalizado[inicioLinea...]
+                .firstIndex(of: "\n")
+            let linea = corteLinea.map {
+                normalizado[inicioLinea..<$0]
+            } ?? normalizado[inicioLinea...]
+            numeroLineas += 1
+            guard numeroLineas <= 20_000 else { return nil }
+            if !linea.isEmpty, linea.first != "#" {
             // split(" ") de Java: conserva vacíos de
             // dentro (un doble espacio rompe la línea,
             // como allí) y tira los de cola.
+            // Tokens por trozo (r171-07.6):
+            // map(String.init) copiaba cada
+            // token de cada línea (20 000,
+            // con tokens de megas en un arte
+            // artesanal) antes de juzgarla.
+            // Solo se copia lo que se retiene
+            // (nombre de tema/degradado/
+            // dibujo, etiqueta y clave).
             var t = linea.split(separator: " ",
                                 omittingEmptySubsequences: false)
-                .map(String.init)
             while t.last?.isEmpty == true { t.removeLast() }
-            guard let cabeza = t.first else { continue }
+            if let cabeza = t.first {
             switch cabeza {
             case "version":
                 guard t.count > 1, t[1] == "1" else { return nil }
@@ -650,6 +996,20 @@ struct ArteMandos {
                       a.analizarElemento(t) else { return nil }
             default:
                 return nil
+            }
+            }
+            }
+            guard let corteLinea else { break }
+            inicioLinea = normalizado.index(after: corteLinea)
+            if inicioLinea == normalizado.endIndex {
+                // split con vacías incluidas deja
+                // una última línea vacía tras el
+                // salto final: cuenta para el tope
+                // y se salta como vacía.
+                numeroLineas += 1
+                guard numeroLineas <= 20_000
+                else { return nil }
+                break
             }
         }
         return a.terminar()
@@ -745,7 +1105,7 @@ struct ArteMandos {
             guard let p, !p.isEmpty else { return }
             let guion = p.firstIndex(of: "-")
             pulsoParte = ArteMandos.parte(
-                guion.map { String(p[..<$0]) } ?? p)
+                guion.map { p[..<$0] } ?? p[...])
             pulsoExacto = guion == nil
             if let guion, guion > p.startIndex {
                 let dirs = ["up", "down", "left", "right"]
@@ -891,11 +1251,10 @@ struct ArteMandos {
         let i = ref & 0xFFFF
         guard ref >> 16 == 1 else { return -1 }
         if i == parteLS || i == parteRS {
-            return nombresDegradado.firstIndex(of: "cap") ?? -1
+            return indiceCap
         }
         if (i == parteL || i == parteR), d.nombre != "thor" {
-            return nombresDegradado.firstIndex(of: "paddle")
-                ?? -1
+            return indicePaddle
         }
         return -1
     }
@@ -983,8 +1342,26 @@ struct ArteMandos {
 /// todas. Cada método devuelve false donde Java lanzaría.
 private final class AnalizadorArte {
     private var clavesColor: [String] = []
-    private var temas: [[String]] = []
+    // Índice de claves (r170-07.1): clave()
+    // buscaba lineal en clavesColor por cada
+    // clave de tema/degradado/pintura, y un
+    // arte artesanal con miles de claves en
+    // sus 20 000 líneas pagaba el cuadrado.
+    private var indiceClave: [String: Int] = [:]
+    // Temas ya partidos (r170-07.2): se
+    // retenían los tokens enteros de cada
+    // tema hasta terminar() y allí cada
+    // campo se volvía a partir y su clave
+    // se buscaba lineal otra vez. Índice
+    // y valor bastan; el último gana igual.
+    private var temas: [(nombre: String,
+                         valores: [(Int, String)])] = []
     private var nombresDegradado: [String] = []
+    // Índice de degradados (r171-07.10):
+    // pintura «u:» buscaba lineal por
+    // elemento y terminar() con contains;
+    // el primero gana, como firstIndex.
+    private var indiceDegradado: [String: Int] = [:]
     private var degradados: [ArteMandos.Degradado] = []
     private var etiquetas: [String: [String]] = [:]
     private var dibujos: [String: ArteMandos.Dibujo] = [:]
@@ -992,7 +1369,8 @@ private final class AnalizadorArte {
     private var planoActual: ArteMandos.Plano?
 
     private func clave(_ k: String) -> Int {
-        if let i = clavesColor.firstIndex(of: k) { return i }
+        if let i = indiceClave[k] { return i }
+        indiceClave[k] = clavesColor.count
         clavesColor.append(k)
         return clavesColor.count - 1
     }
@@ -1000,62 +1378,97 @@ private final class AnalizadorArte {
     /// Float.parseFloat del asset: decimales con sufijo
     /// f/d opcional; NaN/Infinity no son coordenadas de
     /// este arte y se rechazan (allí dibujarían basura).
-    private func numero(_ s: String) -> Float? {
+    // Por trozo (r170-07.4): t.count
+    // recorría los grafemas del token
+    // entero (de megas en un arte
+    // artesanal) y dropLast lo copiaba
+    // antes de Float, que ya copia al
+    // parsear. Sin sufijo o con algo
+    // antes de él, el mismo número.
+    private func numero(_ s: Substring) -> Float? {
         var t = s
         if let ultimo = t.last, "fFdD".contains(ultimo),
-           t.count > 1 {
-            t = String(t.dropLast())
+           !t.dropLast().isEmpty {
+            t = t.dropLast()
         }
-        guard let v = Float(t), v.isFinite else { return nil }
+        guard let v = Float(String(t)), v.isFinite
+        else { return nil }
         return v
     }
 
-    private func campos(_ t: [String],
-                        desde: Int) -> [String: String]? {
-        var m: [String: String] = [:]
+    private func campos(_ t: [Substring],
+                        desde: Int) -> [String: Substring]? {
+        // Solo las que se leen (r170-07.3):
+        // analizarDibujo mira oy/oz/bottom/
+        // sink/trig y el resto se copiaba
+        // clave y valor (de megas en una
+        // línea kind artesanal) y se retenía
+        // en el diccionario. Todo campo se
+        // sigue juzgando y la última gana.
+        var m: [String: Substring] = [:]
         for i in desde..<t.count {
             guard let eq = t[i].firstIndex(of: "="),
                   eq > t[i].startIndex else { return nil }
-            m[String(t[i][..<eq])] =
-                String(t[i][t[i].index(after: eq)...])
+            let k = t[i][..<eq]
+            if k == "oy" || k == "oz" || k == "bottom"
+                || k == "sink" || k == "trig" {
+                m[String(k)] =
+                    t[i][t[i].index(after: eq)...]
+            }
         }
         return m
     }
 
-    func analizarTema(_ t: [String]) -> Bool {
+    func analizarTema(_ t: [Substring]) -> Bool {
+        var valores: [(Int, String)] = []
         for i in 2..<t.count {
             guard let eq = t[i].firstIndex(of: "="),
                   eq > t[i].startIndex else { return false }
-            _ = clave(String(t[i][..<eq]))
+            valores.append((
+                clave(String(t[i][..<eq])),
+                String(t[i][t[i].index(after: eq)...])))
         }
-        temas.append(t)
+        temas.append((nombre: String(t[1]),
+                      valores: valores))
         return true
     }
 
-    func analizarDegradado(_ t: [String]) -> Bool {
+    func analizarDegradado(_ t: [Substring]) -> Bool {
         guard t.count > 2 else { return false }
         let radial = t[2] == "rad"
         let n = radial ? 3 : 4
         guard t.count >= 3 + n else { return false }
         var geo: [Float] = []
         for i in 0..<n {
-            guard let v = numero(t[3 + i]) else { return false }
+            guard let v = numero(t[3 + i])
+            else { return false }
             geo.append(v)
         }
         var desplazamientos: [Float] = [], alfas: [Float] = []
         var claves: [Int] = []
         for i in (3 + n)..<t.count {
+            // Split acotado (r170-07.6): con
+            // maxSplits el cuarto trozo ya dice
+            // que no son tres, sin materializar
+            // los miles de «:» de un token
+            // artesanal. Igual en trig/mv/cr/bb.
             let s = t[i].split(separator: ":",
+                               maxSplits: 3,
                                omittingEmptySubsequences: false)
             guard s.count == 3,
-                  let d = numero(String(s[0])),
-                  let a = numero(String(s[2]))
+                  let d = numero(s[0]),
+                  let a = numero(s[2])
             else { return false }
             desplazamientos.append(d)
             claves.append(clave(String(s[1])))
             alfas.append(a)
         }
-        nombresDegradado.append(t[1])
+        let nombreDegradado = String(t[1])
+        if indiceDegradado[nombreDegradado] == nil {
+            indiceDegradado[nombreDegradado] =
+                nombresDegradado.count
+        }
+        nombresDegradado.append(nombreDegradado)
         degradados.append(.init(
             radial: radial, geo: geo,
             desplazamientos: desplazamientos,
@@ -1063,29 +1476,30 @@ private final class AnalizadorArte {
         return true
     }
 
-    func analizarEtiquetas(_ t: [String]) -> Bool {
+    func analizarEtiquetas(_ t: [Substring]) -> Bool {
         var l = [String](repeating: "",
                          count: ArteMandos.partes.count)
         for i in 2..<t.count {
             guard let eq = t[i].firstIndex(of: "=") else {
                 return false
             }
-            let parte = ArteMandos.parte(String(t[i][..<eq]))
+            let parte = ArteMandos.parte(t[i][..<eq])
             guard parte >= 0 else { return false }
             let v = String(t[i][t[i].index(after: eq)...])
             l[parte] = v == "-" ? "" : v
         }
-        etiquetas[t[1]] = l
+        etiquetas[String(t[1])] = l
         return true
     }
 
-    func analizarDibujo(_ t: [String]) -> Bool {
+    func analizarDibujo(_ t: [Substring]) -> Bool {
         guard let f = campos(t, desde: 2),
-              let oy = f["oy"].flatMap(numero),
-              let oz = f["oz"].flatMap(numero),
-              let fondo = f["bottom"].flatMap(numero)
+              let oy = f["oy"].flatMap({ numero($0) }),
+              let oz = f["oz"].flatMap({ numero($0) }),
+              let fondo = f["bottom"]
+                  .flatMap({ numero($0) })
         else { return false }
-        let d = ArteMandos.Dibujo(nombre: t[1], oy: oy,
+        let d = ArteMandos.Dibujo(nombre: String(t[1]), oy: oy,
                                   oz: oz, fondo: fondo)
         if let hundimiento = f["sink"] {
             guard let v = numero(hundimiento) else {
@@ -1096,10 +1510,11 @@ private final class AnalizadorArte {
         if let trig = f["trig"] {
             for s in trig.split(separator: ",") {
                 let v = s.split(separator: ":",
+                                maxSplits: 3,
                                 omittingEmptySubsequences: false)
                 guard v.count == 3,
-                      let arriba = numero(String(v[1])),
-                      let abajo = numero(String(v[2]))
+                      let arriba = numero(v[1]),
+                      let abajo = numero(v[2])
                 else { return false }
                 let o = v[0] == "zl" ? 0 : 2
                 d.gatillos[o] = arriba
@@ -1112,9 +1527,10 @@ private final class AnalizadorArte {
         return true
     }
 
-    func analizarPlano(_ t: [String]) -> Bool {
+    func analizarPlano(_ t: [Substring]) -> Bool {
         guard let d = dibujoActual, t.count > 2,
-              let en = numero(t[2]) else { return false }
+              let en = numero(t[2])
+        else { return false }
         let p: ArteMandos.Plano
         switch t[1] {
         case "front":
@@ -1126,7 +1542,8 @@ private final class AnalizadorArte {
         case "lid":
             guard t.count > 5, let z = numero(t[3]),
                   let angulo = numero(t[4]),
-                  let altura = numero(t[5]) else { return false }
+                  let altura = numero(t[5])
+            else { return false }
             p = .init(tipo: ArteMandos.tapa, en: en, z: z,
                       angulo: angulo, altura: altura)
         case "hinge":
@@ -1143,15 +1560,23 @@ private final class AnalizadorArte {
         return true
     }
 
-    func analizarElemento(_ t: [String]) -> Bool {
+    func analizarElemento(_ t: [Substring]) -> Bool {
         guard let plano = planoActual else { return false }
         var e = ArteMandos.Elemento()
         e.texto = t[0] == "t"
         for i in 1..<t.count {
             guard let eq = t[i].firstIndex(of: "="),
                   eq > t[i].startIndex else { return false }
-            let k = String(t[i][..<eq])
-            let v = String(t[i][t[i].index(after: eq)...])
+            // Clave y valor por trozo
+            // (r171-07.7): String(...) copiaba
+            // ambos por campo y elemento
+            // (20 000, con un d= de megas que
+            // camino ya recorría por índices
+            // sobre la copia). Solo clave de
+            // color/degradado se copia, al
+            // registrarla o buscarla.
+            let k = t[i][..<eq]
+            let v = t[i][t[i].index(after: eq)...]
             switch k {
             case "f":
                 guard let p = pintura(v) else { return false }
@@ -1160,7 +1585,8 @@ private final class AnalizadorArte {
                 guard let p = pintura(v) else { return false }
                 e.trazoTipo = p.0; e.trazo = p.1
             case "w":
-                guard let n = numero(v) else { return false }
+                guard let n = numero(v)
+                else { return false }
                 e.ancho = n
             case "j":
                 guard let c = v.first else { return false }
@@ -1172,50 +1598,53 @@ private final class AnalizadorArte {
                 var guiones: [Float] = []
                 for s in v.split(separator: ",",
                                  omittingEmptySubsequences: false) {
-                    guard let n = numero(String(s))
+                    guard let n = numero(s)
                     else { return false }
                     guiones.append(n)
                 }
                 e.guiones = guiones
             case "o":
-                guard let n = numero(v) else { return false }
+                guard let n = numero(v)
+                else { return false }
                 e.alfa = n
             case "op":
                 var ops: [Int] = []
                 for s in v.split(separator: "+",
                                  omittingEmptySubsequences: false) {
-                    guard let r = referencia(String(s))
+                    guard let r = referencia(s)
                     else { return false }
                     ops.append(r)
                 }
                 e.ops = ops
             case "mv":
                 let m = v.split(separator: ",",
+                                maxSplits: 2,
                                 omittingEmptySubsequences: false)
                 guard m.count == 2 else { return false }
                 if m[0] != "0" {
-                    guard let r = referencia(String(m[0]))
+                    guard let r = referencia(m[0])
                     else { return false }
                     e.mvx = r
                 }
                 if m[1] != "0" {
-                    guard let r = referencia(String(m[1]))
+                    guard let r = referencia(m[1])
                     else { return false }
                     e.mvy = r
                 }
             case "cr":
                 let c = v.split(separator: ",",
+                                maxSplits: 4,
                                 omittingEmptySubsequences: false)
                 guard c.count == 4 else { return false }
                 var cr: [Float] = [0, 0, 0, 0]
                 var crRef: [Int] = [0, 0, 0, 0]
                 for j in 0..<4 {
                     if c[j].contains(":") {
-                        guard let r = referencia(String(c[j]))
+                        guard let r = referencia(c[j])
                         else { return false }
                         crRef[j] = r
                     } else {
-                        guard let n = numero(String(c[j]))
+                        guard let n = numero(c[j])
                         else { return false }
                         cr[j] = n
                     }
@@ -1223,11 +1652,12 @@ private final class AnalizadorArte {
                 e.cr = cr; e.crRef = crRef
             case "bb":
                 let b = v.split(separator: ",",
+                                maxSplits: 4,
                                 omittingEmptySubsequences: false)
                 guard b.count == 4 else { return false }
                 var bb: [Float] = []
                 for s in b {
-                    guard let n = numero(String(s))
+                    guard let n = numero(s)
                     else { return false }
                     bb.append(n)
                 }
@@ -1235,7 +1665,8 @@ private final class AnalizadorArte {
             case "d":
                 guard camino(&e, v) else { return false }
             case "x":
-                guard let n = numero(v) else { return false }
+                guard let n = numero(v)
+                else { return false }
                 e.x = n
             case "y":
                 if v.contains(":") {
@@ -1244,11 +1675,13 @@ private final class AnalizadorArte {
                     }
                     e.yRef = r
                 } else {
-                    guard let n = numero(v) else { return false }
+                    guard let n = numero(v)
+                    else { return false }
                     e.y = n
                 }
             case "size":
-                guard let n = numero(v) else { return false }
+                guard let n = numero(v)
+                else { return false }
                 e.tamano = n
             case "weight":
                 break   // toda etiqueta es negrita
@@ -1266,15 +1699,15 @@ private final class AnalizadorArte {
 
     /// Una pintura: tipo y valor, como el long del
     /// original partido en dos.
-    private func pintura(_ v: String) -> (Int, Int)? {
+    private func pintura(_ v: Substring) -> (Int, Int)? {
         guard let c = v.firstIndex(of: ":") else { return nil }
-        let a = String(v[..<c])
-        let b = String(v[v.index(after: c)...])
+        let a = v[..<c]
+        let b = v[v.index(after: c)...]
         switch a {
         case "c":
-            return (ArteMandos.color, clave(b))
+            return (ArteMandos.color, clave(String(b)))
         case "u":
-            guard let g = nombresDegradado.firstIndex(of: b)
+            guard let g = indiceDegradado[String(b)]
             else { return nil }
             return (ArteMandos.degradado, g)
         case "#":
@@ -1290,12 +1723,12 @@ private final class AnalizadorArte {
 
     /// Un nombre vivo («g:north», «m:lsx», «tr:zlpy»,
     /// «an») como tabla << 16 | índice.
-    private func referencia(_ v: String) -> Int? {
+    private func referencia(_ v: Substring) -> Int? {
         if v == "an" { return 12 << 16 }
         guard let c = v.firstIndex(of: ":") else { return nil }
-        let tabla = String(v[..<c])
-        let n = String(v[v.index(after: c)...])
-        func parte(_ nombre: String) -> Int? {
+        let tabla = v[..<c]
+        let n = v[v.index(after: c)...]
+        func parte(_ nombre: Substring) -> Int? {
             let i = ArteMandos.parte(nombre)
             return i >= 0 ? i : nil
         }
@@ -1306,14 +1739,26 @@ private final class AnalizadorArte {
         case "g": return parte(n).map { 5 << 16 | $0 }
         case "p": return parte(n).map { 6 << 16 | $0 }
         case "fs":
-            guard n.count > 1, let digito = n.last,
+            // Sin contar grafemas de megas
+            // (r171-07.8): n.count recorría
+            // el nombre entero y dropLast lo
+            // copiaba; una parte válida mide
+            // ≤7 ASCII y el dígito 1, así que
+            // con más de 8 bytes ya no casa.
+            // Igual en a/m (ls/rs + dirección
+            // ASCII son 3 bytes) y en tr de
+            // abajo (sufijo y dos grafemas
+            // delante, sin contar el resto).
+            guard n.utf8.prefix(9).count <= 8,
+                  n.count > 1, let digito = n.last,
                   "0123456789".contains(digito),
                   let d = digito.wholeNumberValue,
-                  let p = parte(String(n.dropLast()))
+                  let p = parte(n.dropLast())
             else { return nil }
             return 4 << 16 | p << 2 | d
         case "a", "m":
-            guard n.count == 3, let stick = stick(n),
+            guard n.utf8.prefix(4).count == 3,
+                  n.count == 3, let stick = stick(n),
                   let ultimo = n.last,
                   let dir = Array(tabla == "a" ? "udlr" : "xyod")
                       .firstIndex(of: ultimo)
@@ -1321,10 +1766,12 @@ private final class AnalizadorArte {
             return (tabla == "a" ? 7 : 8) << 16
                 | stick << 2 | dir
         case "tr":
-            guard n.count > 2 else { return nil }
             let sufijos = ["y", "h", "t", "py", "ph"]
-            guard let x = sufijos.firstIndex(
-                      of: String(n.dropFirst(2)))
+            guard let x = sufijos.firstIndex(where: {
+                      n.hasSuffix($0)
+                          && n.dropLast($0.count)
+                              .prefix(3).count == 2
+                  })
             else { return nil }
             return 9 << 16 | (n.hasPrefix("zl") ? 0 : 8) | x
         case "k":
@@ -1338,35 +1785,40 @@ private final class AnalizadorArte {
         }
     }
 
-    private func stick(_ n: String) -> Int? {
+    private func stick(_ n: Substring) -> Int? {
         if n.hasPrefix("ls") { return 0 }
         if n.hasPrefix("rs") { return 1 }
         return nil
     }
 
     private func camino(_ e: inout ArteMandos.Elemento,
-                        _ d: String) -> Bool {
-        let caracteres = Array(d)
-        var i = 0
-        while i < caracteres.count {
-            let ch = caracteres[i]
+                        _ d: Substring) -> Bool {
+        // Por índices (r170-07.5): Array(d)
+        // copiaba el camino entero a grafemas
+        // (de megas en un d= artesanal) y cada
+        // número se volvía a copiar a String
+        // antes de parsearlo. Mismos verbos,
+        // puntos y rechazos.
+        var i = d.startIndex
+        while i < d.endIndex {
+            let ch = d[i]
             if "MLCZ".contains(ch) {
                 e.verbos.append(ch)
-                i += 1
+                i = d.index(after: i)
                 continue
             }
             var j = i
-            while j < caracteres.count, caracteres[j] != ",",
-                  !"MLCZ".contains(caracteres[j]) {
-                j += 1
+            while j < d.endIndex, d[j] != ",",
+                  !"MLCZ".contains(d[j]) {
+                j = d.index(after: j)
             }
             guard j > i,
-                  let n = numero(String(caracteres[i..<j])),
+                  let n = numero(d[i..<j]),
                   e.puntos.count <= 100_000
             else { return false }
             e.puntos.append(n)
-            i = j < caracteres.count && caracteres[j] == ","
-                ? j + 1 : j
+            i = j < d.endIndex && d[j] == ","
+                ? d.index(after: j) : j
         }
         return true
     }
@@ -1374,23 +1826,40 @@ private final class AnalizadorArte {
     func terminar() -> ArteMandos? {
         // Las claves se conocen al leer todo; ambos temas
         // traen las mismas.
+        // Solo el último de cada clase
+        // (r171-07.9): cada tema asignaba
+        // un array de clavesColor.count
+        // (miles en un arte artesanal con
+        // miles de temas en 20 000 líneas:
+        // el cuadrado) aunque el siguiente
+        // de su clase lo pisara. Todos los
+        // valores se siguen juzgando (un
+        // hex roto en un tema pisado tumba
+        // el arte igual) y solo se construye
+        // el array del último día/noche.
+        var ultimoDia = -1, ultimoNoche = -1
+        for (i, tema) in temas.enumerated() {
+            if tema.nombre == "day" { ultimoDia = i }
+            else { ultimoNoche = i }
+        }
         var noche: [UInt32]?, dia: [UInt32]?
-        for t in temas {
-            var c = [UInt32](repeating: 0,
-                             count: clavesColor.count)
-            for i in 2..<t.count {
-                guard let eq = t[i].firstIndex(of: "=")
-                else { return nil }
-                let k = clavesColor.firstIndex(
-                    of: String(t[i][..<eq]))
-                if let k {
-                    guard let argb = UInt32(
-                        t[i][t[i].index(after: eq)...],
-                        radix: 16) else { return nil }
+        for (i, tema) in temas.enumerated() {
+            if i == ultimoDia || i == ultimoNoche {
+                var c = [UInt32](repeating: 0,
+                                 count: clavesColor.count)
+                for (k, valor) in tema.valores {
+                    guard let argb = UInt32(valor, radix: 16)
+                    else { return nil }
                     c[k] = argb
                 }
+                if tema.nombre == "day" { dia = c }
+                else { noche = c }
+            } else {
+                for (_, valor) in tema.valores {
+                    guard UInt32(valor, radix: 16) != nil
+                    else { return nil }
+                }
             }
-            if t[1] == "day" { dia = c } else { noche = c }
         }
         guard let noche, let dia else { return nil }
         for nombre in ArteMandos.dibujosConocidos
@@ -1403,15 +1872,18 @@ private final class AnalizadorArte {
                           "side1", "side2", "dim", "dimEdge",
                           "onLit", "ink", "l1top", "l1front",
                           "chin1", "floor", "glow"]
-        where !clavesColor.contains(necesaria) {
+        where indiceClave[necesaria] == nil {
             return nil
         }
         for necesario in ["cap", "paddle"]
-        where !nombresDegradado.contains(necesario) {
+        where indiceDegradado[necesario] == nil {
             return nil
         }
         return ArteMandos(
             clavesColor: clavesColor,
+            indiceClave: indiceClave,
+            indiceCap: indiceDegradado["cap"] ?? -1,
+            indicePaddle: indiceDegradado["paddle"] ?? -1,
             colores: [noche, dia],
             nombresDegradado: nombresDegradado,
             degradados: degradados,

@@ -21,10 +21,17 @@ static unsigned vui_u(vui_bits *b, int k) {   // k bits, MSB first; the emulatio
     return v;
 }
 static unsigned vui_ue(vui_bits *b) { if (!b) return 0; int z = 0; while (!vui_u(b, 1) && !b->bad) if (++z > 31) { b->bad = 1; return 0; } if (b->bad) return 0; unsigned s = z ? vui_u(b, z) : 0; uint64_t v = z ? ((1ull << z) - 1 + s) : 0; return v > UINT32_MAX ? UINT32_MAX : (unsigned)v; }   // r32: z=31 wrapped to a small value a poc/chroma check then trusted
-static void vui_scaling(vui_bits *b, int size) { if (!b || size < 0) return;   /* r32 */ int last = 8, next = 8; for (int j = 0; j < size && !b->bad; j++) { if (next) { unsigned u = vui_ue(b); int d = u & 1 ? (int)(u + 1) / 2 : -(int)(u / 2); next = (last + d + 256) % 256; } if (next) last = next; } }
+static void vui_scaling(vui_bits *b, int size) { if (!b) return; if (size < 0 || size > 64) { b->bad = 1; return; }   /* r32; r197 (04-2): size enorme con next=0 no consumia bits y el bucle giraba size veces; una lista H.264 es 16/64 */ int last = 8, next = 8; for (int j = 0; j < size && !b->bad; j++) { if (next) { unsigned u = vui_ue(b);
+    /* r135 (04-1): delta_scale es se(v) en -128..127 (u <= 256); un u
+     * enorme (SPS corrupto) envolvia u+1 a 0 o daba un d gigante y el
+     * %256 reinterpretaba la lista en vez de marcar el SPS ilegible. */
+    if (u > 256) { b->bad = 1; return; }
+    int d = u & 1 ? (int)(u + 1) / 2 : -(int)(u / 2); next = (last + d + 256) % 256; } if (next) last = next; } }
 
 // sps: the SPS NAL unit with its header byte. 1 with *cs (0 BT.601, 1 BT.709, 2 BT.2020) and *full; 0 when it cannot be read (the caller keeps its own default)
 static int h264_sps_colour(const uint8_t *sps, size_t n, int *cs, int *full) {
+    if (cs) *cs = 0;
+    if (full) *full = 0;   /* r195 (04-7): un SPS ilegible dejaba cs/full de la pelicula anterior */
     if (!sps || !cs || !full || n < 4 || (sps[0] & 0x9f) != 7) return 0;
     vui_bits b = {sps, n, 8, 0};
     unsigned profile = vui_u(&b, 8); vui_u(&b, 16); if (vui_ue(&b) > 31) return 0;

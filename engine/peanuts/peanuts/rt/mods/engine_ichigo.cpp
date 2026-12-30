@@ -17,7 +17,12 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <new> // r125 (05-2): bad_alloc below
 #include <span>
+#include <utility>
+#include <vector> // r126 (05-1): std::vector below, not via mod_runtime.h
+#include <stddef.h> // r130 (05-1): size_t below, not via transitive headers
+#include <string> // r130 (05-1): std::string below, not via transitive headers
 
 #include "bc_decoder.h"
 #include "core/mods/engine_formats.h"
@@ -31,6 +36,12 @@ std::vector<u8> ModRuntime::DecodeLzss(std::span<const u8> in) {
         return {};
     u32 size{};
     std::memcpy(&size, in.data(), 4);
+    // r145 (05-2): sin tope de salida, un .lzs artesanal expandía la
+    // entrada acotada (64 MiB) hasta ~9x sin captura; mismo techo que
+    // gzip/Yaz0/lectura entera.
+    if (size > 64u * 1024 * 1024) {
+        return {};
+    }
     std::vector<u8> out;
     out.reserve(std::min<size_t>(size, in.size() * 9)); // PNRT: 2 bytes give at most 18, so no 4 GiB reserve from a 32-bit size
     std::array<u8, 4096> ring{};
@@ -156,7 +167,14 @@ bool ModRuntime::DecodeSosXtx(std::span<const u8> raw, Image& out) {
         const u32 block_bytes = format == FormatBc1 ? 8u : 16u;
         const u32 wide = (width + 3) / 4, tall = (height + 3) / 4;
         const u32 gobs = (wide * block_bytes + 63) / 64;
-        std::vector<u8> rgba(static_cast<size_t>(width) * height * 4, 0);
+        // r125 (05-2): these allocations escaped as bad_alloc
+        // into GetImage (32 Mpx is ~128 MiB), as Mercury's did.
+        std::vector<u8> rgba;
+        try {
+            rgba.assign(static_cast<size_t>(width) * height * 4, 0);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         for (u32 by = 0; by < tall; ++by) {
             for (u32 bx = 0; bx < wide; ++bx) {
                 const u64 at_src = BlockLinearOffset(bx, by, block_bytes, block_height, gobs);
@@ -172,34 +190,57 @@ bool ModRuntime::DecodeSosXtx(std::span<const u8> raw, Image& out) {
                     bcn::DecodeBc7(pixels.data() + at_src, dst, px, py, width, height);
             }
         }
-        out.w = width;
-        out.h = height;
-        out.pixels.resize(static_cast<size_t>(width) * height);
-        for (size_t k = 0; k < out.pixels.size(); ++k) {
+        // r113 (05-8): out.w/h were published before the pixel
+        // buffer was sized; a bad_alloc left the new size over the
+        // old pixels for the caller to draw from. Publish last.
+        // r132 (05-5): reserva + push_back; resize ponía a cero hasta
+        // 128 MiB que el bucle sobrescribía entero.
+        std::vector<u32> decoded;
+        const size_t count = static_cast<size_t>(width) * height;
+        try {
+            decoded.reserve(count);
+        } catch (const std::bad_alloc&) { // r125 (05-2)
+            return false;
+        }
+        for (size_t k = 0; k < count; ++k) {
             const u8 rr = rgba[k * 4], gg = rgba[k * 4 + 1], bb = rgba[k * 4 + 2],
                      aa = rgba[k * 4 + 3];
-            out.pixels[k] = (u32(aa) << 24) | (u32(rr) << 16) | (u32(gg) << 8) | bb;
+            decoded.push_back((u32(aa) << 24) | (u32(rr) << 16) | (u32(gg) << 8) | bb);
         }
+        out.pixels = std::move(decoded);
+        out.w = width;
+        out.h = height;
         return true;
     }
     if (format != FormatRgba8 && format != FormatBgra8)
         return false;
-    out.w = width;
-    out.h = height;
-    out.pixels.assign(static_cast<size_t>(width) * height, 0);
+    std::vector<u32> decoded; // r113 (05-8): as above
+    try {
+        // r136 (05-9): reserva + push_back; el assign ponia a cero
+        // hasta 128 MiB que el bucle sobrescribia salvo los texeles
+        // saltados, que nacen ya a cero en su push_back.
+        decoded.reserve(static_cast<size_t>(width) * height);
+    } catch (const std::bad_alloc&) { // r125 (05-2)
+        return false;
+    }
     const u32 gpr = (width * 4 + 63) / 64;
     for (u32 y = 0; y < height; ++y) {
         for (u32 x = 0; x < width; ++x) {
             const u64 at_src = BlockLinearOffset(x, y, 4, block_height, gpr);
-            if (at_src + 4 > pixels.size())
+            if (at_src + 4 > pixels.size()) {
+                decoded.push_back(0);
                 continue;
+            }
             u32 texel{};
             std::memcpy(&texel, pixels.data() + at_src, 4);
             if (format == FormatRgba8)
                 texel = (texel & 0xFF00FF00u) | ((texel & 0xFFu) << 16) | ((texel >> 16) & 0xFFu);
-            out.pixels[static_cast<size_t>(y) * width + x] = texel;
+            decoded.push_back(texel);
         }
     }
+    out.pixels = std::move(decoded);
+    out.w = width;
+    out.h = height;
     return true;
 }
 
@@ -237,12 +278,18 @@ bool ModRuntime::ParseSosFont(std::span<const u8> param, FontMetrics& out) {
     }
     if (ascent == 0)
         ascent = 30;
-    out.first_codepoint = 0x20;
-    out.glyphs.clear();
+    // r113 (05-7): a cmap with no glyph records at all (every entry
+    // 0xFFFF, or records past the end) was accepted as a font of 95
+    // empty glyphs, and out was overwritten before that was known.
+    // Build locally and require at least one real record.
+    std::vector<FontGlyph> glyphs;
+    glyphs.reserve(0x7E - 0x20 + 1); // r136 (05-1): 95 glifos fijos, sin duplicar al crecer
+    bool any = false;
     for (u32 cp = 0x20; cp <= 0x7E; ++cp) {
         FontGlyph g{};
         const size_t r = rec_off(cp);
         if (r) {
+            any = true;
             g.x = rd16(r + 2);
             g.y = rd16(r + 4);
             g.w = param[r + 6];
@@ -254,10 +301,15 @@ bool ModRuntime::ParseSosFont(std::span<const u8> param, FontMetrics& out) {
             if (g.advance == 0)
                 g.advance = static_cast<u16>(g.w + 2);
         }
-        out.glyphs.push_back(g);
+        glyphs.push_back(g);
     }
+    if (!any) {
+        return false;
+    }
+    out.first_codepoint = 0x20;
+    out.glyphs = std::move(glyphs);
     out.line_height = ascent;
-    return !out.glyphs.empty();
+    return true;
 }
 
 } // namespace Core::Mods

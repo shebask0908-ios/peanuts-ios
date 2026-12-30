@@ -29,6 +29,18 @@
 #include <format>
 #include <new>
 #include <span>
+#include <utility>
+#include <chrono> // r127 (05-2): direct, not via transitive headers
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <stddef.h> // r131 (05-1): size_t below, not via transitive headers
+#include <cstddef> // r131 (05-1): std::size_t below, not via transitive headers
+#include <ratio> // r131 (05-1): std::milli below, not via transitive headers
 
 #include "bc_decoder.h"
 #include "common/logging.h"
@@ -55,6 +67,22 @@
 namespace Core::Mods {
 
 namespace {
+// r175 (05-1): font_metrics/font_atlas del paquete iban enteros
+// al log (sin cota individual en el manifiesto): un nombre de
+// megas inundaba el log y un salto suplantaba lineas, como ya
+// evita BoundedForLog (mod_actions.cpp). Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 
 #if !PNRT // PNRT: Eden's romfs chain (loader + PatchManager) is replaced by System::RomfsRoot()
 /// Serialises reads of the runtime's romfs: the asset workers and the tick thread share one
@@ -91,6 +119,12 @@ public:
             {
                 std::scoped_lock lock{mutex};
                 got = base->Read(data + done, want, offset + done);
+            }
+            // r112 (05-1): a base file reporting more than asked
+            // (ProviderFile already clamps this) made the caller
+            // believe bytes past its buffer were read.
+            if (got > want) {
+                got = want;
             }
             done += got;
             if (got != want) {
@@ -278,7 +312,7 @@ bool ModRuntime::DecodeBntx(std::span<const u8> file, Image& out) {
     // Named textures ("...bntx#<name>") take the asynchronous path in GetImage instead.
     std::string error;
     if (!NxAssets::DecodeBntxImage(file, {}, out, error)) {
-        LOG_WARNING(Core, "DSMod: BNTX not decoded: {}", error);
+        LOG_WARNING(Core, "DSMod: BNTX not decoded: {}", BoundedForLog(error)); // r177 (05-7)
         return false;
     }
     return true;
@@ -320,9 +354,15 @@ bool ModRuntime::DecodeDds(std::span<const u8> file, Image& out) {
     const u32 wide = (w + 3) / 4, tall = (h + 3) / 4;
     if (u64{wide} * tall * block_bytes > avail) // PNRT: refused before the allocation: a header alone asked for up to 1 GiB
         return false;
-    std::vector<u8> rgba;
+    // r172 (05-10): assign ponía a cero hasta 128 MiB que
+    // el decodificador sobrescribe entero (la guarda de
+    // avail asegura todos los bloques y cada bloque
+    // escribe sus píxeles dentro del recorte); sin
+    // inicializar, mismos píxeles.
+    std::unique_ptr<u8[]> rgba;
     try {
-        rgba.assign(static_cast<size_t>(w) * h * 4, 0);
+        rgba = std::unique_ptr<u8[]>(
+            new u8[static_cast<size_t>(w) * h * 4]);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -332,7 +372,7 @@ bool ModRuntime::DecodeDds(std::span<const u8> file, Image& out) {
             if (src + block_bytes > avail)
                 break;
             const u32 px = bx * 4, py = by * 4;
-            u8* const dst = rgba.data() + (static_cast<size_t>(py) * w + px) * 4;
+            u8* const dst = rgba.get() + (static_cast<size_t>(py) * w + px) * 4;
             if (bc1)
                 bcn::DecodeBc1(blk + src, dst, px, py, w, h);
             else if (bc3)
@@ -342,18 +382,24 @@ bool ModRuntime::DecodeDds(std::span<const u8> file, Image& out) {
             src += block_bytes;
         }
     }
-    out.w = w;
-    out.h = h;
+    // r114 (05-9): publish only once the pixels exist: w/h
+    // went out before the resize and the bad_alloc path
+    // cleared the pixels under the new size.
+    // r132 (05-6): reserva + push_back, sin ceros sobrescritos.
+    std::vector<u32> pixels;
+    const size_t count = static_cast<size_t>(w) * h;
     try {
-        out.pixels.resize(static_cast<size_t>(w) * h);
+        pixels.reserve(count);
     } catch (const std::bad_alloc&) {
-        out.pixels.clear();
         return false;
     }
-    for (size_t k = 0; k < out.pixels.size(); ++k) {
+    for (size_t k = 0; k < count; ++k) {
         const u8 rr = rgba[k * 4], gg = rgba[k * 4 + 1], bb = rgba[k * 4 + 2], aa = rgba[k * 4 + 3];
-        out.pixels[k] = (u32(aa) << 24) | (u32(rr) << 16) | (u32(gg) << 8) | bb;
+        pixels.push_back((u32(aa) << 24) | (u32(rr) << 16) | (u32(gg) << 8) | bb);
     }
+    out.w = w;
+    out.h = h;
+    out.pixels = std::move(pixels);
     return true;
 }
 
@@ -365,10 +411,16 @@ bool ModRuntime::ModuleDecodeFont(std::span<const u8> bytes, FontMetrics& out, b
     if (!font_ext || !font_ext->decode_font) {
         return false;
     }
+    // r114 (05-8): decode into a local and publish only a
+    // usable font: the callback wrote straight into `out`, so
+    // a second call overwrote the first, a zero-glyph call
+    // marked itself filled, and a rejected font still left
+    // its line height and first codepoint behind.
+    FontMetrics decoded;
     struct Receiver {
         FontMetrics* out;
         bool filled{false};
-    } receiver{&out};
+    } receiver{&decoded};
     // Runtime 25: LoadFont runs on the publication path (PublishUi, page transitions) while the
     // asset worker holds this lock for a whole load_image callback; never wait behind it.
     std::unique_lock loader_lock{module_loader_mutex, std::try_to_lock};
@@ -387,8 +439,9 @@ bool ModRuntime::ModuleDecodeFont(std::span<const u8> bytes, FontMetrics& out, b
                                   // 0xFFFFFFFF glyphs threw bad_alloc out of the callback
                                   // (and a line_height of billions scaled every glyph to
                                   // nothing). No font has a million glyphs or a 64K line.
-                                  if ((glyph_count != 0 && !glyphs) || glyph_count > 1u << 20 ||
-                                      line_height == 0 || line_height > 65536) {
+                                  if (rc.filled || glyph_count == 0 || !glyphs ||
+                                      glyph_count > 1u << 20 || line_height == 0 ||
+                                      line_height > 65536 || first_codepoint > 0x10FFFF) {
                                       return;
                                   }
                                   rc.out->line_height = line_height;
@@ -407,14 +460,18 @@ bool ModRuntime::ModuleDecodeFont(std::span<const u8> bytes, FontMetrics& out, b
                                   }
                                   rc.filled = true;
                               });
-    return accepted && receiver.filled && out.Valid();
+    if (!accepted || !receiver.filled || !decoded.Valid()) {
+        return false;
+    }
+    out = std::move(decoded);
+    return true;
 }
 
 void ModRuntime::LoadFont() {
     if (!font_ready && !manifest.font_metrics_src.empty() && manifest.font_atlas_src.empty()) {
         // Without an atlas the package silently got the built-in font. Say so once.
         LOG_WARNING(Core, "DSMod: font '{}' has no font_atlas (and is not a .bffnt); using the "
-                          "built-in font", manifest.font_metrics_src);
+                          "built-in font", BoundedForLog(manifest.font_metrics_src));
         font_ready = true;
         return;
     }
@@ -439,7 +496,8 @@ void ModRuntime::LoadFont() {
     // Seasons because it has no module to move into at all.
     const char* font_source = "module";
     if (bytes.empty()) {
-        LOG_WARNING(Core, "DSMod: could not read font metrics '{}'", manifest.font_metrics_src);
+        LOG_WARNING(Core, "DSMod: could not read font metrics '{}'",
+                    BoundedForLog(manifest.font_metrics_src));
         if (redecode) {
             font_redecode = false;
             return;
@@ -475,7 +533,7 @@ void ModRuntime::LoadFont() {
                     font_retry_tick = tick_count + ModuleFontRetryTicks;
                     if (font_module_attempts == 1) {
                         LOG_INFO(Core, "DSMod: module font '{}' not ready yet; retrying",
-                                 manifest.font_metrics_src);
+                                 BoundedForLog(manifest.font_metrics_src));
                     }
                     return;
                 }
@@ -484,19 +542,20 @@ void ModRuntime::LoadFont() {
                     LOG_WARNING(Core,
                                 "DSMod: module font '{}' was not decoded again; keeping {} "
                                 "glyph(s)",
-                                manifest.font_metrics_src, font_metrics.glyphs.size());
+                                BoundedForLog(manifest.font_metrics_src), font_metrics.glyphs.size());
                     return;
                 }
                 font_metrics.glyphs.clear();
                 LOG_WARNING(Core, "DSMod: could not read font metrics '{}'",
-                            manifest.font_metrics_src);
+                            BoundedForLog(manifest.font_metrics_src));
                 return;
             }
         }
     }
     font_metrics = std::move(decoded);
     LOG_INFO(Core, "DSMod: font '{}' has {} glyph(s), line height {} (via {}{})",
-             manifest.font_metrics_src, font_metrics.glyphs.size(), font_metrics.line_height,
+             BoundedForLog(manifest.font_metrics_src), font_metrics.glyphs.size(),
+             font_metrics.line_height,
              font_source, redecode ? std::format(", font epoch {}", font_epoch.decoded) : "");
     if (redecode) {
         // The atlas goes with the metrics: drop the cached picture so the next draw asks the
@@ -522,8 +581,11 @@ void ModRuntime::LoadFont() {
             });
         }
         module_asset_cv.notify_all();
-        std::erase_if(image_failed,
-                      [&atlas](const auto& key) { return FontAtlasKeyMatches(atlas, key); });
+        { // r228 (05-1): bajo el mismo cerrojo que GetImage
+            std::scoped_lock lock{asset_cache_mutex};
+            std::erase_if(image_failed,
+                          [&atlas](const auto& key) { return FontAtlasKeyMatches(atlas, key); });
+        }
         ui_signature_valid = false;
         widget_sig_page = ~size_t{0};
     }
@@ -533,7 +595,8 @@ void ModRuntime::LoadFont() {
         font_metrics.page_h = manifest.font_page_h;
         font_pages = MakeFontPages();
         LOG_INFO(Core, "DSMod: font atlas '{}' is paged ({} rows per page, {} MiB budget)",
-                 manifest.font_atlas_src, manifest.font_page_h, font_pages->Budget() >> 20);
+                 BoundedForLog(manifest.font_atlas_src), manifest.font_page_h,
+                 font_pages->Budget() >> 20);
     }
 }
 
@@ -552,7 +615,7 @@ void ModRuntime::WatchFontEpoch(const StateSnapshot& snapshot) {
         return;
     }
     LOG_INFO(Core, "DSMod: module font epoch {} -> {}: decoding '{}' again", font_epoch.decoded,
-             font_epoch.latest, manifest.font_metrics_src);
+             font_epoch.latest, BoundedForLog(manifest.font_metrics_src));
     font_redecode = true;
     font_ready = false;
     font_module_attempts = 0;
@@ -563,11 +626,23 @@ void ModRuntime::WatchFontEpoch(const StateSnapshot& snapshot) {
 std::shared_ptr<FontPages> ModRuntime::MakeFontPages() {
     const std::string pattern = manifest.font_atlas_src;
     return std::make_shared<FontPages>([this, pattern](u32 page, Image& out) {
-        std::string key = pattern;
+        // r148 (05-2): replace por ocurrencia desplazaba la
+        // cola cada vez; un font_atlas «{p}{p}…» de megas era
+        // cuadrático en cada página pedida. Una pasada, misma
+        // clave (lo insertado no se reescanea).
         const std::string number = std::to_string(page);
-        for (size_t at = key.find("{p}"); at != std::string::npos; at = key.find("{p}", at)) {
-            key.replace(at, 3, number);
-            at += number.size();
+        std::string key;
+        key.reserve(pattern.size());
+        size_t pos = 0;
+        while (true) {
+            const size_t at = pattern.find("{p}", pos);
+            if (at == std::string::npos) {
+                key.append(pattern, pos, std::string::npos);
+                break;
+            }
+            key.append(pattern, pos, at - pos);
+            key += number;
+            pos = at + 3;
         }
         if (key.starts_with("module:")) {
             return LoadModuleImageSync(key, out); // the module's asset decoder, uncached
@@ -590,18 +665,35 @@ std::shared_ptr<FontPages> ModRuntime::MakeFontPages() {
             !sane ? nullptr
                   : stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
                                           &width, &height, &channels, 4);
-        if (decoded == nullptr || width <= 0 || height <= 0) {
+        // r116 (05-4): stbi_load overwrites width/height; the
+        // sanity caps above judged stbi_info's answer, so judge
+        // the loaded size again before copying it (as r115 05-10
+        // did for the map icon).
+        if (decoded == nullptr || width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+            static_cast<long long>(width) * height > 32LL * 1024 * 1024) {
             stbi_image_free(decoded);
             return false;
         }
-        out.w = static_cast<u32>(width);
-        out.h = static_cast<u32>(height);
-        out.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
-        for (size_t i = 0; i < out.pixels.size(); ++i) {
+        // r114 (05-9): as DecodeDds above, and the resize's
+        // bad_alloc escaped the page loader instead of failing
+        // the page.
+        // r132 (05-6): reserva + push_back, sin ceros sobrescritos.
+        std::vector<u32> pixels;
+        const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+        try {
+            pixels.reserve(count);
+        } catch (const std::bad_alloc&) {
+            stbi_image_free(decoded);
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
             const stbi_uc* const px = decoded + i * 4;
-            out.pixels[i] = (u32{px[3]} << 24) | (u32{px[0]} << 16) | (u32{px[1]} << 8) | px[2];
+            pixels.push_back((u32{px[3]} << 24) | (u32{px[0]} << 16) | (u32{px[1]} << 8) | px[2]);
         }
         stbi_image_free(decoded);
+        out.w = static_cast<u32>(width);
+        out.h = static_cast<u32>(height);
+        out.pixels = std::move(pixels);
         return true;
     });
 }

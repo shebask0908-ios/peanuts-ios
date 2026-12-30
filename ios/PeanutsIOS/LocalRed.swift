@@ -1,3 +1,4 @@
+import Combine // r134 (06-3): ObservableObject/@Published abajo, no via SwiftUI
 import CryptoKit
 import Darwin
 import Foundation
@@ -1245,7 +1246,10 @@ enum LocalRed {
                     || resto0Plegado.hasPrefix("sinid-")
                     || (!otroTitulo
                         && idsModsHuella().contains(
-                            ModKits.claveAPFS(
+                            // r245 (06-5): misma clave
+                            // resumida que construyó el
+                            // conjunto, con su prefijo.
+                            ModKits.claveAPFSResumida(
                                 String(resto[1]))))
             }
         }
@@ -1613,10 +1617,19 @@ enum LocalRed {
                         let partes = linea.split(separator: "\t",
                                                  maxSplits: 5)
                             .map(String.init)
+                        // Clave acotada (r131, 06-5): una línea
+                        // artesanal del archivo de 8 MiB retenía
+                        // una clave de megas en la caché todo el
+                        // proceso (y se reescribía al volcar); una
+                        // ruta real con tamaño/fechas no pasa de
+                        // unos KiB, y sin casar se rehashea.
                         if partes.count == 5, partes[4].utf8.count == 64,
                            partes[4].allSatisfy({ $0.isASCII && $0.isHexDigit }) {
-                            cacheHash?[partes[..<4].joined(
-                                separator: "\t")] = partes[4]
+                            let clave = partes[..<4].joined(
+                                separator: "\t")
+                            if clave.utf8.count <= 4096 {
+                                cacheHash?[clave] = partes[4]
+                            }
                         }
                     }
                 }
@@ -2407,25 +2420,33 @@ enum LocalRed {
             guard posicion >= 0, cantidad >= 0,
                   posicion <= len - Int64(cantidad)
             else { return nil }
-            var datos = [UInt8](repeating: 0, count: cantidad)
-            var leidos = 0
-            while leidos < cantidad {
-                let n = datos.withUnsafeMutableBytes { bufer in
-                    Darwin.pread(
+            if cantidad == 0 { return [] }
+            // r132 (06-5): sin inicializar; pread rellena todo o
+            // se devuelve nil. repeating ponía a cero hasta
+            // 96 KiB por trozo de símbolos (256 trozos).
+            var fallo = false
+            let datos = [UInt8](
+                unsafeUninitializedCapacity: cantidad
+            ) { bufer, inicializados in
+                var leidos = 0
+                while leidos < cantidad {
+                    let n = Darwin.pread(
                         fd,
                         bufer.baseAddress?
                             .advanced(by: leidos),
                         cantidad - leidos,
                         off_t(posicion + Int64(leidos)))
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        fallo = true
+                        break
+                    }
+                    if n == 0 { fallo = true; break }
+                    leidos += n
                 }
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return nil
-                }
-                if n == 0 { return nil }
-                leidos += n
+                inicializados = fallo ? 0 : cantidad
             }
-            return datos
+            return fallo ? nil : datos
         }
         func u32(_ b: [UInt8], _ at: Int) -> UInt64 {
             UInt64(b[at]) | UInt64(b[at + 1]) << 8
@@ -2719,9 +2740,14 @@ enum LocalRed {
     static func salaDelMotor() -> SalaMotor? {
         guard let funcion = simbolo("nxhost_peanuts_local_room",
                                     como: FnSala.self) else { return nil }
-        var buffer = [CChar](repeating: 0, count: 4096)
-        let largo = buffer.withUnsafeMutableBufferPointer {
-            funcion($0.baseAddress, $0.count)
+        // r134 (06-8): sin inicializar; solo se lee el prefijo
+        // que el motor dice haber escrito (largo).
+        var largo = 0
+        let buffer = [CChar](unsafeUninitializedCapacity: 4096) {
+            puntero, inicializados in
+            largo = funcion(puntero.baseAddress, puntero.count)
+            inicializados = largo > 0
+                ? min(largo, puntero.count) : 0
         }
         guard largo > 0 else { return nil }
         var sala = SalaMotor()
@@ -3353,15 +3379,27 @@ final class RedLocalBonjour: NSObject, ObservableObject,
             guard direccion.sa_family == sa_family_t(AF_INET) else {
                 continue
             }
-            var texto = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            // r135 (06-3): sin poner a cero el bufer; inet_ntop
+            // escribe la direccion terminada en NUL o falla, y
+            // solo se inicializa hasta ese NUL.
             var copia = direccion
-            let resultado = withUnsafePointer(to: &copia) { puntero in
-                puntero.withMemoryRebound(to: sockaddr_in.self,
-                                          capacity: 1) { entrada in
-                    var addr = entrada.pointee.sin_addr
-                    return inet_ntop(AF_INET, &addr, &texto,
-                                     socklen_t(texto.count))
+            var resultado: UnsafePointer<CChar>?
+            let texto = [CChar](
+                unsafeUninitializedCapacity: Int(INET_ADDRSTRLEN)
+            ) { bufer, inicializados in
+                bufer[0] = 0
+                resultado = withUnsafePointer(to: &copia) { puntero in
+                    puntero.withMemoryRebound(to: sockaddr_in.self,
+                                              capacity: 1) { entrada in
+                        var addr = entrada.pointee.sin_addr
+                        return inet_ntop(AF_INET, &addr,
+                                         bufer.baseAddress,
+                                         socklen_t(bufer.count))
+                    }
                 }
+                var n = 0
+                while n < bufer.count && bufer[n] != 0 { n += 1 }
+                inicializados = min(n + 1, bufer.count)
             }
             if resultado != nil {
                 let direccion = String(cString: texto)

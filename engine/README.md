@@ -34,7 +34,7 @@ engine/
 
 ## Decisión: perfiles `games/<titleID>/` no se duplican
 
-No se copian las 285 carpetas de perfiles a `engine/` ni al IPA:
+No se copian las 282 carpetas de perfiles a `engine/` ni al IPA:
 
 - En el original los perfiles llegan al teléfono como datos firmados
   (build kits zip / kits `.pnk`) y se consumen como `profile.bin`

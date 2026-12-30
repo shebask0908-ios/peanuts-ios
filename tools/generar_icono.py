@@ -163,6 +163,20 @@ def main():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from ci_reunir_motor import _bloquear
     _bloquear()
+    # r111-4: validar la cadena antes de pixeles() (el
+    # calculo caro) y con salida limpia si un componente
+    # existe y no es carpeta: makedirs moria con
+    # FileExistsError/NotADirectoryError (traceback).
+    _actual = RAIZ
+    for _parte in ("ios", "PeanutsIOS", "Assets.xcassets",
+                   "AppIcon.appiconset"):
+        _actual = os.path.join(_actual, _parte)
+        if os.path.islink(_actual):
+            sys.exit(f"{_actual}: symlink no admitido en el icono")
+        if os.path.lexists(_actual) \
+                and not os.path.isdir(_actual):
+            sys.exit(f"{_actual}: existe y no es carpeta; "
+                     "no se escribe el icono")
     filas = pixeles()
     # Sin seguir symlinks ni dejar truncados (r92): era el unico
     # generador que escribia directo — un AppIcon.appiconset
@@ -179,7 +193,11 @@ def main():
         _actual = os.path.join(_actual, _parte)
         if os.path.islink(_actual):
             sys.exit(f"{_actual}: symlink no admitido en el icono")
-    os.makedirs(DESTINO, exist_ok=True)
+    try:
+        os.makedirs(DESTINO, exist_ok=True)
+    except OSError as e:
+        sys.exit(f"{DESTINO}: no se pudo crear: "
+                 f"{e.strerror or e}")
     contenidos = {
         "images": [{"filename": "AppIcon-1024.png", "idiom": "universal",
                     "platform": "ios", "size": "1024x1024"}],
@@ -193,23 +211,52 @@ def main():
             (json.dumps({"info": {"author": "xcode", "version": 1}},
                         indent=2) + "\n").encode(),
     }
-    for ruta, datos in salidas.items():
+    # r109-1: validar las tres salidas antes de escribir
+    # ninguna; el Contents.json padre enlazado se detectaba
+    # con el PNG ya reemplazado (conjunto a medias).
+    for ruta in salidas:
         if os.path.islink(ruta) or (os.path.lexists(ruta)
                                     and not os.path.isfile(ruta)):
             sys.exit(f"{ruta}: salida no regular; no se escribe")
-        fd, temporal = tempfile.mkstemp(
-            dir=os.path.dirname(ruta),
-            prefix="." + os.path.basename(ruta) + ".")
-        try:
+    # r114-3: r109-1 validaba las tres antes de escribir,
+    # pero se escribian y reemplazaban una a una: un fallo
+    # de disco/permiso en la segunda dejaba el conjunto
+    # mezclado nuevo/viejo, y mkstemp/chmod/replace/fsync
+    # sin red morian con traceback. Como generar_proyecto:
+    # los tres temporales completos y fsyncados primero,
+    # luego los tres replace; error limpio y sin parciales.
+    temporales = {}
+    try:
+        for ruta, datos in salidas.items():
+            fd, temporal = tempfile.mkstemp(
+                dir=os.path.dirname(ruta),
+                prefix="." + os.path.basename(ruta) + ".")
+            temporales[ruta] = temporal
             os.chmod(temporal, 0o644)
             with os.fdopen(fd, "wb") as f:
                 f.write(datos)
                 f.flush()
                 os.fsync(f.fileno())
+        for ruta, temporal in temporales.items():
             os.replace(temporal, ruta)
-        finally:
-            if os.path.lexists(temporal):
-                os.unlink(temporal)
+            # r112-6: el parcial iba fsyncado pero no la
+            # carpeta: un corte podia perder el replace.
+            _fd_dir = os.open(os.path.dirname(ruta),
+                              os.O_RDONLY)
+            try:
+                os.fsync(_fd_dir)
+            finally:
+                os.close(_fd_dir)
+    except OSError as e:
+        sys.exit(f"icono: no se pudo escribir: "
+                 f"{e.strerror or e}")
+    finally:
+        for temporal in temporales.values():
+            try:
+                if os.path.lexists(temporal):
+                    os.unlink(temporal)
+            except OSError:
+                pass
     print("icono sha256 RGB",
           hashlib.sha256(b"".join(filas)).hexdigest())
     print("escrito", os.path.relpath(DESTINO, RAIZ))

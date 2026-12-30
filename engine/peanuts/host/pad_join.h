@@ -28,13 +28,17 @@ enum { CTRL_ARG_SIZE = 0x430 };
 
 static void ctrl_arg_parse(ctrl_arg *a, const uint8_t *b) {   // b: the game's argument (CTRL_ARG_SIZE bytes), or NULL for SetDefault's values
     if (!a) return;
-    memset(a, 0, sizeof *a);
-    if (!b) { a->max = 4; a->take_over = a->left_justify = a->permit_dual = 1; return; }
-    a->min = (int8_t)b[0]; a->max = (int8_t)b[1];
-    a->take_over = b[2] != 0; a->left_justify = b[3] != 0; a->permit_dual = b[4] != 0; a->single = b[5] != 0; a->color_on = b[6] != 0;
-    if (a->color_on) memcpy(a->color, b + 7, sizeof a->color);   // guard past-the-end reads when older SDK ControllerSupportArg has text/color disabled
-    a->text_on = b[0x27] != 0;
-    if (a->text_on) for (int i = 0; i < DM_PLAYERS; i++) { memcpy(a->text[i], b + 0x28 + i * 0x81, 0x80); a->text[i][0x80] = 0; }   // guard past-the-end reads when text is disabled
+    /* r230 (04-1): b sobre a: el memset borraba el argumento antes
+     * de leerlo y salian los valores cero. Construir en local y
+     * asignar al final. */
+    ctrl_arg t; memset(&t, 0, sizeof t);
+    if (!b) { t.max = 4; t.take_over = t.left_justify = t.permit_dual = 1; *a = t; return; }
+    t.min = (int8_t)b[0]; t.max = (int8_t)b[1];
+    t.take_over = b[2] != 0; t.left_justify = b[3] != 0; t.permit_dual = b[4] != 0; t.single = b[5] != 0; t.color_on = b[6] != 0;
+    if (t.color_on) memcpy(t.color, b + 7, sizeof t.color);   // guard past-the-end reads when older SDK ControllerSupportArg has text/color disabled
+    t.text_on = b[0x27] != 0;
+    if (t.text_on) for (int i = 0; i < DM_PLAYERS; i++) { memcpy(t.text[i], b + 0x28 + i * 0x81, 0x80); t.text[i][0x80] = 0; }   // guard past-the-end reads when text is disabled
+    *a = t;
 }
 
 enum { JOIN_KEYS = 16 };   // controllers whose L / R the screen follows at once
@@ -57,8 +61,14 @@ static void pad_join_justify(pad_join *j) {   // left justify: the joined player
 static int pad_join_can_end(const pad_join *j) { if (!j) return 0; int n = pad_join_count(j); return n >= j->min && n >= 1; }
 static void pad_join_finish(pad_join *j) { if (j && j->done != 1 && j->done != -1 && pad_join_can_end(j)) j->done = 1; }   // r77
 // held[p]: the controller on player p before the screen (NULL: none); usable: the players the game reads (dm_pad_usable)
-static void pad_join_start(pad_join *j, const ctrl_arg *a, const void *const held[DM_PLAYERS], uint32_t usable) {
-    if (!j || !a) return;
+static void pad_join_start(pad_join *j, const ctrl_arg *a_, const void *const held_[DM_PLAYERS], uint32_t usable) {
+    if (!j || !a_) return;
+    /* r230 (04-2): a==&j->a o held==j->player (reabrir la pantalla
+     * con su propio estado): el memset los borraba antes de leerlos.
+     * Foto de las entradas antes de limpiar. */
+    ctrl_arg av = *a_; const ctrl_arg *a = &av;
+    const void *heldv[DM_PLAYERS]; const void *const *held = NULL;
+    if (held_) { memcpy(heldv, held_, sizeof heldv); held = heldv; }
     memset(j, 0, sizeof *j); j->a = *a;
     j->max = a->single ? 1 : a->max < 1 ? 1 : a->max > DM_PLAYERS ? DM_PLAYERS : a->max;
     j->min = a->min < 0 ? 0 : a->min > j->max ? j->max : a->min;
@@ -78,9 +88,11 @@ static int pad_join_key(pad_join *j, const void *o, uint64_t button, int down) {
     if (!j || j->done == 1 || j->done == -1 || !o) return -1;   // r77
     if (j->max < 1) j->max = 1;
     if (j->max > DM_PLAYERS) j->max = DM_PLAYERS;   // r30: the join loop wrote past player[]
+    if (j->min < 0) j->min = 0;   /* r193 (04-7): min corrupto fuera de 0..max (start lo acota, key no): can_end nunca o con cero; r197 (04-1): acotar max despues de min dejaba min>max con max>DM_PLAYERS y can_end nunca */
+    if (j->min > j->max) j->min = j->max;
     int s = -1, freek = -1;
     for (int i = 0; i < JOIN_KEYS; i++) { if (j->k[i].o == o) s = i; else if (!j->k[i].o && freek < 0) freek = i; }
-    if (s < 0 && (button == DM_BTN_L || button == DM_BTN_R)) { if (freek < 0) return -1; s = freek; j->k[s].o = o; j->k[s].l = j->k[s].r = 0; }
+    if (s < 0 && (button == DM_BTN_L || button == DM_BTN_R)) { if (!down) return -1; if (freek < 0) return -1; s = freek; j->k[s].o = o; j->k[s].l = j->k[s].r = 0; }   /* r231 (04-3): un up suelto/fuera de orden creaba slot k; 16 llenaban JOIN_KEYS y nadie mas podia unirse */
     if (button == DM_BTN_L) j->k[s].l = down;
     if (button == DM_BTN_R) j->k[s].r = down;
     if ((button == DM_BTN_L || button == DM_BTN_R) && down && j->k[s].l && j->k[s].r && (j->provisional || pad_join_of(j, o) < 0)) {
@@ -93,17 +105,26 @@ static int pad_join_key(pad_join *j, const void *o, uint64_t button, int down) {
     }
     if (button == DM_BTN_A && down && pad_join_of(j, o) >= 0) pad_join_finish(j);
     if (button == DM_BTN_B && down && pad_join_of(j, o) == 0) j->done = -1;   // only player 1's controller
+    /* r231 (04-3): el slot k quedaba ocupado tras soltar L y R (unido
+     * o no): 16 mandos a lo largo de la pantalla agotaban JOIN_KEYS
+     * aunque ninguno siguiera pulsando. Con los dos arriba se libera;
+     * el siguiente down lo recrea y pad_join_of evita reunirse. */
+    if (s >= 0 && (button == DM_BTN_L || button == DM_BTN_R) && !j->k[s].l && !j->k[s].r) j->k[s].o = NULL;
     return -1;
 }
 // The screen's own button gives o (the on-screen controls) player 1: when it is open, or over the taken-over players, who press L + R to join after it. 0, else -1
-static int pad_join_first_free(const pad_join *j, const void *o) { return j && j->done != 1 && j->done != -1 && o && pad_join_of(j, o) < 0 && (!j->player[0] || j->provisional); }
+static int pad_join_first_free(const pad_join *j, const void *o) { return j && j->max >= 1 && j->done != 1 && j->done != -1 && o && pad_join_of(j, o) < 0 && (!j->player[0] || j->provisional); }   /* r195 (04-10): max corrupto <1 dejaba entrar al jugador 1 sobre el maximo (key ya lo acota) */
 static int pad_join_first(pad_join *j, const void *o) {
     if (!pad_join_first_free(j, o)) return -1;
     if (j->provisional) { memset(j->player, 0, sizeof j->player); j->provisional = 0; j->keep = NULL; }
     j->player[0] = o; return 0;
 }
 static void pad_join_gone(pad_join *j, const void *o) {   // a controller disconnected
-    if (!j) return;
+    /* r166 (04-1): tras done (OK/cancelado) una desconexion aun
+     * quitaba/justificaba jugadores: el resultado ya decidido cambiaba
+     * antes de que el front lo leyera (count bajo min con done=1).
+     * key/finish/cancel/first ya protegian el estado terminal. */
+    if (!j || j->done == 1 || j->done == -1) return;
     if (j->keep == o) j->keep = NULL;
     int p = pad_join_of(j, o); if (p >= 0) { j->player[p] = NULL; pad_join_justify(j); }
     for (int i = 0; i < JOIN_KEYS; i++) if (j->k[i].o == o) j->k[i].o = NULL;

@@ -1,3 +1,4 @@
+import CoreFoundation // r131 (06-2): CFData/CFString abajo, no vía Foundation/UIKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -24,11 +25,33 @@ enum AmiiboBase {
         let id: String          // 16 hex en minúscula
         let nombre: String      // nombre de AmiiboAPI («Link - Archer»)
         let conocido: Bool
-        var titulo: String { AmiiboBase.mostrar(nombre) }
+        // Título y códigos guardados al
+        // construir (r182-07.9): titulo
+        // rehacía mostrar() (range y dos
+        // String) y cada código asignaba
+        // un String por acceso, por fila
+        // pintada y render. Mismo título
+        // y mismas partes; la igualdad
+        // no cambia (derivan de
+        // nombre/id).
+        let titulo: String
+        let codigoTipo: String
+        let codigoSerie: String
+        let codigoSerieJuego: String
         var apodo: String { AmiiboBase.apodo(nombre) }
-        var codigoTipo: String { String(id.dropFirst(6).prefix(2)) }
-        var codigoSerie: String { String(id.dropFirst(12).prefix(2)) }
-        var codigoSerieJuego: String { String(id.prefix(3)) }
+
+        init(id: String, nombre: String,
+             conocido: Bool) {
+            self.id = id
+            self.nombre = nombre
+            self.conocido = conocido
+            titulo = AmiiboBase.mostrar(nombre)
+            codigoTipo = String(
+                id.dropFirst(6).prefix(2))
+            codigoSerie = String(
+                id.dropFirst(12).prefix(2))
+            codigoSerieJuego = String(id.prefix(3))
+        }
     }
 
     private(set) static var fuente = ""
@@ -58,9 +81,15 @@ enum AmiiboBase {
     /// juego de las 1.332 entradas y tomaba el
     /// cerrojo dos veces por entrada en cada
     /// render y cada tecla.
+    // Un solo texto buscable por
+    // entrada (r182-07.6): partes
+    // unidas por U+0001, que una
+    // consulta sin ese carácter no
+    // puede cruzar; si la consulta lo
+    // trae, buscar va por las cuatro
+    // búsquedas de antes.
     private static var indiceBusqueda:
-        [String: (titulo: String, serie: String,
-                  serieJuego: String)]?
+        [String: String]?
 
     static func cargar() {
         cerrojoBase.lock(); defer { cerrojoBase.unlock() }
@@ -84,36 +113,58 @@ enum AmiiboBase {
         // split(separator: "\n") no cortaba una tabla
         // guardada en Windows: quedaba una sola línea y
         // la base no cargaba.
-        let textoLineas = texto
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        // r132 (06-10): sin CR no hay copia; replacingOccurrences
+        // copiaba la tabla entera dos veces en cada carga.
+        let textoLineas = texto.contains("\r")
+            ? texto
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            : texto
         for linea in textoLineas.split(separator: "\n", omittingEmptySubsequences: false) {
             if linea.hasPrefix("# The amiibo of") {
                 fuente = String(linea.dropFirst(2))
             }
             if linea.isEmpty || linea.first == "#" { continue }
+            // r132 (06-10): campos como Substring; solo se copia
+            // lo que se guarda, no cada campo de cada fila.
             let f = linea.split(separator: "\t", omittingEmptySubsequences: false)
-                .map(String.init)
             guard f.count >= 3 else { continue }
+            // Sin copiar la clase ni el id dos
+            // veces (r179-07.9): String(f[0]) se
+            // asignaba por fila de la tabla y el
+            // id de cada «A» se copiaba para la
+            // clave y otra vez para la entrada.
             switch f[0] {
-            case "A": porID[f[1]] = Entrada(id: f[1], nombre: f[2], conocido: true)
-            case "S": series[f[1]] = f[2]
-            case "G": seriesJuego[f[1]] = f[2]
-            case "T": tipos[f[1]] = f[2]
-            case "N": juegos[f[1]] = f[2]
+            case "A":
+                let id = String(f[1])
+                porID[id] = Entrada(
+                    id: id, nombre: String(f[2]),
+                    conocido: true)
+            case "S": series[String(f[1])] = String(f[2])
+            case "G": seriesJuego[String(f[1])] = String(f[2])
+            case "T": tipos[String(f[1])] = String(f[2])
+            case "N": juegos[String(f[1])] = String(f[2])
             case "W":
                 // Un índice negativo crasheaba y uno enorme
                 // colgaba rellenando palabras: la tabla real
                 // trae unos cientos.
                 if let n = Int(f[1]), n >= 0, n <= 100_000 {
                     while palabras.count <= n { palabras.append("") }
-                    palabras[n] = f[2]
+                    palabras[n] = String(f[2])
                 }
             case "U":
                 guard f.count >= 5, let w = Int(f[2]), w >= 0
                 else { continue }
-                let titulo = mayusculasASCII(f[1])
-                for id in f[4].split(separator: ",").map(String.init) {
+                let titulo = mayusculasASCII(String(f[1]))
+                // Sin materializar los id
+                // (r180-07.10): map(String.init)
+                // asignaba el array y cada id
+                // antes de guardar el primero;
+                // cada id se copia una vez y
+                // comparten almacenamiento las
+                // dos claves. Misma tabla.
+                for idTrozo in f[4].split(separator: ",") {
+                    let id = String(idTrozo)
                     usos[titulo, default: [:]][id, default: []]
                         .append((w, f[3] == "1"))
                     titulosDe[id, default: []].insert(titulo)
@@ -137,14 +188,40 @@ enum AmiiboBase {
     ) -> Bool {
         // Sin materializar [UInt16] por comparación
         // (r85): ordenar la colección asignaba dos
-        // arrays por pareja comparada.
-        if a.0.utf16.lexicographicallyPrecedes(b.0.utf16) {
-            return true
-        }
-        if b.0.utf16.lexicographicallyPrecedes(a.0.utf16) {
-            return false
+        // arrays por pareja comparada. Una sola
+        // pasada (r181-07.7): lexicographically-
+        // Precedes en los dos sentidos escaneaba
+        // el prefijo común dos veces por
+        // comparación. Antes/igual/después en
+        // una pasada y desempate por id solo en
+        // igualdad; mismo orden.
+        var ia = a.0.utf16.makeIterator()
+        var ib = b.0.utf16.makeIterator()
+        while true {
+            let unidadA = ia.next()
+            let unidadB = ib.next()
+            if unidadA == unidadB {
+                if unidadA == nil { break }
+                continue
+            }
+            guard let unidadA else { return true }
+            guard let unidadB else { return false }
+            return unidadA < unidadB
         }
         return a.1.id.utf16.lexicographicallyPrecedes(b.1.id.utf16)
+    }
+
+    /// Título en minúsculas sin copiar el que
+    /// ya lo está (r180-07.6): lowercased()
+    /// copiaba cada título de la tabla y de
+    /// la lista del juego al ordenar, también
+    /// sin mayúsculas ASCII ni no ASCII,
+    /// donde bajar es la identidad.
+    private static func tituloBajo(
+        _ titulo: String) -> String {
+        titulo.utf8.allSatisfy({
+            $0 < 128 && !(65...90).contains($0)
+        }) ? titulo : titulo.lowercased()
     }
 
     static func todos() -> [Entrada] {
@@ -154,7 +231,7 @@ enum AmiiboBase {
         // Clave en minúsculas una vez por entrada, no por
         // comparación del ordenamiento.
         let ordenados = porID.values
-            .map { ($0.titulo.lowercased(), $0) }
+            .map { (tituloBajo($0.titulo), $0) }
             .sorted(by: antesPorNombre)
             .map(\.1)
         todosCache = ordenados
@@ -200,7 +277,7 @@ enum AmiiboBase {
         // copiaba escalar a escalar en cada render
         // (y por fila en detalleLista vía usosEn/
         // guardaDatos) para no casar nunca.
-        guard let titleID, titleID.utf8.count == 16
+        guard let titleID, titleID.utf8.prefix(17).count == 16
         else { return false }
         return usos[mayusculasASCII(titleID)] != nil
     }
@@ -209,13 +286,13 @@ enum AmiiboBase {
     static func paraJuego(titleID: String?) -> [Entrada] {
         cerrojoBase.lock(); defer { cerrojoBase.unlock() }
         cargar()
-        guard let titleID, titleID.utf8.count == 16
+        guard let titleID, titleID.utf8.prefix(17).count == 16
         else { return [] }
         let clave = mayusculasASCII(titleID)
         guard let por = usos[clave] else { return [] }
         if let guardada = paraJuegoCache[clave] { return guardada }
         let ordenados = por.keys.map { entrada(id: $0) }
-            .map { ($0.titulo.lowercased(), $0) }
+            .map { (tituloBajo($0.titulo), $0) }
             .sorted(by: antesPorNombre)
             .map(\.1)
         if paraJuegoCache.count > 64 { paraJuegoCache = [:] }
@@ -227,13 +304,20 @@ enum AmiiboBase {
     static func usosEn(titleID: String?, id: String) -> [String] {
         cerrojoBase.lock(); defer { cerrojoBase.unlock() }
         cargar()
-        guard let titleID, titleID.utf8.count == 16,
-              id.utf8.count == 16,
+        guard let titleID, titleID.utf8.prefix(17).count == 16,
+              id.utf8.prefix(17).count == 16,
               let lista = usos[mayusculasASCII(titleID)]?[minusculasASCII(id)]
         else { return [] }
         var salida: [String] = []
+        salida.reserveCapacity(lista.count) // r140 (06-7): un uso por fila
+        // r142 (06-8): deduplicar con conjunto, no
+        // escaneando la salida por cada uso (gemelo
+        // en partesDetalle, por fila pintada).
+        var vistos: Set<String> = []
         for (w, _) in lista where w >= 0 && w < palabras.count {
-            if !salida.contains(palabras[w]) { salida.append(palabras[w]) }
+            if vistos.insert(palabras[w]).inserted {
+                salida.append(palabras[w])
+            }
         }
         return salida
     }
@@ -241,8 +325,8 @@ enum AmiiboBase {
     static func guardaDatos(titleID: String?, id: String) -> Bool {
         cerrojoBase.lock(); defer { cerrojoBase.unlock() }
         cargar()
-        guard let titleID, titleID.utf8.count == 16,
-              id.utf8.count == 16,
+        guard let titleID, titleID.utf8.prefix(17).count == 16,
+              id.utf8.prefix(17).count == 16,
               let lista = usos[mayusculasASCII(titleID)]?[minusculasASCII(id)]
         else { return false }
         return lista.contains { $0.1 }
@@ -319,7 +403,12 @@ enum AmiiboBase {
         // recorría entero un ID guardado de megas
         // en cada comprobación; el hex válido es
         // ASCII y ocupa un byte por dígito.
-        texto.utf8.count == largo
+        // Tope por prefijo (r178-07.3), como
+        // los titleID/id de arriba: utf8.count
+        // recorría entero un id guardado de
+        // megas por render y fila para exigir
+        // 16 bytes (o el largo de esHex).
+        texto.utf8.prefix(largo + 1).count == largo
             && texto.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
@@ -339,25 +428,41 @@ enum AmiiboBase {
         // buscar por ella no encontraba nada aquí, y una
         // consulta de solo NBSP enseñaba todo en vez de
         // buscar el NBSP.
-        let q = ModKits.recortarJava(consultaAcotada(texto))
-            .lowercased()
+        // Ya en minúsculas ASCII no se baja
+        // (r179-07.8): la consulta, cada título
+        // y serie del índice y, por tecla, los
+        // de la entrada fuera de tabla se
+        // copiaban en lowercased() también sin
+        // mayúsculas ASCII ni no ASCII, donde
+        // bajar es la identidad. Misma búsqueda.
+        func bajo(_ s: String) -> String {
+            s.utf8.allSatisfy({
+                $0 < 128 && !(65...90).contains($0)
+            }) ? s : s.lowercased()
+        }
+        let q = bajo(ModKits.recortarJava(
+            consultaAcotada(texto)))
         guard !q.isEmpty else {
-            return (Array(lista.prefix(limite)), lista.count)
+            // r143 (06-6): un límite negativo atrapaba en
+            // prefix; la rama con consulta ya lo acotaba
+            // a 0 al reservar y al contar.
+            return (Array(lista.prefix(max(limite, 0))),
+                    lista.count)
         }
         cerrojoBase.lock()
         cargar()
         if indiceBusqueda == nil {
-            var indice: [String: (titulo: String,
-                                  serie: String,
-                                  serieJuego: String)] = [:]
+            var indice: [String: String] = [:]
             indice.reserveCapacity(porID.count)
             for e in porID.values {
-                indice[e.id] = (
-                    e.titulo.lowercased(),
-                    series[e.codigoSerie]?.lowercased()
-                        ?? "",
-                    seriesJuego[e.codigoSerieJuego]?
-                        .lowercased() ?? "")
+                indice[e.id] = bajo(e.titulo)
+                    + "\u{1}" + e.id
+                    + "\u{1}"
+                    + (series[e.codigoSerie]
+                        .map(bajo) ?? "")
+                    + "\u{1}"
+                    + (seriesJuego[e.codigoSerieJuego]
+                        .map(bajo) ?? "")
             }
             indiceBusqueda = indice
         }
@@ -371,23 +476,34 @@ enum AmiiboBase {
             texto.range(of: q, options: .literal) != nil
         }
         var entradas: [Entrada] = []
+        // r140 (06-8): ni más que el límite ni más que la lista.
+        entradas.reserveCapacity(min(max(limite, 0), lista.count))
         var total = 0
+        // Una búsqueda por entrada
+        // (r182-07.6): eran hasta cuatro
+        // range(of:.literal) por cada
+        // una de las 1.332 en cada
+        // render y tecla. Con U+0001 en
+        // la consulta el texto unido
+        // podría casar a caballo de las
+        // partes: ese caso va por las
+        // cuatro de antes, como la
+        // entrada fuera de tabla.
+        let unaBusqueda = !q.contains("\u{1}")
         for entrada in lista {
             let casa: Bool
-            if let fila = indice[entrada.id] {
-                casa = contiene(fila.titulo)
-                    || contiene(entrada.id)
-                    || contiene(fila.serie)
-                    || contiene(fila.serieJuego)
+            if unaBusqueda,
+               let fila = indice[entrada.id] {
+                casa = contiene(fila)
             } else {
                 // Entrada fuera de la tabla: como antes.
-                casa = contiene(entrada.titulo.lowercased())
+                casa = contiene(bajo(entrada.titulo))
                     || contiene(entrada.id)
                     || (serie(entrada).map {
-                            contiene($0.lowercased())
+                            contiene(bajo($0))
                         } ?? false)
                     || (serieJuego(entrada).map {
-                            contiene($0.lowercased())
+                            contiene(bajo($0))
                         } ?? false)
             }
             if casa {
@@ -412,20 +528,23 @@ enum AmiiboBase {
         cerrojoBase.lock(); defer { cerrojoBase.unlock() }
         cargar()
         var partes: [String] = []
+        partes.reserveCapacity(4) // r141 (06-5): serie/tipo/usos/guarda
         if let serie = series[e.codigoSerie] {
             partes.append(serie)
         }
         if let tipo = tipos[e.codigoTipo] {
             partes.append(tipo)
         }
-        if let titleID, titleID.utf8.count == 16,
-           e.id.utf8.count == 16,
+        if let titleID, titleID.utf8.prefix(17).count == 16,
+           e.id.utf8.prefix(17).count == 16,
            let lista = usos[mayusculasASCII(titleID)]?[
                minusculasASCII(e.id)] {
             var salida: [String] = []
+            salida.reserveCapacity(lista.count) // r140 (06-7)
+            var vistos: Set<String> = [] // r142 (06-8)
             for (w, _) in lista
             where w >= 0 && w < palabras.count {
-                if !salida.contains(palabras[w]) {
+                if vistos.insert(palabras[w]).inserted {
                     salida.append(palabras[w])
                 }
             }
@@ -549,6 +668,10 @@ enum AmiiboBase {
         let f = DateFormatter()
         f.calendar = Calendar(identifier: .gregorian)
         f.locale = Locale(identifier: "en_US_POSIX")
+        // r230 (07-2): sin zona autoactualizable,
+        // created/today salían en la zona de cuando
+        // nació el formateador al viajar con la app viva.
+        f.timeZone = TimeZone.autoupdatingCurrent
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
@@ -581,7 +704,7 @@ enum AmiiboBase {
         // motor guarda en la carpeta (AmiiboStore.common);
         // validado, que la carpeta es del jugador.
         var escrituras = 0
-        var escrito: String?
+        var escrito: Substring?
         // props() del original decodifica con reemplazo:
         // un byte no UTF-8 en otra línea de common.txt
         // no puede tumbar writes/written y dejar el
@@ -598,9 +721,15 @@ enum AmiiboBase {
             // (r94): lineasFisicas+split+map copiaba
             // cada línea de common.txt dos veces.
             for linea in ModKits.trozosFisicos(texto) {
-                let par = linea.split(separator: "=",
-                                      maxSplits: 1)
-                guard par.count == 2 else { continue }
+                // r144 (06-6): sin omitir vacíos, como
+                // valoresEnVivo (r107): «writes=» daba una
+                // sola parte y se saltaba, quedando el
+                // valor anterior en vez de 0.
+                let par = linea.split(
+                    separator: "=", maxSplits: 1,
+                    omittingEmptySubsequences: false)
+                guard par.count == 2, !par[0].isEmpty
+                else { continue }
                 // El valor recortado, como props() del
                 // original (la clave no): «writes= 5» de
                 // un common.txt editado/traído se leía
@@ -609,19 +738,41 @@ enum AmiiboBase {
                 // trim() de Java, como props(): un valor
                 // con U+0001 delante vale allí y aquí se
                 // leía como 0; con NBSP, al revés (r48).
-                let valor = String(
-                    ModKits.recortarJavaTrozo(par[1]))
+                // Solo las dos claves que se leen
+                // (r179-07.5): el valor se copiaba
+                // recortado a String en cada línea
+                // de common.txt (hasta 64 KiB),
+                // también las ajenas que luego se
+                // tiraban, y written se contaba por
+                // grafemas entero para exigir ≤64.
+                guard par[0] == "writes"
+                        || par[0] == "written"
+                else { continue }
+                // Valor por trozo (r180-07.7):
+                // se copiaba a String en cada
+                // línea writes/written de
+                // common.txt (hasta 64 KiB de
+                // líneas repetidas) aunque solo
+                // manda la última; el trozo se
+                // juzga en el sitio y solo el
+                // written que queda viaja.
+                let valor = ModKits
+                    .recortarJavaTrozo(par[1])
                 // props() del original pasa writes y
                 // written tal cual al motor: aquí un
                 // writes de más de 7 dígitos (o negativo)
                 // volvía a 0 y una fecha anterior a 2000
                 // se tiraba, y el juego veía el amiibo
-                // recién registrado (r71). Se acota al
-                // Int32 que lee el atoi del motor y
-                // written viaja si es una línea sana.
+                // recién registrado (r71). written viaja
+                // si es una línea sana.
+                // r225 (06-3): writes es un uint16 en el
+                // motor y su parseo rechaza >65535 (y el
+                // negativo) dejando 0: acotar a Int32
+                // mandaba 70000 y el contador renacia.
+                // Saturar al campo real, 0..65535.
                 if par[0] == "writes" {
-                    // atoi del motor: signo y dígitos,
-                    // acotado a Int32; lo demás, 0.
+                    // Signo y dígitos, saturado a
+                    // 0..65535; lo demás, 0.
                     var resto = valor[...]
                     let negativo = resto.first == "-"
                     if negativo || resto.first == "+" {
@@ -630,21 +781,24 @@ enum AmiiboBase {
                     escrituras = !resto.isEmpty
                         && resto.allSatisfy({
                             $0.isASCII && $0.isNumber
-                        })
-                        ? (negativo ? -1 : 1)
-                            * min(Int(Int32.max),
-                                  Int(resto.prefix(18)) ?? Int.max)
+                        }) && !negativo
+                        ? min(65535,
+                              Int(resto.prefix(18)) ?? Int.max)
                         : 0
-                } else if par[0] == "written",
-                          !valor.isEmpty, valor.count <= 64,
-                          valor.allSatisfy({
-                              !$0.isNewline
-                                  && $0.unicodeScalars.allSatisfy({
-                                      $0.value >= 0x20
-                                          && $0.value != 0x7F
-                                  })
-                          }) {
-                    escrito = valor
+                } else if par[0] == "written" {
+                    // La última manda (r144, 06-6): vacía o
+                    // no sana limpia la anterior en vez de
+                    // conservarla como si no estuviera.
+                    escrito = !valor.isEmpty
+                        && valor.prefix(65).count <= 64
+                        && valor.allSatisfy({
+                            !$0.isNewline
+                                && $0.unicodeScalars
+                                    .allSatisfy({
+                                        $0.value >= 0x20
+                                            && $0.value != 0x7F
+                                    })
+                        }) ? valor : nil
                 }
             }
         }
@@ -657,6 +811,7 @@ enum AmiiboBase {
             "created=\(fechaDescripcion(creada))",
             "writes=\(escrituras)",
         ]
+        lineas.reserveCapacity(11) // r141 (06-6): 7 fijas + 4 anexadas
         if let escrito { lineas.append("written=\(escrito)") }
         lineas.append("today=\(fechaDescripcion(ahora))")
         lineas.append("dir=\(carpeta.path)")
@@ -668,6 +823,7 @@ enum AmiiboBase {
         // (nunca se reemplaza la de Peanuts por reimportar, como el
         // original).
         var vistas: Set<String> = []
+        vistas.reserveCapacity(16) // r141 (06-7): tope AREAS del motor
         // Candidatas filtradas al enumerar: cortar a
         // 4.096 hijos antes de filtrar dejaba fuera el
         // area-<access>.bin si enumeraba tras 4.096
@@ -675,7 +831,19 @@ enum AmiiboBase {
         // juego veía el amiibo sin sus datos (la clase
         // de los cheats de r44). El tope de examinados
         // acota una carpeta patológica.
-        var archivos: [String] = []
+        // r145 (06-2): variantes de caja/forma del mismo access
+        // inflaban la lista que se ordena y prioriza en cada
+        // colocación (hasta 100.000); se conserva la menor por
+        // antesUTF16, la que el bucle final ya elegía al deduplicar.
+        var archivoPorAccess: [String: String] = [:]
+        archivoPorAccess.reserveCapacity(64)
+        // .title presentes, recogidos al enumerar (r106,
+        // 05-7): esDeEsteTitulo abría el .title de cada
+        // area-*.bin (hasta 100.000 aperturas fallidas en
+        // una carpeta propia patológica) para saber de
+        // qué juego es; sin .title en la lista ni se abre.
+        var titulosPresentes: Set<String> = []
+        titulosPresentes.reserveCapacity(64) // r141 (06-8)
         var examinadosArea = 0
         let enumeradorArea = FileManager.default.enumerator(
             at: carpeta, includingPropertiesForKeys: nil)
@@ -689,6 +857,11 @@ enum AmiiboBase {
                 examinadosArea += 1
                 enumeradorArea?.skipDescendants()
                 let nombre = hijo.lastPathComponent
+                if nombre.utf8.prefix(20).count == 19,
+                   ModKits.sufijoPlegadoAPFS(nombre, ".title") {
+                    titulosPresentes.insert(
+                        minusculasASCII(nombre))
+                }
                 // Prefiltro por bytes (r92): se plegaba
                 // APFS cada uno de los hasta 100.000
                 // hijos y se ordenaban todos los
@@ -707,7 +880,7 @@ enum AmiiboBase {
                     func baja(_ b: UInt8) -> UInt8 {
                         (65...90).contains(b) ? b + 32 : b
                     }
-                    if nombre.utf8.count == 17,
+                    if nombre.utf8.prefix(18).count == 17,
                        zip(nombre.utf8.prefix(5),
                            "area-".utf8).allSatisfy {
                            baja($0) == $1
@@ -720,28 +893,218 @@ enum AmiiboBase {
                            String(nombre.dropFirst(5)
                                .dropLast(4)),
                            minimo: 8, maximo: 8) {
-                        archivos.append(nombre)
+                        let access = minusculasASCII(
+                            String(nombre.dropFirst(5)
+                                .dropLast(4)))
+                        if let previo = archivoPorAccess[access] {
+                            if antesUTF16(nombre, previo) {
+                                archivoPorAccess[access] = nombre
+                            }
+                        } else {
+                            archivoPorAccess[access] = nombre
+                        }
                     }
                 } else {
                     let bajo = ModKits.plegadoAPFS(nombre)
+                    // Access una vez (r179-07.7): el
+                    // tramo se copiaba y se bajaba dos
+                    // veces por hijo no ASCII, una
+                    // para esHex y otra para guardar.
+                    let access = String(nombre.dropFirst(5)
+                        .dropLast(4)).lowercased()
                     if bajo.hasPrefix("area-"),
                        bajo.hasSuffix(".bin"),
-                       esHex(String(nombre.dropFirst(5)
-                           .dropLast(4)).lowercased(), 8) {
-                        archivos.append(nombre)
+                       esHex(access, 8) {
+                        if let previo = archivoPorAccess[access] {
+                            if antesUTF16(nombre, previo) {
+                                archivoPorAccess[access] = nombre
+                            }
+                        } else {
+                            archivoPorAccess[access] = nombre
+                        }
                     }
                 }
                 return true
             }
             if !sigue { break }
         }
-        // Tope de áreas: miles de area-*.bin metidos en la
-        // carpeta propia hacían una descripción de megas
-        // para el motor en cada colocación.
-        for archivo in archivos.sorted(by: antesUTF16)
-        where vistas.count < 64 {
-            let access = minusculasASCII(
-                String(archivo.dropFirst(5).dropLast(4)))
+        // Tope del motor (r105, 05-8): se mandaban hasta
+        // 64 áreas y el motor guarda 16 (AREAS), tirando
+        // el resto en orden de access; con más de 16
+        // juegos en la carpeta, el área de este juego
+        // podía quedar fuera, el juego la veía ausente y
+        // al crearla pisaba su area-*.bin en disco. Van
+        // primero las de este título (su .title) y se
+        // reserva plaza al área importada si aún no está.
+        // Access con su archivo (r180-07.4):
+        // ordenar solo los valores tiraba la
+        // clave y el access se recomputaba
+        // —copia del tramo y bajada— en
+        // esDeEsteTitulo, al priorizar, al
+        // buscar la importada y al emitir,
+        // por archivo (miles de variantes).
+        // La pareja ordena por el mismo
+        // archivo y el access es el de la
+        // clave, el mismo.
+        var priorizadas = archivoPorAccess
+            .sorted(by: { antesUTF16($0.value, $1.value) })
+        // Título en mayúsculas una vez
+        // (r181-07.8): se subía por access
+        // juzgado, junto con el nombre .title
+        // interpolado dos veces y el texto
+        // recortado y subido entero.
+        let titleIDMayus = titleID.map(mayusculasASCII)
+        func esDeEsteTitulo(access: String) -> Bool {
+            guard let titleIDMayus else { return false }
+            // Nombre .title montado una vez.
+            let nombreTitle = "area-\(access).title"
+            guard titulosPresentes.contains(nombreTitle),
+                  let datos = carpeta
+                    .appendingPathComponent(nombreTitle)
+                    .datosSiNoPasaDe(64),
+                  let texto = String(data: datos,
+                                     encoding: .utf8)
+            else { return false }
+            // Comparación por tramos en ASCII
+            // (r181-07.8): trimmingCharacters y
+            // mayusculasASCII copiaban el texto
+            // por access. El blanco de
+            // whitespacesAndNewlines en ASCII
+            // es 9-13 y 32, y subir es a-z→A-Z;
+            // fuera de ASCII, el camino de
+            // siempre. Mismo veredicto.
+            guard texto.utf8.allSatisfy({ $0 < 128 }),
+                  titleIDMayus.utf8.allSatisfy({ $0 < 128 })
+            else {
+                return mayusculasASCII(
+                    texto.trimmingCharacters(
+                        in: .whitespacesAndNewlines))
+                    == titleIDMayus
+            }
+            let bytes = texto.utf8
+            var inicio = bytes.startIndex
+            var fin = bytes.endIndex
+            func esBlanco(_ byte: UInt8) -> Bool {
+                byte == 32 || (9...13).contains(byte)
+            }
+            while inicio < fin, esBlanco(bytes[inicio]) {
+                inicio = bytes.index(after: inicio)
+            }
+            while fin > inicio {
+                let previo = bytes.index(before: fin)
+                guard esBlanco(bytes[previo]) else { break }
+                fin = previo
+            }
+            var esperado = titleIDMayus.utf8.makeIterator()
+            var i = inicio
+            while i < fin {
+                guard let byteEsperado = esperado.next()
+                else { return false }
+                let byte = bytes[i]
+                let subido = (97...122).contains(byte)
+                    ? byte - 32 : byte
+                guard subido == byteEsperado else {
+                    return false
+                }
+                i = bytes.index(after: i)
+            }
+            return esperado.next() == nil
+        }
+        // Partición estable en el sitio
+        // (r181-07.5): priorizadas y
+        // restoAreas reservaban cada una
+        // ordenadas.count (doble capacidad
+        // para miles de variantes) y el
+        // resto se copiaba otra vez al
+        // concatenarlo. Veredictos por
+        // posición y permutación estable
+        // por ciclos sobre el mismo array:
+        // priorizadas delante, resto detrás,
+        // mismo orden interno y mismo tope
+        // de 16 al emitir.
+        // r144 (06-10): el veredicto es por access, pero
+        // se abría el .title por archivo: una carpeta
+        // artesanal con miles de variantes de caja/forma
+        // del mismo area-*.bin releía el mismo .title
+        // miles de veces en cada colocación, aunque el
+        // bucle final ya deduplica por access.
+        var tituloPorAccess: [String: Bool] = [:]
+        tituloPorAccess.reserveCapacity(
+            min(priorizadas.count, 64))
+        var deEsteTitulo: [Bool] = []
+        deEsteTitulo.reserveCapacity(priorizadas.count)
+        for (access, _) in priorizadas {
+            if let sabido = tituloPorAccess[access] {
+                deEsteTitulo.append(sabido)
+            } else {
+                let deEste = esDeEsteTitulo(access: access)
+                tituloPorAccess[access] = deEste
+                deEsteTitulo.append(deEste)
+            }
+        }
+        // sorted es estable: en empate de
+        // veredicto manda la posición de
+        // origen, el orden por archivo.
+        var permutacion = priorizadas.indices.sorted {
+            deEsteTitulo[$0] && !deEsteTitulo[$1]
+        }
+        for i in priorizadas.indices
+        where permutacion[i] != i {
+            let temporal = priorizadas[i]
+            var j = i
+            while permutacion[j] != i {
+                priorizadas[j] = priorizadas[permutacion[j]]
+                let siguiente = permutacion[j]
+                permutacion[j] = j
+                j = siguiente
+            }
+            priorizadas[j] = temporal
+            permutacion[j] = j
+        }
+        let accessImportada = amiibo.areaAccess.map {
+            minusculasASCII($0)
+        }
+        // Pendiente solo si de verdad va a entrar (r106,
+        // 05-1): con el area-*.bin de ese access presente
+        // pero inválido (enlace, vacío o más de 0xD8) no se
+        // reservaba plaza, el bucle llenaba las 16 del
+        // motor y la importada entraba como 17ª, que el
+        // motor tira; y con un areaHex inválido se
+        // reservaba una plaza que nadie ocupaba.
+        let importadaValida = (accessImportada.map {
+            esHex($0, 8)
+        } ?? false)
+            && (amiibo.areaHex.map { esHex($0, 0xD8 * 2) }
+                ?? false)
+        let existenteValida = accessImportada.flatMap {
+            access -> Bool? in
+            guard let entradaArea = priorizadas
+                .first(where: { $0.key == access })
+            else { return false }
+            let url = carpeta.appendingPathComponent(
+                entradaArea.value)
+            return !PartidasJuegoView.esEnlace(url)
+                && !(url.datosSiNoPasaDe(0xD8)?.isEmpty
+                     ?? true)
+        } ?? false
+        let importadaPendiente = importadaValida
+            && !existenteValida
+        // r227 (06-3): existente valida pero tras las 16
+        // primeras (16 areas de este titulo delante): el
+        // bucle no la emitia y la importada entraba como
+        // 17a, que el motor tira (AREAS=16), o pisaba al
+        // crearla el area-*.bin bueno. Traerla a la plaza
+        // 16; las demas conservan su orden.
+        if existenteValida, let accessImportada,
+           let indice = priorizadas.firstIndex(
+               where: { $0.key == accessImportada }),
+           indice >= 16 {
+            let entrada = priorizadas.remove(at: indice)
+            priorizadas.insert(entrada, at: 15)
+        }
+        let topeAreas = importadaPendiente ? 15 : 16
+        for (access, archivo) in priorizadas
+        where vistas.count < topeAreas {
             guard esHex(access, 8),
                   !vistas.contains(access),
                   // Enlace dentro de la carpeta propia: su
@@ -836,9 +1199,14 @@ enum AmiiboBase {
     static func estado() -> EstadoSoporte? {
         guard let funcion = simbolo("nxhost_peanuts_amiibo_status",
                                     como: FnEstado.self) else { return nil }
-        var buffer = [CChar](repeating: 0, count: 1024)
-        let largo = buffer.withUnsafeMutableBufferPointer {
-            funcion($0.baseAddress, $0.count)
+        // r134 (06-9): sin inicializar; solo se lee el prefijo
+        // que el motor dice haber escrito (largo).
+        var largo = 0
+        let buffer = [CChar](unsafeUninitializedCapacity: 1024) {
+            puntero, inicializados in
+            largo = funcion(puntero.baseAddress, puntero.count)
+            inicializados = largo > 0
+                ? min(largo, puntero.count) : 0
         }
         // El largo manda, como en salaDelMotor (r98):
         // ignorarlo parseaba un buffer a medias cuando
@@ -860,9 +1228,16 @@ enum AmiiboBase {
             // del borrado y «enabled=1\r» salía apagado.
             let linea = lineaCruda.hasSuffix("\r")
                 ? lineaCruda.dropLast() : lineaCruda
-            let partes = linea.split(separator: "=", maxSplits: 1)
+            // r144 (06-6): «on=»/«ready=» daban una sola
+            // parte y el estado conservaba el valor
+            // anterior en vez de vacío (gemelo de
+            // descripcion y de valoresEnVivo, r107).
+            let partes = linea.split(
+                separator: "=", maxSplits: 1,
+                omittingEmptySubsequences: false)
                 .map(String.init)
-            guard partes.count == 2 else { continue }
+            guard partes.count == 2, !partes[0].isEmpty
+            else { continue }
             switch partes[0] {
             case "enabled": estado.activado = partes[1] == "1"
             case "lib": estado.libreriaAbierta = partes[1] == "1"
@@ -991,6 +1366,73 @@ enum AmiiboBase {
         cache.countLimit = 128
         return cache
     }()
+
+    // Miniatura por identidad del dueño
+    // (r182-07.5): la clave por huella
+    // hasheaba 48 KiB (principio,
+    // centro y final) y montaba el hex
+    // en cada llamada, también en
+    // acierto de caché, por carátula/
+    // foto visible y render. Con dueño
+    // (juego/amiibo/usuario) el acierto
+    // no hashea nada; la generación
+    // por prefijo invalida cuando la
+    // tienda sustituye caratulas/
+    // fotosUsuarios/fotoFondoEditor
+    // (sus didSet). La foto oficial
+    // amiibo es inmutable por id, como
+    // ya supone cacheFotos. Misma
+    // miniatura y mismo lado; el uso
+    // suelto sigue por huella.
+    private static let cacheMiniaturasDueno:
+        NSCache<NSString, CajaImagen> = {
+        let cache = NSCache<NSString, CajaImagen>()
+        cache.totalCostLimit = 32 << 20
+        cache.countLimit = 128
+        return cache
+    }()
+    private static let cerrojoMiniaturasDueno =
+        NSLock()
+    private static var generacionesMiniatura:
+        [String: Int] = [:]
+
+    static func invalidarMiniaturas(
+        duenoPrefijo: String) {
+        cerrojoMiniaturasDueno.lock()
+        generacionesMiniatura[duenoPrefijo,
+                              default: 0] += 1
+        cerrojoMiniaturasDueno.unlock()
+    }
+
+    static func imagenAcotada(_ datos: Data,
+                              maximoLado: Int,
+                              dueno: String)
+        -> UIImage? {
+        let lado = max(1, maximoLado)
+        let prefijo = dueno.split(
+            separator: ":", maxSplits: 1).first
+            .map(String.init) ?? dueno
+        cerrojoMiniaturasDueno.lock()
+        let generacion =
+            generacionesMiniatura[prefijo] ?? 0
+        cerrojoMiniaturasDueno.unlock()
+        let clave = ("\(generacion)|" + dueno
+            + "|\(lado)") as NSString
+        if let caja = cacheMiniaturasDueno
+            .object(forKey: clave) {
+            return caja.imagen
+        }
+        let imagen = imagenAcotada(
+            datos, maximoLado: lado)
+        let coste = imagen.map {
+            Int($0.size.width * $0.scale)
+                * Int($0.size.height * $0.scale) * 4
+        } ?? 64
+        cacheMiniaturasDueno.setObject(
+            CajaImagen(imagen), forKey: clave,
+            cost: max(coste, 64))
+        return imagen
+    }
 
     static func imagenAcotada(_ datos: Data,
                               maximoLado: Int) -> UIImage? {
@@ -1156,7 +1598,14 @@ enum AmiiboBase {
             return caja.datos
         }
         let archivo = carpeta.appendingPathComponent("\(id).png")
-        if let datos = archivo.datosSiNoPasaDe(4 * 1024 * 1024) {
+        // r143 (06-8): la carpeta se juzga enlace, el
+        // archivo no: un <id>.png enlace a una imagen de
+        // fuera se leía y se enseñaba como la foto del
+        // amiibo (y si no valía, se borraba el enlace).
+        // Enlace fuera y se baja la de verdad.
+        if PartidasJuegoView.esEnlace(archivo) {
+            try? FileManager.default.removeItem(at: archivo)
+        } else if let datos = archivo.datosSiNoPasaDe(4 * 1024 * 1024) {
             if esPNG(datos), esFotoSegura(datos) {
                 cacheFotos.setObject(CajaDatos(datos),
                                      forKey: id as NSString,
@@ -1238,9 +1687,17 @@ enum AmiiboBase {
     /// espacio. Se conservan las más recientes hasta
     /// 64 MiB; borrar una solo cuesta volver a bajarla.
     private static func podarCacheFotos(_ carpeta: URL) {
+        // r240 (06-8): el escaneo cortaba en 10.000 hijos
+        // y la colección admite 10.000 amiibos, cada uno
+        // con su foto y su marcador .sin-foto en la misma
+        // carpeta: con la colección llena, las fotos tras
+        // el corte nunca entraban en la cuenta de 64 MiB
+        // ni se podaban. 20.000 = foto + marcador por
+        // amiibo; pasado eso la poda sigue parcial.
         guard let hijos = hijosSuperficiales(
-            carpeta, maximo: 10_000)?.hijos else { return }
+            carpeta, maximo: 20_000)?.hijos else { return }
         var fotos: [(url: URL, bytes: Int, fecha: Date)] = []
+        fotos.reserveCapacity(hijos.count) // r140 (06-10): una por hijo
         var total = 0
         for hijo in hijos
         where hijo.pathExtension.lowercased() == "png" {
@@ -1259,12 +1716,34 @@ enum AmiiboBase {
             // foto, en cada foto nueva (r63).
             total = bytes > Int.max - total
                 ? Int.max : total + bytes
+            // r235 (06-1): mtime futuro lejano (reloj
+            // adelantado al bajar y corregido después)
+            // ordenaba como la más reciente para siempre
+            // y la poda echaba las demás en cada vuelta;
+            // pasado un día de margen cuenta como la más
+            // vieja, como la edad absoluta de r230.
+            let fechaFoto = valores?
+                .contentModificationDate ?? .distantPast
             fotos.append((hijo, bytes,
-                          valores?.contentModificationDate
-                            ?? .distantPast))
+                          fechaFoto > Date()
+                              .addingTimeInterval(24 * 3600)
+                              ? .distantPast : fechaFoto))
         }
         guard total > 64 << 20 else { return }
-        for foto in fotos.sorted(by: { $0.fecha < $1.fecha }) {
+        // Desempate por nombre (r102): con la misma
+        // fecha, el orden de enumeración decidía qué
+        // foto se borraba y cambiaba entre ejecuciones.
+        // Por UTF-16 (r235-07.4), como el escaneo y
+        // las carátulas: con el «<» de Swift un
+        // nombre fuera del BMP se borraba tras uno
+        // en U+E000–U+FFFF, al revés que allí.
+        for foto in fotos.sorted(by: {
+            $0.fecha != $1.fecha
+                ? $0.fecha < $1.fecha
+                : antesUTF16(
+                    $0.url.lastPathComponent,
+                    $1.url.lastPathComponent)
+        }) {
             guard total > 48 << 20 else { break }
             if (try? FileManager.default
                     .removeItem(at: foto.url)) != nil {

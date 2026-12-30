@@ -48,15 +48,20 @@
 #include <span>
 #include <cstdlib>
 #include <fstream>
+#include <ios> // r130 (06-10): std::ios below, not via transitive headers
 #include <limits>
 #include <string>
+#include <unordered_set> // r142 (05-1): seen index below
 #include <utility>
 #include <vector>
+#include <exception> // r128 (06-3): std::exception below, not via transitive headers
+#include <stddef.h> // r129 (06-2): direct, not via transitive headers
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <memory> // r131 (06-8): std::unique_ptr below, not via transitive headers
 
 #include "common/hex_util.h"
 #include "common/logging.h"
@@ -252,6 +257,18 @@ int RewriteX18(std::span<u32> code, const std::vector<u8>& is_code, u64 code_add
                                 i * 4, w);
             return -1;
         }
+        // The stub saves its two registers below sp (r111, 05-10):
+        // a load/store based on sp can name that very slot
+        // (ldr x18, [sp, #-16] would load the saved register, str
+        // x18, [sp, #-8] would overwrite it), so an x18 memory
+        // instruction based on sp is refused like the other forms
+        // this host cannot move. Literal loads name no base.
+        if ((((w >> 25) & 15) & 0b0101) == 0b0100 && (w & 0x3B000000) != 0x18000000 &&
+            Field(w, FN) == 31) {
+            error = fmt::format("the helper uses x18 at +{:#x} ({:08x}) in a load or store based on sp, which this host cannot move",
+                                i * 4, w);
+            return -1;
+        }
         if (static_cast<size_t>(moved + 1) * StubWords > stubs.size() || slot18 % 8 != 0 || slot18 / 8 > 0xFFF) {
             error = slot18 % 8 != 0 || slot18 / 8 > 0xFFF ? "the host's x18 slot is not one a load reaches"
                                                           : "the helper names x18 in more instructions than the stub page holds";
@@ -374,7 +391,8 @@ constexpr s64 SignExtend(u64 v, int bits) {
 /// Marks the instructions reached from word `entry` by following fall-through and direct branches. `strict`: for an address that
 /// only may be code (an adr target, a relocated address): false, with nothing marked, unless every word on the way is a known
 /// instruction, stays inside the helper and each path ends in ret, br or b.
-bool Walk(std::span<const u32> w, size_t entry, std::vector<u8>& mark, bool strict) {
+bool Walk(std::span<const u32> w, size_t entry, std::vector<u8>& mark, bool strict,
+          bool external_call = false) {
     std::vector<u8> seen = mark;
     std::vector<size_t> todo{entry};
     size_t fresh = 0;
@@ -419,8 +437,17 @@ bool Walk(std::span<const u32> w, size_t entry, std::vector<u8>& mark, bool stri
             }
             if (branches && target >= 0 && static_cast<size_t>(target) < w.size()) {
                 todo.push_back(static_cast<size_t>(target));
-            } else if (branches && strict) {
-                return false; // a branch out of the helper: not code of ours
+            } else if (branches && strict &&
+                       !(external_call && (x & 0x7C000000) == 0x14000000 && (x >> 31) != 0)) {
+                // A branch out of the helper: not code of ours. A bl
+                // out is a call to main, though (r111, 05-9): for an
+                // address the code itself takes (adr / a relocated
+                // address) that is what a pointer-called helper
+                // function does, and refusing the whole walk left
+                // its x18 uses unrewritten. The fall-through is
+                // still walked; runs between marked code keep the
+                // strict reading, so data there is not promoted.
+                return false;
             }
             if (!falls) {
                 break;
@@ -450,7 +477,7 @@ std::vector<u8> CodeMap(std::span<const u32> w, const std::vector<size_t>& sure,
     }
     for (const size_t e : maybe) {
         if (e < w.size() && !mark[e]) {
-            Walk(w, e, mark, true);
+            Walk(w, e, mark, true, true); // r111 (05-9): a bl out is a call to main
         }
     }
     for (bool more = true; more;) { // addresses the code takes with adr
@@ -462,7 +489,7 @@ std::vector<u8> CodeMap(std::span<const u32> w, const std::vector<size_t>& sure,
             const s64 off = SignExtend((((w[i] >> 5) & 0x7FFFF) << 2) | ((w[i] >> 29) & 3), 21);
             const s64 t = static_cast<s64>(i) * 4 + off;
             if (t >= 0 && t % 4 == 0 && static_cast<size_t>(t / 4) < w.size() && !mark[static_cast<size_t>(t / 4)] &&
-                Walk(w, static_cast<size_t>(t / 4), mark, true)) {
+                Walk(w, static_cast<size_t>(t / 4), mark, true, true)) { // r111 (05-9): idem
                 more = true;
             }
         }
@@ -526,24 +553,41 @@ bool MainWordAllowed(u32 w) {
     return true;
 }
 
-/// "min_runtime" of a manifest or package.json: a number, or digits in a string (the runtime's own reader takes both). 0 when absent.
+/// "min_runtime" of a manifest or package.json, judged exactly as
+/// PackageMinRuntime judges it for Discover (r110, 05-1): absent or
+/// null is 0, an unsigned or non-negative integer its value capped,
+/// a string of 1-9 digits its number, and anything else -- a float
+/// (26.0), a negative, a bool, a longer or non-digit string -- is
+/// unknown and gates as UINT32_MAX. This reader returned 0 for all
+/// of those, so a package Discover replaced with the "update Eden"
+/// page still had its guest helper and mailbox installed here.
 u32 MinRuntime(const nlohmann::json& j) {
     if (!j.is_object() || !j.contains("min_runtime")) {
         return 0;
     }
     const auto& v = j.at("min_runtime");
+    if (v.is_null()) {
+        return 0;
+    }
     if (v.is_number_unsigned()) {
         const u64 n = v.get<u64>(); // r89: get<u32> truncated 2^32+19 to 19 and passed the runtime gate
         return n > std::numeric_limits<u32>::max() ? std::numeric_limits<u32>::max()
                                                     : static_cast<u32>(n);
     }
-    if (v.is_string()) {
-        const auto t = v.get<std::string>();
-        if (!t.empty() && t.size() < 6 && t.find_first_not_of("0123456789") == std::string::npos) {
-            return static_cast<u32>(std::stoul(t));
-        }
+    if (v.is_number_integer()) {
+        const s64 n = v.get<s64>();
+        return n < 0 ? std::numeric_limits<u32>::max()
+                     : static_cast<u32>(std::min<s64>(n, std::numeric_limits<u32>::max()));
     }
-    return 0;
+    if (v.is_string()) {
+        const auto& t = v.get_ref<const std::string&>();
+        if (t.empty() || t.size() > 9 ||
+            t.find_first_not_of("0123456789") != std::string::npos) {
+            return std::numeric_limits<u32>::max();
+        }
+        return static_cast<u32>(std::stoul(t));
+    }
+    return std::numeric_limits<u32>::max();
 }
 
 Result InstallChecked(Core::System& system, const PnRtConfig& config, const std::array<u8, 0x20>& build_id);
@@ -581,6 +625,10 @@ std::string CheckMainTargets(const PnRtConfig& config, const std::vector<Core::M
                              const std::vector<std::pair<u64, u64>>& moved, bool have_moved, std::vector<u64>& seen, u32& checked) {
     using Kind = Core::Mods::ModLoadPlan::RelocationKind;
     using Target = Core::Mods::ModLoadPlan::RelocationTarget;
+    // r142 (05-1): `seen` grows across both callers' relocations and was
+    // scanned linearly for each one (quadratic in distinct targets).
+    // Index it once; the vector itself stays the record callers keep.
+    std::unordered_set<u64> seen_index{seen.begin(), seen.end()};
     for (const auto& r : relocs) {
         if (r.target != Target::Main || r.addend < 0) {
             continue;
@@ -593,7 +641,7 @@ std::string CheckMainTargets(const PnRtConfig& config, const std::vector<Core::M
             }
             continue; // main's data: read or written, never entered
         }
-        if (std::find(seen.begin(), seen.end(), off) != seen.end()) {
+        if (!seen_index.insert(off).second) {
             continue;
         }
         seen.push_back(off);
@@ -649,9 +697,22 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
         if (!in) return 0;
         const auto size = in.tellg();
         if (size < 0 || static_cast<size_t>(size) > limit) return -1;
-        std::vector<u8> bytes(static_cast<size_t>(size));
+        // r131 (06-8): reserved capacity + chunked read -- the
+        // vector(size) zero-filled up to the cap (4 MiB manifest
+        // / 1 MiB plan) before the read overwrote it.
+        std::vector<u8> bytes;
+        bytes.reserve(static_cast<size_t>(size));
         in.seekg(0);
-        if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) return -1;
+        const auto chunk = std::unique_ptr<u8[]>(new u8[64 * 1024]);
+        while (bytes.size() < static_cast<size_t>(size)) {
+            const size_t want =
+                std::min<size_t>(64 * 1024, static_cast<size_t>(size) - bytes.size());
+            if (!in.read(reinterpret_cast<char*>(chunk.get()),
+                         static_cast<std::streamsize>(want))) {
+                return -1;
+            }
+            bytes.insert(bytes.end(), chunk.get(), chunk.get() + want);
+        }
         dst = Core::Mods::ParsePackageJsonBytes(bytes, true);
         return dst.is_discarded() ? -1 : 1;
     };
@@ -664,8 +725,37 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
         return out; // a package without a load plan
     }
     std::string path = manifest.at("load_plan").get<std::string>();
-    if (const size_t pos = path.find("<build>"); pos != std::string::npos) {
+    // r227 (05-1): solo el primer <build> se sustituia (gemelo
+    // del {i} de r225) y la ruta se leia tal cual de disco
+    // antes de que ReadModLoadPlan la juzgara con
+    // ResolveRelativeFile: un ../.. leia y parseaba un JSON
+    // fuera de dualscreen/ y el error distinguia si existia,
+    // si era JSON valido o si pasaba del tope. Sustituir
+    // todos y juzgar los componentes como alli antes de leer.
+    for (size_t pos = 0; (pos = path.find("<build>", pos)) != std::string::npos;) {
         path.replace(pos, 7, build);
+        pos += build.size();
+    }
+    const bool ruta_sana = [&path] {
+        if (path.empty() || path.front() == '/' || path.back() == '/') {
+            return false;
+        }
+        size_t begin = 0;
+        while (true) {
+            const size_t slash = path.find('/', begin);
+            const std::string part = path.substr(
+                begin, slash == std::string::npos ? path.size() - begin : slash - begin);
+            if (part.empty() || part == "." || part == "..") {
+                return false;
+            }
+            if (slash == std::string::npos) {
+                return true;
+            }
+            begin = slash + 1;
+        }
+    }();
+    if (!ruta_sana) {
+        return fail("the package has no load plan for this build (" + build.substr(0, 16) + ")");
     }
     if (const int r = read_json(dir + "/" + path, Core::Mods::MaxLoadPlanBytes, plan_json); r == 0) {
         return fail("the package has no load plan for this build (" + build.substr(0, 16) + ")");
@@ -730,6 +820,7 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
 
     // Every patch against the file's bytes of main, and linked, before anything is written
     std::vector<std::vector<u8>> staged;
+    staged.reserve(plan.Writes().size()); // r140 (05-10): una por escritura
     for (const auto& w : plan.Writes()) {
         const u64 n = w.expected.size();
         if (n == 0 || n != w.replacement.size() || w.offset % 4 != 0 || n % 4 != 0 || w.offset > image_size || n > image_size - w.offset ||
@@ -745,8 +836,10 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
             return fail(fmt::format("the load plan patches main+{:#x}, which this host's rewriter changed or moved (or its list is missing: build the game again)",
                                     w.offset));
         }
-        std::vector<u8> now(n);
-        if (!config.memory.read(config.memory.user, base + w.offset, now.data(), n) || now != w.expected) {
+        // r132 (06-9): sin inicializar; read rellena o se rechaza.
+        auto now = std::make_unique<u8[]>(static_cast<size_t>(n));
+        if (!config.memory.read(config.memory.user, base + w.offset, now.get(), n) ||
+            std::memcmp(now.get(), w.expected.data(), static_cast<size_t>(n)) != 0) {
             return fail(fmt::format("main+{:#x} does not hold the bytes the load plan expects", w.offset));
         }
         auto bytes = w.replacement;
@@ -787,8 +880,17 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
             return fail("the helper's code cannot be linked here");
         }
         bytes.resize(code_size);
-        std::vector<u32> words(code_size / 4), stub_words(stub_size / 4);
-        std::memcpy(words.data(), bytes.data(), code_size);
+        // r132 (06-9): words por push_back sobre reserva; el vector
+        // de tamaño ponía a cero lo que memcpy sobrescribía entero.
+        // stub_words sí nace a cero: RewriteX18 deja huecos.
+        std::vector<u32> words;
+        words.reserve(code_size / 4);
+        for (u64 at = 0; at < code_size; at += 4) {
+            u32 word{};
+            std::memcpy(&word, bytes.data() + at, 4);
+            words.push_back(word);
+        }
+        std::vector<u32> stub_words(stub_size / 4);
         std::string why;
         using Kind = Core::Mods::ModLoadPlan::RelocationKind;
         using Target = Core::Mods::ModLoadPlan::RelocationTarget;
@@ -883,6 +985,19 @@ Result InstallChecked(Core::System& system, const PnRtConfig& config, const std:
                 continue;
             }
             failed_offset = w.offset;
+            // The failed patch itself too (r111, 05-1): store() only
+            // fails after writing when restoring the pages to RX
+            // fails, and then its words stayed in main -- a patch
+            // branching into a helper told not installed -- while
+            // only the earlier patches were undone. Its pages are
+            // still writable then, so putting its own bytes back
+            // can land even though the RX restore fails again.
+            if (store(w.offset, w.expected.data(), w.expected.size()) == 0) {
+                ++undone;
+            } else if (undo_error == 0) {
+                undo_error = e;
+                undo_failed_offset = w.offset;
+            }
             for (size_t r = done; r-- > 0;) {
                 const auto& u = plan.Writes()[order[r]];
                 const int ue = store(u.offset, u.expected.data(), u.expected.size());

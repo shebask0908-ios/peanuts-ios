@@ -21,7 +21,7 @@ de Sebastián, salvo las exclusiones marcadas, con licencias intactas.
 | `engine/peanuts/net/*` | `engine/peanuts/peanuts/net/` | Cuenta/amigos/SSL/Nextendo con mbedTLS. Online apagado como en Android hasta que reviva; el código viaja igual |
 | `engine/peanuts/reuse/*`, `engine/peanuts/mods/*`, `engine/peanuts/pack_worker/*`, `engine/peanuts/nsp_romfs.py` | `engine/peanuts/peanuts/` | Lógica de rebuild/packer: portable como lógica; en iOS corre en proceso (CPython embebido o porte a C/Swift, fase de construcción) |
 | `engine/mods/ctgp/**`, `engine/mods/dbfz/**`, `engine/mods/README.md` | `engine/peanuts/mods/` | Mods contra `dm_mod.h`/`dm_input.h`: enlazados **estáticos** y registrados en tabla, sin dlopen de `.so` |
-| `games/<titleID>/` (285 perfiles) | **No se duplica** | Decisión en `../README.md`: catálogo JSON en la app + perfil real por kit firmado, como el original |
+| `games/<titleID>/` (282 perfiles) | **No se duplica** | Decisión en `../README.md`: catálogo JSON en la app + perfil real por kit firmado, como el original |
 | Terceros vendored que el núcleo enlace (libvpx, dav1d, zstd, mbedTLS) | `engine/peanuts/third_party/` | Con su licencia cada uno; solo los que el build iOS enlace de verdad |
 
 ## Excluir (solo Android / JNI / Java)

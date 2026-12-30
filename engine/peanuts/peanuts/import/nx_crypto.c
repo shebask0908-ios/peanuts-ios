@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h> /* r213 (06-5): size_t abajo, no de rebote por nx_crypto.h */
+#include <stdint.h> /* r213 (06-5): uint8_t/uint64_t/UINT64_MAX abajo */
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define NX_HAVE_AESNI 1

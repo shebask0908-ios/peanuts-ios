@@ -8,6 +8,11 @@
 #include <format>
 #include <memory>
 #include <system_error>
+#include <filesystem> // r127 (06-5): direct, not via transitive headers
+#include <string_view>
+#include <algorithm> // r177 (05-10): std::min en BoundedForLog
+#include <string> // r177 (05-10): std::string/std::to_string en BoundedForLog
+#include <stddef.h> // r130 (06-4): size_t below, not via transitive headers
 
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
@@ -27,7 +32,14 @@ std::filesystem::path UserSourceDir(const std::filesystem::path& root, u64 title
 }
 
 bool IsSafeUserSourcePath(std::string_view path) {
-    if (path.empty() || path.front() == '/') {
+    // r149 (05-7): no length/component cap -- a crafted
+    // user:a/a/a/... of megabytes or thousands of
+    // components ran canonical() plus stats over the whole
+    // path on every open. Same order of bound as the other
+    // path judges (1024 bytes, 64 components); defensive,
+    // not verified against the largest legitimate user
+    // file, whose path should be short.
+    if (path.empty() || path.size() > 1024 || path.front() == '/') {
         return false;
     }
     for (const char c : path) {
@@ -36,7 +48,11 @@ bool IsSafeUserSourcePath(std::string_view path) {
         }
     }
     size_t start = 0;
+    size_t components = 0;
     while (start <= path.size()) {
+        if (++components > 64) {
+            return false;
+        }
         const size_t slash = path.find('/', start);
         const std::string_view part =
             path.substr(start, slash == std::string_view::npos ? std::string_view::npos
@@ -53,6 +69,21 @@ bool IsSafeUserSourcePath(std::string_view path) {
 }
 
 namespace {
+// r177 (05-10): texto del paquete/modulo sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 /// Whether `inner` (canonical) is `outer` (canonical) or below it.
 bool IsWithin(const std::filesystem::path& outer, const std::filesystem::path& inner) {
     auto o = outer.begin();
@@ -75,10 +106,25 @@ AssetSource MakeUserSource(std::filesystem::path dir) {
     source.max_file_size = UserSourceMaxFileSize;
     source.open_dir = [dir, canonical]() -> FileSys::VirtualDir {
         std::error_code ec;
+        // r113 (05-3): create_directories + canonical took a planted
+        // link at dualscreen/, user/ or the title folder as the root
+        // itself, so accept_path then judged "inside" against the
+        // link target outside the user folder. A link in the chain
+        // is not the folder.
+        for (auto at = dir; !at.empty(); at = at.parent_path()) {
+            if (std::filesystem::is_symlink(at, ec)) {
+                LOG_INFO(Core, "DSMod: user: folder {} is a link, refused",
+                         BoundedForLog(Common::FS::PathToUTF8String(dir)));
+                return nullptr;
+            }
+            if (at == at.parent_path() || at.filename() == "dualscreen") {
+                break;
+            }
+        }
         std::filesystem::create_directories(dir, ec);
         if (!std::filesystem::is_directory(dir, ec)) {
             LOG_INFO(Core, "DSMod: user: folder {} unavailable",
-                     Common::FS::PathToUTF8String(dir));
+                     BoundedForLog(Common::FS::PathToUTF8String(dir)));
             return nullptr;
         }
         *canonical = std::filesystem::canonical(dir, ec);
@@ -88,7 +134,8 @@ AssetSource MakeUserSource(std::filesystem::path dir) {
         static const auto real_fs = std::make_shared<FileSys::RealVfsFilesystem>();
         auto root =
             real_fs->OpenDirectory(Common::FS::PathToUTF8String(*canonical), FileSys::OpenMode::Read);
-        LOG_INFO(Core, "DSMod: user: folder {} {}", Common::FS::PathToUTF8String(*canonical),
+        LOG_INFO(Core, "DSMod: user: folder {} {}",
+                 BoundedForLog(Common::FS::PathToUTF8String(*canonical)),
                  root ? "opened" : "unavailable");
         return root;
     };
@@ -104,7 +151,28 @@ AssetSource MakeUserSource(std::filesystem::path dir) {
         std::error_code ec;
         const auto target =
             std::filesystem::canonical(*canonical / std::filesystem::path{path}, ec);
-        return !ec && IsWithin(*canonical, target);
+        if (ec || !IsWithin(*canonical, target)) {
+            return false;
+        }
+        // r115 (05-6): the type was never judged -- a FIFO (or
+        // other special) planted in the visible user folder
+        // canonicalises inside, reports size 0 past the cap, and
+        // the VFS read can block on it, hanging the asset
+        // worker (RealVfsFilesystem is not in this tree, so no
+        // O_NONBLOCK is assumed). Regular file only; this
+        // accept_path only ever gates file opens.
+        const auto status = std::filesystem::symlink_status(target, ec);
+        if (ec || status.type() != std::filesystem::file_type::regular) {
+            return false;
+        }
+        // r144 (05-1): a hard link planted in the visible folder
+        // canonicalises inside and is regular, yet its inode lives
+        // outside: Open read straight out of the user folder, the
+        // escape the symlink check above exists to stop. A hard
+        // link to an inside file is indistinguishable by path, so
+        // any second name refuses the file.
+        std::error_code link_ec;
+        return std::filesystem::hard_link_count(target, link_ec) == 1 && !link_ec;
     };
     return source;
 }

@@ -7,6 +7,11 @@
 // every field is within CharInfoRaw::Verify's ranges (SDK 4.4.0 sdk+0x1b68c8), so CharInfoAccessor::IsValid accepts it.
 #include "hle.h"
 #include <sys/stat.h>
+#include <stdatomic.h>
+#include <stdlib.h>   /* r125 (04-6): mkstemp */
+#include <unistd.h>   /* r125 (04-6): fsync/close */
+#include <fcntl.h>   /* r129 (04-3): open O_NOFOLLOW */
+size_t strnlen(const char *, size_t);   /* r201 (04-2) */
 
 uint64_t dm_entropy64(void);
 
@@ -84,17 +89,28 @@ static void mii_default(mii_charinfo *c, int gender, int index) {
 
 // The object keeps its service pointer at +0, which the constructor zeroes and the destructor releases through its vtable when set; the host never sets it
 HLE_FORCE_BIG("_ZN2nn3mii8Database10InitializeEv", "mii:u service; the host's database: the six default Miis, none of the console's own", Result, h_mii_Init, void *self) {   // big stack (LOG, fopen)
-    (void)self; LOG("mii: Database::Initialize (the six default Miis, none of the console's own)"); return RES_OK;
+    if (!self) return RES_FAIL;   /* r180 (04-10): exito sin objeto, como account/friends antes de r138/r159 */
+    LOG("mii: Database::Initialize (the six default Miis, none of the console's own)"); return RES_OK;
 }
-HLE_FORCE("_ZN2nn3mii8Database8FinalizeEv", "mii:u service; nothing to release", void, h_mii_Fin, void *self) { (void)self; }
-HLE_FORCE("_ZNK2nn3mii8Database11IsAvailableEv", "mii:u service; always available", int, h_mii_Avail, const void *self) { (void)self; return 1; }
-HLE_FORCE("_ZN2nn3mii8Database9IsUpdatedEi", "mii:u service; the empty database never changes", int, h_mii_Updated, void *self, int src) { (void)self; (void)src; return 0; }
-HLE_FORCE("_ZNK2nn3mii8Database14IsFullDatabaseEv", "mii:u service; empty, so not full", int, h_mii_Full, const void *self) { (void)self; return 0; }
+HLE_FORCE("_ZN2nn3mii8Database8FinalizeEv", "mii:u service; nothing to release", void, h_mii_Fin, void *self) { (void)self; { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8) LOG("[RED] mii::Database::Finalize: nothing to release on the host%s", self ? "" : " (no object)"); } } /* r187 (04-10) */
+HLE_FORCE("_ZNK2nn3mii8Database11IsAvailableEv", "mii:u service; always available", int, h_mii_Avail, const void *self) { return self != NULL; }   /* r180 (04-10) */
+static int mii_db(void); static _Atomic unsigned g_mii_gen, g_mii_seen;   // r103: Format/IsUpdated reales; r177 (04-10): int envolvia con UB tras 2^31 Format, unsigned envuelve definido
+HLE_FORCE_BIG("_ZN2nn3mii8Database9IsUpdatedEi", "mii:u service; whether the player's database changed", int, h_mii_Updated, void *self, int src) {
+    if (!self || (src & ~3) || !(src & 1)) return 0; mii_db();   /* r180 (04-10) */   /* r177 (04-6): bits ajenos (src=5) contaban como base; Get/GetCount los rechazan (r129/r135) */
+    /* r129 (04-4): g_mii_seen era global: un Database consumia la
+     * actualizacion y otro ya no la veia, y dos hilos competian por
+     * el mismo visto. Visto por hilo (cada Database vive en el suyo
+     * en la practica) con CAS para no perder una generacion. */
+    static _Thread_local unsigned seen_tls;   /* r177 (04-10) */
+    unsigned g = atomic_load(&g_mii_gen);
+    if (g != seen_tls) { seen_tls = g; atomic_store(&g_mii_seen, g); return 1; } return 0;
+}
+HLE_FORCE("_ZNK2nn3mii8Database14IsFullDatabaseEv", "mii:u service; empty, so not full", int, h_mii_Full, const void *self) { (void)self; { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8) LOG("[RED] mii::Database::IsFullDatabase: the host database is the default/player set, answering not full anyway%s", self ? "" : " (no object)"); } return 0; } /* r187 (04-10) */
 // the player's own Miis, made in the Android app's Settings › Miis (dev.peanuts.mii.MiiStore) and handed over as DM_MII_DB=<file>: "PNMII1\0\0", a u32
 // count, then that many 0x58-byte CharInfo records. They are the console's database (source 1): Database::Get lists them before the six default Miis, GetIndex and
 // UpdateLatest find them by create ID. A record that fails the ranges CharInfoRaw::Verify checks is skipped (a game's CharInfoAccessor::IsValid would refuse it)
 enum { MII_DB_MAX = 100 };
-static mii_charinfo g_mii_db[MII_DB_MAX]; static int g_mii_db_n;   // 0 until mii_db_load publishes it
+static mii_charinfo g_mii_db[MII_DB_MAX]; static _Atomic int g_mii_db_n;   // 0 until mii_db_load publishes it; r110: Format lo pone a 0 contra lectores de otros hilos
 static int mii_ok(const mii_charinfo *c) {
     static const struct { uint8_t off, max; } r[] = {
         {38, 3}, {39, 11}, {40, 1}, {41, 127}, {42, 127}, {43, 1}, {44, 3}, {45, 11}, {46, 9}, {47, 11}, {48, 11}, {49, 131}, {50, 99}, {51, 1},
@@ -108,75 +124,193 @@ static int mii_ok(const mii_charinfo *c) {
 }
 // loaded once under pthread_once (the array is complete before the count is published), only from the big-stack take-overs
 static pthread_once_t g_mii_once = PTHREAD_ONCE_INIT;
+/* r157 (04-7): DM_MII_DB sin recorte: " ruta\r\n" de env.txt abria
+ * otra ruta (carga vacia; Format escribia en el archivo con CRLF).
+ * Copia recortada, vacio = sin base; el llamante libera. */
+static char *mii_db_path(void) {
+    const char *e = getenv("DM_MII_DB");
+    if (e && strnlen(e, 4353) > 4352) return NULL;   /* r201 (04-2): recorte/strlen/malloc escaneaban y copiaban un env enorme entero por una ruta */
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+    size_t n = e ? strlen(e) : 0;
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    if (!n) return NULL;
+    char *copy = malloc(n + 1); if (copy) { memcpy(copy, e, n); copy[n] = 0; }
+    return copy;
+}
 static void mii_db_load(void) {
     int n_ok = 0;
-    const char *path = getenv("DM_MII_DB"); if (!path || !*path) { g_mii_db_n = 0; return; }
-    FILE *f = fopen(path, "rb"); if (!f) { if (errno != ENOENT) LOG("[RED] mii: cannot open DM_MII_DB %s: %s", path, strerror(errno)); g_mii_db_n = 0; return; }   // no file yet: no Miis of the player's
+    char *path = mii_db_path(); if (!path) { atomic_store_explicit(&g_mii_db_n, 0, memory_order_release); return; }
+    /* r150 (04-9): fopen sobre un FIFO colgaba la carga (como la
+     * foto de account r144); solo regular/no bloqueante. */
+    int mfd = open(path, O_RDONLY | O_NONBLOCK); struct stat mst;
+    if (mfd >= 0 && (fstat(mfd, &mst) || !S_ISREG(mst.st_mode))) { close(mfd); mfd = -1; errno = EINVAL; }
+    FILE *f = mfd >= 0 ? fdopen(mfd, "rb") : NULL;
+    if (!f) { int open_err = errno; if (mfd >= 0) close(mfd); if (open_err != ENOENT) {   /* r201 (04-10): close pisaba errno y el motivo logueado era el del cierre */ char clean[256]; size_t ci = 0; for (const char *q = path; *q && ci + 1 < sizeof clean; q++) clean[ci++] = (unsigned char)*q < 0x20 || (unsigned char)*q == 0x7f ? '?' : *q; clean[ci] = 0; LOG("[RED] mii: cannot open DM_MII_DB %s: %s", clean, strerror(open_err)); } free(path);   /* r201 (04-10) */ atomic_store_explicit(&g_mii_db_n, 0, memory_order_release); return; }   /* r129 (04-10); r157 (04-7) */
     uint8_t h[12]; uint32_t n = 0;
     if (fread(h, 1, 12, f) == 12 && !memcmp(h, "PNMII1\0\0", 8)) {
         memcpy(&n, h + 8, 4);
-        for (uint32_t i = 0; i < n && n_ok < MII_DB_MAX; i++) {
-            mii_charinfo c; if (fread(&c, 1, sizeof c, f) != sizeof c) break;
-            if (mii_ok(&c)) g_mii_db[n_ok++] = c; else LOG("[RED] mii: Mii %u of DM_MII_DB is out of range, skipped", i);
+        uint32_t i = 0;
+        int skipped_said = 0;   /* r226 (06-3): un archivo de fuera con millones de registros invalidos/duplicados logueaba uno por registro */
+        for (; i < n && n_ok < MII_DB_MAX; i++) {
+            mii_charinfo c;
+            if (fread(&c, 1, sizeof c, f) != sizeof c) { LOG("[RED] mii: DM_MII_DB ends inside Mii %u of %u", i, n); break; }
+            /* r225 (06-1): dos registros con el mismo create ID
+             * se listaban dos veces (la app los deduplica al
+             * decodificar y al guardar la base, pero el archivo
+             * puede venir de fuera): GetIndex/UpdateLatest solo
+             * ven el primero. Manda el primero, como alli. */
+            int dup = 0; for (int j = 0; j < n_ok; j++) if (!memcmp(g_mii_db[j].create_id, c.create_id, 16)) dup = 1;
+            if (dup) { if (skipped_said < 8) { skipped_said++; LOG("[RED] mii: Mii %u of DM_MII_DB repeats a create ID, skipped", i); } }
+            else if (mii_ok(&c)) g_mii_db[n_ok++] = c;
+            else if (skipped_said < 8) { skipped_said++; LOG("[RED] mii: Mii %u of DM_MII_DB is out of range, skipped", i); }
         }
-    } else LOG("[RED] mii: DM_MII_DB %s is not a Mii file", path);
-    fclose(f);
+        /* r118 (04-8): los registros validos tras el tope de 100 y
+         * los bytes sobrantes tras los n registros se ignoraban en
+         * silencio: la base cargada no era la del archivo y nadie
+         * lo sabia. Se dice en rojo; lo cargado no cambia. */
+        if (i < n) LOG("[RED] mii: DM_MII_DB has %u Miis, more than the %d the host keeps: the rest are not loaded", n, MII_DB_MAX);
+        else if (fgetc(f) != EOF) LOG("[RED] mii: DM_MII_DB has bytes after its %u Miis: ignored", n);
+    } else { char clean[256]; size_t ci = 0; for (const char *q = path; *q && ci + 1 < sizeof clean; q++) clean[ci++] = (unsigned char)*q < 0x20 || (unsigned char)*q == 0x7f ? '?' : *q; clean[ci] = 0; LOG("[RED] mii: DM_MII_DB %s is not a Mii file", clean); }   /* r129 (04-10) */
+    fclose(f); free(path);   /* r157 (04-7) */
     LOG("mii: %d of the player's own Miis (DM_MII_DB)", n_ok);
-    g_mii_db_n = n_ok;   // published last
+    atomic_store_explicit(&g_mii_db_n, n_ok, memory_order_release);   // published last (r110)
 }
-static int mii_db(void) { pthread_once(&g_mii_once, mii_db_load); return g_mii_db_n; }
-static int mii_db_find(const void *info) {
-    for (int i = 0; info && i < mii_db(); i++) if (!memcmp(g_mii_db[i].create_id, info, 16)) return i;
+static int mii_db(void) { pthread_once(&g_mii_once, mii_db_load); return atomic_load_explicit(&g_mii_db_n, memory_order_acquire); }   /* r110 */
+/* r118 (04-1): todo el servicio leia/escribia guest en sitio
+ * (memcmp del create ID, memcpy de cada CharInfo, *out directo):
+ * un buffer corto o al borde de pagina tumbaba el host en vez de
+ * responder un Result. Componer en host y copiar acotado. */
+static int mii_put(void *guest, const void *host, size_t len) { return guest && !plat_mem_write((uint64_t)(uintptr_t)guest, host, len); }
+static int mii_put_count(int *out, int k) { return mii_put(out, &k, sizeof k); }   /* r125 (04-6): exito sin out */
+static int mii_read_id(const void *info, uint8_t id[16]) { return info && !plat_mem_read((uint64_t)(uintptr_t)info, id, 16); }
+static int mii_db_find(const uint8_t id[16]) {
+    for (int i = 0; i < mii_db(); i++) if (!memcmp(g_mii_db[i].create_id, id, 16)) return i;
     return -1;
 }
 
 // Source flags: 1 the console's database (empty here), 2 the six default Miis every console has. Mario Kart 8 Deluxe asks for the defaults with room for 6 and never reads the count
 // (main+0x81e954): its boot-time list of Mii icons (main+0x419dc8) builds a head for each of the six, and zeroed entries failed the model's CharInfo check
 enum { MII_SRC_DATABASE = 1, MII_SRC_DEFAULT = 2, MII_DEFAULTS = 6 };
-static int mii_get(void *buf, int n, int src, size_t stride) {
-    int k = 0;
-    for (int i = 0; (src & MII_SRC_DATABASE) && buf && k < n && i < mii_db(); i++, k++) {   // the player's own Miis first (source 0 = database)
-        uint8_t *e = (uint8_t *)buf + (size_t)k * stride;
+static int mii_get(void *buf, int n, int src, size_t stride, int *err) {   /* r118 (04-1) */
+    int k = 0; *err = 0;
+    /* r129 (04-4): n negativo o src sin bits validos devolvia 0 con
+     * exito (el guest creia la base vacia). Error, como un buf malo. */
+    if (n < 0 || !(src & (MII_SRC_DATABASE | MII_SRC_DEFAULT)) || (src & ~(MII_SRC_DATABASE | MII_SRC_DEFAULT))) { *err = 1; return 0; }
+    if (n > 0 && !buf) { *err = 1; return 0; }   /* r135 (04-6): buf nulo con sitio pedido devolvia 0 con exito (base vacia) */
+    for (int i = 0; (src & MII_SRC_DATABASE) && buf && k < n && i < mii_db(); i++) {   // the player's own Miis first (source 0 = database)
+        uint8_t e[sizeof(mii_charinfo) + 4] = {0};
         memcpy(e, &g_mii_db[i], sizeof(mii_charinfo));
-        if (stride >= sizeof(mii_charinfo) + 4) { uint32_t source = 0; memcpy(e + sizeof(mii_charinfo), &source, 4); }
+        uint64_t da = (uint64_t)(uintptr_t)buf + (uint64_t)k * stride;   /* r177 (04-7): destino envolvia cerca de UINT64_MAX */
+        if (da < (uint64_t)(uintptr_t)buf || !mii_put((void *)(uintptr_t)da, e, stride)) { *err = 1; return k; }
+        k++;
     }
-    for (int d = 0; (src & MII_SRC_DEFAULT) && buf && k < n && d < MII_DEFAULTS; d++, k++) {
-        uint8_t *e = (uint8_t *)buf + (size_t)k * stride;
+    for (int d = 0; (src & MII_SRC_DEFAULT) && buf && k < n && d < MII_DEFAULTS; d++) {
+        uint8_t e[sizeof(mii_charinfo) + 4] = {0};
         mii_default((mii_charinfo *)e, d >= 3, d);
         if (stride >= sizeof(mii_charinfo) + 4) { uint32_t source = 1; memcpy(e + sizeof(mii_charinfo), &source, 4); }   // CharInfoElement: the CharInfo and its source (1 = default)
+        uint64_t da = (uint64_t)(uintptr_t)buf + (uint64_t)k * stride;   /* r177 (04-7) */
+        if (da < (uint64_t)(uintptr_t)buf || !mii_put((void *)(uintptr_t)da, e, stride)) { *err = 1; return k; }
+        k++;
     }
     return k;
 }
 HLE_FORCE_BIG("_ZNK2nn3mii8Database8GetCountEi", "mii:u service; the player's Miis and the six default Miis", int, h_mii_Count, const void *self, int src) {   // big stack (LOG, fopen)
-    (void)self; return (src & MII_SRC_DATABASE ? mii_db() : 0) + (src & MII_SRC_DEFAULT ? MII_DEFAULTS : 0);   // the player's Miis count too
+    (void)self;
+    /* r135 (04-7): src con bits ajenos (o sin ninguno) contaba como si
+     * fueran validos, mientras Get (mii_get, r129) lo rechaza: Count y
+     * Get no casaban. Sin src valido no hay cuenta: 0. */
+    if (!(src & (MII_SRC_DATABASE | MII_SRC_DEFAULT)) || (src & ~(MII_SRC_DATABASE | MII_SRC_DEFAULT))) return 0;
+    return (src & MII_SRC_DATABASE ? mii_db() : 0) + (src & MII_SRC_DEFAULT ? MII_DEFAULTS : 0);   // the player's Miis count too
 }
 HLE_FORCE_BIG("_ZN2nn3mii8Database3GetEPiPNS0_15CharInfoElementEii", "mii:u service; the six default Miis", Result, h_mii_GetE, void *self, int *out, void *buf, int n, int src) {   // big stack (LOG, fopen)
-    (void)self; int k = mii_get(buf, n, src, sizeof(mii_charinfo) + 4); if (out) *out = k; return RES_OK;
+    (void)self; int err; int k = mii_get(buf, n, src, sizeof(mii_charinfo) + 4, &err); return mii_put_count(out, k) && !err ? RES_OK : RES_FAIL;   /* r118 (04-1) */
 }
 HLE_FORCE_BIG("_ZN2nn3mii8Database3GetEPiPNS0_8CharInfoEii", "mii:u service; the six default Miis", Result, h_mii_Get, void *self, int *out, void *buf, int n, int src) {   // big stack (LOG, fopen)
-    (void)self; int k = mii_get(buf, n, src, sizeof(mii_charinfo)); if (out) *out = k; return RES_OK;
+    (void)self; int err; int k = mii_get(buf, n, src, sizeof(mii_charinfo), &err); return mii_put_count(out, k) && !err ? RES_OK : RES_FAIL;   /* r118 (04-1) */
 }
 HLE_FORCE_BIG("_ZNK2nn3mii8Database8GetIndexEPiRKNS0_8CharInfoE", "mii:u service; the player's Miis by create ID", Result, h_mii_Index, const void *self, int *out, const void *info) {   // big stack (LOG, fopen)
-    (void)self; int i = mii_db_find(info); if (out) *out = i; return i >= 0 ? RES_OK : MII_RES_NOT_FOUND;
+    (void)self; uint8_t id[16]; int i = mii_read_id(info, id) ? mii_db_find(id) : -1;   /* r118 (04-1) */
+    if (!mii_put_count(out, i)) return RES_FAIL;
+    return i >= 0 ? RES_OK : MII_RES_NOT_FOUND;
 }
 HLE_FORCE_BIG("_ZNK2nn3mii8Database12UpdateLatestEPNS0_8CharInfoEi", "mii:u service; the player's Miis by create ID", Result, h_mii_Latest, const void *self, void *info, int src) {   // big stack (LOG, fopen)
-    (void)self; int i = (src & MII_SRC_DATABASE) ? mii_db_find(info) : -1;   // a saved Mii of the player's comes back as it is now
-    if (i < 0) return MII_RES_NOT_FOUND;
-    memcpy(info, &g_mii_db[i], sizeof(mii_charinfo)); return RES_OK;
+    uint8_t id[16]; int have = mii_read_id(info, id);   /* r118 (04-1) */
+    (void)self; if (src & ~(MII_SRC_DATABASE | MII_SRC_DEFAULT)) return MII_RES_NOT_FOUND;   /* r177 (04-6): idem IsUpdated */
+    int i = have && (src & MII_SRC_DATABASE) ? mii_db_find(id) : -1;   // a saved Mii of the player's comes back as it is now
+    if (i >= 0) return mii_put(info, &g_mii_db[i], sizeof(mii_charinfo)) ? RES_OK : RES_FAIL;
+    /* r111: un Mii por defecto guardado (create ID fijo) no se
+     * encontraba con src de defaults: UpdateLatest solo buscaba en
+     * la base del jugador y devolvia NOT_FOUND. */
+    if ((src & MII_SRC_DEFAULT) && have)
+        for (int d = 0; d < MII_DEFAULTS; d++) {
+            mii_charinfo c; mii_default(&c, d >= 3, d);
+            if (!memcmp(c.create_id, id, 16)) return mii_put(info, &c, sizeof c) ? RES_OK : RES_FAIL;   /* r118 (04-1) */
+        }
+    return MII_RES_NOT_FOUND;
 }
 // RandomDesc {age, gender, race}: gender 0 male, 1 female, 2 either. The host's "random" Mii is the default one of that gender
 HLE_FORCE("_ZN2nn3mii8Database11BuildRandomEPNS0_8CharInfoERKNS0_10RandomDescE", "mii:u service; the default Mii", Result, h_mii_Random, void *self, mii_charinfo *out, const int *desc) {
-    (void)self; if (!out) return MII_RES_NOT_FOUND; mii_default(out, desc ? desc[1] : 0, -1); return RES_OK;
+    (void)self; if (!out) return MII_RES_NOT_FOUND;
+    /* r129 (04-4): desc nulo/ilegible fabricaba un Mii por defecto
+     * con exito. Sin desc legible no hay BuildRandom. */
+    int d[3] = {0, 0, 0}; if (!desc || plat_mem_read((uint64_t)(uintptr_t)desc, d, sizeof d)) return RES_FAIL;
+    if (d[1] < 0 || d[1] > 2) return RES_FAIL;   /* r166 (04-10): gender fuera de 0/1/2 fabricaba un Mii masculino con exito */
+    /* r135 (04-8): gender 2 (either) caia siempre en masculino
+     * (gender==1 en mii_default); either es al azar, como el create ID. */
+    mii_charinfo c; mii_default(&c, d[1] == 2 ? (int)(dm_entropy64() & 1) : d[1], -1);
+    return mii_put(out, &c, sizeof c) ? RES_OK : RES_FAIL;
 }
 HLE_FORCE("_ZNK2nn3mii8Database12BuildDefaultEPNS0_8CharInfoEi", "mii:u service; default Mii <index>", Result, h_mii_Default, const void *self, mii_charinfo *out, int index) {
-    (void)self; if (!out) return MII_RES_NOT_FOUND; mii_default(out, index >= 3, index < 0 || index >= MII_DEFAULTS ? 0 : index); return RES_OK;
+    (void)self; if (!out) return MII_RES_NOT_FOUND;
+    mii_charinfo c; mii_default(&c, index >= 3, index < 0 || index >= MII_DEFAULTS ? 0 : index);   /* r118 (04-1) */
+    return mii_put(out, &c, sizeof c) ? RES_OK : RES_FAIL;
 }
-HLE_FORCE("_ZN2nn3mii8Database6FormatEv", "mii:u service; the database is already empty", Result, h_mii_Format, void *self) { (void)self; return RES_OK; }
+HLE_FORCE_BIG("_ZN2nn3mii8Database6FormatEv", "mii:u service; empties the player's database", Result, h_mii_Format, void *self) {
+    (void)self; mii_db();
+    /* r112: se vaciaba en memoria (y subia la generacion) antes de
+     * escribir el archivo: si la escritura fallaba, la sesion quedaba
+     * sin Miis pero el archivo viejo resucitaba al siguiente arranque,
+     * y un fwrite a medias dejaba el archivo truncado. Primero el
+     * archivo, atomico por temporal+rename; luego la memoria. */
+    char *path = mii_db_path();   /* r157 (04-7) */
+    if (path) {
+        /* r125 (04-6): el temporal era predecible (<path>.tmp) y
+         * fopen lo seguia si era un symlink plantado, truncando su
+         * destino. mkstemp junto al destino, como save_sync. */
+        size_t plen = strlen(path);
+        char *tmp = malloc(plen + 8); if (!tmp) { free(path); return RES_FAIL; }   /* r157 (04-7) */
+        memcpy(tmp, path, plen); memcpy(tmp + plen, ".XXXXXX", 8);
+        int fd = mkstemp(tmp);
+        FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+        int ok = f != NULL;
+        if (ok) { uint8_t h[12] = {'P','N','M','I','I','1',0,0,0,0,0,0}; ok = fwrite(h, 1, 12, f) == 12 && !fflush(f) && !fsync(fileno(f)); if (fclose(f)) ok = 0; }
+        else if (fd >= 0) close(fd);
+        int renamed = 0;
+        if (ok && rename(tmp, path)) ok = 0; else if (ok) renamed = 1;
+        /* r227 (06-4): rename sin fsync de la carpeta: un
+         * corte de luz podia resucitar la base vieja tras un
+         * Format dado por bueno, como el fetch de r119. */
+        if (ok) {
+            char *slash = strrchr(path, '/');
+            if (slash && slash != path) *slash = 0;
+            int dfd = open(!slash ? "." : slash == path ? "/" : path, O_RDONLY);
+            if (slash && slash != path) *slash = '/';
+            if (dfd < 0 || fsync(dfd)) ok = 0;
+            if (dfd >= 0 && close(dfd)) ok = 0;
+        }
+        if (!ok && !renamed) remove(tmp);
+        free(tmp);
+        if (!ok) { free(path); return RES_FAIL; }
+    }
+    free(path);   /* r157 (04-7) */
+    atomic_store_explicit(&g_mii_db_n, 0, memory_order_release);   /* r110 */ atomic_fetch_add(&g_mii_gen, 1);   // r103: Format no borraba
+    return RES_OK;
+}
 HLE_FORCE_BIG("_ZN2nn3mii8Database6ImportEPKvm", "mii:u service; importing needs the system's test mode", Result, h_mii_Import, void *self, const void *p, size_t n) {   // big stack (LOG, fopen)
-    (void)self; (void)p; LOG("[RED] mii: Database::Import of %zu bytes refused (the host has no test mode)", n); return MII_RES_TEST_MODE;
+    (void)self; (void)p; { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-6): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] mii: Database::Import of %zu bytes refused (the host has no test mode)", n); } return MII_RES_TEST_MODE;   /* r151 (04-4) */
 }
 HLE_FORCE_BIG("_ZNK2nn3mii8Database6ExportEPvm", "mii:u service; nothing to export", Result, h_mii_Export, const void *self, void *p, size_t n) {   // big stack (LOG, fopen)
-    (void)self; (void)p; (void)n; LOG("[RED] mii: Database::Export refused"); return MII_RES_TEST_MODE;
+    (void)self; (void)p; (void)n; { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-6): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] mii: Database::Export refused"); } return MII_RES_TEST_MODE;   /* r151 (04-4) */
 }
 // MiiModel system data (0100000000000802) stand-in. The Mii rendering code an application links (Mario Kart 8 Deluxe 4.0.0: main+0x8f1400..+0x8fc000) reads one texture file
 // (NXTexture{Low,Mid}{Linear,SRGB}.dat) and one shape file (Shape{Mid,High}.dat) whole and builds each part of a head from them; the firmware's files are not the host's to ship, so it writes
@@ -209,7 +343,15 @@ static int mii_write(const char *dir, const char *name, int parts, size_t size) 
     char p[1280];
     // r85: a truncated path wrote the stand-in to a different (wrong) file.
     if (!dir || !name || snprintf(p, sizeof p, "%s/%s", dir, name) >= (int)sizeof p) return 0;
-    uint8_t *b = calloc(1, size); FILE *f = fopen(p, "wb");
+    /* r129 (04-3): fopen("wb") seguia un symlink plantado y truncaba
+     * su destino. O_NOFOLLOW: un enlace en el nombre final no se
+     * sigue (el directorio es del front-end, pero el patron ya se
+     * corrigio en los dumps). */
+    uint8_t *b = calloc(1, size);
+    if (!b) { LOG("[RED] mii: cannot write the MiiModel stand-in %s", p); return 0; }   /* r157 (04-8): sin memoria se truncaba igual el archivo anterior */
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);   /* r174 (04-5): un FIFO en el nombre del stand-in colgaba mii_write sin lector */
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (fd >= 0 && !f) close(fd);
     for (int i = 0; b && i < parts; i++) { uint32_t page = 0x1000; memcpy(b + 0xc + 4 * i, &page, 4); memcpy(b + 0xc + 4 * parts + 4 * i, &page, 4); }
     if (b && parts == 12) mii_shapes(b);
     int ok = b && f && fwrite(b, 1, size, f) == size;
@@ -219,20 +361,34 @@ static int mii_write(const char *dir, const char *name, int parts, size_t size) 
     return ok;
 }
 int dm_mii_standin(const char *dir) {   // written once per process (the query and the mount both ask), so a host with another layout never leaves old files behind
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static int done;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static int done; static char done_dir[1024]; static uint64_t failed_until_ns;
     pthread_mutex_lock(&mu);
-    if (done) { pthread_mutex_unlock(&mu); return done > 0; }
+    /* r110: done no recordaba el directorio: una segunda llamada con
+     * otro dir devolvia exito sin escribir nada alli (y un fallo en
+     * un dir vetaba para siempre otro dir bueno). */
+    /* r242 (04-3): el fallo en el mismo dir si quedaba vetado
+     * para siempre (done=-1): una escritura parcial (disco
+     * lleno transitorio, 3 de 6 archivos) dejaba el stand-in
+     * incompleto y MountSystemData fallaba hasta reiniciar
+     * aunque el siguiente montaje ya pudiera escribir. El
+     * fallo caduca al minuto; el exito sigue una vez. */
+    if (done > 0 && dir && !strcmp(done_dir, dir)) { pthread_mutex_unlock(&mu); return 1; }
+    if (done < 0 && dir && !strcmp(done_dir, dir) && plat_clock_ns(CLOCK_MONOTONIC) < failed_until_ns) { pthread_mutex_unlock(&mu); return 0; }
     if (!dir || !*dir) { pthread_mutex_unlock(&mu); return 0; }   // r85: strlcpy(NULL)
     char p[1024];
     if (strlcpy(p, dir, sizeof p) >= sizeof p) { pthread_mutex_unlock(&mu); return 0; }   // r85: mkdir'd a truncated dir, wrote into the real one
     for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0755); *s = '/'; }
     mkdir(p, 0755);
+    /* r129 (04-3): si el directorio final es un symlink plantado, los
+     * stand-ins caian fuera del directorio del front-end. */
+    { struct stat st; if (lstat(p, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] mii: MiiModel stand-in directory %s is not a directory", p); pthread_mutex_unlock(&mu); return 0; } }
     static const char *tex[] = {"NXTextureLowLinear.dat", "NXTextureLowSRGB.dat", "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat"}, *shape[] = {"ShapeMid.dat", "ShapeHigh.dat"};
     int ok = 1;
     for (int i = 0; i < 4; i++) ok &= mii_write(dir, tex[i], 11, MII_TEX_SIZE);
     for (int i = 0; i < 2; i++) ok &= mii_write(dir, shape[i], 12, MII_SHAPE_SIZE);
     LOG("mii: MiiModel system data is the host's stand-in (no textures, every shape one degenerate triangle: Mii heads draw nothing) in %s", dir);
-    done = ok ? 1 : -1;
+    done = ok ? 1 : -1; strlcpy(done_dir, dir, sizeof done_dir);   /* r110 */
+    if (!ok) failed_until_ns = plat_clock_ns(CLOCK_MONOTONIC) + 60000000000ull;   /* r242 (04-3) */
     pthread_mutex_unlock(&mu);
     return ok;
 }

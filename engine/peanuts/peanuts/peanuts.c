@@ -52,6 +52,7 @@ static void rt_tick(void);   // the companion runtime, below
 static PnRt *_Atomic g_rt;   // set once (rt_start, on the presenting thread); read by the tick thread, the page's UI thread (touch, presence) and the lifecycle's thread
 static void rt_ui_publish(void *u, uint32_t w, uint32_t h, const uint32_t *px);
 static void rt_ui_publish_partial(void *u, uint32_t w, uint32_t h, const uint32_t *px, const int32_t r[4]);
+static void rt_ui_clear(void *u);   // r103: mirror page / runtime teardown (below, with the publishes)
 
 static chain_t g_chains[MAX_CHAINS];
 static int g_nchains;
@@ -333,6 +334,9 @@ void peanuts_tick(void) {
 #if defined(__APPLE__)
 #define ANDROID_LOG_INFO 4
 #define ANDROID_LOG_WARN 5
+#ifndef ANDROID_LOG_ERROR
+#define ANDROID_LOG_ERROR 6   /* r210 (05-1): usado abajo (rt_log, tick thread) y la rama Apple no lo definia: identificador no declarado en iOS; 6 es su valor en android/log.h */
+#endif
 #define __android_log_print(prio, tag, ...) fprintf(stderr, "[%s] ", tag), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr)
 #else
 #include <android/log.h>
@@ -349,6 +353,7 @@ void peanuts_tick(void) {
 static int g_rt_tried;
 static pn_nup *g_nup;   // the .nup RomFS layers behind the runtime's "romfs:" (for the process's life, as the runtime is)
 static uint32_t *g_frame; static uint32_t g_frame_w, g_frame_h; static int g_frame_new;
+static uint32_t g_frame_src_w, g_frame_src_h;   // r104: the runtime's own size, before any downscale for the panel (rt_ui_rect)
 static pthread_mutex_t g_frame_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // Guest memory for the runtime. Guest VA == host VA, so a read inside a mapped readable range is a memcpy; the ranges (the guest block's readable regions and the modules,
@@ -682,6 +687,14 @@ static void rt_log(int level, const char *where, const char *msg) {
     __android_log_print(level >= 4 ? ANDROID_LOG_ERROR : level == 3 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "peanuts", "[rt] %s: %s", where ? where : "", msg ? msg : "");
 }
 
+// r207 (05-1): the nxhost_peanuts_* below are looked up by dlsym from Swift
+// (CompanionRuntime) and the engine builds -fvisibility=hidden: without
+// visibility("default") they stayed private-extern, out of the export trie,
+// and dlsym returned NULL despite the -Wl,-u/-exported_symbol roots (a hidden
+// symbol cannot be exported), as peanuts_amiibo.c already recorded for its
+// four. The companion panel therefore never saw state/frame/touch/haptic.
+#define PN_HOST_API __attribute__((visibility("default")))
+
 // ---- haptics: the runtime's pulse (amplitude/ms/respect_system/kind), polled by dev.peanuts.Bridge.haptic() and played on the second screen's view/vibrator ----
 static pthread_mutex_t g_haptic_mu = PTHREAD_MUTEX_INITIALIZER;
 static float g_haptic_amp; static int g_haptic_ms, g_haptic_respect, g_haptic_kind, g_haptic_pending;
@@ -691,7 +704,7 @@ static void rt_haptic(void *u, float amplitude_0_1, uint32_t ms, int respect_sys
     g_haptic_amp = amplitude_0_1; g_haptic_ms = (int)ms; g_haptic_respect = respect_system; g_haptic_kind = kind; g_haptic_pending = 1;   // latest wins: the runtime itself allows at most one per tick
     pthread_mutex_unlock(&g_haptic_mu);
 }
-int nxhost_peanuts_haptic(float *amplitude, int *ms, int *respect_system, int *kind) {
+PN_HOST_API int nxhost_peanuts_haptic(float *amplitude, int *ms, int *respect_system, int *kind) {
     int got;
     pthread_mutex_lock(&g_haptic_mu);
     got = g_haptic_pending;
@@ -706,7 +719,14 @@ int nxhost_peanuts_haptic(float *amplitude, int *ms, int *respect_system, int *k
 
 // ---- rt_state: whether a companion is on second-screen duty (dev.peanuts.Companion gates taking the second display on this) ----
 static _Atomic int g_rt_state;   // 0 pending, 1 loaded, 2 no package, 3 pn_rt_create refused
-int nxhost_peanuts_rt_state(void) { return atomic_load(&g_rt_state); }
+PN_HOST_API int nxhost_peanuts_rt_state(void) { return atomic_load(&g_rt_state); }
+// r103: the title the loaded companion belongs to (the running title when known, else the
+// package's own), 0 until a package is found. The frame below is a process global with no
+// owner; the iOS preview of another game read and touched the previous game's page for as
+// long as the process lived (the frame no longer expires, r102). The panel now asks whose
+// frame it is before painting or touching it.
+static _Atomic uint64_t g_rt_title;
+PN_HOST_API uint64_t nxhost_peanuts_rt_title(void) { return atomic_load(&g_rt_title); }
 
 // The running title: the profile's program ID (game.tsv program_id, which is the title ID in every profile). The pack folder's name could not tell it for a
 // code-mod build (<build>/<title ID>/mod-<hash>/pack: 0, so another title's package could load and <title ID>-work/peanuts was not searched). Without a profile
@@ -748,30 +768,88 @@ static int rt_pkgdir_suffix(const char *name, const char *suf) {
 
 // One root, one pass; allow_old lets the second (fallback-only) pass accept a "<pkg>.old" match, logging that it fell back. ".new" is never accepted, in
 // either pass - it may still be being written.
+static int rt_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int rt_scan_root(const char *root, uint64_t want, int allow_old, char *dir, size_t n, uint64_t *title) {
     DIR *d = opendir(root);
     if (!d) return 0;
+    // r103: readdir() order is filesystem order, i.e. random, and could change when the app
+    // is copied/restored: two live packages for the same title in one root competed by
+    // chance, while Discover and the load plan both sort by name before choosing. Collect
+    // the candidates and take them in name order, in both passes, as they do; which
+    // packages are eligible does not change.
+    char **names = NULL; size_t nnames = 0, cap = 0, examined = 0;
     struct dirent *e;
     while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;   // not children: hijosRaiz never sees them either
+        // r107 (05-2): the same 4,096 cap the app puts on the root's children (hijosRaiz). Without it a visible
+        // root with hundreds of thousands of folders was duplicated and sorted whole at every launch, and
+        // every candidate's manifest opened; past the cap the scan is truncated and says so.
+        // r108 (05-1): every child examined counts, skipped ones too: dotfiles and ".new" strays
+        // continued before the cap, so a root with millions of them was walked whole at every
+        // launch (twice, both passes) and the truncation was never logged.
+        if (examined >= 4096) { __android_log_print(ANDROID_LOG_WARN, "peanuts", "companion root %s has more than 4096 children: only the first 4096 are examined", root); break; }
+        examined++;
         if (e->d_name[0] == '.') continue;   // skips dotfiles and the ".peanuts-versions" archive, never the active package
         if (rt_pkgdir_suffix(e->d_name, ".new")) continue;   // never - an install/switch may still be writing into it
-        int is_old = rt_pkgdir_suffix(e->d_name, ".old");
-        if (is_old && !allow_old) continue;   // a stray from a killed swap - the first pass skips it, the fallback pass (below) accepts it
-        char manifest[768]; snprintf(manifest, sizeof manifest, "%s/%s/dualscreen/manifest.json", root, e->d_name);
+        if (rt_pkgdir_suffix(e->d_name, ".old") && !allow_old) continue;   // a stray from a killed swap - the first pass skips it, the fallback pass accepts it
+        if (nnames == cap) {
+            cap = cap ? cap * 2 : 16;
+            char **grown = realloc(names, cap * sizeof *names);
+            if (!grown) break;   // out of memory: choose among what was collected, still in name order
+            names = grown;
+        }
+        names[nnames] = strdup(e->d_name);
+        if (names[nnames]) nnames++;
+    }
+    closedir(d);
+    if (nnames > 1) qsort(names, nnames, sizeof *names, rt_name_cmp);
+    int found = 0;
+    for (size_t i = 0; i < nnames && !found; i++) {
+        int is_old = rt_pkgdir_suffix(names[i], ".old");
+        // r107 (05-4): a symlinked candidate (or a symlinked manifest) is not the package, as the app
+        // already judges it (esDeEste excludes links): fopen followed it and loaded a package from
+        // outside packs/peanuts that the app never showed as installed and "quitar" only unlinked.
+        char cand[768]; struct stat cst;
+        if (snprintf(cand, sizeof cand, "%s/%s", root, names[i]) >= (int)sizeof cand || lstat(cand, &cst) || !S_ISDIR(cst.st_mode)) continue;
+        // r108 (05-2): dualscreen itself must be a real folder too. lstat of the manifest
+        // does not follow the last component but does follow intermediates, so a real
+        // package folder whose dualscreen linked elsewhere loaded pages and data from
+        // outside the root while the app showed it as a normal install.
+        if (snprintf(cand, sizeof cand, "%s/%s/dualscreen", root, names[i]) >= (int)sizeof cand || lstat(cand, &cst) || !S_ISDIR(cst.st_mode)) continue;
+        char manifest[768];
+        if (snprintf(manifest, sizeof manifest, "%s/%s/dualscreen/manifest.json", root, names[i]) >= (int)sizeof manifest || lstat(manifest, &cst) || !S_ISREG(cst.st_mode)) continue;
         FILE *f = fopen(manifest, "r");
         if (!f) continue;
         char head[4096] = {0}; size_t got = fread(head, 1, sizeof head - 1, f); fclose(f); (void)got;
         uint64_t t = 0; const char *ts = strstr(head, "\"title_id\"");
-        if (ts) { ts = strchr(ts + 10, '"'); if (ts) t = strtoull(ts + 1, NULL, 16); }
-        if (want && t != want) { __android_log_print(ANDROID_LOG_INFO, "peanuts", "companion package %s/%s is for title %016" PRIx64 ", not %016" PRIx64 ": passed over", root, e->d_name, t, want); continue; }
+        if (ts) { ts = strchr(ts + 10, '"'); }
+        if (ts) {
+            // As the app reads it (r105, 05-7): Java blanks,
+            // an optional 0x and at most 16 hex digits.
+            // strtoull also took a sign and every digit, so
+            // a 17-digit title_id overflowed here and the
+            // package the app showed installed never loaded.
+            const char *p = ts + 1;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '\f' || *p == '\r'
+                   || *p == 0x1c || *p == 0x1d || *p == 0x1e || *p == 0x1f) p++;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+            for (int d = 0; d < 16; d++, p++) {
+                int v = (*p >= '0' && *p <= '9') ? *p - '0'
+                      : (*p >= 'a' && *p <= 'f') ? *p - 'a' + 10
+                      : (*p >= 'A' && *p <= 'F') ? *p - 'A' + 10 : -1;
+                if (v < 0) break;
+                t = t * 16 + (uint64_t)v;
+            }
+        }
+        if (want && t != want) { __android_log_print(ANDROID_LOG_INFO, "peanuts", "companion package %s/%s is for title %016" PRIx64 ", not %016" PRIx64 ": passed over", root, names[i], t, want); continue; }
         *title = t;
-        snprintf(dir, n, "%s/%s", root, e->d_name);
+        snprintf(dir, n, "%s/%s", root, names[i]);
         if (is_old) __android_log_print(ANDROID_LOG_WARN, "peanuts", "no active companion package for title %016" PRIx64 "; falling back to the parked previous version %s (a swap was interrupted before it finished)", want, dir);
-        closedir(d);
-        return 1;
+        found = 1;
     }
-    closedir(d);
-    return 0;
+    for (size_t i = 0; i < nnames; i++) free(names[i]);
+    free(names);
+    return found;
 }
 static int rt_find_package(char *dir, size_t n, uint64_t *title) {
     uint64_t want = rt_running_title();
@@ -832,7 +910,15 @@ static _Atomic int g_present_told = 1, g_rt_suspended;
 static _Atomic int g_panel_w, g_panel_h;   // the page view's size in pixels as the launcher told it (0: not told), any thread
 static _Atomic int64_t g_page_asked_ms;
 void peanuts_lifecycle(int suspended) {   // android/input_android.c suspend_apply: after the game was told to stop, and before it runs again
-    atomic_store(&g_rt_suspended, suspended != 0);
+    /* r218 (05-1): reaplicar la pausa manual al volver de fondo
+     * (VentanaJuego: inactive y otra vez active) llamaba aqui dos
+     * veces con el mismo estado y cada llamada movia la epoch del
+     * mailbox un paso mas, aunque la pausa no hubiera cambiado:
+     * la epoch solo se mueve en el cambio, como en Eden. Una
+     * suspension anterior a que exista el runtime ya dejo el
+     * estado puesto y su epoch nace con el helper; la reanudacion
+     * la mueve. */
+    if (atomic_exchange(&g_rt_suspended, suspended != 0) == (suspended != 0)) return;
     if (g_rt) pn_rt_lifecycle(g_rt, suspended);   // the mailbox epoch moves on at both, as on Eden
 }
 
@@ -854,6 +940,7 @@ static void rt_start(void) {
         atomic_store(&g_rt_state, 2);
         return;
     }
+    { uint64_t want = rt_running_title(); atomic_store(&g_rt_title, want ? want : title); }   // r103: whose frame this process holds (above)
     // The runtime's romfs root: the game's base RomFS folder (an update's folder is only its overlay: a few changed files). DM_ROMFS names the running version's folder,
     // <game>/updates/<v>/romfs or <game>/base/romfs. For a .nup ("<game>.nup:update/<v>/romfs") the container is read in place through the provider callbacks
     // (peanuts_nup.c): the named package's RomFS, the container's base package under it
@@ -892,12 +979,100 @@ static void rt_start(void) {
     static char data_dir[768];
     const char *aoc = getenv("DM_AOC_DIR");
     if (aoc) {
-        const char *a = strstr(aoc, "/aoc/");
-        if (a) snprintf(data_dir, sizeof data_dir, "%.*s/peanuts-rt", (int)(a - aoc), aoc);
+        /* r102: the iOS front mounts DLC in aoc/<title>, aoc-real/<title> (aoc/ was a symlink)
+         * or aoc-vacio/<title> (nothing mounted); only the first contains "/aoc/", so the other
+         * two sent the runtime to $DM_TEMP/peanuts-rt and the persisted flags / "user:" assets
+         * reset whenever the mount changed. The private folder is the same in all three: the
+         * marker whose rest is exactly one component (the title) names it. */
+        static const char *const marks[] = {"/aoc/", "/aoc-real/", "/aoc-vacio/"};
+        for (size_t i = 0; i < sizeof marks / sizeof *marks && !data_dir[0]; i++) {
+            for (const char *a = aoc; (a = strstr(a, marks[i])) != NULL; a++) {
+                const char *rest = a + strlen(marks[i]);
+                if (*rest && !strchr(rest, '/')) {
+                    if (snprintf(data_dir, sizeof data_dir, "%.*s/peanuts-rt", (int)(a - aoc), aoc) >= (int)sizeof data_dir) data_dir[0] = 0;
+                    break;
+                }
+            }
+        }
     }
-    if (!data_dir[0]) snprintf(data_dir, sizeof data_dir, "%s/peanuts-rt", getenv("DM_TEMP") ? getenv("DM_TEMP") : "/data/local/tmp");
-    mkdir(data_dir, 0700);
-    c.data_dir = data_dir;
+    if (!data_dir[0]) {
+        const char *tmp = getenv("DM_TEMP");
+#if defined(__APPLE__)
+        /* No Android fallback path on Apple: with no DM_TEMP the runtime's own temp default
+         * (pn_rt_create) is used instead of a folder that cannot exist here. */
+        if (tmp && snprintf(data_dir, sizeof data_dir, "%s/peanuts-rt", tmp) >= (int)sizeof data_dir) data_dir[0] = 0;
+#else
+        snprintf(data_dir, sizeof data_dir, "%s/peanuts-rt", tmp ? tmp : "/data/local/tmp");
+#endif
+    }
+    if (data_dir[0]) mkdir(data_dir, 0700);
+    /* r102 migration: flags a previous iOS run persisted under the old $DM_TEMP/peanuts-rt
+     * (aoc-real/aoc-vacio mounts) move to the stable folder, this title's subtree only
+     * (dualscreen/persist/<TITLE>, mod_persist.cpp), and only when the stable one has none:
+     * nothing already there is overwritten.
+     * r103: a failed rename used to be silent and final -- the runtime then created the
+     * stable file on its first flag change, the "target does not exist" condition never
+     * held again, and the old flags were orphaned with nothing in the log. Now the failure
+     * is logged with errno and the merge is per file: whatever the stable folder lacks is
+     * moved over (never overwriting), on this start and on later ones, so a target created
+     * after a failed attempt no longer strands the rest. */
+    { const char *tmp = getenv("DM_TEMP");
+      char legacy[900], target[900], parent[900];
+      struct stat st;
+      if (tmp && data_dir[0] && title &&
+          snprintf(legacy, sizeof legacy, "%s/peanuts-rt/dualscreen/persist/%016" PRIX64, tmp, title) < (int)sizeof legacy &&
+          snprintf(target, sizeof target, "%s/dualscreen/persist/%016" PRIX64, data_dir, title) < (int)sizeof target &&
+          strcmp(legacy, target) && !stat(legacy, &st) && S_ISDIR(st.st_mode)) {
+          if (snprintf(parent, sizeof parent, "%s/dualscreen", data_dir) < (int)sizeof parent) mkdir(parent, 0700);
+          if (snprintf(parent, sizeof parent, "%s/dualscreen/persist", data_dir) < (int)sizeof parent) mkdir(parent, 0700);
+          if (stat(target, &st)) {
+              if (!rename(legacy, target)) LOG("[peanuts] companion: persisted flags moved from the old temp folder to %s", target);
+              else LOG("[peanuts] companion: persisted flags could not move from %s to %s (%s); merging what is missing instead", legacy, target, strerror(errno));
+          }
+          if (!stat(legacy, &st) && S_ISDIR(st.st_mode)) {   // still there: the whole-folder move failed, or the target already existed
+              if (mkdir(target, 0700) && errno != EEXIST) {
+                  LOG("[peanuts] companion: persisted flags stay in %s: cannot make %s (%s)", legacy, target, strerror(errno));
+              } else if (!stat(target, &st) && S_ISDIR(st.st_mode)) {
+                  DIR *d = opendir(legacy);
+                  int moved = 0, kept = 0, failed = 0;
+                  struct dirent *e;
+                  while (d && (e = readdir(d))) {
+                      if (e->d_name[0] == '.') continue;
+                      char from[1100], to[1100];
+                      if (snprintf(from, sizeof from, "%s/%s", legacy, e->d_name) >= (int)sizeof from ||
+                          snprintf(to, sizeof to, "%s/%s", target, e->d_name) >= (int)sizeof to) { failed++; continue; }
+                      struct stat fst;
+                      if (!stat(to, &fst)) { kept++; continue; }   // the stable copy wins; the old one stays where it is, said below
+                      if (!rename(from, to)) moved++;
+                      else { failed++; LOG("[peanuts] companion: persisted flags %s could not move to %s (%s)", from, to, strerror(errno)); }
+                  }
+                  if (d) closedir(d);
+                  if (moved || kept || failed)
+                      LOG("[peanuts] companion: persisted flags merged from the old temp folder into %s (%d moved, %d already there and kept, %d failed)", target, moved, kept, failed);
+                  /* r104: once merged without failures the legacy folder is retired aside, out of
+                   * the path this merge looks at. Left in place it was re-merged at every start
+                   * (the same log line each time), and if a stable file later disappeared without
+                   * the runtime recreating it (Restore sets a malformed one aside), the old legacy
+                   * copy moved back over the player's newer state. A failed merge keeps the
+                   * folder for the next start's retry, as r103 left it. */
+                  if (d && !failed) {
+                      char aside[1100];
+                      int retired = 0;
+                      for (int n = 0; n < 100 && !retired; n++) {
+                          if (snprintf(aside, sizeof aside, n ? "%s.migrado-%d" : "%s.migrado", legacy, n) >= (int)sizeof aside) break;
+                          struct stat ast;
+                          if (!stat(aside, &ast)) continue;   // never overwrite an earlier retirement
+                          retired = !rename(legacy, aside);
+                      }
+                      if (retired) LOG("[peanuts] companion: old persisted flags folder retired to %s", aside);
+                      else LOG("[peanuts] companion: old persisted flags folder %s could not be retired (%s); it will be merged again next start", legacy, strerror(errno));
+                  }
+              } else {
+                  LOG("[peanuts] companion: persisted flags stay in %s: %s is not a folder", legacy, target);
+              }
+          }
+      } }
+    c.data_dir = data_dir[0] ? data_dir : NULL;
     // The save folder of the user the game starts with (upstream's users, Settings › Users: the first user's is DM_SAVE, another's DM_SAVE_user_<uid>,
     // hle_account.c). A game that lets the player pick another user later, in its own selector, still shows the companion the starting user's save
     c.save_dir = getenv("DM_SAVE");
@@ -909,6 +1084,7 @@ static void rt_start(void) {
     c.memory.read = rt_mem_read; c.memory.write = rt_mem_write; c.memory.pointer_at = rt_mem_pointer; c.memory.heap_range = rt_heap_range;
     c.pad.set_button = rt_pad_button; c.pad.set_stick = rt_pad_stick; c.pad.read = rt_pad_read;
     c.ui.publish_ui = rt_ui_publish; c.ui.publish_ui_partial = rt_ui_publish_partial;
+    c.ui.clear_ui = rt_ui_clear;   // r103: a mirror page (and runtime teardown) clears the UI; without this the previous page stayed painted and touchable in the iOS panel for ever (the frame no longer expires, r102)
     c.haptics.pulse = rt_haptic;
     c.helper.code_rewritten = rt_code_rewritten; c.helper.slot18_offset = (uint32_t)plat_slot_key_entry(PLAT_SLOT_K18); c.helper.code_block = rt_code_block; c.helper.text_end = m->text_end;   // a package's load plan: rt/peanuts_helper.cpp
     static char sites[900];
@@ -927,9 +1103,37 @@ static void rt_start(void) {
 // into the page buffer, so the page's poll copies as is and a moving marker costs its rectangle, not the whole page
 static inline uint32_t swz(uint32_t p) { return (p & 0xff00ff00u) | ((p >> 16) & 0xffu) | ((p & 0xffu) << 16); }
 static void rt_ui_rect(uint32_t w, uint32_t h, const uint32_t *px, int x0, int y0, int rw, int rh) {
+    if (!w || !h || !px) return;
+    /* r104: a canvas over the panel's cap (4096 a side, 4,194,304 px in CompanionRuntime.frame)
+     * was stored whole here and then discarded in silence by Swift: statistics for ever with
+     * "Companion en el panel", no page and no touches, while the runtime kept drawing it. The
+     * manifest caps a side (8192) but not the area, so a 3000x2000 canvas reached this. Store
+     * it downscaled by an integer divisor instead (nearest sample; the panel is a fraction of
+     * the phone screen): the reported size is the stored one, its aspect is the canvas's, and
+     * touches map by fraction as before. A partial publish resamples the whole stored frame. */
+    uint32_t d = 1;
+    while ((w + d - 1) / d > 4096 || (h + d - 1) / d > 4096 ||
+           (uint64_t)((w + d - 1) / d) * ((h + d - 1) / d) > 4194304u) d++;
+    uint32_t sw = (w + d - 1) / d, sh = (h + d - 1) / d;
     pthread_mutex_lock(&g_frame_mu);
-    if (w != g_frame_w || h != g_frame_h) { free(g_frame); g_frame = malloc((size_t)w * h * 4); g_frame_w = g_frame ? w : 0; g_frame_h = g_frame ? h : 0; x0 = 0;   /* a failed allocation is tried again at the next publish */ y0 = 0; rw = (int)w; rh = (int)h; }
-    if (g_frame) {
+    int resized = w != g_frame_src_w || h != g_frame_src_h;
+    if (resized) { free(g_frame); g_frame = malloc((size_t)sw * sh * 4); g_frame_w = g_frame ? sw : 0; g_frame_h = g_frame ? sh : 0; g_frame_src_w = g_frame ? w : 0; g_frame_src_h = g_frame ? h : 0; x0 = 0;   /* a failed allocation is tried again at the next publish */ y0 = 0; rw = (int)w; rh = (int)h; }
+    /* r110 (05-6): a partial publish whose rectangle falls wholly
+     * outside the canvas changed no pixel, but still marked the
+     * frame new (and, downscaled, resampled the whole stored frame):
+     * the panel allocated, copied and repainted an identical page.
+     * A resized canvas still publishes whole, as above. */
+    if (!resized && g_frame) {
+        int64_t xa = x0 < 0 ? 0 : x0, ya = y0 < 0 ? 0 : y0;
+        int64_t xb = (int64_t)x0 + rw, yb = (int64_t)y0 + rh;
+        if (xb > w) xb = w; if (yb > h) yb = h;
+        if (xb <= xa || yb <= ya) { pthread_mutex_unlock(&g_frame_mu); return; }
+    }
+    if (g_frame && d > 1) {
+        for (uint32_t y = 0; y < sh; y++)
+            for (uint32_t x = 0; x < sw; x++) g_frame[(size_t)y * sw + x] = swz(px[(size_t)(y * d) * w + x * d]);
+        g_frame_new = 1;
+    } else if (g_frame) {
         /* r96: x0+rw / y0+rh desbordaban int con un rect extremo del
          * runtime (UB, y el clamp dejaba pasar filas fuera del frame).
          * Intersección en 64 bits y bucles en uint32. */
@@ -944,6 +1148,17 @@ static void rt_ui_rect(uint32_t w, uint32_t h, const uint32_t *px, int x0, int y
     pthread_mutex_unlock(&g_frame_mu);
 }
 static void rt_ui_publish(void *u, uint32_t w, uint32_t h, const uint32_t *px) { (void)u; rt_ui_rect(w, h, px, 0, 0, (int)w, (int)h); }
+// r103: the runtime cleared its UI (a mirror page shows the game's own pixels on the second
+// screen; the panel cannot paint that mirror, so it must at least stop showing and taking
+// touches for the page before it). Emptying the frame makes nxhost_peanuts_frame_size read
+// 0x0, which the panel polls and takes as "no page" (EnJuego.swift); a static normal page
+// keeps its frame as r102 left it.
+static void rt_ui_clear(void *u) {
+    (void)u;
+    pthread_mutex_lock(&g_frame_mu);
+    free(g_frame); g_frame = NULL; g_frame_w = 0; g_frame_h = 0; g_frame_src_w = 0; g_frame_src_h = 0; g_frame_new = 0;
+    pthread_mutex_unlock(&g_frame_mu);
+}
 static void rt_ui_publish_partial(void *u, uint32_t w, uint32_t h, const uint32_t *px, const int32_t r[4]) { (void)u; rt_ui_rect(w, h, px, r[0], r[1], r[2], r[3]); }
 
 // The runtime ticks on a thread of its own at the rate it counts with, 60 a second (PN_RT_TICK_HZ; Eden: a 60 Hz timing event), whatever the game's frame rate is and
@@ -1038,7 +1253,7 @@ static void rt_tick(void) {   // the presenting thread: starts the runtime's thr
     pthread_attr_destroy(&at);
 }
 
-void nxhost_peanuts_frame_size(int *w, int *h) {
+PN_HOST_API void nxhost_peanuts_frame_size(int *w, int *h) {
     atomic_store(&g_page_asked_ms, mono_ns() / 1000000);   // the page's window asks every 33 ms while it shows (rt_thread: presence)
     pthread_mutex_lock(&g_frame_mu);
     if (w) *w = (int)g_frame_w; if (h) *h = (int)g_frame_h;
@@ -1048,7 +1263,7 @@ void nxhost_peanuts_frame_size(int *w, int *h) {
 // The newest frame as RGBA8 bytes (Android's ARGB_8888 bitmaps hold R, G, B, A in memory; the runtime's pixels are 0xAARRGGBB words)
 static _Atomic unsigned g_frame_polls;   // times the launcher's second-screen page asked for a frame: CompanionPresentation polls it while it shows
 unsigned peanuts_frame_polls(void) { return atomic_exchange(&g_frame_polls, 0); }   // since the last call (the present's statistics line, vka_present.c)
-int nxhost_peanuts_frame(void *out_rgba, int w, int h) {
+PN_HOST_API int nxhost_peanuts_frame(void *out_rgba, int w, int h) {
     int got = 0;
     atomic_fetch_add(&g_frame_polls, 1);
     atomic_store(&g_page_asked_ms, mono_ns() / 1000000);
@@ -1061,9 +1276,13 @@ int nxhost_peanuts_frame(void *out_rgba, int w, int h) {
     return got;
 }
 
-void nxhost_peanuts_frame_again(void) { pthread_mutex_lock(&g_frame_mu); if (g_frame) g_frame_new = 1; pthread_mutex_unlock(&g_frame_mu); }   // (peanuts.h)
+PN_HOST_API void nxhost_peanuts_frame_again(void) { pthread_mutex_lock(&g_frame_mu); if (g_frame) g_frame_new = 1; pthread_mutex_unlock(&g_frame_mu); }   // (peanuts.h)
 
-void nxhost_peanuts_touch(int id, float x, float y, int down) {
+// Whether a frame is waiting, without consuming it (r102): the iOS panel polls every 33 ms and
+// reserved + zeroed the whole RGBA buffer before asking, several MiB a poll on a static page.
+PN_HOST_API int nxhost_peanuts_frame_new(void) { pthread_mutex_lock(&g_frame_mu); int n = g_frame && g_frame_new; pthread_mutex_unlock(&g_frame_mu); return n; }
+
+PN_HOST_API void nxhost_peanuts_touch(int id, float x, float y, int down) {
     /* r100: x/y are launcher floats; +inf (and any value past UINT32_MAX)
      * passed x >= 0 and the (uint32_t) cast was UB, and a negative id
      * became a huge finger id that no release could match. Panel pixels
@@ -1074,7 +1293,7 @@ void nxhost_peanuts_touch(int id, float x, float y, int down) {
 
 // The page view's size in pixels (the launcher, when the view is laid out and when it changes). From then on touches are in these pixels (pn_rt_touch scales panel
 // pixels to the page), where before they were in page pixels over the fixed 1240 x 1080
-void nxhost_peanuts_panel(int w, int h) {
+PN_HOST_API void nxhost_peanuts_panel(int w, int h) {
     if (w <= 0 || h <= 0) return;
     atomic_store(&g_panel_w, w); atomic_store(&g_panel_h, h);
     if (g_rt) pn_rt_set_panel(g_rt, (uint32_t)w, (uint32_t)h);
@@ -1082,9 +1301,9 @@ void nxhost_peanuts_panel(int w, int h) {
 
 // The page's window is shown (1) or gone (0), told by the launcher (dev.peanuts.CompanionPresentation onStart / onStop, dev.peanuts.Companion away / back). The tick
 // thread puts it together with the window's polls and tells the runtime (rt_thread); a finger that was down when the window went is released then
-void nxhost_peanuts_present(int shown) { atomic_store(&g_present_told, shown != 0); }   // taken up by the tick thread at its next tick (within 17 ms; after a pause, at the first tick)
+PN_HOST_API void nxhost_peanuts_present(int shown) { atomic_store(&g_present_told, shown != 0); }   // taken up by the tick thread at its next tick (within 17 ms; after a pause, at the first tick)
 
-size_t nxhost_peanuts_snapshot(char *out, size_t n) {
+PN_HOST_API size_t nxhost_peanuts_snapshot(char *out, size_t n) {
     if (!out || !n) return 0;
     pthread_mutex_lock(&g_mu);
     size_t len = strlen(g_snapshot); if (len >= n) len = n - 1;

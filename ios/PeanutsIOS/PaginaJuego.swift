@@ -1,6 +1,44 @@
+import Foundation // r133 (06-4): Calendar/Date/DateFormatter/URL abajo, no vía SwiftUI/UIKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+// Opciones fijas de los selectores, una
+// vez (r154-07.9): cada render de
+// Gráficos/Opciones reconstruía las
+// listas con map/allCases (modo consola,
+// nitidez, CRT, reescalador, idioma de
+// 18 filas, forma y posición) aunque
+// nunca cambian. Devolver el array
+// estático comparte almacenamiento.
+private let opcionesModoConsolaPagina:
+    [(valor: AjustesJuego.ModoConsola, texto: String)] =
+    AjustesJuego.ModoConsola.allCases.map {
+        (valor: $0, texto: $0.rawValue)
+    }
+private let opcionesNitidezPagina:
+    [(valor: Double, texto: String)] =
+    Nitidez.pasos.map { (valor: $0.valor, texto: $0.nombre) }
+private let opcionesCRTPagina:
+    [(valor: Int, texto: String)] =
+    FiltroCRT.modos.enumerated().map {
+        (valor: $0.offset, texto: $0.element)
+    }
+private let opcionesReescaladorPagina:
+    [(valor: Reescalador, texto: String)] =
+    Reescalador.allCases.map { (valor: $0, texto: $0.rawValue) }
+private let opcionesIdiomaPagina:
+    [(valor: String, texto: String)] =
+    IdiomasConsola.lista.map { (valor: $0.0, texto: $0.1) }
+private let opcionesFormaPagina:
+    [(valor: String, texto: String)] =
+    [(valor: "Ajustar", texto: "Ajustar"),
+     (valor: "Estirar", texto: "Estirar")]
+private let opcionesPosicionPagina:
+    [(valor: String, texto: String)] =
+    [(valor: "Centro", texto: "Centro"),
+     (valor: "Arriba", texto: "Arriba"),
+     (valor: "Abajo", texto: "Abajo")]
 
 /// Página de un juego, traducción de GamePage/GameAreas del original 0.2.3:
 /// carátula, nombre y estado, botón Jugar amarillo y rejilla de las 12 áreas
@@ -18,16 +56,35 @@ struct JuegoView: View {
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     private var juego: JuegoBiblioteca? {
-        tienda.biblioteca.first { $0.id == juegoID }
+        // Índice cacheado (r183-07.1):
+        // first escaneaba la biblioteca
+        // (hasta 10 000) en cada render
+        // de la página; el índice de la
+        // tienda ya está validado.
+        // Mismo juego y mismo nil.
+        tienda.juego(id: juegoID)
     }
 
     var body: some View {
-        Group {
-            if let juego {
+        // Ligado una vez (r155-07.5): la
+        // propiedad buscaba en la biblioteca
+        // (10 000) en el cuerpo, en el
+        // mensaje de «Construir igualmente»
+        // y en el de «Quitar», por render.
+        // El botón de construir sigue
+        // leyendo el fresco al tocarlo.
+        let juegoActual = juego
+        // Tema una vez (r159-07.3): cuerpo,
+        // cabecera, botón y cada tarjeta de
+        // área (12, cinco accesos cada una)
+        // lo releían por render.
+        let tema = self.tema
+        return Group {
+            if let juego = juegoActual {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        cabecera(juego)
-                        botonJugar(juego)
+                        cabecera(juego, tema: tema)
+                        botonJugar(juego, tema: tema)
                         // Huérfano: quitar también desde su
                         // página (r92). En Biblioteca solo
                         // salía en el menú contextual, que
@@ -36,7 +93,11 @@ struct JuegoView: View {
                         // abre la página, el menú —y quitar—
                         // no se alcanzaba en 4 de las 5
                         // vistas.
-                        if tienda.idsHuerfanos
+                        // Sin huérfanos no hay hash
+                        // (r160-07.10), como en
+                        // Biblioteca.
+                        if !tienda.idsHuerfanos.isEmpty,
+                           tienda.idsHuerfanos
                             .contains(juego.id) {
                             Button("Quitar de la biblioteca",
                                    role: .destructive) {
@@ -47,12 +108,12 @@ struct JuegoView: View {
                             .contentShape(Rectangle())
                         }
                         if juego.tienePerfil {
-                            rejillaAreas(juego)
+                            rejillaAreas(juego, tema: tema)
                         } else {
                             Text("Este juego no está en esta versión de Peanuts Native: "
                                  + "no tiene perfil, así que no se puede construir todavía.")
                                 .foregroundStyle(tema.texto2)
-                            rejillaSinPerfil(juego)
+                            rejillaSinPerfil(juego, tema: tema)
                         }
                     }
                     .padding(16)
@@ -89,7 +150,7 @@ struct JuegoView: View {
                 if let juego { avisoConstruccion(juego) }
             }
         } message: {
-            Text(mensajeVersionNoProbada)
+            Text(mensajeVersionNoProbada(juegoActual))
         }
         .alert("Quitar de la biblioteca",
                isPresented: $confirmarQuitar) {
@@ -98,7 +159,7 @@ struct JuegoView: View {
                 tienda.quitarDeBiblioteca(id: juegoID)
             }
         } message: {
-            Text("«\(juego?.catalogo.nombre ?? "")» ya no se "
+            Text("«\(juegoActual?.catalogo.nombre ?? "")» ya no se "
                  + "encontró en tu carpeta. Se quita de la "
                  + "biblioteca con sus ajustes y su "
                  + "escenificado de mods/trucos; no se borra "
@@ -110,19 +171,21 @@ struct JuegoView: View {
         }
     }
 
-    private var mensajeVersionNoProbada: String {
+    private func mensajeVersionNoProbada(
+        _ juego: JuegoBiblioteca?) -> String {
         guard let juego else { return "" }
-        let probada = juego.catalogo.versionesPantalla.isEmpty
-            ? "no hay una versión probada registrada"
-            : "la probada es "
-                + juego.catalogo.versionesPantalla.joined(separator: ", ")
+        let probada = juego.catalogo
+            .textoVersionesPantalla.map {
+                "la probada es " + $0
+            } ?? "no hay una versión probada registrada"
         return "Tu copia es la versión \(juego.versionDetectada ?? "desconocida") y "
             + "\(probada). Puede que no arranque o que dibuje mal."
     }
 
     // MARK: Cabecera y Jugar
 
-    private func cabecera(_ juego: JuegoBiblioteca) -> some View {
+    private func cabecera(_ juego: JuegoBiblioteca,
+                          tema: TemaPeanuts) -> some View {
         // Dynamic Type enorme: carátula y textos en
         // columna; en fila el nombre quedaba en una
         // franja de pocos caracteres por línea.
@@ -163,7 +226,8 @@ struct JuegoView: View {
         }
     }
 
-    private func botonJugar(_ juego: JuegoBiblioteca) -> some View {
+    private func botonJugar(_ juego: JuegoBiblioteca,
+                            tema: TemaPeanuts) -> some View {
         // Enorme: Jugar y «Construir de nuevo» en columna,
         // sin aplastarse el uno al otro.
         let disposicion = tamanoTexto.isAccessibilitySize
@@ -236,9 +300,10 @@ struct JuegoView: View {
                 aviso = motivo
                 return
             }
-            let juegoFresco = tienda.biblioteca.first {
-                $0.id == juego.id
-            } ?? juego
+            // Índice, no escaneo
+            // (r183-07.1, arriba).
+            let juegoFresco = tienda.juego(
+                id: juego.id) ?? juego
             let env: String = CatalogoInterruptores.fusionando(
                 entornoExtra: juegoFresco.ajustes.entornoExtra,
                 sobre: CatalogoInterruptores.envTxt(
@@ -249,11 +314,25 @@ struct JuegoView: View {
                 titleID: juegoFresco.catalogo.titleID)
             // Hora concreta, CRT y DRS por rango antes de las
             // líneas del jugador, que ganan (settingsEnv).
-            let envParidad: String = (
-                LineasArranqueParidad.lineas(
-                    juego: juegoFresco.ajustes, global: tienda.ajustes)
-                + [env]).filter { !$0.isEmpty }
-                .joined(separator: "\n")
+            // Directo (r156-07.10): concatenar
+            // [env], filtrar y unir copiaba
+            // las líneas tres veces al jugar.
+            var envParidad = ""
+            for linea in LineasArranqueParidad.lineas(
+                juego: juegoFresco.ajustes,
+                global: tienda.ajustes)
+            where !linea.isEmpty {
+                if !envParidad.isEmpty {
+                    envParidad += "\n"
+                }
+                envParidad += linea
+            }
+            if !env.isEmpty {
+                if !envParidad.isEmpty {
+                    envParidad += "\n"
+                }
+                envParidad += env
+            }
             // Ready (r79): idJugador asegurado y
             // localPlay (ausente = "") dentro de
             // ArranqueJuego.lineasLocal; el consumo
@@ -333,15 +412,28 @@ struct JuegoView: View {
                  subtitulo: juego.ajustes.idiomaJuego.map(IdiomasConsola.nombre)
                     ?? "Idioma de la consola"),
             Area(titulo: "Controles", icono: "gamecontroller",
+                 // Sin copiar la disposición
+                 // (r184-07.9): disposicion
+                 // devolvía el struct entero
+                 // (con sus elementos) en cada
+                 // render solo para leer
+                 // mostrarMando; propia si la
+                 // hay y si no la global, como
+                 // disposicion(paraJuego:).
                  subtitulo: !juego.ajustes.controlesTactiles
                     ? "Solo mando"
-                    : tienda.superficie
-                        .disposicion(paraJuego: juego.id)
-                        .mostrarMando == "Nunca"
+                    : (tienda.superficie
+                        .disposicionesPorJuego[juego.id]?
+                        .mostrarMando
+                       ?? tienda.superficie
+                        .disposicionGlobal.mostrarMando)
+                        == "Nunca"
                         ? "Táctiles nunca se muestran"
                         : "Táctiles activados"),
             Area(titulo: "amiibo", icono: "figure.stand",
-                 subtitulo: juego.ajustes.amiiboVirtual ?? "Sin amiibo virtual"),
+                 subtitulo: nombreAmiiboAsignado(
+                    tienda: tienda, juegoID: juego.id)
+                    ?? "Sin amiibo virtual"),
             Area(titulo: "Pantalla compañera", icono: "rectangle.on.rectangle",
                  // Efectivo, no solo el de este juego
                  // (r95): con «Panel en el juego» global
@@ -366,7 +458,14 @@ struct JuegoView: View {
     }
 
     private func subtituloMods(_ juego: JuegoBiblioteca) -> String {
-        let cuenta = tienda.superficie.mods.filter { $0.juegoID == juego.id }.count
+        // Contados una vez por
+        // superficie (r183-07.9): el
+        // reduce recorría todos los mods
+        // en cada render de la rejilla
+        // solo para este conteo. Mismo
+        // número y mismo subtítulo.
+        let cuenta = tienda.cuentaMods(
+            juegoID: juego.id)
         return cuenta == 0 ? "Ningún mod añadido"
             : textoCantidad(cuenta, "añadido", "añadidos")
     }
@@ -383,58 +482,79 @@ struct JuegoView: View {
     }
 
     private func subtituloAvanzado(_ juego: JuegoBiblioteca) -> String {
-        var activos: [String] = []
-        if juego.ajustes.ahorroRAM { activos.append("Ahorro de RAM") }
-        if juego.ajustes.nucleosRapidosEleccion
-            ?? tienda.ajustes.nucleosRapidosGlobal {
-            activos.append("Núcleos rápidos")
+        // Directo (r156-07.9): array +
+        // joined por render de la rejilla.
+        let ram = juego.ajustes.ahorroRAM
+        let nucleos = juego.ajustes.nucleosRapidosEleccion
+            ?? tienda.ajustes.nucleosRapidosGlobal
+        if ram, nucleos {
+            return "Ahorro de RAM · Núcleos rápidos"
         }
-        return activos.isEmpty ? "Valores del perfil" : activos.joined(separator: " · ")
+        if ram { return "Ahorro de RAM" }
+        if nucleos { return "Núcleos rápidos" }
+        return "Valores del perfil"
     }
 
-    private func rejillaAreas(_ juego: JuegoBiblioteca) -> some View {
+    // Columnas una vez (r185-07.8): el
+    // array de GridItem se reconstruía
+    // en cada render de las dos
+    // rejillas; solo hay dos formas
+    // (Dynamic Type accesible o no),
+    // como en Biblioteca (r159).
+    // Mismas columnas.
+    private static let columnasAreas: [GridItem] = [
+        GridItem(.adaptive(minimum: 150), spacing: 12)]
+    private static let columnasAreasGrandes: [GridItem] = [
+        GridItem(.adaptive(minimum: 260), spacing: 12)]
+
+    private func rejillaAreas(_ juego: JuegoBiblioteca,
+                              tema: TemaPeanuts) -> some View {
         // Dynamic Type accesible (r92): a 150 pt la
         // tarjeta partía el título en sílabas y el
         // subtítulo se cortaba a las 2 líneas; una
         // columna ancha y subtítulo entero.
-        LazyVGrid(columns: [GridItem(.adaptive(
-            minimum: tamanoTexto.isAccessibilitySize
-                ? 260 : 150), spacing: 12)], spacing: 12) {
+        LazyVGrid(columns: tamanoTexto.isAccessibilitySize
+            ? Self.columnasAreasGrandes
+            : Self.columnasAreas, spacing: 12) {
             ForEach(areas(juego)) { area in
                 NavigationLink {
                     destino(area.titulo, juego: juego)
                 } label: {
-                    tarjetaArea(area)
+                    tarjetaArea(area, tema: tema)
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    private func rejillaSinPerfil(_ juego: JuegoBiblioteca) -> some View {
+    private func rejillaSinPerfil(_ juego: JuegoBiblioteca,
+                                  tema: TemaPeanuts) -> some View {
         // Dynamic Type accesible (r92): a 150 pt la
         // tarjeta partía el título en sílabas y el
         // subtítulo se cortaba a las 2 líneas; una
         // columna ancha y subtítulo entero.
-        LazyVGrid(columns: [GridItem(.adaptive(
-            minimum: tamanoTexto.isAccessibilitySize
-                ? 260 : 150), spacing: 12)], spacing: 12) {
+        LazyVGrid(columns: tamanoTexto.isAccessibilitySize
+            ? Self.columnasAreasGrandes
+            : Self.columnasAreas, spacing: 12) {
             // Identidad por juego, como destino (r67).
             NavigationLink { AreaPartidas(juegoID: juego.id).id(juego.id) } label: {
                 tarjetaArea(Area(titulo: "Partidas", icono: "externaldrive",
-                                 subtitulo: "Copia, restaurar, importar"))
+                                 subtitulo: "Copia, restaurar, importar"),
+                            tema: tema)
             }
             .buttonStyle(.plain)
             NavigationLink { AreaArchivos(juegoID: juego.id).id(juego.id) } label: {
                 tarjetaArea(Area(titulo: "Almacenamiento", icono: "internaldrive",
                                  subtitulo: textoCantidad(juego.archivos.count,
-                                             "archivo", "archivos")))
+                                             "archivo", "archivos")),
+                            tema: tema)
             }
             .buttonStyle(.plain)
         }
     }
 
-    private func tarjetaArea(_ area: Area) -> some View {
+    private func tarjetaArea(_ area: Area,
+                             tema: TemaPeanuts) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: area.icono)
                 .font(.title3)
@@ -488,35 +608,134 @@ func textoTiempo(_ segundos: Int) -> String {
     TiempoJugado.texto(segundos: segundos)
 }
 
+/// Nombre del amiibo asignado a un juego, atado a la
+/// asignación por id (r223-07.2): `amiiboVirtual` es
+/// solo el nombre guardado al asignar y un estado
+/// restaurado podía traer el de otro amiibo —o uno
+/// ya borrado, cuya asignación el decode filtra—
+/// y la página lo enseñaba como asignado. Manda
+/// `amiiboPorJuego` contra la colección.
+@MainActor
+private func nombreAmiiboAsignado(
+    tienda: Tienda, juegoID: String) -> String? {
+    guard let id = tienda.superficie
+        .amiiboPorJuego[juegoID] else { return nil }
+    return tienda.superficie.amiibos
+        .first { $0.id == id }?.nombre
+}
+
+// Formateadores de fecha compartidos
+// (r150-07.5): textoUltimaVez y Ayuda creaban
+// un DateFormatter por tarjeta/render, de lo
+// más caro de Foundation. Con cerrojo y la
+// zona releída en cada uso, como
+// fechaLegible de Ajustes (r137-07.3): la
+// zona cacheada al nacer enseñaba la hora de
+// antes al viajar con la app abierta.
+private let cerrojoFormatoPagina = NSLock()
+private let formatoFechaPagina: DateFormatter = {
+    let formato = DateFormatter()
+    formato.calendar = Calendar(identifier: .gregorian)
+    formato.locale = Locale(identifier: "es_ES")
+    formato.dateStyle = .medium
+    formato.timeStyle = .none
+    return formato
+}()
+private let formatoFechaHoraPagina: DateFormatter = {
+    let formato = DateFormatter()
+    formato.calendar = Calendar(identifier: .gregorian)
+    formato.locale = Locale(identifier: "es_ES")
+    formato.dateStyle = .medium
+    formato.timeStyle = .short
+    return formato
+}()
+
+private func fechaPagina(_ fecha: Date,
+                         conHora: Bool) -> String {
+    cerrojoFormatoPagina.lock()
+    defer { cerrojoFormatoPagina.unlock() }
+    let formato = conHora
+        ? formatoFechaHoraPagina : formatoFechaPagina
+    formato.timeZone = TimeZone.autoupdatingCurrent
+    return formato.string(from: fecha)
+}
+
 /// « · última vez hoy/ayer/hace N días/20 nov 2026»
 /// (HomeViews.played), o nada si nunca se jugó: la
 /// fecha siempre, también hoy, no es lo que dice el
 /// original (r68).
+// Inicio de hoy cacheado y
+// validado (r182-07.10): Calendar,
+// Date() y dos startOfDay por
+// llamada, idénticos para todas
+// las tarjetas del mismo render.
+// Vale mientras ahora siga dentro
+// del día guardado y no cambien
+// calendario/zona; misma cuenta
+// de días y mismo texto.
+private let cerrojoInicioHoy = NSLock()
+nonisolated(unsafe) private var
+    inicioHoyCacheado: (calendario: Calendar.Identifier,
+                       zona: String,
+                       inicio: Date,
+                       fin: Date)?
+
+private func inicioDeHoy(
+    calendario: Calendar, ahora: Date) -> Date {
+    cerrojoInicioHoy.lock()
+    defer { cerrojoInicioHoy.unlock() }
+    if let guardado = inicioHoyCacheado,
+       guardado.calendario == calendario.identifier,
+       guardado.zona
+           == calendario.timeZone.identifier,
+       ahora >= guardado.inicio,
+       ahora < guardado.fin {
+        return guardado.inicio
+    }
+    let inicio = calendario.startOfDay(for: ahora)
+    let fin = calendario.date(
+        byAdding: .day, value: 1, to: inicio)
+        ?? inicio.addingTimeInterval(24 * 60 * 60)
+    inicioHoyCacheado = (calendario.identifier,
+                         calendario.timeZone.identifier,
+                         inicio, fin)
+    return inicio
+}
+
 func textoUltimaVez(_ juego: JuegoBiblioteca) -> String {
     guard let ultimo = juego.ultimoJugado else { return "" }
     let calendario = Calendar.current
     let dias = calendario.dateComponents(
         [.day],
         from: calendario.startOfDay(for: ultimo),
-        to: calendario.startOfDay(for: Date())).day ?? 0
-    if dias <= 0 { return " · última vez hoy" }
+        to: inicioDeHoy(calendario: calendario,
+                        ahora: Date())).day ?? 0
+    // Futuro (reloj movido atrás con la app abierta;
+    // al decodificar fechaAcotada lo recorta): «hoy»
+    // mentía (r206-07.5); se enseña su fecha.
+    if dias < 0 {
+        return " · última vez \(fechaPagina(ultimo, conHora: false))"
+    }
+    if dias == 0 { return " · última vez hoy" }
     if dias == 1 { return " · última vez ayer" }
     if dias < 7 {
         return " · última vez hace \(dias) días"
     }
-    let formato = DateFormatter()
-    formato.calendar =
-        Calendar(identifier: .gregorian)
-    formato.locale = Locale(identifier: "es_ES")
-    formato.dateStyle = .medium
-    formato.timeStyle = .none
-    return " · última vez \(formato.string(from: ultimo))"
+    return " · última vez \(fechaPagina(ultimo, conHora: false))"
 }
 
 // MARK: - Selector con «Predeterminado (…)» primero, como el original
 
 /// Diálogo de opción única con radio: la primera opción es siempre
 /// «Predeterminado (valor global)», igual que en Android.
+// Rasgos de la fila elegida una vez
+// (r166-07.10): el literal se construía en
+// cada fila de cada selector y render. Fuera
+// del struct genérico, que no admite
+// estáticos almacenados.
+private let rasgosFilaElegida: AccessibilityTraits =
+    [.isButton, .isSelected]
+
 struct SelectorPredeterminado<T: Hashable>: View {
     @EnvironmentObject var tienda: Tienda
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
@@ -526,12 +745,24 @@ struct SelectorPredeterminado<T: Hashable>: View {
     @Binding var seleccion: T?   // nil = predeterminado
 
     var body: some View {
-        Section(titulo) {
+        // Tema una vez (r159-07.3), no por
+        // fila elegida de cada selector.
+        let tema = self.tema
+        return Section(titulo) {
             fila(texto: "Predeterminado (\(textoPredeterminado))",
-                 elegida: seleccion == nil) { seleccion = nil }
-            ForEach(Array(opciones.enumerated()), id: \.offset) { _, opcion in
-                fila(texto: opcion.texto, elegida: seleccion == opcion.valor) {
-                    seleccion = opcion.valor
+                 elegida: seleccion == nil,
+                 tema: tema) { seleccion = nil }
+            // Por índices (r153-07.9):
+            // Array(enumerated()) materializaba
+            // las opciones en cada render de cada
+            // selector de Gráficos/Opciones. El
+            // id sigue siendo la posición.
+            ForEach(opciones.indices, id: \.self) { indice in
+                fila(texto: opciones[indice].texto,
+                     elegida: seleccion
+                         == opciones[indice].valor,
+                     tema: tema) {
+                    seleccion = opciones[indice].valor
                 }
             }
             // Elección guardada que ya no se ofrece (un
@@ -543,12 +774,18 @@ struct SelectorPredeterminado<T: Hashable>: View {
             // volver a Predeterminado; la emisión ya la
             // trata como Predeterminado donde el perfil
             // manda (fps/aspecto).
+            // Por índices (r200-07.8): contains copiaba
+            // cada tupla opción (valor y texto) por
+            // render para comparar solo el valor.
             if let guardada = seleccion,
-               !opciones.contains(where: { $0.valor == guardada }) {
+               !opciones.indices.contains(where: {
+                   opciones[$0].valor == guardada
+               }) {
                 fila(texto: "Guardado: \(textoGuardado(guardada)) "
                         + "(ya no se ofrece; toca para usar "
                         + "Predeterminado)",
-                     elegida: true) { seleccion = nil }
+                     elegida: true,
+                     tema: tema) { seleccion = nil }
             }
         }
     }
@@ -563,7 +800,26 @@ struct SelectorPredeterminado<T: Hashable>: View {
             case "screen": return "Forma de la pantalla"
             case "segment": return "Por segmento"
             case "submission": return "Por envío"
-            default: return IdiomasConsola.nombre(texto)
+            default:
+                // Código de idioma conocido, en español;
+                // cualquier otro valor guardado ya no
+                // ofrecido no se enseña crudo (inglés o
+                // clave interna) en la fila.
+                // Sin escanear dos veces
+                // (r189-07.9): contains recorría
+                // los 18 códigos y nombre los
+                // rebuscaba en su diccionario por
+                // render del selector. nombre
+                // devuelve el código tal cual si
+                // no lo conoce y ningún nombre de
+                // la lista es su código, así que
+                // distinto es conocido. Mismo
+                // texto.
+                let nombreIdioma =
+                    IdiomasConsola.nombre(texto)
+                return nombreIdioma != texto
+                    ? nombreIdioma
+                    : "un valor guardado que ya no se ofrece"
             }
         }
         if let booleano = valor as? Bool {
@@ -576,6 +832,7 @@ struct SelectorPredeterminado<T: Hashable>: View {
     }
 
     private func fila(texto: String, elegida: Bool,
+                      tema: TemaPeanuts,
                       accion: @escaping () -> Void) -> some View {
         Button(action: accion) {
             HStack {
@@ -589,7 +846,7 @@ struct SelectorPredeterminado<T: Hashable>: View {
         // VoiceOver no decía cuál manda (clase r43, r44).
         .accessibilityAddTraits(
             elegida
-                ? AccessibilityTraits([.isButton, .isSelected])
+                ? rasgosFilaElegida
                 : .isButton)
     }
 }
@@ -603,7 +860,10 @@ struct AreaBase<Contenido: View>: View {
 
     var body: some View {
         Group {
-            if let juego = tienda.biblioteca.first(where: { $0.id == juegoID }),
+            // Sin reescanear la biblioteca por
+            // render (r181-07.1): índice
+            // cacheado y validado en la tienda.
+            if let juego = tienda.juego(id: juegoID),
                let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                 Form { contenido(juego, ajustes) }.temaFormulario()
                     .scrollDismissesKeyboard(.interactively)
@@ -626,6 +886,12 @@ struct AreaGraficos: View {
     /// 2 MiB de archivos).
     @State private var clavesArchivo: Set<String> = []
 
+    /// Claves manuales que pisan Gráficos,
+    /// una vez (r161-07.10).
+    private static let clavesManuales: Set<String> = [
+        "DM_FPS_LIMIT", "DM_VK_PICTURE_ASPECT",
+        "DM_ASPECT_PLAN"]
+
     var body: some View {
         AreaBase(juegoID: juegoID, titulo: "Gráficos") { juego, ajustes in
             // Overlays del pack (scene_res/variant/ui_shape):
@@ -640,6 +906,121 @@ struct AreaGraficos: View {
             // límite/forma de esta página. DM_FPS_LIMIT
             // global no cuenta: su ámbito es solo por juego
             // y el env global lo filtra.
+            // Claves del entorno extra en una
+            // pasada (r151-07.2): manual() partía
+            // y copiaba cada línea (String +
+            // recortarJava) por clave, tres veces
+            // por render, sobre un entorno de
+            // hasta 1 MiB; sin ninguna de las tres
+            // claves eran ~3 MiB de copias por
+            // render. Trozos sin copiar, solo las
+            // tres claves buscadas y parada al
+            // tenerlas. «CLAVE =valor» también
+            // cuenta: es la línea que
+            // lineasManuales deja pasar (r35).
+            // Con NUL la línea se tira al fusionar
+            // y no cuenta. Solo \n y trim() de
+            // Java, como lineasManuales (r69).
+            let clavesBuscadas = Self.clavesManuales
+            // En clausura inmediata: un for
+            // suelto no compila en ViewBuilder.
+            let clavesEntorno: Set<String> = {
+            var encontradas: Set<String> = []
+            // Sin ninguna clave en el texto no
+            // se parte (r161-07.10): split
+            // materializaba los trozos de un
+            // entorno de hasta 1 MiB en cada
+            // render aunque no hubiera ninguna
+            // de las tres; buscarlas es una
+            // pasada sin copiar y si alguna
+            // aparece manda el escaneo de
+            // siempre, línea a línea.
+            let entorno = ajustes.wrappedValue
+                .entornoExtra
+            // Una búsqueda, no tres (r180-07.2):
+            // las tres claves empiezan «DM_» y
+            // range(of:) recorría el entorno de
+            // hasta 1 MiB por clave y render
+            // cuando ninguna estaba. Sin «DM_»
+            // no hay ninguna; con un «DM_» ajeno
+            // el escaneo de siempre da vacío.
+            guard entorno.range(of: "DM_") != nil
+            else { return encontradas }
+            // Sin split (r204-07.3): split
+            // materializaba el array de
+            // trozos de todas las líneas
+            // del entorno (hasta 1 MiB)
+            // en cada render antes de
+            // mirar la primera, aunque
+            // las tres claves salieran en
+            // ella. Se recorre por índices
+            // saltando las vacías, como
+            // split(separator:) sin
+            // omittingEmptySubsequences
+            // en false. Mismas líneas y
+            // misma parada.
+            var inicioLinea = entorno.startIndex
+            while inicioLinea < entorno.endIndex {
+                if encontradas.count
+                    == clavesBuscadas.count { break }
+                // Por grafema, como split:
+                // un CRLF es un solo
+                // Character y no parte.
+                var finLinea = inicioLinea
+                while finLinea < entorno.endIndex,
+                      entorno[finLinea] != "\n" {
+                    finLinea = entorno.index(
+                        after: finLinea)
+                }
+                let linea = entorno[
+                    inicioLinea..<finLinea]
+                inicioLinea = finLinea
+                    < entorno.endIndex
+                    ? entorno.index(after: finLinea)
+                    : entorno.endIndex
+                if linea.isEmpty { continue }
+                let limpia = ModKits
+                    .recortarJavaTrozo(linea)
+                guard !limpia.hasPrefix("#"),
+                      !limpia.utf8.contains(0),
+                      let corte = limpia
+                        .firstIndex(of: "=")
+                else { continue }
+                let claveLinea = ModKits
+                    .recortarJavaTrozo(limpia[..<corte])
+                // La buscada más larga tiene 20
+                // bytes: una clave de megas no se
+                // copia a String para no casar.
+                // Tope por prefijo (r178-07.2):
+                // utf8.count recorría entera una
+                // clave de hasta 1 MiB por línea y
+                // render para rechazarla por pasar
+                // de 20, y la guarda del entorno
+                // contaba entero un pegado de megas
+                // antes de acotarlo a 1 MiB.
+                guard claveLinea.utf8.prefix(21).count <= 20
+                else { continue }
+                // Sin copiar la clave por línea
+                // (r180-07.3): cada línea con «=»
+                // de un entorno de 1 MiB copiaba
+                // su clave a String para mirar si
+                // era una de tres; el trozo se
+                // compara en el sitio y entra la
+                // constante buscada, la misma.
+                // Por índices (r203-07.8): el
+                // for copiaba cada clave buscada
+                // por línea del entorno (hasta
+                // 1 MiB) y render para compararla.
+                for indiceClave in clavesBuscadas.indices
+                where claveLinea
+                        == clavesBuscadas[indiceClave] {
+                    encontradas.insert(
+                        clavesBuscadas[indiceClave])
+                    break
+                }
+            }
+            return encontradas
+            }()
             func manual(_ clave: String,
                         globalVale: Bool) -> Bool {
                 // Un interruptor fijado con valor fuera de
@@ -670,38 +1051,63 @@ struct AreaGraficos: View {
                 if clavesArchivo.contains(clave) {
                     return true
                 }
-                // «CLAVE =valor» también cuenta: es la línea
-                // que lineasManuales deja pasar al motor
-                // (r35); con hasPrefix(clave + "=") la
-                // página prometía su propio límite encima
-                // del manual que ya mandaba. Con NUL la
-                // línea se tira al fusionar y no cuenta:
-                // contarla dejaba la página sin prometer
-                // su límite por una línea muerta.
-                // Solo \n y trim() de Java, como
-                // lineasManuales al arrancar (r69): con
-                // isNewline/.whitespaces una clave tras
-                // U+2028 o con NBSP contaba como manual
-                // que manda sin correr, y una con U+0001
-                // corría sin contar.
-                return ajustes.wrappedValue.entornoExtra
-                    .split(separator: "\n")
-                    .contains { linea in
-                        let limpia = ModKits.recortarJava(
-                            String(linea))
-                        guard !limpia.hasPrefix("#"),
-                              !limpia.utf8.contains(0),
-                              let corte = limpia.firstIndex(of: "=")
-                        else { return false }
-                        return ModKits.recortarJava(
-                            String(limpia[..<corte])) == clave
-                    }
+                return clavesEntorno.contains(clave)
             }
             let manualFps = manual("DM_FPS_LIMIT",
                                    globalVale: false)
             let manualAspecto = manual("DM_VK_PICTURE_ASPECT",
                                        globalVale: true)
                 || manual("DM_ASPECT_PLAN", globalVale: true)
+            // Aspectos una vez por render
+            // (r151-07.7): ofrecidos/queActuan se
+            // recalculaban tres veces (selector,
+            // nota y contains de «screen»).
+            // QueActuan una vez y ofrecidos
+            // desde él (r191-07.5): pedir
+            // los dos escaneaba variantes
+            // y etiquetas dos veces.
+            let aspectosQueActuan =
+                juego.catalogo.aspectosQueActuan
+            let aspectosOfrecidos = juego.catalogo
+                .aspectosOfrecidosDesde(
+                    aspectosQueActuan)
+            // Opciones y nota una vez
+            // (r160-07.9): el map de opciones, el
+            // contains de «screen», la suma de
+            // arrays y el joined se rehacían en
+            // cada render de Gráficos.
+            // «screen» en la misma pasada
+            // (r188-07.9): el contains lo
+            // rebuscaba y la suma de arrays
+            // copiaba los que actúan por render
+            // de Gráficos solo para el joined.
+            // Mismo texto y mismo orden.
+            var hayScreen = false
+            let opcionesAspecto = aspectosOfrecidos
+                .map { aspecto in
+                    if aspecto == "screen" {
+                        hayScreen = true
+                    }
+                    return (valor: aspecto,
+                     texto: aspecto == "screen"
+                        ? "Forma de la pantalla (rellena la "
+                            + "ventana; al arrancar"
+                            + (juego.catalogo.planSinProbar
+                                ? "; sin probar en este juego"
+                                : "")
+                            + ")"
+                        : aspecto)
+                }
+            var textoAspectosQueActuan =
+                aspectosQueActuan
+                    .joined(separator: ", ")
+            if hayScreen {
+                if !aspectosQueActuan.isEmpty {
+                    textoAspectosQueActuan += ", "
+                }
+                textoAspectosQueActuan +=
+                    "Forma de la pantalla"
+            }
             Section("Controlador") {
                 LabeledContent("Controlador gráfico", value: "Metal")
                 Text("En Android se elige un driver Turnip; en iPhone los gráficos "
@@ -722,8 +1128,7 @@ struct AreaGraficos: View {
                         ?? "El de cada juego ("
                         + juego.catalogo.modoConsolaDefecto
                             .rawValue + ")",
-                    opciones: AjustesJuego.ModoConsola.allCases
-                        .map { (valor: $0, texto: $0.rawValue) },
+                    opciones: opcionesModoConsolaPagina,
                     seleccion: ajustes.modoConsola)
             }
             if !juego.catalogo.modoConsolaNota.isEmpty {
@@ -732,6 +1137,23 @@ struct AreaGraficos: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+            // Filas de Picture del original ausentes en
+            // iOS (Resolution, Window, Motion clarity):
+            // se declaran en vez de omitirlas. Sus
+            // valores/herencia exactos no están en este
+            // árbol y no se inventan; la escala, el
+            // reescalador y la nitidez de abajo sí son
+            // las filas del original que ya están.
+            Section("Imagen del original") {
+                LabeledContent("Resolución",
+                               value: "Aún no en iOS")
+                LabeledContent("Ventana",
+                               value: "Aún no en iOS")
+                LabeledContent("Claridad de movimiento",
+                               value: "Aún no en iOS")
+                Text("Estas filas del original todavía no están en iOS; no se fingen valores. La nitidez de abajo es la del reescalador FSR 1 del original, sin efecto en el present Metal todavía.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Imagen") {
                 // Pasos exactos del original, sin la posición
@@ -771,9 +1193,7 @@ struct AreaGraficos: View {
                 textoPredeterminado: Nitidez.pasos.first {
                     $0.valor == tienda.ajustes.nitidezGlobal
                 }?.nombre ?? "Predeterminada",
-                opciones: Nitidez.pasos.map {
-                    (valor: $0.valor, texto: $0.nombre)
-                },
+                opciones: opcionesNitidezPagina,
                 seleccion: ajustes.nitidezEleccion)
             Section {
                 Text("Sin efecto en iOS todavía: en el original la "
@@ -790,20 +1210,18 @@ struct AreaGraficos: View {
                 titulo: "Filtro CRT",
                 textoPredeterminado: FiltroCRT.texto(
                     tienda.ajustes.filtroCRTModo),
-                opciones: FiltroCRT.modos.enumerated().map {
-                    (valor: $0.offset, texto: $0.element)
-                },
+                opciones: opcionesCRTPagina,
                 seleccion: ajustes.filtroCRTModo)
             Section {
-                Text("Sin efecto en iOS todavía: el modo viaja como "
-                     + "DM_VK_CRT, como en Android, pero el present "
-                     + "Metal aún no lo lee y no cambia la imagen.")
+                Text("Sin efecto en iOS todavía: el modo es como "
+                     + "en Android, pero la imagen Metal aún no lo "
+                     + "lee y no cambia la imagen.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             SelectorPredeterminado(
                 titulo: "Reescalador",
                 textoPredeterminado: tienda.ajustes.reescaladorGlobal.rawValue,
-                opciones: Reescalador.allCases.map { (valor: $0, texto: $0.rawValue) },
+                opciones: opcionesReescaladorPagina,
                 seleccion: ajustes.reescalador)
             Section {
                 Text("Donde el original usa SGSR 1 o FSR 1, en iPhone reescala "
@@ -824,15 +1242,21 @@ struct AreaGraficos: View {
                 // Rellenar guardada se conserva como en el
                 // menú y en Ajustes; aquí caía en «ya no
                 // se ofrece» y tocarla la borraba (r65).
-                opciones: [(valor: "Ajustar", texto: "Ajustar"),
-                           (valor: "Estirar", texto: "Estirar")]
-                    + (ajustes.wrappedValue.formaPantallaEleccion
-                        == "Rellenar"
-                       ? [(valor: "Rellenar",
-                           texto: "Rellenar (guardado, sin efecto en iOS)")]
-                       : []),
+                opciones: ajustes.wrappedValue
+                        .formaPantallaEleccion == "Rellenar"
+                    ? opcionesFormaPagina
+                        + [(valor: "Rellenar",
+                            texto: "Rellenar (guardado, sin efecto en iOS)")]
+                    : opcionesFormaPagina,
                 seleccion: ajustes.formaPantallaEleccion)
             Section("Tamaño y posición de la imagen") {
+                // % una vez (r190-07.2), como en
+                // Ajustes (r186-07.10): normalizado
+                // y la interpolación se montaban
+                // dos veces por render (VoiceOver
+                // y texto). Mismo %.
+                let porcentajeTamano =
+                    "\(Int(TamanoImagen.normalizado(ajustes.wrappedValue.tamanoPantallaEleccion ?? tienda.ajustes.tamanoPantalla) * 100)) %"
                 HStack {
                     Text("Tamaño")
                     Slider(value: Binding<Double>(
@@ -846,13 +1270,12 @@ struct AreaGraficos: View {
                            in: TamanoImagen.minimo...TamanoImagen.maximo,
                            step: TamanoImagen.paso)
                         .accessibilityLabel("Tamaño de la imagen")
-                        .accessibilityValue(
-                            "\(Int(TamanoImagen.normalizado(ajustes.wrappedValue.tamanoPantallaEleccion ?? tienda.ajustes.tamanoPantalla) * 100))%")
-                    Text("\(Int(TamanoImagen.normalizado(ajustes.wrappedValue.tamanoPantallaEleccion ?? tienda.ajustes.tamanoPantalla) * 100))%")
+                        .accessibilityValue(porcentajeTamano)
+                    Text(porcentajeTamano)
                         .monospacedDigit()
                 }
                 if ajustes.wrappedValue.tamanoPantallaEleccion != nil {
-                    Button("Predeterminado (\(Int(TamanoImagen.normalizado(tienda.ajustes.tamanoPantalla) * 100))%)") {
+                    Button("Predeterminado (\(Int(TamanoImagen.normalizado(tienda.ajustes.tamanoPantalla) * 100)) %)") {
                         ajustes.wrappedValue
                             .tamanoPantallaEleccion = nil
                     }
@@ -870,38 +1293,22 @@ struct AreaGraficos: View {
             SelectorPredeterminado(
                 titulo: "Posición de la imagen",
                 textoPredeterminado: tienda.ajustes.posicionPantalla,
-                opciones: [(valor: "Centro", texto: "Centro"),
-                           (valor: "Arriba", texto: "Arriba"),
-                           (valor: "Abajo", texto: "Abajo")],
+                opciones: opcionesPosicionPagina,
                 seleccion: ajustes.posicionPantallaEleccion)
             SelectorPredeterminado(
                 titulo: "Relación de aspecto",
                 textoPredeterminado: "La del juego",
-                opciones: juego.catalogo.aspectosOfrecidos.map {
-                    (valor: $0,
-                     texto: $0 == "screen"
-                        ? "Forma de la pantalla (rellena la "
-                            + "ventana; al arrancar"
-                            + (juego.catalogo.planSinProbar
-                                ? "; sin probar en este juego"
-                                : "")
-                            + ")"
-                        : $0)
-                },
+                opciones: opcionesAspecto,
                 seleccion: ajustes.relacionAspecto)
             Section {
-                Text(juego.catalogo.aspectosQueActuan.isEmpty
+                Text(aspectosQueActuan.isEmpty
                      ? "Este juego no trae plan de aspecto, "
                         + "cámara ni variante en su perfil: la "
                         + "forma se guarda y no cambia la "
                         + "imagen, como en el original, donde "
                         + "la fila solo sale en esos juegos."
                      : "Actúa en este juego ("
-                        + (juego.catalogo.aspectosQueActuan
-                           + (juego.catalogo.aspectosOfrecidos
-                               .contains("screen")
-                              ? ["Forma de la pantalla"] : []))
-                            .joined(separator: ", ")
+                        + textoAspectosQueActuan
                         + "): su perfil trae "
                         + (juego.catalogo.planAspecto.isEmpty
                            ? "cámara o variante de aspecto."
@@ -924,20 +1331,59 @@ struct AreaGraficos: View {
                 SelectorPredeterminado(
                     titulo: "Escena 3D",
                     textoPredeterminado: "La paleta del juego",
-                    opciones: (juego.catalogo.escenas.map {
-                        ($0.nombre, $0.etiqueta)
-                    } + overlaysPack.escenas.map {
-                        ($0.nombre, $0.nombre)
-                    }).reduce(
-                        into: [(valor: String, texto: String)]()) {
-                        lista, opcion in
-                        if !lista.contains(where: {
-                            $0.valor == opcion.0
-                        }) {
-                            lista.append((valor: opcion.0,
-                                          texto: opcion.1))
+                    // Dedup con conjunto en una
+                    // pasada (r152-07.8): dos map,
+                    // la concatenación y un
+                    // contains lineal por opción
+                    // (cuadrático) en cada render.
+                    // La primera de cada nombre
+                    // manda, como el reduce.
+                    opciones: {
+                        var vistas: Set<String> = []
+                        var lista: [(valor: String,
+                                     texto: String)] = []
+                        // Por índices (r199-07.4):
+                        // los for copiaban cada
+                        // Escena/tupla por render
+                        // de Gráficos para leer su
+                        // nombre; la copia solo al
+                        // entrar en la lista.
+                        lista.reserveCapacity(
+                            juego.catalogo.escenas.count
+                                + overlaysPack
+                                    .escenas.count)
+                        for indiceEscena
+                            in juego.catalogo
+                                .escenas.indices
+                        where vistas.insert(
+                            juego.catalogo
+                                .escenas[indiceEscena]
+                                .nombre).inserted {
+                            lista.append(
+                                (valor: juego.catalogo
+                                    .escenas[indiceEscena]
+                                    .nombre,
+                                 texto: juego.catalogo
+                                    .escenas[indiceEscena]
+                                    .etiqueta))
                         }
-                    },
+                        for indiceEscena
+                            in overlaysPack
+                                .escenas.indices
+                        where vistas.insert(
+                            overlaysPack
+                                .escenas[indiceEscena]
+                                .nombre).inserted {
+                            lista.append(
+                                (valor: overlaysPack
+                                    .escenas[indiceEscena]
+                                    .nombre,
+                                 texto: overlaysPack
+                                    .escenas[indiceEscena]
+                                    .nombre))
+                        }
+                        return lista
+                    }(),
                     seleccion: ajustes.escenaResolucion)
                 Section {
                     Text(overlaysPack.escenas.isEmpty
@@ -964,9 +1410,33 @@ struct AreaGraficos: View {
                 Section {
                     if !juego.catalogo.variantes.isEmpty {
                         Text("El perfil trae la variante "
-                             + juego.catalogo.variantes.map {
-                                 "«\($0.nombre)» (\($0.etiqueta))"
-                             }.joined(separator: ", ")
+                             // Unido en el sitio
+                             // (r199-07.5): map+joined
+                             // copiaba cada Variante
+                             // y montaba una cadena
+                             // por variante y render.
+                             + {
+                                 var unidas = ""
+                                 for indiceVariante
+                                     in juego.catalogo
+                                         .variantes.indices {
+                                     if indiceVariante > 0 {
+                                         unidas += ", "
+                                     }
+                                     unidas += "«"
+                                         + juego.catalogo
+                                             .variantes[
+                                                 indiceVariante]
+                                             .nombre
+                                         + "» ("
+                                         + juego.catalogo
+                                             .variantes[
+                                                 indiceVariante]
+                                             .etiqueta
+                                         + ")"
+                                 }
+                                 return unidas
+                             }()
                              + ": arranca su código y su RomFS "
                              + "con el límite o la forma de su "
                              + "etiqueta"
@@ -993,9 +1463,25 @@ struct AreaGraficos: View {
                             .foregroundStyle(.secondary)
                     } else if !overlaysPack.variantes.isEmpty {
                         Text("Este pack trae la variante "
-                             + overlaysPack.variantes
-                                 .map { "«\($0.nombre)»" }
-                                 .joined(separator: ", ")
+                             // Unido en el sitio
+                             // (r199-07.5), como arriba.
+                             + {
+                                 var unidas = ""
+                                 for indiceVariante
+                                     in overlaysPack
+                                         .variantes.indices {
+                                     if indiceVariante > 0 {
+                                         unidas += ", "
+                                     }
+                                     unidas += "«"
+                                         + overlaysPack
+                                             .variantes[
+                                                 indiceVariante]
+                                             .nombre
+                                         + "»"
+                                 }
+                                 return unidas
+                             }()
                              + ": con el límite de fps o la "
                              + "relación de aspecto de su nombre "
                              + "arranca su código y su RomFS "
@@ -1042,14 +1528,26 @@ struct AreaGraficos: View {
                         ? "el del juego "
                             + "(\(juego.catalogo.fpsObjetivoPerfil) fps de su perfil)"
                         : "60"),
-                opciones: [(valor: 0, texto: "El del juego")]
-                    + juego.catalogo.limitesFpsOfrecidos.map {
-                        (valor: $0,
-                         texto: JuegoCatalogo.etiquetaLimite(
-                            $0,
-                            hz: UIScreen.main
-                                .maximumFramesPerSecond))
-                    },
+                // Hz una vez (r152-07.7):
+                // connectedScenes se recorría y
+                // filtraba por cada límite
+                // ofrecido en cada render.
+                opciones: {
+                    // r235 (01-1): la misma vía que el menú
+                    // en el juego, con el tope de Low Power
+                    // Mode; esta copia cruda decía 120 con
+                    // la pantalla capada a 60.
+                    let hz = hzPantallaTelefono()
+                    return [(valor: 0,
+                             texto: "El del juego")]
+                        + juego.catalogo
+                            .limitesFpsOfrecidos.map {
+                                (valor: $0,
+                                 texto: JuegoCatalogo
+                                     .etiquetaLimite(
+                                         $0, hz: hz))
+                            }
+                }(),
                 seleccion: ajustes.limiteFps)
             if juego.catalogo.esLimitadoPerfil
                 || juego.catalogo.fpsObjetivoPerfil > 0
@@ -1073,9 +1571,9 @@ struct AreaGraficos: View {
                                 + "límite por defecto y manda "
                                 + "sobre el global, como en el "
                                 + "original; «El del juego» es el "
-                                + "Game owned: sin límite ni "
-                                + "objetivo, presents como el "
-                                + "juego los pide."
+                                + "modo del juego: sin límite ni "
+                                + "objetivo, fotogramas como los "
+                                + "pide el juego."
                              : "Sin elección manda el objetivo "
                                 + "de \(juego.catalogo.fpsObjetivoPerfil) fps "
                                 + "de su perfil (profile.bin).")
@@ -1103,8 +1601,8 @@ struct AreaGraficos: View {
                              tienda.ajustes
                                  .resolucionDinamicaIndiceGlobal)
                          + ")").tag(-1)
-                    ForEach(Array(ResolucionDinamica.minimos.enumerated()),
-                            id: \.offset) { indice, _ in
+                    ForEach(ResolucionDinamica.minimos.indices,
+                            id: \.self) { indice in
                         Text(ResolucionDinamica.texto(indice)).tag(indice)
                     }
                 }
@@ -1138,8 +1636,12 @@ struct AreaGraficos: View {
             }
         }
         .onAppear {
-            let titleID = tienda.biblioteca
-                .first { $0.id == juegoID }?.catalogo.titleID
+            // Índice, no escaneo
+            // (r184-07.6): first recorría
+            // los hasta 10 000 juegos al
+            // abrir Gráficos. Mismo titleID.
+            let titleID = tienda.juego(
+                id: juegoID)?.catalogo.titleID
                 ?? juegoID
             clavesArchivo = CatalogoInterruptores
                 .clavesManualesEnArchivos(titleID: titleID)
@@ -1162,7 +1664,7 @@ struct AreaOpciones: View {
     let juegoID: String
 
     var body: some View {
-        AreaBase(juegoID: juegoID, titulo: "Opciones del juego") { _, ajustes in
+        AreaBase(juegoID: juegoID, titulo: "Opciones del juego") { juego, ajustes in
             SelectorPredeterminado(
                 titulo: "Idioma del juego",
                 // El de la consola, con el resuelto si es el
@@ -1172,9 +1674,7 @@ struct AreaOpciones: View {
                     ? CatalogoInterruptores.etiquetaTelefono
                     : IdiomasConsola.nombre(
                         tienda.ajustes.idiomaConsola),
-                opciones: IdiomasConsola.lista.map {
-                    (valor: $0.0, texto: $0.1)
-                },
+                opciones: opcionesIdiomaPagina,
                 seleccion: ajustes.idiomaJuego)
             Section {
                 Toggle("Trucos", isOn: ajustes.trucosActivados)
@@ -1186,7 +1686,17 @@ struct AreaOpciones: View {
                        isOn: ajustes.mostrarTrucosModsEnJuego)
                 Text("Las pestañas Trucos y Mods del menú rápido, para este juego. Apagado las esconde; los trucos que encendiste siguen corriendo. El interruptor global está en Ajustes › App › Panel en el juego.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("Juego enlazado", isOn: ajustes.linkPlay)
+                // Link Play solo sale en los juegos
+                // compatibles, como en el original: la
+                // misma puerta que Peanuts Local
+                // (imports nn::ldn y local_play != "0",
+                // LocalRed.ofreceLocal, con caché).
+                if LocalRed.ofreceLocal(
+                    juegoID: juegoID,
+                    localPlay: juego.catalogo.localPlay) {
+                    Toggle("Juego enlazado",
+                           isOn: ajustes.linkPlay)
+                }
             }
             // Tri-estado del original: la elección de este juego
             // manda; sin elección, el interruptor global.
@@ -1213,13 +1723,21 @@ struct AreaOpciones: View {
             }
             Section {
                 Text("Los interruptores propios del perfil de este juego "
-                     + "aparecerán aquí con el motor, como en el original. "
-                     + "El idioma viaja como DM_LANG y amiibo como "
-                     + "PN_AMIIBO al arrancar; los trucos se sincronizan "
-                     + "con su archivo. Juego enlazado en el original "
-                     + "solo sale en los juegos compatibles; aquí de "
+                     + "todavía no están en iOS: en el original salen aquí "
+                     + "solo en los juegos cuyo perfil los trae (edición "
+                     + "Switch 2, vegetación completa, capas ocultas "
+                     + "apagadas, archivos de trucos y los propios del "
+                     + "perfil), y el catálogo iOS aún no los trae ni el "
+                     + "motor los lee desde esta página. No se fingen. "
+                     + "El idioma y amiibo mandan al arrancar; "
+                     + "los trucos se sincronizan "
+                     + "con su archivo. Juego enlazado solo sale en los "
+                     + "juegos compatibles, como en el original; de "
                      + "momento solo ofrece la pestaña Jugadores del "
-                     + "menú rápido y el motor aún no lo lee.")
+                     + "menú rápido y el motor aún no lo lee. La hora del "
+                     + "día es la global de Ajustes › Consola; una hora "
+                     + "propia por juego para los de ciclo día/noche "
+                     + "todavía no está.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -1242,6 +1760,12 @@ struct AreaControles: View {
                     let deDisposicion = tienda.superficie
                         .disposicion(paraJuego: juegoID)
                         .opacidadGlobal
+                    // % una vez (r190-07.3): la
+                    // interpolación se montaba dos
+                    // veces por render (VoiceOver
+                    // y texto). Mismo %.
+                    let porcentajeOpacidad =
+                        "\(Int(((ajustes.wrappedValue.opacidadControles ?? deDisposicion) * 100).rounded())) %"
                     HStack {
                         Text("Opacidad")
                         Slider(value: Binding<Double>(
@@ -1258,8 +1782,8 @@ struct AreaControles: View {
                                in: 0.1...1.0, step: 0.05)
                             .accessibilityLabel("Opacidad de los controles")
                             .accessibilityValue(
-                                "\(Int(((ajustes.wrappedValue.opacidadControles ?? deDisposicion) * 100).rounded())) %")
-                        Text("\(Int(((ajustes.wrappedValue.opacidadControles ?? deDisposicion) * 100).rounded())) %")
+                                porcentajeOpacidad)
+                        Text(porcentajeOpacidad)
                             .monospacedDigit()
                     }
                     if ajustes.wrappedValue
@@ -1293,9 +1817,70 @@ struct AreaControles: View {
                      + "la opacidad de este juego sustituye a la de la disposición.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Disposición del mando en pantalla") {
+                // Controller layout del original
+                // (Estándar / La tuya / la del kit): el
+                // selector todavía no está en iOS. La
+                // disposición que se edita arriba es la
+                // tuya (la de este juego o la global);
+                // no se finge la estándar ni la del kit.
+                LabeledContent("Disposición",
+                               value: "La tuya")
+                Text("En el original se elige entre Estándar, La tuya y la del kit. En iOS todavía no está ese selector: manda la disposición que editas en «Editar disposición táctil» (la de este juego o la global heredada).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Asignación de botones") {
-                Text("Con un mando conectado se asigna aquí, botón a botón, "
-                     + "como en el original; llega con el mando y el motor.")
+                // Button mapping del original, botón a
+                // botón: viaja como DM_PAD_MAP al
+                // arrancar (input_map.h lo lee en
+                // DmGamepad). Predeterminado = el botón
+                // de siempre; Sin asignar = «none».
+                // Por índices (r154-07.8), como
+                // los pickers de Ajustes.
+                ForEach(AsignacionBotones.fuentes.indices,
+                        id: \.self) { indiceFuente in
+                    let fuente = AsignacionBotones
+                        .fuentes[indiceFuente]
+                    Picker(fuente.1,
+                           selection: Binding<String>(
+                        get: {
+                            ajustes.wrappedValue
+                                .asignacionBotones[fuente.0]
+                                ?? ""
+                        },
+                        set: { nuevo in
+                            var mapa = ajustes.wrappedValue
+                                .asignacionBotones
+                            if nuevo.isEmpty
+                                || nuevo == fuente.0 {
+                                mapa[fuente.0] = nil
+                            } else {
+                                mapa[fuente.0] = nuevo
+                            }
+                            ajustes.wrappedValue
+                                .asignacionBotones =
+                                AsignacionBotones.valida(mapa)
+                        })) {
+                        Text("Predeterminado").tag("")
+                        Text("Sin asignar").tag("none")
+                        ForEach(AsignacionBotones
+                                    .destinos.indices,
+                                id: \.self) { indiceDestino in
+                            Text(AsignacionBotones
+                                    .destinos[indiceDestino].1)
+                                .tag(AsignacionBotones
+                                    .destinos[indiceDestino].0)
+                        }
+                    }
+                }
+                if !ajustes.wrappedValue
+                    .asignacionBotones.isEmpty {
+                    Button("Restablecer asignación") {
+                        ajustes.wrappedValue
+                            .asignacionBotones = [:]
+                    }
+                }
+                Text("Reasigna los botones del mando físico para este juego, incluidos los traseros GL y GR de Switch 2. Se aplica al momento y queda guardada para el próximo arranque; una línea tuya en Avanzado o en tu env.txt gana sobre esta asignación.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -1319,7 +1904,10 @@ struct AreaAmiibo: View {
             Section {
                 Toggle("amiibo (global)", isOn: $tienda.ajustes.amiiboGlobal)
                 LabeledContent("amiibo virtual",
-                               value: ajustes.wrappedValue.amiiboVirtual ?? "Ninguno")
+                               value: nombreAmiiboAsignado(
+                                   tienda: tienda,
+                                   juegoID: juegoID)
+                                   ?? "Ninguno")
                 NavigationLink("Colección y asignar a este juego") {
                     AmiiboColeccionView(juegoID: juegoID)
                 }
@@ -1392,6 +1980,9 @@ struct AreaCompanion: View {
                         Text("Trabajando con el companion… "
                              + "espera a que termine.")
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "Trabajando con el companion")
                 }
                 // Desde el disco, no desde el registro guardado:
                 // si se borró a mano o se instaló fuera, manda
@@ -1488,10 +2079,17 @@ struct AreaCompanion: View {
                             // otra dirección el rechazo
                             // llegaba tras el sí (r50, gemelo
                             // del kit del feed en Ajustes).
+                            // Host sin caja (r205-07.1):
+                            // «GitHub.com» es el mismo
+                            // host y la puerta de
+                            // descarga ya lo normaliza;
+                            // el diálogo lo rechazaba.
                             let direccionValida =
                                 URL(string: entrada.url).map {
-                                    $0.scheme == "https"
-                                        && $0.host == "github.com"
+                                    $0.scheme?.lowercased()
+                                        == "https"
+                                        && $0.host?.lowercased()
+                                            == "github.com"
                                 } ?? false
                             // La huella puede venir en el
                             // activo hermano «<zip>.sha256»
@@ -1500,14 +2098,33 @@ struct AreaCompanion: View {
                             // aunque descargar() la verifica
                             // igual (r73).
                             let huellaValida =
+                                // Por bytes y prefijo
+                                // (r179-07.4): count
+                                // segmentaba por grafemas
+                                // una huella de megas del
+                                // catálogo al tocar la
+                                // fila, y allSatisfy
+                                // juzgaba Character a
+                                // Character. Misma huella
+                                // válida o no.
                                 (entrada.sha256.map {
-                                    $0.count == 64 && $0.allSatisfy({
-                                        $0.isASCII && $0.isHexDigit })
+                                    $0.utf8.prefix(65).count
+                                        == 64
+                                        && $0.utf8.allSatisfy({
+                                            (48...57)
+                                                .contains($0)
+                                                || (65...70)
+                                                    .contains($0)
+                                                || (97...102)
+                                                    .contains($0)
+                                        })
                                 } ?? false)
                                 || (entrada.sha256URL.flatMap {
                                     URL(string: $0) }.map {
-                                    $0.scheme == "https"
-                                        && $0.host == "github.com"
+                                    $0.scheme?.lowercased()
+                                        == "https"
+                                        && $0.host?.lowercased()
+                                            == "github.com"
                                 } ?? false)
                             if huellaValida, direccionValida {
                                 pendienteDescarga = entrada
@@ -1609,6 +2226,22 @@ struct AreaCompanion: View {
             trabajando = Self.enCurso.contains(juegoID)
             refrescar()
         }
+        // r229-07.2: recreada la vista con el trabajo
+        // en curso, trabajando nacía true pero el
+        // terminarTrabajo de la vista que lo lanzó
+        // apagaba su estado, no este: quedaba
+        // «trabajando» (botones y atrás apagados)
+        // hasta salir y volver. Se sondea el conjunto.
+        .task(id: trabajando) {
+            guard trabajando else { return }
+            while Self.enCurso.contains(juegoID) {
+                try? await Task.sleep(
+                    for: .milliseconds(500))
+                if Task.isCancelled { return }
+            }
+            trabajando = false
+            refrescar()
+        }
         // Instalado en otra ventana/app con esta
         // página abierta: al volver a activa se
         // relee el disco, no solo en onAppear (r42).
@@ -1632,7 +2265,8 @@ struct AreaCompanion: View {
     /// no queda companion (quitado ahora o ausente de antes); si
     /// la carpeta sigue ahí, se dice y el registro se queda.
     private func quitarCompanion(_ ajustes: Binding<AjustesJuego>) {
-        let quitadas = CompanionRuntime.quitar(titleID: juegoID)
+        let resultado = CompanionRuntime.quitar(titleID: juegoID)
+        let quitadas = resultado.quitadas
         instalado = CompanionRuntime.instaladoEnDisco(titleID: juegoID)
         if quitadas < 0 || instalado != nil {
             aviso = "No se pudo quitar el companion: su carpeta "
@@ -1642,9 +2276,18 @@ struct AreaCompanion: View {
         }
         ajustes.wrappedValue.companionPaquete = nil
         ajustes.wrappedValue.companionBookmark = nil
+        // Un activo enlace retirado se dice como tal
+        // (r107, 05-4): no era una carpeta quitada.
         aviso = quitadas > 0
             ? "Companion quitado de disco. El panel mostrará las "
               + "estadísticas, como sin companion."
+              + (resultado.enlaces > 0
+                 ? " También se retiró un enlace con su nombre."
+                 : "")
+            : resultado.enlaces > 0
+            ? "En disco solo había un enlace con el nombre del "
+              + "companion y se ha retirado; el registro guardado "
+              + "se ha limpiado."
             : "En disco no había companion que quitar; el registro "
               + "guardado se ha limpiado."
     }
@@ -1773,24 +2416,84 @@ struct AreaConstruir: View {
     @State private var confirmarIgualmente = false
     @State private var juegoPendiente: JuegoBiblioteca?
     @State private var eligiendoKit = false
+    @State private var importandoKit = false
 
     var body: some View {
         AreaBase(juegoID: juegoID, titulo: "Construir") { juego, _ in
             Section("Archivos encontrados") {
+                // Una pasada (r184-07.8):
+                // archivoBase se buscaba dos
+                // veces y archivosDLC se
+                // filtraba dos (isEmpty y
+                // ForEach) sobre hasta 4 096
+                // archivos en cada render.
+                // Primeros de cada tipo y DLC
+                // en orden, como las
+                // propiedades de siempre.
+                // Por índices (r199-07.3): el
+                // for copiaba cada ArchivoJuego
+                // (hasta 4 096, cuatro cadenas)
+                // por render para leer su tipo;
+                // la copia solo en la tarjeta.
+                let archivos = {
+                    var base: Int?
+                    var actualizacion: Int?
+                    var construido: Int?
+                    var dlcs: [Int] = []
+                    for indiceArchivo
+                        in juego.archivos.indices {
+                        switch juego.archivos[
+                            indiceArchivo].tipo {
+                        case .base, .carpeta:
+                            if base == nil {
+                                base = indiceArchivo
+                            }
+                        case .actualizacion:
+                            if actualizacion == nil {
+                                actualizacion =
+                                    indiceArchivo
+                            }
+                        case .construido:
+                            if construido == nil {
+                                construido =
+                                    indiceArchivo
+                            }
+                        case .dlc:
+                            dlcs.append(indiceArchivo)
+                        default:
+                            break
+                        }
+                    }
+                    return (base, actualizacion,
+                            construido, dlcs)
+                }()
                 // Solo .nup: es el construido, no un «Base: No
                 // encontrado» cuando sí se puede construir.
-                if juego.archivoBase == nil,
-                   let construido = juego.archivoConstruido {
-                    tarjetaArchivo("Construido (.nup)", construido)
+                if archivos.0 == nil,
+                   let construido = archivos.2 {
+                    tarjetaArchivo(
+                        "Construido (.nup)",
+                        juego.archivos[construido])
                 } else {
-                    tarjetaArchivo("Base", juego.archivoBase)
+                    tarjetaArchivo(
+                        "Base",
+                        archivos.0.map {
+                            juego.archivos[$0]
+                        })
                 }
-                tarjetaArchivo("Actualización", juego.archivoActualizacion)
-                if juego.archivosDLC.isEmpty {
+                tarjetaArchivo(
+                    "Actualización",
+                    archivos.1.map {
+                        juego.archivos[$0]
+                    })
+                if archivos.3.isEmpty {
                     LabeledContent("DLC", value: "Ninguno")
                 } else {
-                    ForEach(juego.archivosDLC) { dlc in
-                        tarjetaArchivo("DLC", dlc)
+                    ForEach(archivos.3, id: \.self) {
+                        indiceDlc in
+                        tarjetaArchivo(
+                            "DLC",
+                            juego.archivos[indiceDlc])
                     }
                 }
             }
@@ -1810,6 +2513,15 @@ struct AreaConstruir: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Construcción en este iPhone") {
+                if importandoKit {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Importando el kit… "
+                             + "espera a que termine.")
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Importando el kit")
+                }
                 // «Usar un archivo de kit…» (r26): sin asignar
                 // el botón de la tarjeta no aparecía nunca y el
                 // kit local solo entraba si ya estaba registrado
@@ -1850,6 +2562,23 @@ struct AreaConstruir: View {
                 }
             }
         }
+        // r229-08.1: gemelo de ImportarView: al
+        // recrearse la vista, importandoKit nacía
+        // false con la importación global en curso.
+        .onAppear {
+            importandoKit =
+                ImportarView.hayImportacionKitEnCurso
+        }
+        .task(id: importandoKit) {
+            guard importandoKit else { return }
+            while ImportarView.hayImportacionKitEnCurso {
+                try? await Task.sleep(
+                    for: .milliseconds(500))
+                if Task.isCancelled { return }
+            }
+            importandoKit = false
+        }
+        .navigationBarBackButtonHidden(importandoKit)
         .alert("Construir", isPresented: Binding(
                     get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
             Button("Vale", role: .cancel) {}
@@ -1871,18 +2600,23 @@ struct AreaConstruir: View {
                         + "Inténtalo de nuevo."
                     return
                 }
-                let importado = ImportarView.importarKit(
-                    url, tienda: tienda)
-                // Las instrucciones de reencolar solo si
-                // el kit quedó registrado: tras un fallo
-                // mandaban a encolar sin kit (r29).
-                aviso = importado.mensaje
-                    + (importado.registrado
-                       ? " Si es el kit de este juego y la tarjeta "
-                           + "espera permiso, toca «No descargar nada» y "
-                           + "luego Construir: se encolará con ese kit "
-                           + "local sin descargar nada."
-                       : "")
+                importandoKit = true
+                ImportarView.importarKitEnSegundoPlano(
+                    url, tienda: tienda,
+                    titleEsperado: juego.catalogo.titleID
+                ) { mensaje, registrado in
+                    importandoKit = false
+                    // Las instrucciones de reencolar solo si
+                    // el kit quedó registrado: tras un fallo
+                    // mandaban a encolar sin kit (r29).
+                    aviso = mensaje
+                        + (registrado
+                           ? " Si es el kit de este juego y la tarjeta "
+                               + "espera permiso, toca «No descargar nada» y "
+                               + "luego Construir: se encolará con ese kit "
+                               + "local sin descargar nada."
+                           : "")
+                }
             case .failure(let error):
                 aviso = mensajeErrorSelector(error, que: "el kit")
             }
@@ -1964,6 +2698,17 @@ struct AreaArchivos: View {
                 }
                 Button("Volver a escanear la carpeta") { tienda.escanear() }
                     .disabled(tienda.escaneando)
+                    // Motivo en la etiqueta
+                    // (r240-08.5), como en Ajustes:
+                    // escaneando, solo se oía el
+                    // título en gris.
+                    .accessibilityLabel(
+                        tienda.escaneando
+                            ? "Volver a escanear la "
+                                + "carpeta: ya se está "
+                                + "escaneando"
+                            : "Volver a escanear la "
+                                + "carpeta")
                 SenalEscaneo()
             }
             Section("Carátula") {
@@ -2043,13 +2788,15 @@ struct AreaArchivos: View {
         // la revisión de antes (sin pack: no exportable)
         // quedaba y se decía que trae enlaces hasta salir
         // y volver (r33).
+        // Estado del juego ligado
+        // (r160-07.10): la clave de la tarea
+        // escaneaba la biblioteca (10 000) en
+        // cada render de Almacenamiento y la
+        // tarea lo rebuscaba al arrancar.
         .task(id: juegoID + "|"
-              + (tienda.biblioteca.first { $0.id == juegoID }?
-                 .estado.rawValue ?? "")) {
+              + juego.estado.rawValue) {
             packExportable = nil
-            guard let juego = tienda.biblioteca.first(
-                      where: { $0.id == juegoID }),
-                  let pack = RutasJuego.pack(
+            guard let pack = RutasJuego.pack(
                       titleID: juego.catalogo.titleID)
             else { return }
             let exportable = await Task.detached(
@@ -2127,6 +2874,15 @@ struct AreaAyuda: View {
     @EnvironmentObject var tienda: Tienda
     let juegoID: String
     @State private var exportandoRegistro = false
+    /// Texto del registro montado al tocar
+    /// Compartir/Enviar (r181-07.6): el
+    /// ShareLink lo recibía ya montado en
+    /// cada render del área (map por
+    /// archivo, joined y el registro del
+    /// motor entero interpolado) aunque
+    /// nadie compartiera. Mismo texto,
+    /// byte a byte, montado al tocar.
+    @State private var textoRegistroListo = ""
 
     var body: some View {
         AreaBase(juegoID: juegoID, titulo: "Ayuda") { juego, ajustes in
@@ -2140,16 +2896,9 @@ struct AreaAyuda: View {
                     // En español como el resto de fechas de
                     // pantalla: formatted(date:time:) sigue
                     // el idioma del teléfono.
-                    let formatoUltima = DateFormatter()
-                    formatoUltima.calendar =
-                        Calendar(identifier: .gregorian)
-                    formatoUltima.locale =
-                        Locale(identifier: "es_ES")
-                    formatoUltima.dateStyle = .medium
-                    formatoUltima.timeStyle = .short
                     LabeledContent("Última vez",
-                                   value: formatoUltima
-                                    .string(from: ultimo))
+                                   value: fechaPagina(
+                                       ultimo, conHora: true))
                 }
                 LabeledContent("ID del juego", value: juego.catalogo.titleID)
                     .textSelection(.enabled)
@@ -2175,6 +2924,7 @@ struct AreaAyuda: View {
                 // Bajo demanda, como en Ajustes: el registro
                 // (hasta 4 MB) no se copia en cada render.
                 Button {
+                    textoRegistroListo = textoRegistro(juego)
                     exportandoRegistro = true
                 } label: {
                     Label("Compartir registro",
@@ -2183,7 +2933,7 @@ struct AreaAyuda: View {
                 .sheet(isPresented: $exportandoRegistro) {
                     NavigationStack {
                         Form {
-                            ShareLink(item: textoRegistro(juego)) {
+                            ShareLink(item: textoRegistroListo) {
                                 Label("Compartir registro",
                                       systemImage:
                                         "square.and.arrow.up")
@@ -2206,8 +2956,22 @@ struct AreaAyuda: View {
                     }
                     .presentationDetents([.medium])
                 }
+                // Send log del original, adaptación
+                // iOS: la misma hoja de compartir.
+                Button {
+                    textoRegistroListo = textoRegistro(juego)
+                    exportandoRegistro = true
+                } label: {
+                    Label("Enviar registro",
+                          systemImage: "paperplane")
+                }
                 Button("Volver a escanear") { tienda.escanear() }
                     .disabled(tienda.escaneando)
+                    .accessibilityLabel(
+                        tienda.escaneando
+                            ? "Volver a escanear: ya "
+                                + "se está escaneando"
+                            : "Volver a escanear")
                 SenalEscaneo()
             }
         }
@@ -2215,13 +2979,26 @@ struct AreaAyuda: View {
 
     private func textoRegistro(_ juego: JuegoBiblioteca) -> String {
         let registroMotor = PuenteMotor.registro()
+        // Unido en el sitio por índices (r200-07.3):
+        // map+joined copiaba cada ArchivoJuego (hasta
+        // 4 096) y montaba una cadena por archivo.
+        // Mismo texto, mismo orden y separador.
+        var nombresArchivos = ""
+        for indiceArchivo in juego.archivos.indices {
+            if indiceArchivo > 0 {
+                nombresArchivos += ", "
+            }
+            nombresArchivos += textoSeguroAcotado(
+                juego.archivos[indiceArchivo].nombre,
+                maximo: 512)
+        }
         return """
-        Peanuts Native iOS 0.2.3
+        Peanuts Native iOS 0.2.3-1
         Juego: \(juego.catalogo.nombre) (\(juego.catalogo.titleID))
         Estado: \(juego.textoEstado)
         Versión con perfil: \(juego.textoVersionPerfil)
         Versión detectada: \(juego.versionDetectada ?? "sin detectar")
-        Archivos: \(juego.archivos.map { textoSeguroAcotado($0.nombre, maximo: 512) }.joined(separator: ", "))
+        Archivos: \(nombresArchivos)
 
         Registro del motor:
         \(registroMotor.isEmpty ? "Sin registro del motor." : registroMotor)
@@ -2357,7 +3134,8 @@ struct AreaAvanzado: View {
                     .font(.caption.monospaced())
                     .onChange(of: ajustes.wrappedValue.entornoExtra) {
                         _, nuevo in
-                        if nuevo.utf8.count > 1 << 20 {
+                        if nuevo.utf8.prefix((1 << 20) + 1).count
+                            > 1 << 20 {
                             ajustes.wrappedValue.entornoExtra =
                                 textoAcotado(nuevo, maximo: 1 << 20)
                         }

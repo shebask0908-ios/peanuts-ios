@@ -3,7 +3,16 @@
 // Written by build_ipa_from_nsp.py (Mac dev), dm/mac/launcher.c (Mac app) and dm/ios/Sources/main.m (iOS app).
 // Used by hle_fs.c (cross-program MountRom by index) and nvn_mtl.m (sibling NVN shader libraries).
 #pragma once
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
+#include <fcntl.h>   /* r192 (04-2) */
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +36,7 @@ static int dm_programs_row_get(const char *row, const char *key, char *out, size
         }
     }
     if (!found || !found_len || found_len >= n) return 0;
-    memcpy(out, found, found_len);
+    memmove(out, found, found_len);   /* r230 (04-7): out dentro de la fila (extraer en sitio) con memcpy solapado era UB; found ya esta localizado */
     out[found_len] = '\0';
     return 1;
 }
@@ -83,7 +92,7 @@ static int dm_programs_next(FILE *fp, char *line, int *warned, size_t *budget) {
         }
         return 0;
     }
-    if (ferror(fp)) bad = 1;   // r30: a read error mid-row trusted its prefix
+    if (ferror(fp)) { bad = 1; clearerr(fp); }   // r30: a read error mid-row trusted its prefix; r192 (04-3): el indicador es pegajoso y las filas siguientes (y el EOF limpio) salian malas para siempre, como bounded_row antes de r191
     line[len] = '\0';
     if (bad) {
         if (!*warned) {
@@ -97,19 +106,46 @@ static int dm_programs_next(FILE *fp, char *line, int *warned, size_t *budget) {
     return 1;
 }
 
+/* r142 (04-5): DM_PROGRAMS con espacios/CRLF de env.txt abria otra
+ * ruta (o ninguna) en silencio; copia recortada, vacio = no puesto. */
+static FILE *dm_programs_open(void) {
+    const char *pf = getenv("DM_PROGRAMS");
+    if (!pf || strnlen(pf, 4353) > 4352) return NULL;   /* r196 (04-4): recorte y strlen escaneaban un env enorme entero por una ruta de <4096 */
+    while (*pf == ' ' || *pf == '\t' || *pf == '\r' || *pf == '\n') pf++;   /* r192 (04-4): CRLF de cabeza de env.txt abria otra ruta (la cola ya se recortaba) */
+    size_t n = strnlen(pf, 4353);
+    while (n && (pf[n - 1] == ' ' || pf[n - 1] == '\t' || pf[n - 1] == '\r' || pf[n - 1] == '\n')) n--;
+    if (!n || n >= 4096) return NULL;
+    char path[4096]; memcpy(path, pf, n); path[n] = 0;
+    /* r192 (04-2): fopen de un FIFO plantado como DM_PROGRAMS
+     * colgaba lookup/each sin lector (la env es del jugador);
+     * solo regular, sin bloquear, como pack_modules/romfs. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) close(fd);
+    return fp;
+}
+
 // Iterate every valid program row in DM_PROGRAMS in file order. Strips trailing CR/LF before passing row to cb.
 static void dm_programs_each(void (*cb)(int idx, const char *row, void *ctx), void *ctx) {
-    const char *pf = getenv("DM_PROGRAMS");
-    if (!pf || !*pf || !cb) return;
-    FILE *fp = fopen(pf, "r");
+    if (!cb) return;
+    FILE *fp = dm_programs_open();
     if (!fp) return;
     char line[DM_PROGRAMS_LINE_MAX + 1];
     int *seen = NULL, *dup = NULL; size_t nseen = 0, capseen = 0, ndup = 0, capdup = 0;
-        for (int pass = 0; pass < 2; pass++) {
+    /* r139 (04-1): una fila rota o el corte por presupuesto en la
+     * primera pasada se saltaba y las demas se fiaban, aunque la
+     * fila rota podia ser el duplicado de un indice (lookup ya lo
+     * cerraba en r114; each no). Tabla no probada entera: ninguna
+     * fila se entrega. */
+    int table_bad = 0;
+        for (int pass = 0; pass < 2 && !table_bad; pass++) {
         int warned = 0, rc; size_t budget = DM_PROGRAMS_TOTAL_MAX;
-        if (pass && fseek(fp, 0, SEEK_SET)) break;
+        if (pass && fseek(fp, 0, SEEK_SET)) { fprintf(stderr, "[RED] DM_PROGRAMS: table could not be rewound, no row was delivered\n"); break; }   /* r228 (04-10): la segunda pasada no arrancaba y ninguna fila se entregaba en silencio */
         while ((rc = dm_programs_next(fp, line, &warned, &budget)) > 0 || rc == -1) {
-            if (rc < 0) continue;
+            if (rc < 0) { if (!pass) table_bad = 1; continue; }
             int idx = -1;
             if (!dm_programs_parse_index(line, &idx)) continue;
             size_t i = 0; while (i < nseen && seen[i] != idx) i++;
@@ -130,6 +166,7 @@ static void dm_programs_each(void (*cb)(int idx, const char *row, void *ctx), vo
                 if (j == ndup && i < nseen) { seen[i] = -1; cb(idx, line, ctx); }   // once: a repeat's first row is skipped too
             }
         }
+        if (!pass && rc == -2) table_bad = 1;   // r139 (04-1): resto no leido, duplicados sin probar
     }
 out:
     free(seen); free(dup);
@@ -138,16 +175,18 @@ out:
 
 // Look up KEY=VALUE on the row for program index idx in DM_PROGRAMS. Returns 1 if found, 0 otherwise.
 static int dm_programs_lookup(int idx, const char *key, char *out, size_t n) {
+    if (out && n) out[0] = '\0';   /* r194 (04-2): un duplicado/fila rota tras copiar el valor devolvia 0 con out lleno del valor no fiado */
     if (idx < 0 || !key || !*key || !out || n < 2) return 0;
-    const char *pf = getenv("DM_PROGRAMS");
-    if (!pf || !*pf) return 0;
-    FILE *fp = fopen(pf, "r");
+    FILE *fp = dm_programs_open();   /* r142 (04-5) */
     if (!fp) return 0;
     char line[DM_PROGRAMS_LINE_MAX + 1];
-    int warned = 0, rc, found = 0;
+    int warned = 0, rc, found = 0, bad_row = 0;
     size_t budget = DM_PROGRAMS_TOTAL_MAX;
     while ((rc = dm_programs_next(fp, line, &warned, &budget)) > 0 || rc == -1) {
-        if (rc < 0) continue;
+        /* r114: una fila rota se saltaba y la buena se fiaba igual: la
+         * rota podia ser la segunda fila del mismo indice (la unicidad
+         * que el duplicado protege no se puede probar). */
+        if (rc < 0) { bad_row = 1; continue; }   // r139 (04-1): -1 en el bucle; el -2 de corte se mira abajo
         int row_idx = -1;
         if (dm_programs_parse_index(line, &row_idx) && row_idx == idx) {
             /* r31: the first row for an index won in silence; a second
@@ -157,7 +196,8 @@ static int dm_programs_lookup(int idx, const char *key, char *out, size_t n) {
             found = dm_programs_row_get(line, key, out, n) ? 1 : -1;
         }
     }
-    if (found < 0) found = 0;
+    if (found < 0 || bad_row || rc == -2) found = 0;   /* r114; r139 (04-1): corte por presupuesto/error, el resto podia duplicar el indice */
+    if (!found && out && n) out[0] = '\0';   /* r194 (04-2): el valor copiado de la primera fila no sobrevive al rechazo */
     fclose(fp);
     return found;
 }

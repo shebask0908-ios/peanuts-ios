@@ -64,6 +64,23 @@
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
+		<!-- r131 (01-2): sin esta configuracion iOS 26 nunca crea la
+		     escena externa y DmTVSceneDelegate (front_ios.m) no se
+		     llama: la TV solo espejaba el telefono y el modo consola
+		     no entraba. Es la entrada de plist que el comentario de
+		     registerSceneAccessory (iOS 27) da por puesta. -->
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>TV</string>
+					<key>UISceneDelegateClassName</key>
+					<string>DmTVSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
 	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
@@ -76,6 +93,10 @@
 		<string>_http._tcp</string>
 		<string>_peanuts-local._tcp</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Usa el micrófono solo si activas la entrada de audio (DM_MIC) para los juegos que la piden.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Usa el giroscopio del iPhone como mando de movimiento solo si activas el movimiento del teléfono.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Guarda en tu fototeca las capturas que haces en el juego.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>

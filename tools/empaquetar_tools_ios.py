@@ -12,7 +12,9 @@ falta cualquier pieza que el packer en dispositivo necesita.
 import argparse
 import ast
 import atexit
+import errno
 import fcntl
+import fnmatch
 import hashlib
 import os
 import re
@@ -129,13 +131,25 @@ def _store_tablas(upstream):
         return dot / "peanuts-tables"
     if dot.is_file():
         try:
-            propio = (upstream / dot.read_text(
-                encoding="utf-8").split("gitdir:", 1)[1].strip()).resolve()
+            # r118-9: read_text() sin tope de .git y
+            # commondir (dos lineas cortas en un clon
+            # real): un archivo plantado enorme se
+            # cargaba entero antes de caer a la cache.
+            def _corto(ruta):
+                with open(ruta, "rb") as _f:
+                    _d = _f.read(65537)
+                if len(_d) > 65536:
+                    raise OSError("pasa de 64 KiB")
+                return _d.decode("utf-8")
+            propio = (upstream / _corto(dot).split(
+                "gitdir:", 1)[1].strip()).resolve()
             comun = propio / "commondir"
-            return ((propio / comun.read_text(
-                encoding="utf-8").strip()).resolve()
+            return ((propio / _corto(comun).strip()).resolve()
                 if comun.is_file() else propio) / "peanuts-tables"
-        except (OSError, IndexError):
+        # r112-8: un .git/commondir no UTF-8 lanzaba
+        # UnicodeDecodeError (traceback) en vez de caer
+        # a la cache, como un .git ilegible.
+        except (OSError, IndexError, UnicodeDecodeError):
             pass
     cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
     return Path(cache) / "peanuts-native" / "tables"
@@ -593,7 +607,22 @@ def _assets_perfil(archivos, juego, total_juego):
                 f"tools.zip: {origen} pasa de 16 MB y el "
                 "packer lo rechazaría en el iPhone")
         if origen_nombre == "vk_programs.bin":
-            datos = origen.read_bytes()
+            # r121-4: read_bytes() tras el stat de 16 MiB:
+            # un archivo cambiado por uno enorme (o un
+            # symlink a el) entre el stat y aqui se cargaba
+            # entero antes de validar la forma. Leer
+            # tope+1 y rechazar si pasa.
+            try:
+                with open(origen, "rb") as _f_prog:
+                    datos = _f_prog.read((16 << 20) + 1)
+            except OSError as e:
+                raise SystemExit(
+                    f"tools.zip: {origen} ilegible "
+                    f"({e.strerror or e})")
+            if len(datos) > (16 << 20):
+                raise SystemExit(
+                    f"tools.zip: {origen} pasa de 16 MB y el "
+                    "packer lo rechazaría en el iPhone")
             es_v3 = datos[:8] == b"PNTPGRP3" \
                 and len(datos) >= 16 \
                 and int.from_bytes(datos[8:16], "little") == 144 \
@@ -614,9 +643,83 @@ def _assets_perfil(archivos, juego, total_juego):
     return total_juego
 
 
+def _scandir_o_para(carpeta, contexto):
+    # r116-7: Path.glob/rglob se tragan la subcarpeta
+    # ilegible (PermissionError en os.scandir devuelve
+    # el resto sin error y sin la pieza de esa carpeta):
+    # una subcarpeta ilegible del upstream/perfil salia
+    # del tools.zip en silencio, gemelo del os.walk sin
+    # onerror que r114-6/r115-3/r115-5 cerraron en las
+    # otras herramientas. Paseo propio que aborta
+    # nombrando la carpeta antes del glob/rglob, que
+    # conserva su semantica de coincidencias.
+    try:
+        return list(os.scandir(carpeta))
+    except OSError as e:
+        raise SystemExit(
+            f"tools.zip: carpeta ilegible en {contexto}: "
+            f"{carpeta}: {e.strerror or e}")
+
+
+def _afirmar_arbol_legible(raiz, contexto):
+    # r116-7: todo el subarbol que rglob recorreria.
+    pila = [raiz]
+    while pila:
+        carpeta = pila.pop()
+        for entrada in _scandir_o_para(carpeta, contexto):
+            try:
+                es_carpeta = entrada.is_dir(
+                    follow_symlinks=False)
+            except OSError as e:
+                raise SystemExit(
+                    f"tools.zip: entrada ilegible en "
+                    f"{contexto}: {entrada.path}: "
+                    f"{e.strerror or e}")
+            if es_carpeta:
+                pila.append(Path(entrada.path))
+
+
+def _afirmar_patron_legible(upstream, patron):
+    # r116-7: las carpetas que glob(patron) abriria:
+    # nivel a nivel (comodin = carpetas que casan, sin
+    # seguir enlaces salvo el propio componente, como
+    # glob) y con ** todo el subarbol del prefijo.
+    contexto = f"el patron {patron}"
+    frente = [upstream]
+    for parte in Path(patron).parts:
+        if parte == "**":
+            for carpeta in frente:
+                _afirmar_arbol_legible(carpeta, contexto)
+            return
+        siguiente = []
+        for carpeta in frente:
+            entradas = _scandir_o_para(carpeta, contexto)
+            if any(c in parte for c in "*?["):
+                for entrada in entradas:
+                    if not fnmatch.fnmatchcase(
+                            entrada.name, parte):
+                        continue
+                    try:
+                        if entrada.is_dir():
+                            siguiente.append(
+                                Path(entrada.path))
+                    except OSError as e:
+                        raise SystemExit(
+                            f"tools.zip: entrada ilegible "
+                            f"en {contexto}: "
+                            f"{entrada.path}: "
+                            f"{e.strerror or e}")
+            else:
+                siguiente.append(carpeta / parte)
+        frente = siguiente
+        if not frente:
+            return
+
+
 def reunir(upstream):
     archivos = {}   # ruta en el zip -> ruta en disco
     for patron in INCLUIR:
+        _afirmar_patron_legible(upstream, patron)  # r116-7
         coincidencias = sorted(upstream.glob(patron))
         aportados = 0
         for f in coincidencias:
@@ -681,6 +784,8 @@ def reunir(upstream):
         perfiles_vistos.add(juego.name.casefold())
         perfiles += 1
         total_juego = 0
+        _afirmar_arbol_legible(  # r116-7
+            juego, f"el perfil {juego.name}")
         for f in sorted(juego.rglob("*")):
             if _symlink_en_camino(upstream, f):
                 raise SystemExit(f"symlink no admitido en tools.zip: {f}")
@@ -757,8 +862,36 @@ def reunir(upstream):
                 f"({manifiesto})")
         if manifiesto.is_file():
             tablas_vistas = set()
-            for linea in manifiesto.read_text(
-                    encoding="utf-8").splitlines():
+            # r117-9: read_text sin red: un manifiesto no
+            # UTF-8 (o ilegible entre el stat y aqui)
+            # moria con traceback en vez del SystemExit
+            # que nombran las demas filas danadas; y la
+            # linea mala viajaba entera con !r al log.
+            try:
+                # r121-5: gemelo de r121-4 en el manifiesto
+                # de tablas: el len>1MiB se miraba despues
+                # de read_bytes() entero tras el stat.
+                with open(manifiesto, "rb") as _f_man:
+                    _texto_manifiesto = _f_man.read(
+                        (1 << 20) + 1)
+            except OSError as e:
+                raise SystemExit(
+                    f"tools.zip: manifiesto de tablas "
+                    f"ilegible ({manifiesto}: "
+                    f"{e.strerror or e})")
+            if len(_texto_manifiesto) > (1 << 20):
+                raise SystemExit(
+                    f"tools.zip: manifiesto de tablas "
+                    f"pasa de 1 MiB ({manifiesto})")
+            try:
+                _lineas_manifiesto = \
+                    _texto_manifiesto.decode(
+                        "utf-8").splitlines()
+            except UnicodeDecodeError as e:
+                raise SystemExit(
+                    f"tools.zip: manifiesto de tablas "
+                    f"no es UTF-8 ({manifiesto}: {e})")
+            for linea in _lineas_manifiesto:
                 if not linea or linea.startswith("#"):
                     continue
                 c = linea.split("\t")
@@ -770,7 +903,7 @@ def reunir(upstream):
                         or int(c[2]) > (256 << 20):
                     raise SystemExit(
                         f"tools.zip: manifiesto de tablas dañado "
-                        f"({manifiesto}: {linea!r})")
+                        f"({manifiesto}: {linea[:80]!r})")
                 if c[0] in tablas_vistas:
                     # Dos filas de la misma tabla
                     raise SystemExit(
@@ -868,8 +1001,34 @@ def _comprobar_constantes():
     y el otro no, un kit se acepta al verificar y se rechaza
     al colocarlo (o al revés, se coloca fingiendo funciones).
     El empaquetador es quien puede ver los dos a la vez."""
-    arbol = ast.parse((RAIZ / "tools" / "pack_ios.py").read_text(
-        encoding="utf-8"))
+    # r118-8: read_text()+ast.parse sin red ni tope:
+    # pack_ios.py/lib.rs ilegibles, no UTF-8 o con
+    # sintaxis rota morian con traceback en vez del
+    # mensaje de esta puerta, y un archivo enorme se
+    # cargaba entero. Lectura acotada nombrada.
+    def _leer_const(ruta):
+        try:
+            with open(ruta, "rb") as _f:
+                _d = _f.read((16 << 20) + 1)
+        except OSError as _e:
+            raise SystemExit(
+                f"tools.zip: {ruta} ilegible: "
+                f"{_e.strerror or _e}")
+        if len(_d) > 16 << 20:
+            raise SystemExit(
+                f"tools.zip: {ruta} pasa de 16 MiB")
+        try:
+            return _d.decode("utf-8")
+        except UnicodeDecodeError as _e:
+            raise SystemExit(
+                f"tools.zip: {ruta} no es UTF-8: {_e}")
+    try:
+        arbol = ast.parse(_leer_const(
+            RAIZ / "tools" / "pack_ios.py"))
+    except (SyntaxError, ValueError, RecursionError,
+            MemoryError) as _e:
+        raise SystemExit(
+            f"tools.zip: pack_ios.py no parsea: {_e}")
     valores = {}
     duplicados_ast = False
     _asignaciones = {"FEATURES_IOS": 0,
@@ -1503,8 +1662,8 @@ def _comprobar_constantes():
                 raise SystemExit(
                     "tools.zip: FEATURES/EPOCH no "
                     "literales en pack_ios.py")
-    rust = (RAIZ / "engine" / "kits" / "ios-pack-ffi" / "src"
-            / "lib.rs").read_text(encoding="utf-8")
+    rust = _leer_const(RAIZ / "engine" / "kits"
+                       / "ios-pack-ffi" / "src" / "lib.rs")
     if len(re.findall(
             r"\bconst\s+FEATURES\s*:", rust)) != 1 \
             or len(re.findall(
@@ -1557,13 +1716,14 @@ def _comprobar_constantes():
             or not all(lista_no) \
             or features_rust & no_ios \
             or features_rust != set(valores["FEATURES_IOS"]) \
-            or int(epoch.group(1)) != valores["EPOCH_CURRENT"]:
+            or len(epoch.group(1)) > 10 \
+            or int(epoch.group(1)) != valores["EPOCH_CURRENT"]:  # r118-8 digitos
         raise SystemExit(
             "tools.zip: FEATURES/EPOCH de pack_ios.py "
-            f"({sorted(valores['FEATURES_IOS'])}, "
+            f"({sorted(valores['FEATURES_IOS'])[:20]}, "
             f"{valores['EPOCH_CURRENT']}) no casan con los de "
-            f"engine/kits ({sorted(features_rust)}, "
-            f"{epoch.group(1)})")
+            f"engine/kits ({sorted(features_rust)[:20]}, "
+            f"{epoch.group(1)[:20]})")
 
 
 def _escribir_tools_zip(parcial, archivos):
@@ -1576,32 +1736,86 @@ def _escribir_tools_zip(parcial, archivos):
             info.external_attr = 0o644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             # En trozos y contando lo escrito
-            antes = archivos[nombre].stat()
+            try:  # r113-8: stat sin red (carrera/permiso)
+                antes = archivos[nombre].stat()
+            except OSError as _e:
+                raise SystemExit(
+                    f"tools.zip: {nombre} no se pudo "
+                    f"statar ({_e.strerror or _e}); "
+                    "vuelve a empaquetar")
             marca_antes = (antes.st_size, antes.st_mtime_ns,
                            antes.st_ino)
             leido = 0
-            with open(archivos[nombre], "rb") as f, \
+            # r109-2: abrir sin seguir enlaces y casar el
+            # inode abierto con el stat previo; un symlink
+            # plantado entre reunir y escribir se seguia.
+            try:
+                _fd = os.open(archivos[nombre],
+                              os.O_RDONLY
+                              | getattr(os, "O_NOFOLLOW", 0)
+                              | getattr(os, "O_NONBLOCK", 0))
+            except OSError as _e:
+                raise SystemExit(
+                    f"tools.zip: {nombre} no se pudo abrir "
+                    f"sin seguir enlaces ({_e.strerror}); "
+                    "vuelve a empaquetar")
+            _st = os.fstat(_fd)
+            if not stat.S_ISREG(_st.st_mode) or (
+                    _st.st_size, _st.st_mtime_ns,
+                    _st.st_ino) != marca_antes:
+                os.close(_fd)
+                raise SystemExit(
+                    f"tools.zip: {nombre} cambio antes de "
+                    "empaquetarse; vuelve a empaquetar")
+            try:  # r113-8: lectura/escritura sin red
+                _ctx_f = os.fdopen(_fd, "rb")
+            except OSError as _e:
+                os.close(_fd)
+                raise SystemExit(
+                    f"tools.zip: {nombre} no se pudo "
+                    f"abrir ({_e.strerror or _e})")
+            with _ctx_f as f, \
                     z.open(info, "w") as entrada:
-                while trozo := f.read(1 << 20):
-                    escrito += len(trozo)
-                    leido += len(trozo)
-                    if escrito > (1 << 30):
-                        raise SystemExit(
-                            "tools.zip descomprime a más de 1 GiB y el "
-                            "desempaquetador lo rechaza")
-                    entrada.write(trozo)
-            despues = archivos[nombre].stat()
+                try:
+                    while trozo := f.read(1 << 20):
+                        escrito += len(trozo)
+                        leido += len(trozo)
+                        if escrito > (1 << 30):
+                            raise SystemExit(
+                                "tools.zip descomprime a más de "
+                                "1 GiB y el desempaquetador "
+                                "lo rechaza")
+                        entrada.write(trozo)
+                except OSError as _e:  # r113-8
+                    raise SystemExit(
+                        f"tools.zip: {nombre} no se pudo "
+                        f"leer/escribir "
+                        f"({_e.strerror or _e}); "
+                        "vuelve a empaquetar")
+            try:  # r113-8, como el stat de antes
+                despues = archivos[nombre].stat()
+            except OSError as _e:
+                raise SystemExit(
+                    f"tools.zip: {nombre} cambio o "
+                    f"desaparecio al empaquetarse "
+                    f"({_e.strerror or _e}); "
+                    "vuelve a empaquetar")
             if leido != antes.st_size or marca_antes != (
                     despues.st_size, despues.st_mtime_ns,
                     despues.st_ino):
                 raise SystemExit(
                     f"tools.zip: {nombre} cambió mientras se "
                     "empaquetaba; vuelve a empaquetar")
-    _fd_zip = os.open(parcial, os.O_RDONLY)
-    try:
-        os.fsync(_fd_zip)
-    finally:
-        os.close(_fd_zip)
+    try:  # r113-8: fsync del parcial sin red
+        _fd_zip = os.open(parcial, os.O_RDONLY)
+        try:
+            os.fsync(_fd_zip)
+        finally:
+            os.close(_fd_zip)
+    except OSError as _e:
+        raise SystemExit(
+            f"tools.zip: no se pudo fsyncar el parcial "
+            f"({_e.strerror or _e})")
 
 
 
@@ -2225,8 +2439,12 @@ def main():
               "tools.zip bundled debe llevarlos todos", file=sys.stderr)
         return 1
     for obligatorio in OBLIGATORIOS:
-        if obligatorio not in archivos \
-                or archivos[obligatorio].stat().st_size == 0:
+        try:  # r113-8: stat sin red tras reunir
+            _tam_ob = (archivos[obligatorio].stat().st_size
+                       if obligatorio in archivos else 0)
+        except OSError:
+            _tam_ob = 0
+        if obligatorio not in archivos or _tam_ob == 0:
             print(f"ERROR: falta {obligatorio} para tools.zip", file=sys.stderr)
             return 1
     # Dos nombres que solo difieren en caso son el mismo archivo
@@ -2266,7 +2484,13 @@ def main():
                   "sin controles ni componentes imposibles)",
                   file=sys.stderr)
             return 1
-        total += ruta.stat().st_size
+        try:  # r113-8, como obligatorios arriba
+            total += ruta.stat().st_size
+        except OSError as e:
+            print(f"ERROR: {nombre} no se pudo statar "
+                  f"({e.strerror or e}); vuelve a "
+                  "empaquetar", file=sys.stderr)
+            return 1
     if total > (1 << 30):
         print("ERROR: tools.zip descomprime a más de 1 GiB y el "
               "desempaquetador lo rechaza", file=sys.stderr)
@@ -2277,9 +2501,12 @@ def main():
         if not python_zip.is_file():
             return None
         _h = hashlib.sha256()
-        with open(python_zip, "rb") as _fh:
-            while _trozo := _fh.read(1 << 20):
-                _h.update(_trozo)
+        try:  # r113-8: ilegible entre is_file y open
+            with open(python_zip, "rb") as _fh:
+                while _trozo := _fh.read(1 << 20):
+                    _h.update(_trozo)
+        except OSError:
+            return "ilegible"
         return _h.hexdigest()
     _huella_antes = _huella_python()
     _error_python = _validar_python_zip(python_zip)
@@ -2299,8 +2526,24 @@ def main():
     parcial = salida / f"tools.zip.parcial-{os.getpid()}"
     try:
         _escribir_tools_zip(parcial, archivos)
-    except BaseException:
+    except OSError as e:
         # Sin parcial de cientos de MB en la carpeta que viaja
+        parcial.unlink(missing_ok=True)
+        # r243 (09-2): disco lleno escribiendo el zip era
+        # un traceback con el errno en ingles, aunque el
+        # conjunto anterior (tools.zip+version.txt) queda
+        # intacto y solo hay que liberar espacio y
+        # re-ejecutar. Error limpio y fuera, sin tocar
+        # la marca.
+        if e.errno in (errno.ENOSPC, errno.EDQUOT):
+            print(f"ERROR: no hay espacio libre en {salida} "
+                  "para escribir tools.zip; libera espacio "
+                  "y vuelve a empaquetar (el tools.zip y "
+                  "version.txt anteriores quedan intactos)",
+                  file=sys.stderr)
+            return 1
+        raise
+    except BaseException:
         parcial.unlink(missing_ok=True)
         raise
     # La marca se invalida ANTES de poner el tools.zip nuevo:
@@ -2319,21 +2562,29 @@ def main():
     except BaseException:
         version_invalida.unlink(missing_ok=True)
         raise
-    parcial.replace(destino)
-    _fd_zip = os.open(salida, os.O_RDONLY)
-    try:
-        os.fsync(_fd_zip)
-    finally:
-        os.close(_fd_zip)
-    # version.txt: digest de python.zip + tools.zip
-    h = hashlib.sha256()
-    for nombre in ("python.zip", "tools.zip"):
-        f = salida / nombre
-        if f.is_file():
-            h.update(nombre.encode())
-            with open(f, "rb") as fh:
-                while trozo := fh.read(1 << 20):
-                    h.update(trozo)
+    try:  # r113-8: replace/fsync/digest sin red; la
+        # marca ya esta invalidada, error limpio y fuera
+        parcial.replace(destino)
+        _fd_zip = os.open(salida, os.O_RDONLY)
+        try:
+            os.fsync(_fd_zip)
+        finally:
+            os.close(_fd_zip)
+        # version.txt: digest de python.zip + tools.zip
+        h = hashlib.sha256()
+        for nombre in ("python.zip", "tools.zip"):
+            f = salida / nombre
+            if f.is_file():
+                h.update(nombre.encode())
+                with open(f, "rb") as fh:
+                    while trozo := fh.read(1 << 20):
+                        h.update(trozo)
+    except OSError as e:
+        print(f"ERROR: no se pudo publicar tools.zip "
+              f"en {salida} ({e.strerror or e}); "
+              "version.txt queda invalidada",
+              file=sys.stderr)
+        return 1
     if _huella_python() != _huella_antes:
         print("ERROR: python.zip cambio entre la "
               "validacion y el digest; no se sella",

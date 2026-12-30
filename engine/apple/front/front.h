@@ -1,13 +1,40 @@
 // Host front end (Mac: front_mac.m; iOS: dm/ios separately implements the same-named interface).
 #pragma once
 #include <stdlib.h>
+#include <string.h>   /* r146 (01-1): strnlen propio */
 // Metal reads HUD switches when the first device is made. Called before host preload and again after the launcher applies its settings; explicit environment values win.
-static inline void front_hud_env(void) {
+static inline int front_hud_env(void) {   /* r193 (01-2): 0 si el entorno quedo como se pidio */
     const char *e = getenv("DM_METAL_HUD");
-    if (!e || !atoi(e)) return;
-    setenv("MTL_HUD_ENABLED", "1", 0);
+    /* r125 (01-3): atoi aceptaba "2"/"1abc" y encendia el HUD de
+     * Metal aunque front_env_01 (front_ios.m) lo registra como no
+     * 0/1 y usa 0; solo el "1" exacto (con espacios de env.txt). */
+    if (!e) return 0;
+    /* r146 (01-1): millones de espacios se escaneaban enteros en
+     * cada llamada; ningun valor 0/1 legitimo pasa de 256, como en
+     * front_env_01 (r145). r195 (01-4): pasado eso (o vacio o
+     * invalido) front_env_01 lo juzga 0, pero MTL_* quedaba como
+     * lo dejo un «1» anterior y el HUD nacia encendido contra ese
+     * juicio; apagar no exige escanear el valor entero. */
+    if (strnlen(e, 257) > 256) { int hud_rc = unsetenv("MTL_HUD_ENABLED"); return unsetenv("MTL_HUD_HIDE_METALFX_METRICS") || hud_rc; }
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;   /* r137 (01-6): el recorte de cola ya aceptaba CRLF, el de cabeza no */
+    /* r126 (01-8): el "0" explicito no apagaba nada: una llamada
+     * anterior con "1" (antes del launcher) ya habia puesto
+     * MTL_HUD_ENABLED y el HUD de Metal nacia encendido aunque el
+     * jugador lo apagara en el launcher. El 0 manda sobre el MTL_*
+     * que puso el 1; sin DM_METAL_HUD, el MTL_* del entorno manda. */
+    if (e[0] == '0' || e[0] == '1') {
+        char v = e[0]; e++;
+        while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+        if (*e) { int hud_rc = unsetenv("MTL_HUD_ENABLED"); return unsetenv("MTL_HUD_HIDE_METALFX_METRICS") || hud_rc; }   /* r195 (01-4): «1abc» juzgado 0, idem */
+        if (v == '0') { int hud_rc = unsetenv("MTL_HUD_ENABLED"); return unsetenv("MTL_HUD_HIDE_METALFX_METRICS") || hud_rc; }   /* r193 (01-2): un unsetenv fallido dejaba el HUD encendido en silencio */
+    } else { int hud_rc = unsetenv("MTL_HUD_ENABLED"); return unsetenv("MTL_HUD_HIDE_METALFX_METRICS") || hud_rc; }   /* r195 (01-4): vacio/invalido juzgado 0, idem */
+    /* r137 (01-6): DM_METAL_HUD manda (ArranqueHost) y el 0 ya
+     * borra los MTL_*; con overwrite 0, un MTL_HUD_ENABLED=0 del
+     * entorno dejaba el HUD apagado pese al 1 del jugador. */
+    int hud_rc = setenv("MTL_HUD_ENABLED", "1", 1);
     // Spatial scaling has no temporal exposure: showing that HUD metric makes the MetalFX rows flicker.
-    setenv("MTL_HUD_HIDE_METALFX_METRICS", "1", 0);
+    hud_rc = setenv("MTL_HUD_HIDE_METALFX_METRICS", "1", 1) || hud_rc;   /* r137 (01-6): idem; r193 (01-2) */
+    return hud_rc;
 }
 // Run the guest: with a window the guest runs on its own thread and the main thread belongs to the system UI; without a window it runs directly on the current thread.
 void front_run(void (*guest)(void));
@@ -69,7 +96,7 @@ int front_ctrl_support(int min, int max);
 // never infer a user from controllers. Creation/skip actions appear only when allowed.
 typedef struct { int slot, open; char nickname[33]; } front_user;
 enum { FRONT_USER_CANCEL = -1, FRONT_USER_CREATE = -2, FRONT_USER_SKIP = -3 };
-int front_user_select_ios(const front_user *users, int count, int allow_create, int allow_skip); /* Peanuts iOS: ver front_adaptador.m */
+int front_user_select_ios(const front_user *users, int count, int allow_create, int allow_skip, int def); /* Peanuts iOS: ver front_adaptador.m; def = slot preseleccionado (-1: ninguno) */
 // Default item index for pickers with an initial selection (e.g. macOS popup, where indices
 // 0..count-1 are users and index count is "Add user" when allow_create is non-zero):
 // prefer the first listed user who is not already open; if every listed user is open,
@@ -107,6 +134,7 @@ void dm_touch_script(const dm_touch *t, int n);   // scripted touches (DM_KEYS, 
 // Timing: when a save write fails (disk full etc.) within one of the game's save transactions (between two Commits), so that this Commit is refused and the previously committed save is unchanged, it is called once per refused transaction;
 // the next transaction that succeeds commits as usual, and the front end need not do any recovery. err = the first failing errno (ENOSPC = 28 means out of space). Called on the game thread; the front end switches to the main thread itself and must not block
 void front_save_failed(int err);
+void front_screenshot_take(void);   /* r124 (01-4): DmGamepad.m lo llamaba sin declaracion en el arbol (declaracion implicita); la definicion es front_ios.m y Swift lo declara por @_silgen_name */
 
 // GPU lost (called by a graphics backend once, when GPU access is revoked: nvn_mtl.m gpu_lost_check, or the classic-Metal VK/GL handlers seeing
 // MTLCommandBufferErrorAccessRevoked/DeviceRemoved): the system runs none of the process's GPU work any more and nothing is drawn again. By then
@@ -140,6 +168,6 @@ void front_program_handoff(int index, const char *name);
 // Mac execve hand-over (oe::ExecuteProgram, oe::RestartProgram, oe::RequestToRelaunchApplication; hle_oe.c):
 // front_fullscreen_handoff reports the live window's fullscreen state for DM_FULLSCREEN in the replacement image (-1 = no window, leave DM_FULLSCREEN untouched; 0 = window; 1 = fullscreen or entering fullscreen).
 // front_before_exec cleanly leaves native fullscreen (and restores any screen_match display mode) before execve replaces the process image, so WindowServer finishes tearing down the old fullscreen Space before the new image reconnects under the same PID (GitHub issue #4485).
-// Implemented in front_mac.m (front_before_exec has a weak no-op default in hle_oe.c for unit tests). Any thread
+// Implemented in front_mac.m. On iOS there is no execve/fullscreen Space: front_adaptador.m gives weak defaults (r127 01-4: -1 = leave DM_FULLSCREEN untouched, before_exec no-op), so a reunited caller links and a real implementation would win. Any thread
 int front_fullscreen_handoff(void);
 void front_before_exec(void);

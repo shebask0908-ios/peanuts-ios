@@ -14,6 +14,16 @@
 #include <cmath>
 #include <cstdlib>
 #include <format>
+#include <functional> // r171 (05-4): std::hash/equal_to below
+#include <memory> // r127 (05-3): direct, not via transitive headers
+#include <optional>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <unordered_map> // r142 (05-4): ref index below
+#include <utility>
+#include <vector>
+#include <stddef.h> // r130 (05-3): size_t below, not via transitive headers
 
 namespace Core::Mods {
 
@@ -48,6 +58,18 @@ public:
 private:
     std::string_view src;
     ExprProgram& out;
+    // r142 (05-4): each ref scanned out.refs linearly, so an
+    // expression naming many distinct points compiled quadratically.
+    // r171 (05-4): la clave se copiaba a String por aparición
+    // antes de saber si ya estaba; búsqueda por vista, copia
+    // solo al insertar la primera vez.
+    struct RefHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view name) const noexcept {
+            return std::hash<std::string_view>{}(name);
+        }
+    };
+    std::unordered_map<std::string, u32, RefHash, std::equal_to<>> ref_index;
     size_t pos{0};
     u32 depth{0};
 
@@ -218,12 +240,13 @@ private:
         return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '.';
     }
 
-    u32 Ref(std::string name) {
-        const auto it = std::ranges::find(out.refs, name);
-        const auto index = static_cast<u32>(it - out.refs.begin());
-        if (it == out.refs.end()) {
-            out.refs.push_back(std::move(name));
+    u32 Ref(std::string_view name) {
+        if (const auto it = ref_index.find(name); it != ref_index.end()) {
+            return Add({Op::Ref, it->second, 0, 0, 0.0});
         }
+        const auto index = static_cast<u32>(out.refs.size());
+        ref_index.emplace(std::string{name}, index);
+        out.refs.emplace_back(name);
         return Add({Op::Ref, index, 0, 0, 0.0});
     }
 
@@ -289,6 +312,7 @@ private:
             Fail(std::format("unknown function '{}'", fn));
         }
         std::vector<u32> args;
+        args.reserve(it->max_args != 0 ? it->max_args : it->min_args); // r138 (05-1)
         if (!Eat(")")) {
             do {
                 args.push_back(Ternary());
@@ -345,7 +369,7 @@ private:
                 Fail("empty quoted name");
             }
             pos = close + 1;
-            return Ref(std::move(name));
+            return Ref(name); // r171 (05-4)
         }
         if (c == '@') {
             const size_t start = pos++;
@@ -355,7 +379,7 @@ private:
             if (pos == start + 1) {
                 Fail("expected a name after '@'");
             }
-            return Ref(std::string{src.substr(start, pos - start)});
+            return Ref(src.substr(start, pos - start)); // r171 (05-4)
         }
         if (IsNameStart(c)) {
             const size_t start = pos;
@@ -373,7 +397,7 @@ private:
                 pos = look + 1;
                 return Call(name);
             }
-            return Ref(std::string{name});
+            return Ref(name); // r171 (05-4)
         }
         Fail(std::format("unexpected '{}'", c));
     }
@@ -381,117 +405,189 @@ private:
 
 class Evaluator {
 public:
-    Evaluator(const ExprProgram& p_, const ExprLookup& lookup_) : p{p_}, lookup{lookup_} {
-        cache.resize(p.refs.size());
+    // r171 (05-3): los tres buffers se asignaban por derived y
+    // tick; el llamador presta los suyos reutilizados (la
+    // capacidad queda, el contenido se reasigna entero).
+    Evaluator(const ExprProgram& p_, const ExprLookup& lookup_,
+              std::vector<std::optional<f64>>& cache_,
+              std::vector<u8>& cached_,
+              std::vector<std::optional<f64>>& values_)
+        : p{p_}, lookup{lookup_}, cache{cache_}, cached{cached_}, values{values_} {
+        cache.assign(p.refs.size(), std::nullopt);
         cached.assign(p.refs.size(), 0);
     }
 
-    std::optional<f64> Eval(u32 i) {
-        const ExprProgram::Node& n = p.nodes[i];
-        switch (n.op) {
-        case Op::Const:
-            return n.value;
-        case Op::Ref:
-            if (cached[n.a] == 0) {
-                cache[n.a] = lookup ? lookup(p.refs[n.a]) : std::nullopt;
-                cached[n.a] = 1;
-            }
-            return cache[n.a];
-        case Op::Neg:
-            return Map1(n, [](f64 x) { return -x; });
-        case Op::Not:
-            return Map1(n, [](f64 x) { return x == 0.0 ? 1.0 : 0.0; });
-        case Op::Abs:
-            return Map1(n, [](f64 x) { return std::fabs(x); });
-        case Op::Floor:
-            return Map1(n, [](f64 x) { return std::floor(x); });
-        case Op::Ceil:
-            return Map1(n, [](f64 x) { return std::ceil(x); });
-        case Op::Round:
-            return Map1(n, [](f64 x) { return std::round(x); });
-        case Op::Add:
-            return Map2(n, [](f64 x, f64 y) { return x + y; });
-        case Op::Sub:
-            return Map2(n, [](f64 x, f64 y) { return x - y; });
-        case Op::Mul:
-            return Map2(n, [](f64 x, f64 y) { return x * y; });
-        case Op::Div:
-            return Map2(n, [](f64 x, f64 y) { return y == 0.0 ? 0.0 : x / y; });
-        case Op::Mod:
-            return Map2(n, [](f64 x, f64 y) { return y == 0.0 ? 0.0 : std::fmod(x, y); });
-        case Op::Lt:
-            return Map2(n, [](f64 x, f64 y) { return x < y - CmpEps ? 1.0 : 0.0; });
-        case Op::Le:
-            return Map2(n, [](f64 x, f64 y) { return x <= y + CmpEps ? 1.0 : 0.0; });
-        case Op::Gt:
-            return Map2(n, [](f64 x, f64 y) { return x > y + CmpEps ? 1.0 : 0.0; });
-        case Op::Ge:
-            return Map2(n, [](f64 x, f64 y) { return x >= y - CmpEps ? 1.0 : 0.0; });
-        case Op::Eq:
-            return Map2(n, [](f64 x, f64 y) { return std::fabs(x - y) < CmpEps ? 1.0 : 0.0; });
-        case Op::Ne:
-            return Map2(n, [](f64 x, f64 y) { return std::fabs(x - y) >= CmpEps ? 1.0 : 0.0; });
-        case Op::Min:
-            return Map2(n, [](f64 x, f64 y) { return std::min(x, y); });
-        case Op::Max:
-            return Map2(n, [](f64 x, f64 y) { return std::max(x, y); });
-        case Op::And: {
-            const auto a = Eval(n.a);
-            if (!a || *a == 0.0) {
-                return a ? std::optional<f64>(0.0) : std::nullopt;
-            }
-            const auto b = Eval(n.b);
-            return b ? std::optional<f64>(*b != 0.0 ? 1.0 : 0.0) : std::nullopt;
+    // r143 (05-2): Eval recursed down the tree, but the
+    // parser's DepthGuard only bounds nesting it recurses
+    // through (ternary/unary/parens/calls): a left-deep
+    // binary chain ("1+1+1+...", min() with many arguments)
+    // parses iteratively into a tree as deep as the node
+    // cap, and evaluating it on the tick thread spent stack
+    // per node. Nodes are added in postorder -- every child
+    // index is below its parent's -- so one increasing pass
+    // computes the same values with no recursion. The one
+    // difference is that refs in an untaken And/Or/Cond
+    // branch are looked up too; the only caller
+    // (EvaluateDerived) looks up a plain snapshot map, so
+    // the extra lookups change nothing observable.
+    std::optional<f64> Eval(u32 root) {
+        if (root >= p.nodes.size()) {
+            return std::nullopt;
         }
-        case Op::Or: {
-            const auto a = Eval(n.a);
-            if (!a || *a != 0.0) {
-                return a ? std::optional<f64>(1.0) : std::nullopt;
-            }
-            const auto b = Eval(n.b);
-            return b ? std::optional<f64>(*b != 0.0 ? 1.0 : 0.0) : std::nullopt;
+        values.assign(p.nodes.size(), std::nullopt); // r171 (05-3)
+        for (size_t i = 0; i < p.nodes.size(); ++i) {
+            values[i] = EvalNode(p.nodes[i], i, values);
         }
-        case Op::Cond: {
-            const auto c = Eval(n.a);
-            if (!c) {
-                return std::nullopt;
-            }
-            return Eval(*c != 0.0 ? n.b : n.c);
-        }
-        case Op::Clamp: {
-            const auto x = Eval(n.a);
-            const auto lo = Eval(n.b);
-            const auto hi = Eval(n.c);
-            if (!x || !lo || !hi) {
-                return std::nullopt;
-            }
-            // Like std::clamp, but defined for lo > hi (hi wins) instead of undefined behaviour.
-            return std::min(std::max(*x, *lo), *hi);
-        }
-        }
-        return std::nullopt;
+        return values[root];
     }
 
 private:
     const ExprProgram& p;
     const ExprLookup& lookup;
     /// Each name is looked up once per evaluation, however often the expression repeats it.
-    std::vector<std::optional<f64>> cache;
-    std::vector<u8> cached;
+    std::vector<std::optional<f64>>& cache; // r171 (05-3): prestados
+    std::vector<u8>& cached;
+    std::vector<std::optional<f64>>& values;
+
+    // A child the parser produced always sits below its
+    // parent; anything else is not a program CompileExpr
+    // made and reads as no value instead of out of bounds.
+    static std::optional<f64> At(const std::vector<std::optional<f64>>& values, size_t i,
+                                 u32 child) {
+        return child < i ? values[child] : std::nullopt;
+    }
 
     template <typename F>
-    std::optional<f64> Map1(const ExprProgram::Node& n, F&& f) {
-        const auto a = Eval(n.a);
+    static std::optional<f64> Map1(std::optional<f64> a, F&& f) {
         return a ? std::optional<f64>(f(*a)) : std::nullopt;
     }
     template <typename F>
-    std::optional<f64> Map2(const ExprProgram::Node& n, F&& f) {
-        const auto a = Eval(n.a);
-        if (!a) {
-            return std::nullopt;
+    static std::optional<f64> Map2(std::optional<f64> a, std::optional<f64> b, F&& f) {
+        return a && b ? std::optional<f64>(f(*a, *b)) : std::nullopt;
+    }
+    // Map2 where a NaN operand is no value (r115, 05-8).
+    template <typename F>
+    static std::optional<f64> Map2NoNan(std::optional<f64> a, std::optional<f64> b, F&& f) {
+        return a && b && !std::isnan(*a) && !std::isnan(*b)
+                   ? std::optional<f64>(f(*a, *b))
+                   : std::nullopt;
+    }
+
+    std::optional<f64> EvalNode(const ExprProgram::Node& n, size_t i,
+                                const std::vector<std::optional<f64>>& values) {
+        const auto a = At(values, i, n.a);
+        const auto b = At(values, i, n.b);
+        switch (n.op) {
+        case Op::Const:
+            return n.value;
+        case Op::Ref:
+            if (n.a >= cache.size()) {
+                return std::nullopt;
+            }
+            if (cached[n.a] == 0) {
+                cache[n.a] = lookup ? lookup(p.refs[n.a]) : std::nullopt;
+                cached[n.a] = 1;
+            }
+            return cache[n.a];
+        case Op::Neg:
+            return Map1(a, [](f64 x) { return -x; });
+        case Op::Not:
+            // r115 (05-8): NaN counted as true through != 0; it
+            // is "no value", like an unresolved ref.
+            if (!a || std::isnan(*a)) {
+                return std::nullopt;
+            }
+            return *a == 0.0 ? 1.0 : 0.0;
+        case Op::Abs:
+            return Map1(a, [](f64 x) { return std::fabs(x); });
+        case Op::Floor:
+            return Map1(a, [](f64 x) { return std::floor(x); });
+        case Op::Ceil:
+            return Map1(a, [](f64 x) { return std::ceil(x); });
+        case Op::Round:
+            return Map1(a, [](f64 x) { return std::round(x); });
+        case Op::Add:
+            return Map2(a, b, [](f64 x, f64 y) { return x + y; });
+        case Op::Sub:
+            return Map2(a, b, [](f64 x, f64 y) { return x - y; });
+        case Op::Mul:
+            return Map2(a, b, [](f64 x, f64 y) { return x * y; });
+        case Op::Div:
+            return Map2(a, b, [](f64 x, f64 y) { return y == 0.0 ? 0.0 : x / y; });
+        case Op::Mod:
+            return Map2(a, b, [](f64 x, f64 y) { return y == 0.0 ? 0.0 : std::fmod(x, y); });
+        // r116 (05-6): a NaN operand (inf-inf, 0*inf) in a
+        // comparison gave a plain 0 -- x < y and x >= y both
+        // false, the "no value" of r115 05-8 read as a firm no.
+        // Map2NoNan for Lt..Eq; Ne keeps distinguishing NaN as
+        // different (r112).
+        case Op::Lt:
+            return Map2NoNan(a, b, [](f64 x, f64 y) { return x < y - CmpEps ? 1.0 : 0.0; });
+        case Op::Le:
+            return Map2NoNan(a, b, [](f64 x, f64 y) { return x <= y + CmpEps ? 1.0 : 0.0; });
+        case Op::Gt:
+            return Map2NoNan(a, b, [](f64 x, f64 y) { return x > y + CmpEps ? 1.0 : 0.0; });
+        case Op::Ge:
+            return Map2NoNan(a, b, [](f64 x, f64 y) { return x >= y - CmpEps ? 1.0 : 0.0; });
+        case Op::Eq:
+            // r117 (05-2): inf == inf gave 0 here (fabs(inf-inf)
+            // is NaN, never < eps) while Le/Ge gave 1: the same
+            // value compared unequal to itself. Exact equality
+            // first, as Ne below.
+            return Map2NoNan(a, b, [](f64 x, f64 y) {
+                return x == y || std::fabs(x - y) < CmpEps ? 1.0 : 0.0;
+            });
+        case Op::Ne:
+            // r112 (05-3): NaN (inf-inf) made Eq and Ne both 0.
+            // r117 (05-2): inf != inf gave 1 by the same NaN.
+            return Map2(a, b, [](f64 x, f64 y) {
+                if (x == y) {
+                    return 0.0;
+                }
+                const f64 d = std::fabs(x - y);
+                return d != d || d >= CmpEps ? 1.0 : 0.0;
+            });
+        case Op::Min:
+            // r115 (05-8): std::min(1, NaN) is 1 but
+            // std::min(NaN, 1) is NaN -- the answer depended on
+            // argument order. NaN in either operand (inf-inf,
+            // 0*inf) is no value, whichever side it is on.
+            return Map2NoNan(a, b, [](f64 x, f64 y) { return std::min(x, y); });
+        case Op::Max:
+            return Map2NoNan(a, b, [](f64 x, f64 y) { return std::max(x, y); });
+        case Op::And:
+            if (!a || std::isnan(*a)) {
+                return std::nullopt; // r115 (05-8)
+            }
+            if (*a == 0.0) {
+                return 0.0;
+            }
+            return b && !std::isnan(*b) ? std::optional<f64>(*b != 0.0 ? 1.0 : 0.0)
+                                        : std::nullopt;
+        case Op::Or:
+            if (!a || std::isnan(*a)) {
+                return std::nullopt; // r115 (05-8)
+            }
+            if (*a != 0.0) {
+                return 1.0;
+            }
+            return b && !std::isnan(*b) ? std::optional<f64>(*b != 0.0 ? 1.0 : 0.0)
+                                        : std::nullopt;
+        case Op::Cond:
+            if (!a || std::isnan(*a)) {
+                return std::nullopt; // r115 (05-8)
+            }
+            return *a != 0.0 ? b : At(values, i, n.c);
+        case Op::Clamp: {
+            const auto hi = At(values, i, n.c);
+            if (!a || !b || !hi || std::isnan(*a) || std::isnan(*b) || std::isnan(*hi)) {
+                return std::nullopt; // r115 (05-8): clamp(x, NaN, hi) != clamp(NaN, lo, hi)
+            }
+            // Like std::clamp, but defined for lo > hi (hi wins) instead of undefined behaviour.
+            return std::min(std::max(*a, *b), *hi);
         }
-        const auto b = Eval(n.b);
-        return b ? std::optional<f64>(f(*a, *b)) : std::nullopt;
+        }
+        return std::nullopt;
     }
 };
 
@@ -519,12 +615,37 @@ std::optional<f64> EvaluateExpr(const ExprProgram& program, const ExprLookup& lo
     if (!program.Ok() || program.nodes.empty()) {
         return 0.0;
     }
-    Evaluator ev{program, lookup};
-    const auto v = ev.Eval(program.root);
-    if (!v || !std::isfinite(*v)) {
-        return std::nullopt;
+    // r171 (05-3): buffers reutilizados por hilo; una evaluación
+    // reentrante (lookup que evalúa otra expresión) usa los
+    // suyos locales, como antes de reutilizar.
+    struct Buffers {
+        std::vector<std::optional<f64>> cache;
+        std::vector<u8> cached;
+        std::vector<std::optional<f64>> values;
+    };
+    const auto run = [&program, &lookup](Buffers& buffers) {
+        Evaluator ev{program, lookup, buffers.cache, buffers.cached,
+                     buffers.values};
+        const auto v = ev.Eval(program.root);
+        if (!v || !std::isfinite(*v)) {
+            return std::optional<f64>{std::nullopt};
+        }
+        return v;
+    };
+    static thread_local Buffers reused;
+    static thread_local bool busy = false;
+    if (busy) {
+        Buffers local;
+        return run(local);
     }
-    return v;
+    busy = true;
+    // r175 (05-10): si run lanzaba, busy quedaba true para
+    // siempre y toda evaluacion futura usaba buffers locales.
+    struct BusyGuard {
+        bool& flag;
+        ~BusyGuard() { flag = false; }
+    } guard{busy};
+    return run(reused);
 }
 
 } // namespace Core::Mods

@@ -36,6 +36,10 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+/* r155 (04-6): los rechazos de Open/RequestUpdate logueaban por
+ * llamada guest (RequestUpdate corre por frame de audio): un cliente
+ * con descriptores malos inundaba el log. Primeras 8 por sitio. */
+#define AR_LOG(...) do { static _Atomic int n_; if (atomic_load_explicit(&n_, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&n_, 1, memory_order_relaxed) < 8 /* r164 (04-1): contador de log sin carga previa, envolvia y reabría el log */) LOG(__VA_ARGS__); } while (0)
 
 void *dm_pcmout_open(int ch);
 void dm_pcmout_close(void *k);
@@ -61,7 +65,7 @@ typedef struct {
     int used, slot, kind;                    // kind 1 renderer, 2 audio device object
     unsigned obj;
     int32_t rate, samples, mixbufs, voices;
-    uint32_t ev_r, ev_w, limit;
+    uint32_t ev_r, ev_w, limit; uint64_t ev_token;   /* r221 (04-4): identidad del evento, no solo su numero */
     _Atomic int open, started;
     _Atomic uint64_t frames;
     pthread_t tick; int ticking;
@@ -79,10 +83,16 @@ Result dm_audren_serve(sf_req *q);
 static pthread_mutex_t g_ren_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int dm_audren_served(void) {   // the SDK has no renderer of its own (hle_audren.c runs the SDK's on the CPU otherwise)
-    static int v = -1;
-    if (v < 0) v = !guest_sym("_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv")
+    /* r152 (04-2): cache plana entre hilos (carrera de datos). */
+    static _Atomic int v = -1;
+    int cur = atomic_load_explicit(&v, memory_order_acquire);
+    if (cur < 0) {
+        int nv = !guest_sym("_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv")
                 && !guest_sym("_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRenderingEv");
-    return v;
+        int expect = -1;
+        cur = atomic_compare_exchange_strong_explicit(&v, &expect, nv, memory_order_acq_rel, memory_order_acquire) ? nv : expect;
+    }
+    return cur;
 }
 
 static ren_t *ren_find(int slot, unsigned obj) {
@@ -210,28 +220,43 @@ static void voice_render(ren_t *r, vstate *s, int n) {
             float a = pcm16_at(w, s->nch, c, w->start + i0), b = pcm16_at(w, s->nch, c, w->start + i1);
             r->tmp[c][j] = a + (b - a) * fr;
         }
-        s->pos += step; s->pf += step; s->played = (uint64_t)s->pf;
+        s->pos += step; s->pf += step; s->played = s->pf >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)s->pf;   /* r219 (04-2): rate guest enorme sin cota hace crecer pf sin fin; pasado 2^64 el cast era UB */
     }
     voice_biquads(s, r->tmp, nch, n);
 }
-static rmix *mix_by_id(ren_t *r, int32_t id) {
-    for (int k = 0; k < r->nmix; k++) if (r->mix[k].use && r->mix[k].id == id) return &r->mix[k];
-    return NULL;
-}
-static int mix_depth(ren_t *r, const rmix *m) {   // hops to a mix with no destination
-    int d = 0; for (const rmix *x = m; x && d < MIX_MAX; d++) x = mix_by_id(r, x->dest);
-    return d;
+/* r148 (04-6): por frame, cada voz activa (hasta 1024) buscaba su
+ * mix destino escaneando los hasta 32 mixes, mix_depth caminaba la
+ * cadena con un escaneo por salto para cada mix, y el bucle de
+ * submixes repetia la busqueda: ~32k comparaciones por frame a 200
+ * frames/s. Mapa id->indice construido una vez por frame, destino
+ * precalculado por mix y profundidad memoizada (ciclo = MIX_MAX,
+ * como el paseo anterior; sin destino = 1). */
+static int mix_idx_of(const int *tab, ren_t *r, int32_t id) {
+    unsigned at = (unsigned)(id * 2654435761u) >> 25;   // 128 huecos
+    while (tab[at]) {
+        int k = tab[at] - 1;
+        if (r->mix[k].id == id) return k;
+        at = (at + 1) & 127;
+    }
+    return -1;
 }
 // One frame (r->samples samples at the renderer's rate) into out (interleaved stereo PCM16 at 48000 Hz); returns its frames. r->mu is held.
 static int render_frame(ren_t *r, int16_t *out) {
     g_rd_gen++;   // la caché de página de guest_rd es de este frame: un buffer rellenado entre frames se relee
     int n = r->samples > FRAME_MAX ? FRAME_MAX : r->samples > 0 ? r->samples : 240;
     for (int b = 0; b < MIXBUF; b++) memset(r->mb[b], 0, (size_t)n * sizeof(float));
+    int idtab[128] = {0}, dest_idx[MIX_MAX];
+    for (int k = 0; k < r->nmix; k++) if (r->mix[k].use) {
+        unsigned at = (unsigned)(r->mix[k].id * 2654435761u) >> 25;
+        while (idtab[at]) at = (at + 1) & 127;
+        idtab[at] = k + 1;
+    }
+    for (int k = 0; k < r->nmix; k++) dest_idx[k] = r->mix[k].use ? mix_idx_of(idtab, r, r->mix[k].dest) : -1;
     for (int i = 0; i < r->nv; i++) {
         vstate *s = &r->v[i];
         if (!s->use || s->play != 0 || (s->fmt != 2 && s->fmt != 6)) continue;
         voice_render(r, s, n);
-        const rmix *d = mix_by_id(r, s->dest);
+        int dk = mix_idx_of(idtab, r, s->dest); const rmix *d = dk >= 0 ? &r->mix[dk] : NULL;   /* r148 (04-6) */
         unsigned nch = s->nch > 6 ? 6 : s->nch ? s->nch : 1; if (s->fmt == 6) nch = 1;
         if (!d) continue;
         for (unsigned c = 0; c < nch; c++) {
@@ -244,12 +269,27 @@ static int render_frame(ren_t *r, int16_t *out) {
             }
         }
     }
-    int dep[MIX_MAX], deepest = 0;   // each mix's depth, once a frame (the loop below asked mix_depth for every mix at every depth: up to 32 x 32 walks of 32 hops, 200 frames a second)
-    for (int k = 0; k < r->nmix; k++) { dep[k] = mix_depth(r, &r->mix[k]); if (dep[k] > deepest) deepest = dep[k]; }
+    int dep[MIX_MAX] = {0}, deepest = 0;   // each mix's depth, once a frame, memoised over dest_idx (r148 04-6)
+    for (int k = 0; k < r->nmix; k++) {
+        if (dep[k]) continue;
+        int path[MIX_MAX], np = 0, x = k, base;
+        for (;;) {
+            if (dep[x]) { base = dep[x]; break; }
+            int cyc = 0;
+            for (int i = 0; i < np; i++) if (path[i] == x) cyc = 1;
+            if (cyc) { base = MIX_MAX; np = -np; break; }   // ciclo: todo el camino queda a MIX_MAX, como el paseo anterior
+            path[np++] = x;
+            if (dest_idx[x] < 0) { base = 0; break; }
+            x = dest_idx[x];
+        }
+        if (np < 0) { for (int i = 0; i < -np; i++) dep[path[i]] = MIX_MAX; }
+        else for (int i = np - 1; i >= 0; i--) dep[path[i]] = ++base > MIX_MAX ? MIX_MAX : base;
+        if (dep[k] > deepest) deepest = dep[k];
+    }
     for (int depth = deepest; depth >= 1; depth--)   // the submixes, the deepest first
         for (int k = 0; k < r->nmix; k++) {
             const rmix *m = &r->mix[k]; rmix *d;
-            if (!m->use || dep[k] != depth || !(d = mix_by_id(r, m->dest))) continue;
+            if (!m->use || dep[k] != depth || dest_idx[k] < 0) continue; d = &r->mix[dest_idx[k]];   /* r148 (04-6) */
             for (uint32_t s = 0; s < m->nbuf && m->off + s < MIXBUF; s++)
                 for (uint32_t b = 0; b < d->nbuf && d->off + b < MIXBUF; b++) {
                     float g = m->vol * m->m[s][b]; if (g == 0) continue;
@@ -257,7 +297,7 @@ static int render_frame(ren_t *r, int16_t *out) {
                     for (int j = 0; j < n; j++) dst[j] += src[j] * g;
                 }
         }
-    const rmix *fin = mix_by_id(r, 0);
+    int fk = mix_idx_of(idtab, r, 0); const rmix *fin = fk >= 0 ? &r->mix[fk] : NULL;   /* r148 (04-6) */
     float l[FRAME_MAX], rr[FRAME_MAX];
     memset(l, 0, (size_t)n * sizeof(float)); memset(rr, 0, (size_t)n * sizeof(float));
     if (fin && r->sink_n > 0) {
@@ -270,7 +310,7 @@ static int render_frame(ren_t *r, int16_t *out) {
             l[j] = a * fv; rr[j] = b * fv;
         }
     }
-    int no = r->rate == OUT_RATE || r->rate <= 0 ? n : (int)((int64_t)n * OUT_RATE / r->rate); if (no > FRAME_MAX) no = FRAME_MAX;
+    int no = r->rate == OUT_RATE || r->rate <= 0 ? n : (int)((int64_t)n * OUT_RATE / r->rate); if (no > FRAME_MAX) no = FRAME_MAX; if (no < 1) no = 1;   /* r108: rate enorme daba bloques de 0 frames */
     for (int j = 0; j < no; j++) {   // 48000 Hz output; another renderer rate is resampled linearly per block (open)
         float a, b;
         if (no == n) { a = l[j]; b = rr[j]; }
@@ -296,12 +336,19 @@ static int render_frame(ren_t *r, int16_t *out) {
 static void *ren_tick(void *arg) {
     ren_t *r = arg;
     void *out = dm_pcmout_open(2);
+    if (!out) { LOG("[RED] audren: no PCM output for this renderer: render thread ends, it stays silent"); return NULL; }   /* r243 (04-1): como hle_audren.c r119 (04-2); sin esto dm_pcmout_start(NULL) desreferenciaba */
     gbuf *free_list[NBUF]; int nfree = NBUF;
     for (int i = 0; i < NBUF; i++) { r->bufs[i] = (gbuf){.ptr = r->pcm[i], .cap = sizeof r->pcm[i], .size = 0}; free_list[i] = &r->bufs[i]; }
     dm_pcmout_start(out);
     uint64_t next = now_ns(); int was = 0, rate_logged = 0;
+    /* r108: el tick era 5 ms fijos con cualquier samples/rate: el
+     * tiempo de audio y el del evento se desacoplaban. Periodo del
+     * frame pedido, acotado a 1..20 ms (240@48000 sigue siendo 5 ms). */
+    uint64_t frame_ns = r->rate > 0 && r->samples > 0 ? (uint64_t)r->samples * 1000000000ull / (uint64_t)r->rate : FRAME_NS;
+    if (frame_ns < 1000000ull) frame_ns = 1000000ull;
+    if (frame_ns > 20000000ull) frame_ns = 20000000ull;
     while (atomic_load(&r->open)) {
-        if (!atomic_load(&r->started)) { was = 0; struct timespec ts = {0, FRAME_NS}; nanosleep(&ts, NULL); continue; }
+        if (!atomic_load(&r->started)) { was = 0; struct timespec ts = {0, FRAME_NS}; while (nanosleep(&ts, &ts) && errno == EINTR) {} continue; }   /* r201 (04-7): senales repetidas convertian la espera en busy-loop */
         if (!was) { next = now_ns(); was = 1; }
         int held = 0;
         while (!nfree) {   // wait for the output to hand a block back
@@ -312,10 +359,10 @@ static void *ren_tick(void *arg) {
         }
         if (!nfree) break;
         uint64_t t = now_ns();
-        if (t > next + (uint64_t)FRAME_NS * NBUF) next = t;
+        if (t > next + frame_ns * NBUF) next = t;
         else if (held && t > next) next = t;
-        else if (next > t) { struct timespec ts = {(time_t)((next - t) / 1000000000ull), (long)((next - t) % 1000000000ull)}; nanosleep(&ts, NULL); }
-        next += FRAME_NS - FRAME_NS / 200;
+        else if (next > t) { struct timespec ts = {(time_t)((next - t) / 1000000000ull), (long)((next - t) % 1000000000ull)}; while (nanosleep(&ts, &ts) && errno == EINTR) {} }   /* r201 (04-7): una senal adelantaba el frame de audio y el evento */
+        next += frame_ns - frame_ns / 200;
         gbuf *b = free_list[--nfree];
         pthread_mutex_lock(&r->mu);
         int n = render_frame(r, (int16_t *)b->ptr);
@@ -324,7 +371,7 @@ static void *ren_tick(void *arg) {
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
         if (r->rate != OUT_RATE && !rate_logged++) LOG("[RED] audren: the renderer runs at %d Hz; its blocks are resampled linearly per block to %d Hz", r->rate, OUT_RATE);
         atomic_fetch_add(&r->frames, 1);
-        if (r->ev_w) hle_signal_event_handle(r->ev_w);
+        if (r->ev_w) hle_signal_event_token(r->ev_w, r->ev_token);   /* r221 (04-4) */
     }
     dm_pcmout_close(out);
     return NULL;
@@ -334,6 +381,16 @@ static void ren_close(ren_t *r) {
         atomic_store(&r->open, 0);
         if (r->ticking) pthread_join(r->tick, NULL);
         LOG("audren: renderer closed (%llu frames)", (unsigned long long)atomic_load(&r->frames));
+        /* r235 (04-1): los extremos del evento (ev_r/ev_w) no se
+         * cerraban nunca: cada ciclo open/close fugaba dos slots de
+         * la tabla de handles (MAX_H) y el event_t, y repetirlo la
+         * agotaba. El duplicado que QuerySystemEvent entrego al
+         * guest tiene su propia referencia y sigue vivo. Con token:
+         * el guest pudo cerrar el numero y reusarse el slot. */
+        hle_close_event_token(r->ev_r, r->ev_token);
+        hle_close_event_token(r->ev_w, r->ev_token);
+        r->ev_r = r->ev_w = 0; r->ev_token = 0;
+        pthread_mutex_destroy(&r->mu);   /* r235 (04-1): idem, el mutex del renderer */
     }
     free(r->v); free(r->res); r->v = NULL; r->res = NULL;
     /* used lo pone a 0 el cierre bajo g_ren_mu (r20): hasta entonces el
@@ -341,26 +398,52 @@ static void ren_close(ren_t *r) {
 }
 
 static Result open_renderer(sf_req *q) {
-    if (q->nin < 0x20) { LOG("[RED] audren: OpenAudioRenderer with %zu bytes of arguments", q->nin); return RES_FAIL; }
+    if (q->nin < 0x20) { AR_LOG("[RED] audren: OpenAudioRenderer with %zu bytes of arguments", q->nin); return RES_FAIL; }
     const int32_t *p = (const int32_t *)q->in;
+    /* r108: rate/samples sin cotas (2e9 Hz = silencio con el renderer
+     * «abierto», samples enormes recortados en render). Fuera de lo que
+     * el mezclador sirve se rechaza el open, antes de crear
+     * sesión/objeto; <= 0 sigue valiendo el defecto de siempre. */
+    { int rate = p[0] > 0 ? p[0] : 48000, samples = p[1] > 0 ? p[1] : 240;
+      if (rate < 8000 || rate > 192000 || samples > FRAME_MAX) {
+          AR_LOG("[RED] audren: OpenAudioRenderer rate %d, %d samples: outside 8000..192000 Hz / 1..%d samples", p[0], p[1], FRAME_MAX);
+          return RES_FAIL;
+      } }
     pthread_mutex_lock(&g_ren_mu);
     /* r20: hueco antes de crear sesión/objeto SF. Al revés, cada open
      * rechazado por saturación fugaba una sesión (SF_MAX=64: repetir el
      * open acababa en die de sf_new) o quemaba un objeto del dominio. */
-    if (!ren_hay_hueco()) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: more than %d renderers open", REN_MAX); return RES_FAIL; }
+    if (!ren_hay_hueco()) { pthread_mutex_unlock(&g_ren_mu); AR_LOG("[RED] audren: more than %d renderers open", REN_MAX); return RES_FAIL; }
     unsigned obj = q->domain ? sf_new_object(q->slot) : 0;
     uint32_t sess = q->domain ? 0 : sf_new_session("audren:r", dm_audren_serve);
-    if ((q->domain && !obj) || (!q->domain && !sess)) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: no SF session/object for a renderer"); return RES_FAIL; }   /* r54 */
+    if ((q->domain && !obj) || (!q->domain && !sess)) { pthread_mutex_unlock(&g_ren_mu); AR_LOG("[RED] audren: no SF session/object for a renderer"); return RES_FAIL; }   /* r54 */
     ren_t *r = ren_new(q->domain ? q->slot : sf_session_slot(sess), obj, 1);
-    if (!r) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: more than %d renderers open", REN_MAX); return RES_FAIL; }
-    r->rate = p[0] > 0 ? p[0] : 48000; r->samples = p[1] > 0 ? p[1] : 240; r->mixbufs = p[2]; r->voices = p[4]; r->limit = 100;
-    r->nv = r->voices > 0 && r->voices <= VOICE_MAX ? r->voices : VOICE_MAX;
+    /* r235 (04-3): la sesion SF creada y no entregada quedaba viva
+     * sin renderer en cada fallo posterior al alta (calloc/mutex):
+     * el slot ren se suelta, asi que repetir el open fallido
+     * agotaba SF_MAX sesiones para siempre. Abandonarla fuera de
+     * g_ren_mu (el SF_CLOSE de audren lo toma). */
+    if (!r) { pthread_mutex_unlock(&g_ren_mu); sf_abandon_session(sess); AR_LOG("[RED] audren: more than %d renderers open", REN_MAX); return RES_FAIL; }
+    r->rate = p[0] > 0 ? p[0] : 48000; r->samples = p[1] > 0 ? p[1] : 240; r->limit = 100;
+    /* r108: mixbufs/voices negativos se guardaban y se anunciaban
+     * mientras nv caía a VOICE_MAX: estado y declaración no coincidían.
+     * Normalizados a lo realmente asignado. */
+    r->mixbufs = p[2] < 0 ? 0 : p[2] > MIXBUF ? MIXBUF : p[2];
+    r->nv = p[4] > 0 && p[4] <= VOICE_MAX ? p[4] : VOICE_MAX;
+    r->voices = r->nv;
     r->v = calloc((size_t)r->nv, sizeof *r->v); r->res = calloc(RES_MAX, sizeof *r->res);
-    if (!r->v || !r->res) die("audren: voice state calloc");
-    pthread_mutex_init(&r->mu, NULL);
-    r->ev_r = hle_new_event(&r->ev_w);
+    /* r146 (04-5): sin memoria era die() abriendo un renderer guest;
+     * el slot se suelta y el open falla (la sesion/objeto SF ya
+     * creado queda sin usar, acotado por REN_MAX). */
+    if (!r->v || !r->res) { free(r->v); free(r->res); r->v = NULL; r->res = NULL; r->used = 0; pthread_mutex_unlock(&g_ren_mu); sf_abandon_session(sess); AR_LOG("[RED] audren: no host memory for a renderer"); return RES_FAIL; }   /* r235 (04-3) */
+    /* r200 (04-9): mutex_init/create sin comprobar: el renderer
+     * abria con RES_OK y log de mezcla, pero sin hilo tick no hay
+     * audio ni evento, en silencio (ticking solo evitaba el join). */
+    if (pthread_mutex_init(&r->mu, NULL)) { free(r->v); free(r->res); r->v = NULL; r->res = NULL; r->used = 0; pthread_mutex_unlock(&g_ren_mu); sf_abandon_session(sess); AR_LOG("[RED] audren: cannot create the renderer lock"); return RES_FAIL; }   /* r235 (04-3) */
+    r->ev_r = hle_new_event_token(&r->ev_w, &r->ev_token);   /* r221 (04-4) */
     atomic_store(&r->open, 1);
     r->ticking = !pthread_create(&r->tick, NULL, ren_tick, r);
+    if (!r->ticking) AR_LOG("[RED] audren: cannot start the render thread; this renderer stays silent");
     pthread_mutex_unlock(&g_ren_mu);
     if (q->domain) q->child = obj; else q->move = sess;
     LOG("audren: OpenAudioRenderer served by the host (the SDK has no renderer of its own): rate %d, %d samples a frame, %d mix buffers, %d voices, mixed on the CPU",
@@ -409,7 +492,7 @@ static void voice_update(ren_t *r, int i, const uint8_t *vin, uint8_t *out) {
 
 static Result request_update(ren_t *r, sf_req *q) {
     sf_buf in = q->na ? q->a[0] : q->x[0], out = q->nb ? q->b[0] : q->c[0];
-    if (!guest_range_ok(in.addr, in.size) || in.size < 0x40 || !guest_range_ok(out.addr, out.size) || out.size < 0x40) {   /* r19: descriptores fuera de la reserva */ LOG("[RED] audren: RequestUpdate without its buffers (in %#llx+%#llx, out %#llx+%#llx; A %d B %d X %d C %d)",
+    if (!guest_range_ok(in.addr, in.size) || in.size < 0x40 || !guest_range_ok(out.addr, out.size) || out.size < 0x40) {   /* r19: descriptores fuera de la reserva */ AR_LOG("[RED] audren: RequestUpdate without its buffers (in %#llx+%#llx, out %#llx+%#llx; A %d B %d X %d C %d)",
         (unsigned long long)in.addr, (unsigned long long)in.size, (unsigned long long)out.addr, (unsigned long long)out.size, q->na, q->nb, q->nx, q->nc); return RES_FAIL; }
     /* r54: guest_range_ok solo prueba reserva+mapeo de heap/alias;
      * fuera de esas regiones guest_page_mapped dice 1 aunque la
@@ -420,21 +503,32 @@ static Result request_update(ren_t *r, sf_req *q) {
      * memset. Como los datos de onda de r19: copia protegida a
      * buffers host, estado sobre la copia, y vuelta protegida. */
     uint32_t h[16];
-    if (plat_mem_read(in.addr, h, sizeof h)) { LOG("[RED] audren: RequestUpdate input %#llx is not readable", (unsigned long long)in.addr); return RES_FAIL; }
+    if (plat_mem_read(in.addr, h, sizeof h)) { AR_LOG("[RED] audren: RequestUpdate input %#llx is not readable", (unsigned long long)in.addr); return RES_FAIL; }
     uint32_t beh = h[1], pools = h[2], voices = h[3], vres = h[4], effects = h[5], mixes = h[6], sinks = h[7], perf = h[8], split = h[9];
     size_t o_pool = 0x40 + beh, o_vres = o_pool + pools, o_voice = o_vres + vres, o_mix = o_voice + voices + effects + split, o_sink = o_mix + mixes,
            o_end = o_sink + sinks + perf;
-    if (o_end > in.size) { LOG("[RED] audren: RequestUpdate input of %#llx bytes says %#zx", (unsigned long long)in.size, o_end); return RES_FAIL; }
+    if (o_end > in.size) { AR_LOG("[RED] audren: RequestUpdate input of %#llx bytes says %#zx", (unsigned long long)in.size, o_end); return RES_FAIL; }
+    /* r108: los tamaños se dividían truncando: una sección de
+     * IN_VOICE*2+8 procesaba 2 voces y descartaba el resto con RES_OK
+     * y los conteos truncados anunciados como los pedidos. Múltiplo
+     * exacto de su entrada o RES_FAIL sin tocar estado, como el tamaño
+     * total. (beh/split/perf: su tamaño de entrada no consta en el
+     * árbol; quedan acotados por o_end, parcial.) */
+    if (pools % IN_POOL || voices % IN_VOICE || effects % IN_EFFECT || sinks % IN_SINK || vres % IN_VRES || mixes % IN_MIX) {
+        AR_LOG("[RED] audren: RequestUpdate section sizes pools %#x voices %#x vres %#x effects %#x mixes %#x sinks %#x are not whole entries",
+            pools, voices, vres, effects, mixes, sinks);
+        return RES_FAIL;
+    }
     unsigned np = pools / IN_POOL, nvo = voices / IN_VOICE, ne = effects / IN_EFFECT, ns = sinks / IN_SINK, nres = vres / IN_VRES, nmx = mixes / IN_MIX;
     size_t total = 0x40 + np * 0x10 + nvo * 0x10 + ne * 0x10 + ns * 0x20 + OUT_PERF + OUT_BEHAVIOR;
-    if (total > out.size) { LOG("[RED] audren: RequestUpdate output needs %#zx bytes, the client gave %#llx", total, (unsigned long long)out.size); return RES_FAIL; }
+    if (total > out.size) { AR_LOG("[RED] audren: RequestUpdate output needs %#zx bytes, the client gave %#llx", total, (unsigned long long)out.size); return RES_FAIL; }
     uint8_t *ib = malloc(o_end ? o_end : 1), *ob = calloc(1, total);
-    if (!ib || !ob || plat_mem_read(in.addr, ib, o_end)) { free(ib); free(ob); LOG("[RED] audren: RequestUpdate input %#llx+%#zx is not readable whole", (unsigned long long)in.addr, o_end); return RES_FAIL; }
+    if (!ib || !ob || plat_mem_read(in.addr, ib, o_end)) { free(ib); free(ob); AR_LOG("[RED] audren: RequestUpdate input %#llx+%#zx is not readable whole", (unsigned long long)in.addr, o_end); return RES_FAIL; }
     /* La salida se prueba escribible (a ceros, como el memset de
      * antes) antes de tocar el estado: un B de solo lectura
      * responde fallo sin aplicar media actualización. */
     dm_guest_write_prepare((void *)(uintptr_t)out.addr, total);
-    if (plat_mem_write(out.addr, ob, total)) { free(ib); free(ob); LOG("[RED] audren: RequestUpdate output %#llx+%#zx is not writable", (unsigned long long)out.addr, total); return RES_FAIL; }
+    if (plat_mem_write(out.addr, ob, total)) { free(ib); free(ob); AR_LOG("[RED] audren: RequestUpdate output %#llx+%#zx is not writable", (unsigned long long)out.addr, total); return RES_FAIL; }
     uint32_t oh[16] = {h[0], OUT_BEHAVIOR, np * 0x10, nvo * 0x10, 0, ne * 0x10, 0, ns * 0x20, OUT_PERF};
     oh[15] = (uint32_t)total; memcpy(ob, oh, sizeof oh);
     uint8_t *o = ob + 0x40;
@@ -496,13 +590,20 @@ static Result request_update(ren_t *r, sf_req *q) {
         break;
     }
     pthread_mutex_unlock(&r->mu);
+    /* r181 (04-4): voces por encima de las abiertas (r->nv) y mixes
+     * por encima de MIX_MAX se truncaban con RES_OK y los conteos
+     * pedidos en la salida: mudas sin una linea. Se dice (acotado);
+     * sigue RES_OK porque no consta que el original rechace
+     * (parcial). */
+    if (nvo > (unsigned)r->nv || nmx > MIX_MAX)
+        AR_LOG("[RED] audren: RequestUpdate asks %u voices and %u mixes, the renderer opened %d voices and serves %d mixes: the rest stay silent", nvo, nmx, r->nv, MIX_MAX);
     if (!r->logged++) LOG("audren: first RequestUpdate: revision %.4s, %u memory pools, %u voices, %u channel resources, %u effects, %u mixes, %u sinks (%d inputs: %d %d %d %d %d %d); output %#zx of %#llx bytes; %llu frames since the start",
         (const char *)ib, np, nvo, nres, ne, nmx, ns, r->sink_n, r->sink_in[0], r->sink_in[1], r->sink_in[2], r->sink_in[3], r->sink_in[4], r->sink_in[5], total, (unsigned long long)out.size,
         (unsigned long long)atomic_load(&r->frames));
     dm_guest_write_prepare((void *)(uintptr_t)out.addr, total);
     int wbad = plat_mem_write(out.addr, ob, total);
     free(ib); free(ob);
-    if (wbad) { LOG("[RED] audren: RequestUpdate output %#llx went away during the update", (unsigned long long)out.addr); return RES_FAIL; }
+    if (wbad) { AR_LOG("[RED] audren: RequestUpdate output %#llx went away during the update", (unsigned long long)out.addr); return RES_FAIL; }
     return RES_OK;   // effects, sinks, performance and behavior (no errors) stay zero
 }
 
@@ -519,7 +620,7 @@ Result dm_audren_serve(sf_req *q) {
             }
         pthread_mutex_unlock(&g_ren_mu); return RES_OK;
     }
-    if (r && r->kind == 2) { pthread_mutex_unlock(&g_ren_mu); return RES_OK; }   // the audio device object: every request succeeds with nothing
+    if (r && r->kind == 2) { AR_LOG("[RED] audren: audio device command %u answered success with nothing (no output written)", q->cmd); pthread_mutex_unlock(&g_ren_mu); return RES_OK; }   /* r183 (04-10): todo comando, tambien desconocido, exito mudo sin out; residual del renderer de r181 */
     if (r) {
         /* r20: el dispatch del renderer corre con g_ren_mu tomado. Antes
          * se soltaba tras ren_find y un SF_CLOSE concurrente liberaba
@@ -535,10 +636,10 @@ Result dm_audren_serve(sf_req *q) {
         case 4: res = request_update(r, q); break;
         case 5: atomic_store(&r->started, 1); res = RES_OK; break;
         case 6: atomic_store(&r->started, 0); res = RES_OK; break;
-        case 7: q->copy = hle_dup_readable_handle(r->ev_r); res = q->copy ? RES_OK : RES_FAIL; break;
-        case 8: if (q->nin >= 4) memcpy(&r->limit, q->in, 4); res = RES_OK; break;
+        case 7: q->copy = hle_dup_readable_token(r->ev_r, r->ev_token); res = q->copy ? RES_OK : RES_FAIL; break;   /* r221 (04-4) */
+        case 8: if (q->nin >= 4) { memcpy(&r->limit, q->in, 4); res = RES_OK; } else { AR_LOG("[RED] audren: SetRenderingTimeLimit with %zu input bytes: not set", q->nin); res = RES_FAIL; } break;   /* r181 (04-10): corto respondia exito sin guardar */
         case 9: put32(q, r->limit); res = RES_OK; break;
-        default: LOG("[RED] audren: renderer command %u not served", q->cmd); res = RES_OK; break;
+        default: AR_LOG("[RED] audren: renderer command %u not served", q->cmd); res = RES_FAIL; break;   /* r181 (04-10): exito sin hacer nada */
         }
         pthread_mutex_unlock(&g_ren_mu);
         return res;
@@ -552,17 +653,17 @@ Result dm_audren_serve(sf_req *q) {
             /* r20: como open_renderer, hueco antes de sesión/objeto; y si
              * ren_new fallaba, la sesión quedaba viva sin renderer y sus
              * comandos caían en el manager (estado a medias). */
-            if (!ren_hay_hueco()) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: no slot for the audio device object"); return RES_FAIL; }
+            if (!ren_hay_hueco()) { pthread_mutex_unlock(&g_ren_mu); AR_LOG("[RED] audren: no slot for the audio device object"); return RES_FAIL; }
             unsigned obj = q->domain ? sf_new_object(q->slot) : 0;
             uint32_t sess = q->domain ? 0 : sf_new_session("audren:d", dm_audren_serve);
             if ((q->domain && !obj) || (!q->domain && !sess)) { pthread_mutex_unlock(&g_ren_mu); return RES_FAIL; }   /* r54 */
             ren_t *d = ren_new(q->domain ? q->slot : sf_session_slot(sess), obj, 2);
             pthread_mutex_unlock(&g_ren_mu);
-            if (!d) return RES_FAIL;
+            if (!d) { sf_abandon_session(sess); return RES_FAIL; }   /* r235 (04-3) */
             if (q->domain) q->child = obj; else q->move = sess;
             return RES_OK;
         }
-        default: LOG("[RED] audren: manager command %u not served", q->cmd); return RES_OK;
+        default: AR_LOG("[RED] audren: manager command %u not served", q->cmd); return RES_FAIL;   /* r181 (04-10) */
     }
     return RES_FAIL;   /* inalcanzable: r vivo despacha arriba, r nulo es el manager */
 }

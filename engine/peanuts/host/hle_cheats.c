@@ -65,8 +65,10 @@
 #include <strings.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <fcntl.h>   /* r151 (04-6) */
 #include <ctype.h>
 #include <fenv.h>   /* r81: float_math */
+#include <math.h>   /* r108: isfinite en value_set_locked */
 
 // Limits of Atmosphère's own order (0x2000 dwords of program, 256 cheats per file): no shared cheat-site file and no
 // hand-made one can exhaust the arrays
@@ -519,16 +521,34 @@ static int mem_read(uint64_t addr, uint64_t len, uint64_t *out) {
 static uint32_t (*g_changed)[2];   // {offset, length} runs
 static int g_nchanged, g_changed_state;   // state 0 not read yet, 1 read, -1 missing or wrong
 
+/* r151 (04-6): los archivos de cheats/states/meta se abrian con
+ * fopen directo: un FIFO en la carpeta colgaba la carga bajo el
+ * lock (como DM_MII_DB en r150). Solo regular/no bloqueante. */
+static FILE *cheat_fopen_read(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK); struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); errno = EINVAL; return NULL; }
+    FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (!f && fd >= 0) close(fd);
+    return f;
+}
 static void changed_load(void) {
     if (g_changed_state) return;
     g_changed_state = -1;
-    char p[1100]; snprintf(p, sizeof p, "%s/main.changed.tsv", dm_main_dir());
-    FILE *f = fopen(p, "r");
+    char p[1100];
+    /* r172 (04-9): sin comprobar el truncado (hle_hooks si lo
+     * hace): una ruta larga abria otro archivo o fallaba con un
+     * mensaje enganoso. Sin ruta entera, como si faltara la lista:
+     * escrituras de codigo rechazadas. */
+    if (snprintf(p, sizeof p, "%s/main.changed.tsv", dm_main_dir()) >= (int)sizeof p) { LOG("[RED] cheats: the main.changed.tsv path is too long: code writes are refused"); return; }
+    FILE *f = cheat_fopen_read(p);
     if (!f) { LOG("[RED] cheats: no %s (the modules come from an older rewriter): code writes are refused; rewrite them with packer/patch_nso.py", p); return; }
     char line[256], bid[40] = ""; int cap = 0, have_bid = 0; uint64_t prev_end = 0;
+    size_t total = 0;   /* r199 (04-6): sin cota total, un main.changed.tsv de GiB de comentarios se leia entero bajo el lock de cheats; pasado el tope, como ilegible: escrituras rechazadas */
     while (fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
         size_t ll = strlen(line);   // r76: an overlong line was read as two, a second BUILD_ID won, a read error looked like EOF
-        if ((ll == sizeof line - 1 && line[ll - 1] != '\n') || ferror(f)) { LOG("[RED] cheats: %s is not readable whole: code writes are refused", p); fclose(f); g_nchanged = 0; return; }
+        total += ll;
+        if (total > (128u << 20)) { LOG("[RED] cheats: %s is over %d bytes: code writes are refused", p, 128 << 20); fclose(f); g_nchanged = 0; return; }
+        if ((ll == sizeof line - 1 && line[ll - 1] != '\n' && fgetc(f) != EOF) || ferror(f))   /* r166 (04-5): ultima linea de exactamente 127 bytes sin newline se rechazaba como ilegible entera */ { LOG("[RED] cheats: %s is not readable whole: code writes are refused", p); fclose(f); g_nchanged = 0; return; }
         if (!strncmp(line, "# BUILD_ID ", 11)) {
             char *t = line + 11, *e = t; while (*e && *e != ' ' && *e != '\t' && *e != '\r' && *e != '\n') e++;
             char *r = e; while (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n') r++;
@@ -634,7 +654,14 @@ static void addr_name(uint64_t addr, char *out, size_t n) {
 }
 
 // The width in bytes of a meta type ("u16" -> 2), 0 when unknown
-static unsigned type_width(const char *t) { int b = atoi(t + (t[0] ? 1 : 0)); return b == 8 || b == 16 || b == 32 || b == 64 ? (unsigned)b / 8 : 0; }
+static unsigned type_width(const char *t) {   /* r121 (04-8): atoi aceptaba "u16junk" y un ancho enorme era UB; tipo exacto */
+    if (!t || !t[0] || !t[1]) return 0;
+    if (!strcmp(t + 1, "8")) return 1;
+    if (!strcmp(t + 1, "16")) return 2;
+    if (!strcmp(t + 1, "32")) return 4;
+    if (!strcmp(t + 1, "64")) return 8;
+    return 0;
+}
 
 // A value as the meta type of its cheat reads it (unsigned, signed, float), or unsigned decimal and hex when the type is
 // unknown or does not match the width (a code word reads best in hex)
@@ -1102,8 +1129,14 @@ static void tick_start(void) {
     if (g_tick_started) return;
     g_tick_started = 1;
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &a, cheat_tick_thread, NULL)) LOG("[RED] cheats: cannot start the ~60 Hz apply thread (errno %d), only presents apply", errno);
+    int e = pthread_create(&th, &a, cheat_tick_thread, NULL);
     pthread_attr_destroy(&a);
+    /* r220 (05-2): a failed create left g_tick_started set, so no
+     * later load/reload ever retried and cheats only applied on
+     * presents for the whole session. Unmark: the next load retries
+     * (a successful create still starts exactly one thread). The
+     * error is pthread_create's return, not errno. */
+    if (e) { g_tick_started = 0; LOG("[RED] cheats: cannot start the ~60 Hz apply thread (errno %d), only presents apply", e); }
 }
 
 // ---------- the cheat states: <build>.enabled, DM_CHEATS_ON, the folder's flag files ----------
@@ -1124,10 +1157,31 @@ static void flag_file(char *out, size_t n, const char *what) { snprintf(out, n, 
 // left them. files_drain waits for everything queued: before the engine reads <build>.enabled back (states_load) and at
 // a clean exit, so nothing is lost or read stale. The queue's blocks take no lock of this file: a drain under g_lock
 // cannot deadlock
-static plat_queue_t *g_files_q; static pthread_once_t g_files_once = PTHREAD_ONCE_INIT;
-static void files_queue_make(void) { g_files_q = plat_queue_create("nxnative.cheats.files"); }
-static plat_queue_t *files_queue(void) { pthread_once(&g_files_once, files_queue_make); return g_files_q; }
+static plat_queue_t *g_files_q;
+/* r242 (04-2): el pthread_once dejaba la cola en NULL para el
+ * proceso si plat_queue_create fallaba una vez (OOM): r235
+ * escribia en el sitio, o sea en el hilo que presenta y con
+ * fsync, en cada toggle para siempre. Se reintenta crearla en
+ * cada uso hasta que exista; las escrituras ya hechas en el
+ * sitio quedaron en orden y las siguientes van a la cola. */
+static plat_queue_t *files_queue(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (!g_files_q) g_files_q = plat_queue_create("nxnative.cheats.files");
+    plat_queue_t *q = g_files_q;
+    pthread_mutex_unlock(&mu);
+    return q;
+}
 static void files_drain(void) { plat_queue_drain(files_queue()); }
+/* r235 (04-4): si plat_queue_create fallo (OOM al crearla, una vez),
+ * plat_queue_async descartaba el trabajo y el job (text/path/build)
+ * se fugaba en cada guardado. Sin cola se escribe en el sitio: el
+ * trabajo libera su job igual y el orden se conserva. */
+static void files_async(void (*fn)(void *), void *job) {
+    plat_queue_t *q = files_queue();
+    if (q) plat_queue_async(q, fn, job);
+    else fn(job);
+}
 
 // The safe-mode flag: <dir>/.cheats-running-<title> exists while some cheat runs (a plain cheat on, or the masters while
 // not in safe mode, with the master switch on); a clean exit removes it (dm_cheats_exit), a crash leaves it for the next
@@ -1157,14 +1211,29 @@ static void running_update(void) {
     char *path = strdup(p), *build = strdup(g_build); running_job *j = malloc(sizeof *j);
     if (!path || !build || !j) { free(path); free(build); free(j); return; }
     *j = (running_job){path, build, want};
-    plat_queue_async(files_queue(), running_write, j);
+    files_async(running_write, j);   /* r235 (04-4) */
 }
 
 // Save the enabled states: one key per line, <build>.enabled in the cheats folder (masters are always on, labels never
 // run, and a "set" cheat or a pending restore runs one pass only, so none of them is saved). Rewritten on every menu
 // toggle and when a one-pass cheat fired, read at each load; the safe-mode flag follows the states. The content is
 // built here under g_lock and written by the files queue
-typedef struct { char *text, *path; } states_job;
+typedef struct { char *text, *path; const char *what; } states_job;   /* r241 (06-8): what = "toggles"/"values", para el log */
+/* r239 (05-5): el rename era atomico ante muerte del proceso, pero
+ * sin fsync del temporal ni de la carpeta un corte de energia podia
+ * resucitar el .enabled/.values anterior (o perder el nuevo) tras
+ * decir guardado, como hle_mii (r227) y save_sync ya evitan. */
+static int cheats_fsync_parent(const char *path) {
+    char dir[1500]; const char *slash = strrchr(path, '/');
+    if (!slash) { dir[0] = '.'; dir[1] = 0; }
+    else if (slash == path) { dir[0] = '/'; dir[1] = 0; }
+    else { if ((size_t)(slash - path) >= sizeof dir) return -1; memcpy(dir, path, (size_t)(slash - path)); dir[slash - path] = 0; }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd < 0) return -1;
+    int bad = fsync(dfd) != 0;
+    if (close(dfd)) bad = 1;
+    return bad ? -1 : 0;
+}
 static void states_write(void *p) {
     states_job *j = p; const char *path = j->path;
     // Written to a temporary beside it and renamed over the old file: fopen("w") truncates first, so an exit (or a
@@ -1172,8 +1241,10 @@ static void states_write(void *p) {
     char tmp[1500]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
     unlink(tmp); FILE *f = fopen(tmp, "wx"); /* r83: un symlink plantado en el .tmp predecible truncaba su destino */
     if (!f) LOG("cheats: cannot write %s (errno %d)", tmp, errno);
-    else if (fputs(j->text, f) < 0 || fclose(f)) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
-    else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+    else { int bad = fputs(j->text, f) < 0; if (!bad && (fflush(f) || fsync(fileno(f)))) bad = 1; if (fclose(f)) bad = 1;   /* r174 (04-6): el cortocircuito de || no cerraba f si fputs fallaba (fd fugado por guardado fallido); r239 (05-5): fsync antes del rename */
+        if (bad) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
+        else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+        else if (cheats_fsync_parent(path)) LOG("cheats: cannot fsync the folder of %s (errno %d); the saved %s may not survive a power cut", path, errno, j->what); }
     free(j->text); free(j->path); free(j);
 }
 static void states_save(void) {
@@ -1189,19 +1260,44 @@ static void states_save(void) {
         char k[CHEAT_NAME_MAX + 16]; cheat_key(c, k, sizeof k);
         o += (size_t)snprintf(text + o, cap - o, "%s\n", k);
     }
-    *j = (states_job){text, path};
-    plat_queue_async(files_queue(), states_write, j);
+    *j = (states_job){text, path, "toggles"};
+    files_async(states_write, j);   /* r235 (04-4) */
     running_update();
 }
+
+/* r242 (04-4/04-5): states/values se aplicaban linea a linea
+ * mientras se leia, sin mirar ferror: un error de lectura a
+ * mitad dejaba aplicado un subconjunto como si fuera el
+ * archivo entero, y el siguiente guardado lo escribia encima
+ * perdiendo el resto. Leer entero primero (mismo tope de
+ * 8192 lineas de r151); con error o sin memoria no se aplica
+ * nada. NULL = no leido entero; el llamante libera. */
+static char **cheat_read_lines(FILE *f, int *nout) {
+    char **lines = NULL; int n = 0, cap = 0; char line[1024];
+    while (n < 8192 && fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+        if (n == cap) { int nc = cap ? cap * 2 : 64; char **grown = realloc(lines, (size_t)nc * sizeof *grown); if (!grown) goto fail; lines = grown; cap = nc; }
+        lines[n] = strdup(line); if (!lines[n]) goto fail; n++;
+    }
+    if (ferror(f)) goto fail;
+    if (!lines) { lines = malloc(sizeof *lines); if (!lines) goto fail; }   /* r242 (04-4): vacio legitimo no es error: un .enabled vacio es "todos apagados", no "prueba el otro build" */
+    *nout = n; return lines;
+fail:
+    for (int i = 0; i < n; i++) free(lines[i]);
+    free(lines); *nout = 0; return NULL;
+}
+static void cheat_free_lines(char **lines, int n) { for (int i = 0; i < n; i++) free(lines[i]); free(lines); }
 
 // Turn on the cheats a states file names, key for key; a line that is no key ("X" written by an older version for every
 // entry of that name) turns on the next entry of that name that is still off, so such a file keeps all its duplicates on.
 // Returns how many it turned on, -1 when the file cannot be read
 static int states_read(const char *path) {
-    FILE *f = fopen(path, "r");
+    FILE *f = cheat_fopen_read(path);
     if (!f) return -1;
-    char line[1024]; int n = 0;
-    while (fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+    int nlines = 0; char **all = cheat_read_lines(f, &nlines); fclose(f);   /* r242 (04-4) */
+    if (!all) return -1;   /* r242 (04-4): no leido entero, ningun toggle aplicado */
+    int n = 0;
+    for (int li = 0; li < nlines; li++) {
+        char *line = all[li];
         char *save = NULL, *s = strtok_r(line, "\r\n", &save);
         if (!s) continue;
         int hit = -1;
@@ -1214,14 +1310,14 @@ static int states_read(const char *path) {
             if (!g_cheat[i].master && !g_cheat[i].label && !g_cheat[i].on && !strcmp(g_cheat[i].name, s)) hit = i;
         if (hit >= 0) { if (!g_cheat[hit].on) n++; g_cheat[hit].on = 1; }
     }
-    fclose(f);
+    cheat_free_lines(all, nlines);   /* r242 (04-4) */
     return n;
 }
 
 // The source a meta file says it was compiled from ("" when none)
 static void meta_source(const char *meta_path, char *out, size_t n) {
     out[0] = 0;
-    FILE *f = fopen(meta_path, "r");
+    FILE *f = cheat_fopen_read(meta_path);
     if (!f) return;
     char line[512];
     if (fgets(line, sizeof line, f) && !strncmp(line, "# cheat_anchor.py: compiled from ", 33)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
@@ -1239,7 +1335,9 @@ static void newest_other_enabled(char *out, size_t n) {
     DIR *d = opendir(g_dir);
     if (!d) return;
     struct dirent *e; time_t best = 0;
-    while ((e = readdir(d))) {
+    for (;;) {   /* r167 (04-8): un error de readdir se leia como fin y el .enabled mas nuevo podia quedar sin ver en silencio */
+        errno = 0; e = readdir(d);
+        if (!e) { if (errno) LOG("[RED] cheats: reading the cheats folder failed (errno %d); the newest other build's toggles may be missed", errno); break; }
         size_t L = strlen(e->d_name);
         if (L != 16 + 8 || strcasecmp(e->d_name + 16, ".enabled") || !strncasecmp(e->d_name, g_build, 16)) continue;
         char p[1400], src[256]; snprintf(p, sizeof p, "%s/%.16s.meta.tsv", g_dir, e->d_name);
@@ -1247,7 +1345,11 @@ static void newest_other_enabled(char *out, size_t n) {
         if (!g_meta_src[0] || strcmp(src, g_meta_src)) continue;
         snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);
         struct stat st;
-        if (!stat(p, &st) && st.st_mtime >= best) { best = st.st_mtime; snprintf(out, n, "%s", e->d_name); }
+        /* r238 (04-5): con >= ganaba el ultimo de readdir entre
+         * .enabled del mismo segundo (copiar la carpeta iguala los
+         * mtime). Empate a segundos: gana el nombre menor, siempre el
+         * mismo en cualquier dispositivo; sin empate no cambia nada. */
+        if (!stat(p, &st) && (st.st_mtime > best || (st.st_mtime == best && (!out[0] || strcmp(e->d_name, out) < 0)))) { best = st.st_mtime; snprintf(out, n, "%s", e->d_name); }
     }
     closedir(d);
 }
@@ -1304,6 +1406,13 @@ static int value_set_locked(cheat_t *c, const char *text) {
         raw = v;
     }
     if (errno || end == text || (end && *end && !isspace((unsigned char)*end))) return -1;
+    /* r108: "inf" sin cota máxima entraba tal cual (f64 y f32) y el
+     * panel lo mostraba como inf sin que ninguna cota lo autorizara;
+     * simétrico -inf sin has_min, y NaN sin cotas. Solo entra un
+     * infinito que una cota infinita explícita admite. */
+    if (c->type[0] == 'f' && !isfinite(d) &&
+        !(d > 0 && c->has_max && !isfinite(c->vmax) && c->vmax > 0) &&
+        !(d < 0 && c->has_min && !isfinite(c->vmin) && c->vmin < 0)) return -1;
     if ((c->has_min && !(d >= c->vmin)) || (c->has_max && !(d <= c->vmax))) return -1; /* r83: NaN (valor o cota) saltaba ambas comparaciones */
     int per = w == 8 ? 2 : 1;
     for (int k = 0; k + per <= c->nvw; k += per) {
@@ -1329,25 +1438,40 @@ static void value_get(const cheat_t *c, char *out, size_t n) {
 // Save the panel's values: <build>.values, one "key<TAB>value" line per ask cheat
 static void values_save(void) {
     if (!g_dir[0] || !g_build[0]) return;
-    char path[1400]; snprintf(path, sizeof path, "%s/%s.values", g_dir, g_build);
-    FILE *f = fopen(path, "w");
-    if (!f) { LOG("cheats: cannot write %s (errno %d)", path, errno); return; }
+    char p[1400]; snprintf(p, sizeof p, "%s/%s.values", g_dir, g_build);
+    /* r241 (06-8): era el unico guardado sincrono bajo g_lock
+     * (dm_cheat_value_set), y desde r239 con dos fsync: el hilo
+     * del panel esperaba al disco con el cerrojo tomado, contra
+     * el contrato de la cola de archivos de r235 (capturar bajo
+     * g_lock, escribir en la cola en orden, drenar antes de
+     * leer de vuelta y al salir limpio). Mismo temporal wx +
+     * fsync + rename + fsync de carpeta de states_write
+     * (r152/r239), ahora en la cola; values_load drena antes
+     * de leer, como states_load. */
+    size_t cap = (size_t)g_ncheat * (CHEAT_NAME_MAX + 16 + 64) + 1, o = 0;   // every key, tab, value and newline fits
+    char *text = malloc(cap), *path = strdup(p); states_job *j = malloc(sizeof *j);
+    if (!text || !path || !j) { free(text); free(path); free(j); return; }
+    text[0] = 0;
     for (int i = 0; i < g_ncheat; i++) {
         if (!g_cheat[i].ask) continue;
         char k[CHEAT_NAME_MAX + 16], v[64]; cheat_key(&g_cheat[i], k, sizeof k); value_get(&g_cheat[i], v, sizeof v);
-        fprintf(f, "%s\t%s\n", k, v);
+        o += (size_t)snprintf(text + o, cap - o, "%s\t%s\n", k, v);
     }
-    fclose(f);
+    *j = (states_job){text, path, "values"};
+    files_async(states_write, j);
 }
 
 // Apply <build>.values (a value that no longer fits its bounds keeps the file's own)
 static void values_load(void) {
     if (!g_dir[0]) return;
+    files_drain();   /* r241 (06-8): un guardado de valores en la cola aterriza antes de leerlo, como states_load */
     char path[1400]; snprintf(path, sizeof path, "%s/%s.values", g_dir, g_build);
-    FILE *f = fopen(path, "r");
+    FILE *f = cheat_fopen_read(path);
     if (!f) return;
-    char line[1024];
-    while (fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+    int nlines = 0; char **all = cheat_read_lines(f, &nlines); fclose(f);   /* r242 (04-5): idem states, nada aplicado si no se leyo entero */
+    if (!all) return;
+    for (int li = 0; li < nlines; li++) {
+        char *line = all[li];
         char *tab = strchr(line, '\t');
         if (!tab) continue;
         char *save = NULL;
@@ -1357,7 +1481,7 @@ static void values_load(void) {
             if (!strcmp(k, line)) { value_set_locked(&g_cheat[i], v); break; }
         }
     }
-    fclose(f);
+    cheat_free_lines(all, nlines);   /* r242 (04-5) */
 }
 
 // ---------- loading: the folder, the build's file, the parse, the meta file ----------
@@ -1366,10 +1490,23 @@ static void values_load(void) {
 // (atmosphere/contents/<tid>/cheats) and the tree with the folder itself as the "atmosphere" half (contents/<tid>/cheats)
 static int scan_dirs(char out[3][1024]) {
     if (!g_dir[0] || !g_tid[0]) return 0;
-    snprintf(out[0], 1024, "%s", g_dir);
-    snprintf(out[1], 1024, "%s/atmosphere/contents/%s/cheats", g_dir, g_tid);
-    snprintf(out[2], 1024, "%s/contents/%s/cheats", g_dir, g_tid);
-    return 3;
+    /* r244 (04-3): snprintf sin comprobar: con g_dir largo las
+     * rutas del arbol Atmosphere se truncaban y collect_dir
+     * escaneaba una carpeta prefijo ajena (o ninguna) en silencio,
+     * devolviendo 3 igual. Solo entran las que caben enteras, en
+     * el mismo orden; la que no cabe se dice una vez. */
+    const char *fmt[3] = {"%s", "%s/atmosphere/contents/%s/cheats", "%s/contents/%s/cheats"};
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        int w = i ? snprintf(out[n], 1024, fmt[i], g_dir, g_tid) : snprintf(out[n], 1024, fmt[i], g_dir);
+        if (w < 0 || w >= 1024) {
+            static _Atomic int said;
+            if (!atomic_exchange(&said, 1)) LOG("[RED] cheats: the cheats folder path is too long for the Atmosphere tree folders; only the folders that fit are scanned");
+            continue;
+        }
+        n++;
+    }
+    return n;
 }
 
 // Does the file name hold exactly this build ID (any case), as the atmosphere loader names its cheat files?
@@ -1396,20 +1533,42 @@ static int name_hex16(const char *name) {
 
 static char g_cand[CAND_MAX][2048]; static int g_ncand;
 
-// Collect the .txt files of one folder (case-insensitive suffix, .enabled ignored), deduped by path
+// Collect the .txt files of one folder (case-insensitive suffix, .enabled ignored), deduped by path.
+// r238 (04-4): el tramo de esta carpeta queda ordenado por ruta y, si
+// la carpeta pasa de los huecos que quedan hasta CAND_MAX, se quedan
+// los menores en vez de los primeros que readdir devuelva: con mas de
+// 64 .txt, que el archivo del build entrara dependia del filesystem,
+// y entre dos que casan (mayusculas) ganaba el primero enumerado. El
+// orden entre carpetas no cambia (plana, luego el arbol Atmosphere):
+// cada tramo se ordena dentro de si, nunca contra el anterior.
 static void collect_dir(const char *dir_) {
     DIR *d = opendir(dir_);
     if (!d) return;
+    int start = g_ncand;
+    // Un duplicado exacto de una carpeta anterior solo puede existir
+    // si alguna ruta anterior cuelga de este mismo dir_ literal.
+    size_t dl = strlen(dir_); int overlap = 0;
+    for (int i = 0; i < start && !overlap; i++) overlap = !strncmp(g_cand[i], dir_, dl) && g_cand[i][dl] == '/';
     struct dirent *e;
-    while ((e = readdir(d))) {
+    for (;;) {   /* r167 (04-8): un error de readdir se leia como fin y la colecta de .txt quedaba parcial en silencio */
+        errno = 0; e = readdir(d);
+        if (!e) { if (errno) LOG("[RED] cheats: reading %s failed (errno %d); its cheat files may be missed", dir_, errno); break; }
         size_t n = strlen(e->d_name);
         if (n < 5 || strcasecmp(e->d_name + n - 4, ".txt")) continue;
-        if (g_ncand >= CAND_MAX) break;
-        char *p = g_cand[g_ncand];
-        snprintf(p, 2048, "%s/%s", dir_, e->d_name);
+        if (start >= CAND_MAX) break;   // sin hueco para esta carpeta: la prioridad de las anteriores manda, como antes
+        char p[2048];
+        snprintf(p, sizeof p, "%s/%s", dir_, e->d_name);
+        if (g_ncand >= CAND_MAX && strcmp(p, g_cand[CAND_MAX - 1]) >= 0) continue;   // tramo lleno y no mejora al mayor (igual = duplicado)
         int dup = 0;
-        for (int i = 0; i < g_ncand; i++) if (!strcmp(g_cand[i], p)) { dup = 1; break; }
-        if (!dup) g_ncand++;
+        if (overlap) for (int i = 0; i < start && !dup; i++) dup = !strcmp(g_cand[i], p);
+        if (dup) continue;
+        int lo = start, hi = g_ncand;   // posicion ordenada en el tramo (busqueda binaria: el tramo ya esta ordenado)
+        while (lo < hi) { int mid = lo + (hi - lo) / 2; if (strcmp(g_cand[mid], p) < 0) lo = mid + 1; else hi = mid; }
+        if (lo < g_ncand && !strcmp(g_cand[lo], p)) continue;
+        int top = g_ncand < CAND_MAX ? g_ncand : CAND_MAX - 1;   // lleno: el mayor sale al insertar uno menor
+        memmove(&g_cand[lo + 1], &g_cand[lo], (size_t)(top - lo) * sizeof g_cand[0]);
+        snprintf(g_cand[lo], sizeof g_cand[0], "%s", p);
+        if (g_ncand < CAND_MAX) g_ncand++;
     }
     closedir(d);
 }
@@ -1418,11 +1577,15 @@ static void collect_dir(const char *dir_) {
 // or after a space) moved to a piece of its own (a '\v' break, which parse_file splits on without counting a line); NULL
 // when it cannot be read or is larger than FILE_MAX (no cheat file is). The caller frees it
 static char *read_text(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = cheat_fopen_read(path);
     if (!f) return NULL;
     char *raw = malloc(FILE_MAX + 2);
     size_t n = raw ? fread(raw, 1, FILE_MAX + 1, f) : 0;
+    /* r236 (04-5): un error de lectura a mitad se parseaba como
+     * un archivo entero mas corto (cheats truncados en silencio). */
+    int read_err = raw && ferror(f);
     fclose(f);
+    if (read_err) { LOG("[RED] cheats: %s could not be read whole: not a cheat file", path); free(raw); return NULL; }
     if (!raw) return NULL;
     if (n > FILE_MAX) { LOG("[RED] cheats: %s is larger than %u bytes: not a cheat file", path, FILE_MAX); free(raw); errno = EFBIG; return NULL; }
     raw[n] = 0;
@@ -1590,7 +1753,7 @@ static int tsv_split(char *line, char **f, int max) {
 // The display version a meta file's header names for a build ("# build <BID> <version>"), "" when none
 static void meta_version(const char *meta_path, const char *bid, char *out, size_t n) {
     out[0] = 0;
-    FILE *f = fopen(meta_path, "r");
+    FILE *f = cheat_fopen_read(meta_path);
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof line, f) && line[0] == '#') {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
@@ -1618,12 +1781,28 @@ static int value_word(const cheat_t *c, int k) {
 // <txt>.meta.tsv: the companion scripts/cheat_anchor.py writes beside a compiled <build>.txt. Its rows go to the
 // entries of the same name in file order (a duplicate name's rows to its entries in turn); "unresolved" rows (cheats the
 // compiler left out) are listed for the panel. Columns are read by their header names
+/* r122 (04-8): las cotas ask se parseaban con strtod sin endptr
+ * ("abc..10" era min 0, "0..10junk" max 10, "0...10" max 0.1,
+ * "nan..inf" cotas NaN/inf, sin ".." ask sin cotas, min>max se
+ * aceptaba) y value_words dejaba indices parciales ante basura,
+ * ignoraba fuera de rango y el exceso sobre VW_MAX en silencio.
+ * Exacto: un solo "..", lados vacios o numero completo, NaN no es
+ * cota, infinito solo escrito como tal; invalido desactiva ask. */
+static int ask_bound(const char *s, const char *end, double *out) {
+    if (s == end) return 0;   // empty side: no bound (caller distinguishes)
+    if (*s == ' ' || *s == '\t') return -1;
+    errno = 0; char *e = NULL;
+    double v = strtod(s, &e);
+    if (e != end || isnan(v)) return -1;
+    if (errno == ERANGE && isinf(v)) return -1;   // overflowed literal, not a written inf
+    *out = v; return 1;
+}
 static void meta_load(const char *txt_path) {
     char path[2100];
     size_t L = strlen(txt_path);
     if (L < 4 || strcasecmp(txt_path + L - 4, ".txt")) return;
     snprintf(path, sizeof path, "%.*s.meta.tsv", (int)(L - 4), txt_path);
-    FILE *f = fopen(path, "r");
+    FILE *f = cheat_fopen_read(path);
     if (!f) return;
     g_have_meta = 1;
     meta_source(path, g_meta_src, sizeof g_meta_src);
@@ -1666,12 +1845,27 @@ static void meta_load(const char *txt_path) {
         if (COL(ASK)[0]) {   // "min..max", either side may be empty
             const char *a = COL(ASK), *dots = strstr(a, "..");
             c->ask = 1;
-            if (dots && dots > a) { c->vmin = strtod(a, NULL); c->has_min = 1; }
-            if (dots && dots[2]) { c->vmax = strtod(dots + 2, NULL); c->has_max = 1; }
-            for (char *s = (char *)COL(VWORDS), *e; *s && c->nvw < VW_MAX; s = *e ? e + 1 : e) {
-                long v = strtol(s, &e, 10);
-                if (e == s) break;
-                if (v >= 0 && v < c->nins) c->vw[c->nvw++] = (int)v;
+            int ask_ok = dots && !strstr(dots + 2, "..");
+            if (ask_ok) {
+                int lo = ask_bound(a, dots, &c->vmin);
+                int hi = ask_bound(dots + 2, a + strlen(a), &c->vmax);
+                ask_ok = lo >= 0 && hi >= 0;
+                c->has_min = lo == 1; c->has_max = hi == 1;
+                if (ask_ok && c->has_min && c->has_max && c->vmin > c->vmax) ask_ok = 0;
+            }
+            if (!ask_ok) {
+                static _Atomic int said;
+                if (!atomic_exchange(&said, 1)) LOG("[RED] cheats: meta ask bounds \"%s\" are not min..max: that cheat asks for no value", a);
+                c->ask = 0; c->has_min = c->has_max = 0;
+            }
+            for (const char *s = COL(VWORDS); *s;) {
+                if (*s < '0' || *s > '9') { c->ask = 0; break; }
+                long v = 0;
+                while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); if (v > 100000000L) { c->ask = 0; break; } s++; }
+                if (!c->ask) break;
+                if (v >= c->nins || c->nvw >= VW_MAX) { c->ask = 0; break; }
+                c->vw[c->nvw++] = (int)v;
+                if (*s) { s++; if (!*s) c->ask = 0; }   // one separator char between indexes
             }
             // the indexes must be value words of the program's own instructions, in whole values (an 8-byte value is two
             // words): a value set may never rewrite an opcode word behind the load-time verdict
@@ -1682,8 +1876,26 @@ static void meta_load(const char *txt_path) {
         if (!strcmp(COL(ACTION), "never-decrease") && c->nins == 0) {   // "region:0xOFFSET" of a typed address
             const char *a = COL(ADDRESS), *colon = strchr(a, ':');
             if (colon && type_width(c->type)) {
-                c->nd_region = (uint8_t)atoi(a); c->nd_off = strtoull(colon + 1, NULL, 0);
-                if (c->nd_region <= 1) { c->nd = 1; c->label = 0; }
+                /* r108: (uint8_t)atoi truncaba antes de validar: "256:…"
+                 * era región 0 y "257:…" la 1, activo sobre otra región;
+                 * el offset con strtoull tampoco se validaba (basura=0).
+                 * Región y offset con rango y fin de cadena; fuera de
+                 * 0/1 la fila no activa el never-decrease. */
+                char *rend = NULL, *oend = NULL;
+                errno = 0;
+                long region = strtol(a, &rend, 10);
+                const char *p = rend;
+                while (p && p < colon && isspace((unsigned char)*p)) p++;
+                const char *os = colon + 1;
+                while (isspace((unsigned char)*os)) os++;
+                unsigned long long off = (*os == '-' || *os == '+') ? 0 : strtoull(os, &oend, 0);
+                const char *q = oend;
+                while (q && isspace((unsigned char)*q)) q++;
+                if (!errno && rend != a && p == colon && (region == 0 || region == 1) &&
+                    oend && oend != os && q && !*q) {
+                    c->nd_region = (uint8_t)region; c->nd_off = off;
+                    c->nd = 1; c->label = 0;
+                }
             }
         }
         #undef COL
@@ -1766,14 +1978,19 @@ static void report_build(void) {
 
 // This build's display version from the profile's build rows (by the whole main build ID), as GetDisplayVersion answers it
 static void profile_version(void) {
+    /* r239 (04-2): fila duplicada para el mismo build: ganaba la
+     * ultima segun el orden de la tabla, mientras pn_account la da
+     * por desconocida (r77) y GetDisplayVersion queda en 1.0.0.
+     * Duplicada = no se sabe: g_version vacio y el meta puede darla. */
+    int seen = 0;
 #ifdef DM_RUNTIME_PROFILE   // the generic host reads the profile's own table; DM_GAME_DISPLAY_VERSIONS is one of the
     const char *bid = dm_main_build();   // nine macros game_profile_generic.h leaves undefined on purpose, so the #else branch's #ifdef would miss here
-    for (unsigned j = 0; j < g_profile.ndisplay_versions; j++) if (!strcasecmp(bid, g_profile.display_versions[j].build)) snprintf(g_version, sizeof g_version, "%s", g_profile.display_versions[j].ver);
+    for (unsigned j = 0; j < g_profile.ndisplay_versions; j++) if (bid && *bid && g_profile.display_versions[j].build && g_profile.display_versions[j].ver && !strcasecmp(bid, g_profile.display_versions[j].build)) { if (seen++) g_version[0] = 0; else snprintf(g_version, sizeof g_version, "%s", g_profile.display_versions[j].ver); }   /* r241 (04-2): fila nula/vacia, como sdk16 */
 #else
 #ifdef DM_GAME_DISPLAY_VERSIONS
     static const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
     const char *bid = dm_main_build();
-    for (unsigned j = 0; j < sizeof k / sizeof *k; j++) if (!strcasecmp(bid, k[j].build)) snprintf(g_version, sizeof g_version, "%s", k[j].ver);
+    for (unsigned j = 0; j < sizeof k / sizeof *k; j++) if (bid && *bid && k[j].build && k[j].ver && !strcasecmp(bid, k[j].build)) { if (seen++) g_version[0] = 0; else snprintf(g_version, sizeof g_version, "%s", k[j].ver); }   /* r241 (04-2) */
 #endif
 #endif   // closes the DM_RUNTIME_PROFILE branch
 }
@@ -1784,7 +2001,10 @@ static void sources_scan(void) {
     DIR *d = g_dir[0] ? opendir(g_dir) : NULL;
     if (!d) return;
     struct dirent *e;
-    while ((e = readdir(d)) && g_nsrc < SRC_MAX) {
+    for (;;) {   /* r167 (04-8): un error de readdir se leia como fin y las fuentes .cheats.toml quedaban parciales en silencio */
+        if (g_nsrc >= SRC_MAX) break;
+        errno = 0; e = readdir(d);
+        if (!e) { if (errno) LOG("[RED] cheats: reading the cheats folder failed (errno %d); its .cheats.toml sources may be missed", errno); break; }
         size_t L = strlen(e->d_name);
         if (L > 12 && !strcasecmp(e->d_name + L - 12, ".cheats.toml")) snprintf(g_src[g_nsrc++], sizeof g_src[0], "%s", e->d_name);
     }
@@ -1884,12 +2104,42 @@ static void folder_flags(void) {
 
 // Read the switches, find the game's file and load it (load_all starts the idle apply thread when it has cheats). Called after load_modules
 // (main.c host_preload): the build ID to pick the file by comes from the modules them
+/* r153 (04-4): ningun env de cheats recortaba: bool con CRLF caia
+ * a [RED], la ruta con espacios abria otra carpeta y los nombres
+ * de DM_CHEATS_ON con espacios no casaban. Vista recortada. */
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r198 (04-3): -std=c11 estricto no la declara sin feature macros */
+#endif
+static const char *ch_env(const char *name, size_t *len) { const char *e = getenv(name); if (!e) return NULL;
+    /* r198 (04-3): recorte/strlen escaneaban un env enorme entero por
+     * un bool o una ruta de <1024 (g_dir). Pasado el margen, una vista
+     * centinela larga: el bool cae a [RED]/off y la ruta a su [RED] de
+     * demasiado larga, sin caer a DM_ROOT como si no estuviera puesta. */
+    if (strnlen(e, 1281) > 1280) { if (len) *len = 4096; return "?"; }
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; size_t n = strlen(e);
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    if (!n) return NULL; if (len) *len = n; return e; }
+static int ch_env_es(const char *e, size_t n, const char *w) { return e && n == strlen(w) && !memcmp(e, w, n); }
 void dm_cheats_init(void) {
-    { const char *e = getenv("DM_CHEATS_DEBUG"); atomic_store(&g_dbg, e && *e && strcmp(e, "0")); }   /* r21: =0 apaga */
-    const char *e = getenv("DM_CHEATS_ANY_BUILD"); g_any = e && *e && atoi(e) != 0;
-    e = getenv("DM_CHEATS");
-    if (e && *e) snprintf(g_dir, sizeof g_dir, "%s", e);
-    else { e = getenv("DM_ROOT"); if (e && *e) snprintf(g_dir, sizeof g_dir, "%s/cheats", e); }
+    size_t en; const char *e = ch_env("DM_CHEATS_DEBUG", &en);   /* r21: =0 apaga; r122 (04-8): bool exacto */
+    { int on = ch_env_es(e, en, "1") || ch_env_es(e, en, "true") || ch_env_es(e, en, "on");
+      if (e && !on && !ch_env_es(e, en, "0") && !ch_env_es(e, en, "false") && !ch_env_es(e, en, "off")) LOG("[RED] DM_CHEATS_DEBUG: not a boolean; debug off");   /* r137 (04-6) */
+      atomic_store(&g_dbg, on); }
+    e = ch_env("DM_CHEATS_ANY_BUILD", &en);
+    g_any = ch_env_es(e, en, "1") || ch_env_es(e, en, "true") || ch_env_es(e, en, "on");
+    if (e && !g_any && !ch_env_es(e, en, "0") && !ch_env_es(e, en, "false") && !ch_env_es(e, en, "off")) LOG("[RED] DM_CHEATS_ANY_BUILD: not a boolean; other builds' cheats stay refused");
+    e = ch_env("DM_CHEATS", &en);
+    /* r122 (04-8): una ruta que no cabe se truncaba a otra carpeta. */
+    if (e) {
+        if (en < sizeof g_dir) snprintf(g_dir, sizeof g_dir, "%.*s", (int)en, e);
+        else LOG("[RED] DM_CHEATS: path too long: cheats off");
+    } else {
+        e = ch_env("DM_ROOT", &en);
+        if (e) {
+            if (en + 8 < sizeof g_dir) snprintf(g_dir, sizeof g_dir, "%.*s/cheats", (int)en, e);
+            else LOG("[RED] DM_ROOT: path too long for the cheats folder: cheats off");
+        }
+    }
     snprintf(g_tid, sizeof g_tid, "%016llX", (unsigned long long)DM_GAME_PROGRAM_ID);
     // g_build: the main NSO's first 16 hex digits, upper case like the menu and the brief state them; the candidate
     // match itself is case-insensitive (name_is_build lower-cases both sides)
@@ -1899,12 +2149,22 @@ void dm_cheats_init(void) {
         g_build[16] = 0;
     }
     e = getenv("DM_CHEATS_ON");
+    if (e && strnlen(e, 8193) > 8192) { LOG("[RED] DM_CHEATS_ON: name list too long: names ignored"); e = NULL; }   /* r198 (04-4): se duplicaba y escaneaba entera, con una linea [RED] por nombre de mas, por 16 nombres de <128 */
     if (e && *e) {   // one-off names turned on at launch, split on ','; the saves' own <build>.enabled states stay too
+        /* r122 (04-8): un nombre que no cabe se truncaba y podia
+         * casar con otro cheat; mas de 16 se ignoraban en silencio. */
         char *dup = strdup(e), *s = dup;
-        while (s && g_non < 16) {
+        if (!dup) LOG("[RED] DM_CHEATS_ON: no memory for the name list: names ignored");   /* r189 (04-8): strdup fallido ignoraba la lista en silencio */
+        while (s) {
             char *t = strchr(s, ',');
             if (t) *t = 0;
-            if (*s) snprintf(g_on[g_non++], CHEAT_NAME_MAX, "%s", s);
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;   /* r153 (04-4): token recortado */
+            { size_t sn = strlen(s); while (sn && (s[sn - 1] == ' ' || s[sn - 1] == '\t' || s[sn - 1] == '\r' || s[sn - 1] == '\n')) s[--sn] = 0; }
+            if (*s) {
+                if (strlen(s) >= CHEAT_NAME_MAX) LOG("[RED] DM_CHEATS_ON: a name is too long: skipped, not truncated");   /* r137 (04-6): sin ecoar el nombre */
+                else if (g_non >= 16) LOG("[RED] DM_CHEATS_ON: more than 16 names: the rest skipped");   /* r137 (04-6) */
+                else snprintf(g_on[g_non++], CHEAT_NAME_MAX, "%s", s);
+            }
             s = t ? t + 1 : NULL;
         }
         free(dup);
@@ -1914,7 +2174,11 @@ void dm_cheats_init(void) {
         for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main") && !g_mod[i].nro) { g_main_mod = &g_mod[i]; break; }
         folder_flags();
         if (g_main_mod) { pthread_mutex_lock(&g_lock); load_all(); pthread_mutex_unlock(&g_lock); }   // load_all maps the writable alias once a file is picked
-        atexit(dm_cheats_exit);   // exit() paths (⌘Q, closing the window); dm_host_exit's _exit calls it itself
+        /* r200 (04-10): atexit sin comprobar en cheats/count/diag:
+         * si fallaba, la salida limpia no quitaba el flag running y
+         * la siguiente sesion arrancaba en safe-mode (cheats off)
+         * como si hubiera crasheado, en silencio. */
+        if (atexit(dm_cheats_exit)) LOG("[RED] cheats: cannot register the clean-exit hook; the next run may start in safe mode");   // exit() paths; dm_host_exit's _exit calls it itself
     }
 }
 
@@ -2131,7 +2395,7 @@ void dm_cheats_master_set(int on) {
     if (g_dir[0]) {
         char p[1100]; flag_file(p, sizeof p, "off");
         if (on) unlink(p);
-        else { FILE *f = fopen(p, "w"); if (f) fclose(f); }
+        else { unlink(p); FILE *f = fopen(p, "wx"); if (f) fclose(f); }   /* r152 (04-7): symlink plantado truncaba su destino */
     }
     report_build();
     running_update();

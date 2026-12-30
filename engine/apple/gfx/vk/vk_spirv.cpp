@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>   /* r211 (02-8): std::exception en los catch, sin depender de includes transitivos */
 #include <map>
 #include <set>
 #include <string>
@@ -23,6 +24,8 @@
 #include <vector>
 #include <unistd.h>
 #include <fcntl.h>
+#include <limits.h>   /* r112: realpath/PATH_MAX en path_key */
+#include <sys/stat.h>
 
 namespace {
 
@@ -40,8 +43,15 @@ constexpr uint32_t LIMIT_BUFFER = 31;
 constexpr uint32_t LIMIT_TEXTURE = 31;
 constexpr uint32_t LIMIT_SAMPLER = 16;
 
+void set_error(vk_spirv_result *out, const char *msg) {
+    if (!out->error[0]) std::snprintf(out->error, sizeof(out->error), "%s", msg);
+}
+/* r217 (02-2): los catch llamaban a la version std::string con
+ * e.what(): construirla podia lanzar bad_alloc dentro del catch
+ * y cruzar la ABI C. Literales y e.what() van por const char*,
+ * sin asignar; solo last_err (ya construida) usa esta. */
 void set_error(vk_spirv_result *out, const std::string &msg) {
-    if (!out->error[0]) std::snprintf(out->error, sizeof(out->error), "%s", msg.c_str());
+    set_error(out, msg.c_str());
 }
 
 char *dup_string(const std::string &s) {
@@ -52,14 +62,28 @@ char *dup_string(const std::string &s) {
 
 std::string sha256_prefix16(const std::string &data) {
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest);
+    /* r124 (03-7): data.size() se truncaba a CC_LONG (32 bits): una
+     * entrada de mas de 4 GiB hasheaba solo el resto. Por trozos. */
+    CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
+    for (size_t at = 0; at < data.size();) {
+        size_t chunk = data.size() - at > (size_t)1 << 30 ? (size_t)1 << 30 : data.size() - at;
+        CC_SHA256_Update(&ctx, data.data() + at, static_cast<CC_LONG>(chunk));
+        at += chunk;
+    }
+    CC_SHA256_Final(digest, &ctx);
     char hex[17];
     for (int i = 0; i < 8; i++) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     return std::string(hex, 16);
 }
 
 bool validate_spirv(const uint32_t *words, size_t nwords) {
-    if (nwords < 6 || words[0] != SPIRV_MAGIC || words[4] != 0) return false;
+    /* r129 (03-1): el bound de IDs (words[3]) no se acotaba: un bound
+     * enorme hacia que SPIRV-Cross reservara sus tablas por ID en
+     * proporcion (memoria del host) y bound 0/1 no nombra ningun ID.
+     * Vulkan exige bound <= 0x3FFFFF; ademas ningun ID util puede
+     * pasar de las palabras del modulo. */
+    if (nwords < 6 || words[0] != SPIRV_MAGIC || words[4] != 0 || words[3] < 2 || words[3] > 0x3fffffu ||
+        (uint64_t)words[3] > (uint64_t)nwords + 1) return false;
     size_t pos = 5;
     while (pos < nwords) {
         uint32_t count = words[pos] >> 16;
@@ -71,7 +95,7 @@ bool validate_spirv(const uint32_t *words, size_t nwords) {
 
 // Copy ArrayStride from OpMemberDecorate onto the member's array type when missing (same as vk_shaders.py fix_strides).
 std::vector<uint32_t> fix_strides(const uint32_t *raw, size_t nwords) {
-    std::unordered_set<uint32_t> arrays, have;
+    std::unordered_map<uint32_t, uint32_t> have; std::unordered_set<uint32_t> arrays;
     std::unordered_map<uint32_t, std::vector<uint32_t>> members;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> member_strides;
     size_t insert_at = 0;
@@ -80,7 +104,13 @@ std::vector<uint32_t> fix_strides(const uint32_t *raw, size_t nwords) {
         uint32_t op = raw[i] & 0xffffu;
         uint32_t n = raw[i] >> 16;
         if (op == OP_DECORATE && n >= 4 && raw[i + 2] == DEC_ARRAY_STRIDE) {
-            have.insert(raw[i + 1]);
+            /* r111: dos OpDecorate ArrayStride del mismo tipo con
+             * valores distintos se pisaban (ganaba el ultimo) y un
+             * stride 0 se aceptaba y se copiaba como decoracion:
+             * modulo contradictorio, vacio como en r110. */
+            auto hv = have.find(raw[i + 1]);
+            if (!raw[i + 3] || (hv != have.end() && hv->second != raw[i + 3])) return {};
+            have[raw[i + 1]] = raw[i + 3];
         } else if (op == OP_MEMBER_DECORATE && n >= 5 && raw[i + 3] == DEC_ARRAY_STRIDE) {
             member_strides.emplace_back(raw[i + 1], raw[i + 2], raw[i + 4]);
             insert_at = i + n;
@@ -93,7 +123,7 @@ std::vector<uint32_t> fix_strides(const uint32_t *raw, size_t nwords) {
     }
 
     std::vector<std::pair<uint32_t, uint32_t>> to_add;
-    std::unordered_set<uint32_t> queued;
+    std::unordered_map<uint32_t, uint32_t> queued;
     for (const auto &entry : member_strides) {
         uint32_t st = std::get<0>(entry);
         uint32_t m = std::get<1>(entry);
@@ -101,8 +131,18 @@ std::vector<uint32_t> fix_strides(const uint32_t *raw, size_t nwords) {
         auto it = members.find(st);
         if (it == members.end() || m >= it->second.size()) continue;
         uint32_t ty = it->second[m];
-        if (arrays.count(ty) && !have.count(ty) && queued.insert(ty).second) {
-            to_add.emplace_back(ty, stride);
+        if (!arrays.count(ty)) continue;
+        /* r110: el mismo tipo array con dos ArrayStride de miembro
+         * distintos es contradictorio (la decoracion del tipo es
+         * global): quedarse con el primero leia el segundo struct
+         * con el stride ajeno. Modulo invalido: vacio, y el
+         * llamante lo rechaza como malformado. */
+        auto q = queued.find(ty);
+        auto hv = have.find(ty);
+        if (!stride || (q != queued.end() && q->second != stride) || (hv != have.end() && hv->second != stride)) return {};   /* r110, r111: stride 0 de miembro */
+        if (q == queued.end()) {
+            queued[ty] = stride;
+            if (!have.count(ty)) to_add.emplace_back(ty, stride);
         }
     }
 
@@ -164,8 +204,24 @@ std::string apply_precise(const std::string &src) {
     out.reserve(src.size() + 64);
     size_t i = 0;
     while (i < src.size()) {
+        /* r109: no reescribir dentro de comentarios ni literales, ni
+         * un miembro x.fast::min( (el '.' no es ident y pasaba). */
+        if (src.compare(i, 2, "//") == 0 || src.compare(i, 2, "/*") == 0) {
+            size_t e = src[i + 1] == '/' ? src.find('\n', i) : src.find("*/", i + 2);
+            size_t stop = e == std::string::npos ? src.size() : e + (src[i + 1] == '/' ? 0 : 2);
+            out.append(src, i, stop - i); i = stop; continue;
+        }
+        if (src[i] == '"' || src[i] == '\'') {
+            size_t j = i + 1;
+            while (j < src.size() && src[j] != src[i]) { if (src[j] == '\\') j++; j++; }
+            if (j < src.size()) j++;
+            out.append(src, i, j - i); i = j; continue;
+        }
         bool matched = false;
-        if (src[i] == 'f' && (i == 0 || !is_ident_char(src[i - 1]))) {
+        /* r111: el '>' solo bloquea si forma '->' (miembro); una
+         * comparacion sin espacios a>fast::min(b,c) quedaba fast:: */
+        if (src[i] == 'f' && (i == 0 || (!is_ident_char(src[i - 1]) && src[i - 1] != '.' &&
+                                        !(src[i - 1] == '>' && i >= 2 && src[i - 2] == '-')))) {
             for (int k = 0; k < 4; k++) {
                 size_t len = std::strlen(kNames[k]);
                 if (src.compare(i, len, kNames[k]) == 0) {
@@ -181,46 +237,160 @@ std::string apply_precise(const std::string &src) {
     return out;
 }
 
-void replace_all(std::string &s, const std::string &from, const std::string &to) {
-    if (from.empty()) return;
-    size_t pos = 0;
-    while ((pos = s.find(from, pos)) != std::string::npos) {
-        s.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-}
-
-// Match vk_shaders.py's dual-source fragment variant check: exactly color(0) and color(1) of the same type.
-std::string make_dual_source_variant(const std::string &src, const std::string &fn_name) {
-    std::map<int, std::string> outs;
-    size_t pos = 0;
-    while ((pos = src.find("[[color(", pos)) != std::string::npos) {
-        size_t num_start = pos + 8;
-        size_t num_end = num_start;
-        while (num_end < src.size() && std::isdigit(static_cast<unsigned char>(src[num_end]))) num_end++;
-        if (num_end == num_start || src.compare(num_end, 3, ")]]") != 0) {
-            pos = num_end;
+// Dual-source fragment variant: exactly color(0) and color(1) of the same
+// type among the fragment function's OUTPUTS. r102: the scan used to run
+// over the whole MSL text, so a framebuffer-fetch input [[color(1)]] (or a
+// comment) counted as an output and the textual replace rewrote the input
+// too, and fn_name was renamed at every textual occurrence. Now only the
+// return struct of the entry-point definition is examined (comments and
+// string literals inside it are skipped), only its color(1) is rewritten
+// and only the definition's name gains the _d suffix. Anything ambiguous
+// yields no variant (the plain shader still compiles) instead of bad MSL.
+size_t skip_ws_comments(const std::string &src, size_t i, size_t limit) {
+    while (i < limit) {
+        if (std::isspace(static_cast<unsigned char>(src[i]))) { i++; continue; }
+        if (src.compare(i, 2, "//") == 0) {
+            size_t e = src.find('\n', i);
+            i = e == std::string::npos || e > limit ? limit : e + 1;
             continue;
         }
-        int idx = 0;   // r74: stoi lanzaba con un índice enorme y se perdía el shader entero
-        for (size_t q = num_start; q < num_end && idx < 1000; q++) idx = idx * 10 + (src[q] - '0');
-        // Scan backward for "<type> <name> [[color(N)]]"
+        if (src.compare(i, 2, "/*") == 0) {
+            size_t e = src.find("*/", i + 2);
+            i = e == std::string::npos || e + 2 > limit ? limit : e + 2;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+std::string make_dual_source_variant(const std::string &src, const std::string &fn_name) {
+    // Locate the definition: fn_name as an identifier followed by '(' and
+    // preceded by the return type identifier (the output struct's name).
+    size_t fn_pos = std::string::npos, ret_begin = 0, ret_end = 0;
+    for (size_t pos = 0; (pos = src.find(fn_name, pos)) != std::string::npos; pos++) {
+        if (pos > 0 && is_ident_char(src[pos - 1])) continue;
+        size_t after = pos + fn_name.size();
+        if (after < src.size() && is_ident_char(src[after])) continue;
+        size_t open = skip_ws_comments(src, after, src.size());
+        if (open >= src.size() || src[open] != '(') continue;
         size_t p = pos;
         while (p > 0 && std::isspace(static_cast<unsigned char>(src[p - 1]))) p--;
+        size_t te = p;
+        while (p > 0 && is_ident_char(src[p - 1])) p--;
+        if (p == te) continue;
+        // A declaration "struct <ret> <fn>(" is the definition; a call has
+        // some other token before the type, and "fragment" precedes it in
+        // SPIRV-Cross output. Accept either, but never a lone call site
+        // whose preceding identifier is a member access or assignment.
+        size_t q = p;
+        while (q > 0 && std::isspace(static_cast<unsigned char>(src[q - 1]))) q--;
+        if (q > 0 && (src[q - 1] == '.' || src[q - 1] == '=')) continue;
+        fn_pos = pos; ret_begin = p; ret_end = te;
+        break;
+    }
+    if (fn_pos == std::string::npos) return {};
+    std::string ret = src.substr(ret_begin, ret_end - ret_begin);
+    if (ret == "void") return {};
+
+    // The output struct definition: "struct <ret> { ... };"
+    size_t body_begin = std::string::npos, body_end = std::string::npos;
+    for (size_t pos = 0; (pos = src.find("struct", pos)) != std::string::npos; pos++) {
+        if (pos > 0 && is_ident_char(src[pos - 1])) continue;
+        size_t i = skip_ws_comments(src, pos + 6, src.size());
+        if (src.compare(i, ret.size(), ret) != 0) continue;
+        if (i + ret.size() < src.size() && is_ident_char(src[i + ret.size()])) continue;
+        i = skip_ws_comments(src, i + ret.size(), src.size());
+        if (i >= src.size() || src[i] != '{') continue;
+        int depth = 0;
+        size_t j = i;
+        for (; j < src.size(); j++) {
+            j = skip_ws_comments(src, j, src.size());
+            if (j >= src.size()) break;
+            if (src[j] == '"') {   // string literal: skip it whole
+                j++;
+                while (j < src.size() && src[j] != '"') { if (src[j] == '\\') j++; j++; }
+                continue;
+            }
+            if (src[j] == '{') depth++;
+            else if (src[j] == '}' && --depth == 0) break;
+        }
+        if (j >= src.size()) return {};
+        body_begin = i + 1; body_end = j;
+        break;
+    }
+    if (body_begin == std::string::npos) return {};
+
+    // [[color(n)]] declarations inside the output struct only.
+    std::map<int, std::string> outs;
+    size_t color1_pos = std::string::npos;
+    for (size_t pos = body_begin; pos < body_end;) {
+        pos = skip_ws_comments(src, pos, body_end);
+        if (pos >= body_end) break;
+        if (src[pos] == '"') {
+            pos++;
+            while (pos < body_end && src[pos] != '"') { if (src[pos] == '\\') pos++; pos++; }
+            pos++;
+            continue;
+        }
+        if (src.compare(pos, 8, "[[color(") != 0) { pos++; continue; }
+        size_t num_start = pos + 8, num_end = num_start;
+        while (num_end < body_end && std::isdigit(static_cast<unsigned char>(src[num_end]))) num_end++;
+        if (num_end == num_start || src.compare(num_end, 3, ")]]") != 0) { pos = num_end; continue; }
+        int idx = 0;
+        /* r110: el tope idx<1000 truncaba color(10000) a 1000 y un
+         * color(01) se reescribia con el largo de color(1). Indice
+         * exacto y acotado a los 8 targets; si no, sin variante. */
+        for (size_t q = num_start; q < num_end; q++) { idx = idx * 10 + (src[q] - '0'); if (idx > 7) return {}; }
+        if (num_end - num_start > 1 && src[num_start] == '0') return {};
+        // "<type> <name> [[color(n)]]"
+        size_t p = pos;
+        while (p > body_begin && std::isspace(static_cast<unsigned char>(src[p - 1]))) p--;
         size_t name_end = p;
-        while (p > 0 && is_ident_char(src[p - 1])) p--;
-        if (p == name_end) { pos = num_end + 3; continue; }
-        while (p > 0 && std::isspace(static_cast<unsigned char>(src[p - 1]))) p--;
+        while (p > body_begin && is_ident_char(src[p - 1])) p--;
+        if (p == name_end) return {};
+        while (p > body_begin && std::isspace(static_cast<unsigned char>(src[p - 1]))) p--;
         size_t type_end = p;
-        while (p > 0 && is_ident_char(src[p - 1])) p--;
-        if (p == type_end) { pos = num_end + 3; continue; }
-        outs[idx] = src.substr(p, type_end - p);
+        while (p > body_begin && is_ident_char(src[p - 1])) p--;
+        if (p == type_end) return {};
+        /* r123 (03-6): solo el ultimo identificador hacia
+         * "unsigned int" == "int" y la variante dual no compilaba.
+         * La frase completa con cualificadores, normalizada. */
+        for (;;) {
+            size_t q = p;
+            while (q > body_begin && std::isspace(static_cast<unsigned char>(src[q - 1]))) q--;
+            if (q == p) break;
+            size_t w = q;
+            while (w > body_begin && is_ident_char(src[w - 1])) w--;
+            if (w == q) break;
+            std::string word = src.substr(w, q - w);
+            if (word != "unsigned" && word != "signed" && word != "const" &&
+                word != "thread" && word != "device" && word != "constant" && word != "threadgroup") break;
+            p = w;
+        }
+        if (outs.count(idx)) return {};   // duplicate output index: ambiguous
+        {
+            std::string type;
+            for (size_t i = p; i < type_end; i++) {
+                if (std::isspace(static_cast<unsigned char>(src[i]))) {
+                    if (!type.empty() && type.back() != ' ') type += ' ';
+                } else type += src[i];
+            }
+            while (!type.empty() && type.back() == ' ') type.pop_back();
+            outs[idx] = type;
+        }
+        if (idx == 1) color1_pos = pos;
         pos = num_end + 3;
     }
     if (outs.size() != 2 || !outs.count(0) || !outs.count(1) || outs[0] != outs[1]) return {};
+
     std::string dual = src;
-    replace_all(dual, fn_name, fn_name + "_d");
-    replace_all(dual, "[[color(1)]]", "[[color(0), index(1)]]");
+    // Rewrite the output's color(1) first (it precedes the definition, so
+    // fn_pos stays valid), then rename only the definition.
+    dual.replace(color1_pos, std::string("[[color(1)]]").size(), "[[color(0), index(1)]]");
+    size_t fn_pos2 = fn_pos + (std::string("[[color(0), index(1)]]").size() - std::string("[[color(1)]]").size());
+    if (dual.compare(fn_pos2, fn_name.size(), fn_name) != 0) return {};
+    dual.replace(fn_pos2, fn_name.size(), fn_name + "_d");
     return dual;
 }
 
@@ -235,6 +405,15 @@ bool collect_resources(const spirv_cross::CompilerMSL &comp,
                        std::map<std::pair<uint32_t, uint32_t>, ResSpec> &by_pair,
                        std::string &err) {
     for (const auto &r : list) {
+        /* r111: sin decoracion Binding, get_decoration devuelve 0 y
+         * el recurso se enlazaba en silencio al slot 0 del set que
+         * dijera DescriptorSet (o al 0/0), aliasando el recurso real
+         * de ese slot. DescriptorSet si tiene defecto 0 en Vulkan;
+         * Binding es obligatoria: sin ella, shader rechazado. */
+        if (!comp.has_decoration(r.id, spv::DecorationBinding)) {
+            err = "descriptor resource without a Binding decoration";
+            return false;
+        }
         uint32_t set = comp.get_decoration(r.id, spv::DecorationDescriptorSet);
         uint32_t binding = comp.get_decoration(r.id, spv::DecorationBinding);
         if (set >= 8 || binding >= 128) {
@@ -326,7 +505,11 @@ bool translate_entry(const std::vector<uint32_t> &words,
     bool has_pc = !sr.push_constant_buffers.empty();
 
     std::map<std::pair<uint32_t, uint32_t>, ResSpec> by_pair;
+    if (!sr.atomic_counters.empty() || !sr.acceleration_structures.empty()) {   // r103: compilar sin enlazarlos leía slots ajenos en silencio
+        err = "atomic counters / acceleration structures are not supported"; return false;
+    }
     if (!collect_resources(comp, sr.uniform_buffers, 'u', by_pair, err) ||
+        !collect_resources(comp, sr.subpass_inputs, 't', by_pair, err) ||
         !collect_resources(comp, sr.storage_buffers, 'b', by_pair, err) ||
         !collect_resources(comp, sr.separate_images, 't', by_pair, err) ||
         !collect_resources(comp, sr.storage_images, 't', by_pair, err) ||
@@ -469,13 +652,20 @@ bool translate_entry(const std::vector<uint32_t> &words,
     std::map<uint32_t, uint32_t> ab_slot;
     for (uint32_t s : argsets) ab_slot[s] = nxt.buffer++;
 
-    std::vector<std::pair<uint32_t, uint32_t>> dyn_bufs;
+    // r104: un array u/b en argument buffer también lleva offsets
+    // dinámicos, uno por elemento: antes count > 1 no se registraba
+    // y el MSL leía siempre desde la base. dyn_bufs guarda
+    // (set, binding, count, índice base en spvDynamicOffsets).
+    struct DynBuf { uint32_t set, binding, count, base; };
+    std::vector<DynBuf> dyn_bufs;
+    uint32_t dyn_total = 0;
     for (const auto &kv : by_pair) {
-        if (argsets.count(kv.first.first) && (kv.second.kind == 'u' || kv.second.kind == 'b') && kv.second.count == 1) {
-            dyn_bufs.push_back(kv.first);
+        if (argsets.count(kv.first.first) && (kv.second.kind == 'u' || kv.second.kind == 'b')) {
+            dyn_bufs.push_back({kv.first.first, kv.first.second, kv.second.count, dyn_total});
+            dyn_total += kv.second.count;
         }
     }
-    if (dyn_bufs.size() > 32) {
+    if (dyn_total > 32) {
         err = "too many dynamic argument-buffer entries";
         return false;
     }
@@ -518,8 +708,8 @@ bool translate_entry(const std::vector<uint32_t> &words,
             rb.msl_buffer = ab_slot[s];
             comp.add_msl_resource_binding(rb);
         }
-        for (size_t i = 0; i < dyn_bufs.size(); i++) {
-            comp.add_dynamic_buffer(dyn_bufs[i].first, dyn_bufs[i].second, static_cast<uint32_t>(i));
+        for (const auto &d : dyn_bufs) {
+            comp.add_dynamic_buffer(d.set, d.binding, d.base);
         }
     }
 
@@ -529,7 +719,8 @@ bool translate_entry(const std::vector<uint32_t> &words,
         rb.desc_set = kv.first.first;
         rb.binding = kv.first.second;
         rb.count = kv.second.count;
-        uint32_t slot = arg_ids.count(kv.first) ? arg_ids[kv.first] : discrete_slot[kv.first];
+        auto ait = arg_ids.find(kv.first);   // r178 (02-7): count + operator[] buscaba la clave dos veces en el map
+        uint32_t slot = ait != arg_ids.end() ? ait->second : discrete_slot[kv.first];
         rb.msl_buffer = slot;
         rb.msl_texture = slot;
         rb.msl_sampler = slot;
@@ -556,7 +747,8 @@ bool translate_entry(const std::vector<uint32_t> &words,
         r.kind = kv.second.kind;
         r.set = static_cast<uint8_t>(kv.first.first);
         r.binding = static_cast<uint16_t>(kv.first.second);
-        r.slot = static_cast<uint8_t>(discrete_slot[kv.first]);
+        auto dit = discrete_slot.find(kv.first);   // r178 (02-7): operator[] rebuscaba (y creaba la entrada si faltaba)
+        r.slot = static_cast<uint8_t>(dit != discrete_slot.end() ? dit->second : 0);
         r.count = static_cast<uint16_t>(kv.second.count);
         r.arg_id = r.binding;
         used_res.push_back(r);
@@ -585,7 +777,8 @@ bool translate_entry(const std::vector<uint32_t> &words,
                 r.binding = static_cast<uint16_t>(kv.first.second);
                 r.slot = static_cast<uint8_t>(ab_slot[s]);
                 r.count = static_cast<uint16_t>(kv.second.count);
-                r.arg_id = static_cast<uint16_t>(arg_ids[kv.first]);
+                auto ait = arg_ids.find(kv.first);   // r178 (02-7): idem
+                r.arg_id = static_cast<uint16_t>(ait != arg_ids.end() ? ait->second : 0);
                 used_res.push_back(r);
             }
         }
@@ -595,15 +788,15 @@ bool translate_entry(const std::vector<uint32_t> &words,
             q.slot = static_cast<uint8_t>(dyn_slot);
             q.count = 1;
             used_res.push_back(q);
-            for (size_t i = 0; i < dyn_bufs.size(); i++) {
-                uint32_t s = dyn_bufs[i].first, b = dyn_bufs[i].second;
+            for (const auto &d : dyn_bufs) {
+                uint32_t s = d.set, b = d.binding;
                 if (!comp.is_msl_resource_binding_used(ep.execution_model, s, b)) continue;
                 vk_spirv_res o = {};
                 o.kind = 'o';
                 o.set = static_cast<uint8_t>(s);
                 o.binding = static_cast<uint16_t>(b);
-                o.slot = static_cast<uint8_t>(i);
-                o.count = 1;
+                o.slot = static_cast<uint8_t>(d.base);
+                o.count = static_cast<uint16_t>(d.count);   // r104: un offset por elemento
                 o.arg_id = o.binding;
                 used_res.push_back(o);
             }
@@ -635,24 +828,55 @@ bool translate_entry(const std::vector<uint32_t> &words,
 extern "C" int vk_spirv_translate(const void *code, size_t code_size, const char *key, vk_spirv_result *out) {
     if (!out) return 0;
     std::memset(out, 0, sizeof(*out));
-    if (!code || !key || std::strlen(key) != 16 || (code_size & 3u) != 0) {
+    /* r109: el contrato es 16 hex (vk_spirv.h); una clave con otro
+     * caracter entraba en el nombre MSL vk_<key> y en metal_key. */
+    /* r124 (03-7): strlen sin cota sobre la clave y code_size sin
+     * tope (el camino job ya capa a 64 MiB): fix_strides/SPIRV-Cross
+     * copiaban el modulo entero. Clave leida acotada, mismo tope. */
+    bool key_hex = key != nullptr;
+    if (key_hex) for (int i = 0; i < 16; i++) { if (!std::isxdigit(static_cast<unsigned char>(key[i]))) { key_hex = false; break; } }   /* parar en el NUL: no leer pasado el fin */
+    if (key_hex && key[16] != '\0') key_hex = false;
+    if (!code || !key_hex || (code_size & 3u) != 0 || code_size > (64u << 20)) {
         set_error(out, "invalid SPIR-V buffer or key");
         return 0;
     }
 
     size_t nwords = code_size / 4;
-    const auto *raw = static_cast<const uint32_t *>(code);
+    vk_spirv_entry cur = {};   // r83: fuera del try para liberar lo parcial si translate_entry lanza
+    /* r217 (02-2): la copia alineada (aligned.resize) y la
+     * validacion iban antes del try: un bad_alloc ahi cruzaba
+     * la ABI C al llamante ObjC, contra el contrato de los
+     * catch de abajo. Todo lo que asigna va dentro. */
+    try {
+    /* r129 (03-2): el contrato C es const void* (vk_spirv.h) y el
+     * cast a uint32_t* desreferenciaba sin mirar alineacion: un code
+     * desalineado es UB (y fault en arm64 con accesos estrictos).
+     * Copia alineada una vez; el resto ya copiaba el modulo. */
+    std::vector<uint32_t> aligned;
+    const uint32_t *raw = static_cast<const uint32_t *>(code);
+    if (reinterpret_cast<uintptr_t>(code) & 3u) {
+        aligned.resize(nwords);
+        std::memcpy(aligned.data(), code, code_size);
+        raw = aligned.data();
+    }
     if (!validate_spirv(raw, nwords)) {
         set_error(out, "malformed SPIR-V module");
         return 0;
     }
 
-    vk_spirv_entry cur = {};   // r83: fuera del try para liberar lo parcial si translate_entry lanza
-    try {
         std::vector<uint32_t> words = fix_strides(raw, nwords);
         strip_fn_names(words);
         spirv_cross::CompilerMSL probe(words);
         auto eps = probe.get_entry_points_and_stages();
+        /* r129 (03-1): cada entry point reconstruye un CompilerMSL
+         * sobre el modulo entero (translate_entry): un modulo con
+         * miles de entry points era trabajo cuadratico del host con
+         * el tope de 64 MiB ya puesto. Un shader real trae unos
+         * pocos; pasado el tope se rechaza como no soportado. */
+        if (eps.size() > 64) {
+            set_error(out, "SPIR-V module has too many entry points");
+            return 0;
+        }
         if (eps.empty()) {
             set_error(out, "SPIR-V module has no entry points");
             return 0;
@@ -670,11 +894,28 @@ extern "C" int vk_spirv_translate(const void *code, size_t code_size, const char
             cur = {};
             std::string err;
             if (translate_entry(words, ep, multi, key, cur, err)) {
+                /* r109: dos entry points con mismo nombre+modelo dan la
+                 * misma entry_key/metal_key: el segundo pisaba la
+                 * identidad del primero en shader_entry. Se queda el
+                 * primero y el duplicado cuenta como fallo parcial. */
+                bool dup = false;
+                for (int q = 0; q < out->count; q++)
+                    if (out->entries[q].stage == cur.stage && !std::strcmp(out->entries[q].entry_key, cur.entry_key)) dup = true;
+                if (dup) {
+                    std::free(cur.res); std::free(cur.msl); std::free(cur.msl_dual); cur = {};
+                    last_err = "duplicate shader entry point";
+                    continue;
+                }
                 out->entries[out->count++] = cur; cur = {};
             } else {
                 std::free(cur.res);
                 std::free(cur.msl);
                 std::free(cur.msl_dual);
+                /* r217 (02-1): sin cur = {} aqui, si last_err = err
+                 * lanzaba (bad_alloc) el catch volvia a liberar
+                 * los mismos punteros: doble liberacion. Las
+                 * ramas dup/exito ya lo limpiaban. */
+                cur = {};
                 last_err = err;
             }
         }
@@ -684,6 +925,12 @@ extern "C" int vk_spirv_translate(const void *code, size_t code_size, const char
             set_error(out, last_err.empty() ? "no supported shader entry points" : last_err);
             return 0;
         }
+        /* r244 (03-3): exito parcial (r102: una entrada mala no
+         * tumba el modulo) pero last_err se perdia y el llamante
+         * cacheaba el parcial como completo para siempre, al
+         * contrario que el parcial Metal de r242. Error no vacio
+         * con retorno 1 = parcial, ver vk_spirv.h. */
+        if (!last_err.empty()) set_error(out, last_err);
         return 1;
     } catch (const spirv_cross::CompilerError &e) {
         std::free(cur.res); std::free(cur.msl); std::free(cur.msl_dual);   /* r83 */
@@ -694,6 +941,11 @@ extern "C" int vk_spirv_translate(const void *code, size_t code_size, const char
         std::free(cur.res); std::free(cur.msl); std::free(cur.msl_dual);   /* r83 */
         vk_spirv_free(out);
         set_error(out, e.what());
+        return 0;
+    } catch (...) {   /* r123 (03-6): nada cruza la ABI C al llamante ObjC */
+        std::free(cur.res); std::free(cur.msl); std::free(cur.msl_dual);
+        vk_spirv_free(out);
+        set_error(out, "spirv-cross: unknown exception");
         return 0;
     }
 }
@@ -727,21 +979,41 @@ struct SpvJob {
 void spv_log(const char *log_path, const std::string &key, const std::string &why) {
     std::string clean, clean_key;
     clean.reserve(why.size());
-    for (char c : why) clean += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
-    for (char c : key) clean_key += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+    /* r143 (03-4): solo se saneaban \n/\r/\t; un ESC u otro control
+     * en la clave/modo/opcion del job llegaba crudo al log/terminal. */
+    for (char c : why) clean += (unsigned char)c < 0x20 || c == 0x7f ? ' ' : c;
+    for (char c : key) clean_key += (unsigned char)c < 0x20 || c == 0x7f ? ' ' : c;
     if (log_path && *log_path) {
-        if (FILE *f = std::fopen(log_path, "a")) {
-            std::fprintf(f, "%s: %s\n", clean_key.empty() ? "?" : clean_key.c_str(), clean.c_str());
-            std::fclose(f);
-            return;
+        /* r199 (03-7): fopen("a") sobre un FIFO plantado como log
+         * colgaba el packer sin lector y seguia un symlink a otro
+         * archivo. Solo regular sin bloquear; si no, stderr. */
+        int lfd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+        struct stat lst;
+        if (lfd >= 0 && (::fstat(lfd, &lst) || !S_ISREG(lst.st_mode))) { ::close(lfd); lfd = -1; }
+        FILE *lf = lfd >= 0 ? ::fdopen(lfd, "a") : nullptr;
+        if (!lf && lfd >= 0) ::close(lfd);
+        if (FILE *f = lf) {
+            /* r200 (03-2): fprintf/fclose sin comprobar: con el disco
+             * lleno el aviso se perdia sin caer a stderr, como cuando
+             * el log no abria. */
+            int wrote = std::fprintf(f, "%s: %s\n", clean_key.empty() ? "?" : clean_key.c_str(), clean.c_str());
+            if (wrote >= 0 && std::fclose(f) == 0) return;
+            if (wrote >= 0) { /* fclose ya cerro el stream */ }
+            else std::fclose(f);
         }
     }
     std::fprintf(stderr, "[pn-spv] %s: %s\n", clean_key.empty() ? "?" : clean_key.c_str(), clean.c_str());
 }
 
 bool read_file(const std::string &path, std::string &out, size_t cap) {
-    FILE *f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
+    /* r143 (03-4): fopen de un FIFO plantado como job/SPIR-V colgaba
+     * el packer para siempre. Solo archivos regulares, sin bloquear. */
+    int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return false; }
+    FILE *f = ::fdopen(fd, "rb");
+    if (!f) { ::close(fd); return false; }
     char buf[65536];
     size_t n;
     bool ok = true;
@@ -909,6 +1181,28 @@ std::string resolve_path(const char *out_dir, const std::string &path) {
 // the same file while counting as distinct outputs. Lexically
 // normalize and ASCII-fold for the comparison only.
 std::string path_key(const std::string &path) {
+    /* r112: la clave lexica no veia alias por symlink/hardlink: un
+     * output enlazado al input (o a otro output) publicaba sobre el
+     * contando como distinto. Si el archivo existe, su identidad es
+     * (dev,ino); si no, el padre real + el nombre. */
+    {
+        struct stat st;
+        if (!path.empty() && ::stat(path.c_str(), &st) == 0)
+            return "ino:" + std::to_string((long long)st.st_dev) + ":" +
+                   std::to_string((long long)st.st_ino);
+        size_t slash = path.rfind('/');
+        std::string parent = slash == std::string::npos ? "."
+                             : slash == 0 ? "/" : path.substr(0, slash);
+        std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+        char rp[PATH_MAX];
+        if (!base.empty() && base != "." && base != ".." &&
+            ::realpath(parent.c_str(), rp)) {
+            std::string key = std::string("dir:") + rp + "/";
+            for (char c : base)
+                key += (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+            return key;
+        }
+    }
     std::vector<std::string> parts;
     bool absolute = !path.empty() && path[0] == '/';
     size_t i = 0;
@@ -946,6 +1240,11 @@ bool write_atomic(const std::string &path, const std::string &data, std::string 
     FILE *f = ::fdopen(fd, "wb");
     if (!f) { ::close(fd); std::remove(tmp.c_str()); why = "cannot write output"; return false; }
     bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    /* r246 (03-4): sin fsync antes del rename, un corte dejaba el
+     * .metal publicado vacio/truncado con retorno de exito y el
+     * packer lo cargaba luego como shader bueno, como ya evitan
+     * los demas publicadores del arbol. */
+    if (ok && (std::fflush(f) != 0 || ::fsync(::fileno(f)) != 0)) ok = false;
     if (std::fclose(f) != 0) ok = false;
     if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
         std::remove(tmp.c_str());
@@ -1025,6 +1324,9 @@ bool run_job(const SpvJob &job, const char *out_dir, std::string &why) {
     } catch (const std::exception &e) {
         why = e.what();
         return false;
+    } catch (...) {   /* r123 (03-6) */
+        why = "spirv-cross: unknown exception";
+        return false;
     }
     if (out.empty()) { why = "SPIRV-Cross wrote nothing"; return false; }
     return write_atomic(resolve_path(out_dir, job.output), out, why);
@@ -1075,6 +1377,7 @@ int pn_spv_msl_main(const char *job_json, const char *out_dir, const char *log_p
             catch (...) { job_why = "unknown C++ exception"; }
             if (!ok) {
                 failed++;
+                outputs.erase(path_key(out_path));   /* r110: la reserva era definitiva aunque el job fallara y no publicara nada; el siguiente con esa salida fallaba como duplicado */
                 spv_log(log_path, job.key, job_why);
             }
         }

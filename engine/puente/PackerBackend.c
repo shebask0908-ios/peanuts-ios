@@ -1117,7 +1117,10 @@ static int desempaquetar_zip(const char *zip, const char *destino,
     }
     uint64_t total_crudo = 0;
     // Duplicados (también de caso: APFS) sin pisarse en silencio.
-    char (*vistos)[1024] = calloc(entradas ? entradas : 1, sizeof *vistos);
+    /* r135 (06-9): malloc; cada visto se escribe con snprintf
+     * antes de que la tabla lo lea, sin poner a cero 1 KiB
+     * por entrada. */
+    char (*vistos)[1024] = malloc((entradas ? entradas : 1) * sizeof *vistos);
     /* Duplicados por hash, no comparando contra todos los
      * anteriores: 20000 entradas eran 200 millones de
      * strcasecmp en el iPhone antes de desempaquetar nada. */
@@ -2290,6 +2293,12 @@ static void *vigilar(void *arg) {
     long leido = 0;
     int descartando = 0;   // línea más larga que el buffer
     int ultima = 0;
+    /* r206 (01-5): ultimo progreso publicado; una herramienta que
+     * repite la misma linea progress (o la emite por archivo sin
+     * avanzar) hacia sanear+snprintf bajo el mutex del constructor
+     * en cada repeticion. El mismo estado ya esta puesto. */
+    long long ult_hechos = -1, ult_total = -1;
+    char ult_saneado[512] = "";
     for (;;) {
         // Una última pasada tras parar: el progreso final
         // (1/1) se escribía justo antes de parar el vigilante
@@ -2380,9 +2389,18 @@ static void *vigilar(void *arg) {
                                 poner_error(saneado,
                                             sizeof saneado,
                                             texto);
-                                pn_constructor_progreso(
-                                    v->ctx, hechos, total,
-                                    saneado);
+                                if (hechos != ult_hechos ||
+                                    total != ult_total ||
+                                    strcmp(saneado, ult_saneado)) {
+                                    ult_hechos = hechos;
+                                    ult_total = total;
+                                    snprintf(ult_saneado,
+                                             sizeof ult_saneado,
+                                             "%s", saneado);
+                                    pn_constructor_progreso(
+                                        v->ctx, hechos, total,
+                                        saneado);
+                                }
                             }
                         }
                     }
@@ -3005,7 +3023,14 @@ static pn_constructor_resultado_t etapa_importar_sin_cerrojo(
                                  "el juego: hacen falta unos %llu MB "
                                  "y quedan %llu MB. Libera espacio y "
                                  "vuelve a construir.",
-                                 necesario >> 20, libre >> 20);
+                                 /* Necesario al alza (r236-08.2):
+                                  * truncado, «512 y quedan 512»
+                                  * parecía que cabía. */
+                                 (necesario >> 20) +
+                                     (necesario &
+                                              ((1ull << 20) - 1)
+                                          ? 1 : 0),
+                                 libre >> 20);
                         poner_error(error, capacidad, texto);
                         return PN_FALLO_ETAPA;
                     }

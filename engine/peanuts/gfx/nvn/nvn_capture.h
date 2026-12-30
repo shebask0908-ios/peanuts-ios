@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <string.h>   /* r196 (03-2): strlen/strncmp de cap_layout_matches */
 #include "nvn_obj.h"
 
 #define CAP_MAGIC "NVNCAP\0\0"
@@ -90,10 +91,15 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
 int cap_tex_fields(tex_t *t, const cap_ops *ops, void *ctx);
 // Layout fingerprint of every payload struct the walk knows (text): stored in the capture, compared by the replayer
 const char *cap_layout(void);
+/* r196 (03-2): la copia Apple declara cap_layout_matches (r129) y esta no: un llamante compilado con la gemela Peanuts no enlazaba. Misma comparacion exacta. */
+static inline int cap_layout_matches(const char *layout, size_t n) {
+    const char *mine = cap_layout();
+    return layout && mine && strlen(mine) == n && !strncmp(layout, mine, n);
+}
 // Version 1 records physical submission order, not logical queues or wait dependencies (nxnative; the Metal capture in apple/gfx/nvn/nvn_capture.inc asks).
 // Keep this separate from cap_rec_fields: the scheduler also uses that generic field walk.
 const char *cap_record_unsupported(uint32_t op);
-typedef struct { _Atomic uint64_t first; _Atomic unsigned unsupported; } cap_queue_state;
+typedef struct { _Atomic uint64_t first; _Atomic unsigned unsupported; _Atomic int seen; } cap_queue_state;   /* r133 (03-9): serial 0 no es "sin cola" */
 enum { CAP_QUEUE_MULTIPLE = 1, CAP_QUEUE_WAIT = 2 };
 void cap_queue_note(cap_queue_state *state, uint64_t serial, int waits);
 const char *cap_queue_unsupported(const cap_queue_state *state);

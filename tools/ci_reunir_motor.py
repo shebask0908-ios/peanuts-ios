@@ -51,6 +51,43 @@ FUENTES = os.path.join(RAIZ, "engine", "manifests", "fuentes-motor.txt")
 
 _BLOQUEO = None
 
+# r121-2/6/7: errores de comprobar sin tope de guardado
+# ni de impresion (millones de archivos fuera de
+# manifiesto inundaban RAM y log), y reprs enteros de
+# lineas de parche (hasta 16 MiB) y campos de manifiesto
+# (hasta 8192) en los errores. Guardar 1000, imprimir
+# 100 y acotar cada repr a 80.
+def _corto(texto):
+    # r122-2: repr() se construia entero (linea de parche
+    # de 16 MiB) antes de cortar a 80: cortar la fuente
+    # antes del repr, no el repr despues.
+    if isinstance(texto, (str, bytes)):
+        texto = texto[:100]
+    elif isinstance(texto, (list, tuple)):
+        texto = [str(x)[:40] for x in texto[:5]]
+    texto = repr(texto)
+    return texto if len(texto) <= 82 else texto[:80] + "..."
+
+class _Errores(list):
+    def __init__(self):
+        super().__init__()
+        self.total = 0
+    def append(self, e):
+        # r122-2: gemelo de r122-1, tamano guardado.
+        self.total += 1
+        if len(self) < 1000:
+            e = str(e)
+            super().append(e if len(e) <= 300
+                           else e[:300] + "...")
+
+def _imprimir_errores(errores):
+    for e in errores[:100]:
+        print("ERROR:", str(e)[:300])
+    _total = getattr(errores, "total", len(errores))
+    if _total > 100:
+        print(f"ERROR: ... y {_total - 100} errores mas "
+              f"(total {_total})")
+
 
 def _bloquear(crear=True):
     global _BLOQUEO
@@ -75,16 +112,38 @@ def _bloquear(crear=True):
         raise SystemExit(
             f"cerrojo {ruta} no es un archivo regular "
             "(carpeta/FIFO/enlace); no se toca")
-    _BLOQUEO = os.fdopen(fd, "r+")
+    # r115-2: _BLOQUEO solo tras flock con exito; asignado
+    # antes, un OSError de flock (ENOLCK, EINTR...) dejaba
+    # _BLOQUEO puesto y la siguiente llamada retornaba en
+    # la guarda inicial sin cerrojo alguno.
     try:
-        fcntl.flock(_BLOQUEO, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _fh = os.fdopen(fd, "r+")
+    except OSError as e:
+        os.close(fd)
+        raise SystemExit(
+            f"cerrojo {ruta} no utilizable: "
+            f"{e.strerror or e}")
+    try:
+        fcntl.flock(_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         # Gemelo del de preparar (r86/r87): sin aviso, un
         # frente en paralelo colgaba mudo minutos.
         print("esperando cerrojo .peanuts-ios.lock "
               "(otro preparar/generar en marcha)...",
               file=sys.stderr, flush=True)
-        fcntl.flock(_BLOQUEO, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(_fh, fcntl.LOCK_EX)
+        except OSError as e:
+            _fh.close()
+            raise SystemExit(
+                f"cerrojo {ruta} no bloqueable: "
+                f"{e.strerror or e}")
+    except OSError as e:
+        _fh.close()
+        raise SystemExit(
+            f"cerrojo {ruta} no bloqueable: "
+            f"{e.strerror or e}")
+    _BLOQUEO = _fh
 
 REPOS = {
     "peanuts-native": {
@@ -149,6 +208,29 @@ def sha256(ruta):
     return m.hexdigest()
 
 
+def _sha_o_none(ruta):
+    # r114-7: ver comprobar; None nunca casa con un digest.
+    try:
+        return sha256(ruta)
+    except OSError:
+        return None
+
+
+def _copymode_sin_especiales(fuente, destino):
+    # r115-4: copymode copiaba setuid/setgid/sticky del
+    # origen upstream al arbol engine/ y el manifiesto
+    # afirma contenido por hash, no el modo: un origen
+    # 4755 producia un archivo setuid sin que ninguna
+    # puerta lo nombrara. Bits especiales = error con
+    # el origen nombrado; el resto del modo, exacto.
+    modo = os.stat(fuente).st_mode & 0o7777
+    if modo & 0o7000:
+        raise SystemExit(
+            f"origen con bits setuid/setgid/sticky: "
+            f"{fuente} modo {modo:o}")
+    os.chmod(destino, modo)
+
+
 # Arte de mandos (r83): raíz del bundle, fuera de ci-repo
 # (328.106 B). CI lo copia del upstream fijado con sha antes de
 # xcodegen; comprobar lo exige con --upstream-dir.
@@ -164,13 +246,26 @@ def _arte_error(upstream_dir, exigir_destino):
     destino = os.path.join(RAIZ, ARTE_DESTINO)
     if _componente_symlink(base, ARTE_ORIGEN):
         return f"symlink en upstream: {ARTE_ORIGEN}"
-    if not os.path.isfile(fuente) or sha256(fuente) != ARTE_SHA256:
+    # r112-9: ilegible entre el isfile y el sha256 era
+    # traceback en vez del error que esta funcion devuelve.
+    try:
+        _sha_fuente = sha256(fuente) \
+            if os.path.isfile(fuente) else None
+    except OSError:
+        _sha_fuente = None
+    if _sha_fuente != ARTE_SHA256:
         return f"falta o difiere en upstream: {ARTE_ORIGEN}"
     if _componente_symlink(RAIZ, ARTE_DESTINO):
         return f"symlink en destino: {ARTE_DESTINO}"
-    if exigir_destino and (not os.path.isfile(destino)
-                           or sha256(destino) != ARTE_SHA256):
-        return f"falta o difiere tras reunir: {ARTE_DESTINO}"
+    if exigir_destino:
+        try:
+            _sha_destino = sha256(destino) \
+                if os.path.isfile(destino) else None
+        except OSError:
+            _sha_destino = None
+        if _sha_destino != ARTE_SHA256:
+            return (f"falta o difiere tras reunir: "
+                    f"{ARTE_DESTINO}")
 
 
 # Propio parcheado (r95, recorte estructural ci-repo): el propio
@@ -258,13 +353,29 @@ def aplicar_parche(destino, base, parche):
     salida = []
     hunks = 0
     while i < len(lineas):
+        # r113-4: forma canonica que emite generar_parche
+        # (sin ceros a la izquierda ni miles de digitos):
+        # «-001,01» se aceptaba pese a lo estricto, y un
+        # numero de 5000 digitos reventaba en int().
         m = re.fullmatch(
-            r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@",
+            r"@@ -(0|[1-9][0-9]{0,9})"
+            r"(?:,(0|[1-9][0-9]{0,9}))? "
+            r"\+(0|[1-9][0-9]{0,9})"
+            r"(?:,(0|[1-9][0-9]{0,9}))? @@",
             lineas[i])
         if not m:
             raise ValueError(
                 f"parche {info['parche']} línea {i + 1}: "
-                f"hunk no válido {lineas[i]!r}")
+                f"hunk no válido {_corto(lineas[i])}")  # r121-6
+        # r114-2: difflib omite la cuenta 1 («@@ -2 +2 @@»);
+        # la forma explicita «-2,1 +2,1» se aceptaba pese a
+        # «solo lo que generar_parche emite» (r113-4 cerro
+        # ceros a la izquierda y numeros enormes, no esta).
+        if m.group(2) == "1" or m.group(4) == "1":
+            raise ValueError(
+                f"parche {info['parche']} línea {i + 1}: "
+                f"cuenta 1 explicita no canonica "
+                f"{_corto(lineas[i])}")  # r121-6
         i += 1
         hunks += 1
         ini_base = int(m.group(1))
@@ -333,7 +444,14 @@ def _reconstruir_parcheado(destino, upstream_dir, digest):
         return None, (f"falta la base del parche: "
                       f"{info['repo']}:{info['origen']} "
                       f"(¿clon en {upstream_dir}/?)")
-    if sha256(base) != info["base_sha256"]:
+    # r114-7: ilegible entre el isfile y el sha256 era
+    # traceback, no el error que esta funcion devuelve
+    # (como el arte en r112-9).
+    try:
+        _sha_base = sha256(base)
+    except OSError:
+        _sha_base = None
+    if _sha_base != info["base_sha256"]:
         return None, (f"base del parche distinta de la fijada "
                       f"(¿commit equivocado?): "
                       f"{info['repo']}:{info['origen']}")
@@ -347,10 +465,23 @@ def _reconstruir_parcheado(destino, upstream_dir, digest):
         # ser byte a byte (hash final distinto en CI aunque
         # preparar se autoverificara en verde, porque también
         # leía traducido). El \r viaja como parte de la línea.
-        with open(base, encoding="utf-8", newline="") as f:
-            texto_base = f.read()
-        with open(parche, encoding="utf-8", newline="") as f:
-            texto_parche = f.read()
+        # r117-10: base y parche se leian enteros sin
+        # tope: un parche plantado enorme se cargaba en
+        # memoria (y aplicar_parche construia la salida
+        # linea a linea) en la puerta de reunir. La
+        # base real son 3,46 MB y el parche ~110 KB;
+        # topes holgados y error nombrado.
+        with open(base, "rb") as f:
+            _base_b = f.read((64 << 20) + 1)
+        with open(parche, "rb") as f:
+            _parche_b = f.read((16 << 20) + 1)
+        if len(_base_b) > (64 << 20) or \
+                len(_parche_b) > (16 << 20):
+            return None, (f"base o parche de {destino} "
+                          "pasa del tope (64/16 MiB); "
+                          "no es el parche conocido")
+        texto_base = _base_b.decode("utf-8")
+        texto_parche = _parche_b.decode("utf-8")
         datos = aplicar_parche(
             destino, texto_base, texto_parche).encode("utf-8")
     except (OSError, UnicodeDecodeError, ValueError) as e:
@@ -485,7 +616,7 @@ def _descompactar(campos, numero, destino_prev, origen_prev):
         if not campo or not 33 <= ord(campo[0]) <= 126:
             raise SystemExit(
                 f"manifiesto línea {numero}: {que} compacto "
-                f"no válido {campo!r}")
+                f"no válido {_corto(campo)}")
         n = ord(campo[0]) - 33
         sufijo = campo[1:]
         # Canónico: prefijo máximo (el escritor usa el común
@@ -494,7 +625,7 @@ def _descompactar(campos, numero, destino_prev, origen_prev):
                                and previo[n] == sufijo[0]):
             raise SystemExit(
                 f"manifiesto línea {numero}: {que} compacto "
-                f"no válido {campo!r}")
+                f"no válido {_corto(campo)}")
         return previo[:n] + sufijo
 
     destino = _expandir(campos[0], destino_prev, "destino")
@@ -502,13 +633,13 @@ def _descompactar(campos, numero, destino_prev, origen_prev):
     if repo is None or len(campos[1]) < 2:
         raise SystemExit(
             f"manifiesto línea {numero}: repo compacto "
-            f"desconocido {campos[1]!r}")
+            f"desconocido {_corto(campos[1])}")
     campo_origen = campos[1][1:]
     if repo == "propio":
         if campo_origen != "-":
             raise SystemExit(
                 f"manifiesto línea {numero}: propio con origen "
-                f"{campo_origen!r}")
+                f"{_corto(campo_origen)}")
         origen = "-"
     elif campo_origen == "-":
         raise SystemExit(
@@ -533,7 +664,7 @@ def _descompactar(campos, numero, destino_prev, origen_prev):
     return destino, repo, origen, crudo.hex()
 
 
-def leer_manifiesto(ruta=None):
+def leer_manifiesto(ruta=None):  # r121-7: campos con _corto
     filas, vistos, vistos_caja = [], set(), {}
     cabeceras = set()
     compacto = None
@@ -542,9 +673,15 @@ def leer_manifiesto(ruta=None):
     if os.path.islink(_ruta_m) or not os.path.isfile(_ruta_m):
         raise SystemExit(
             f"manifiesto no es un archivo regular: {_ruta_m}")
-    if os.path.getsize(_ruta_m) > (16 << 20):
+    try:  # r113-9: getsize entre isfile y open, sin red
+        _tam_m = os.path.getsize(_ruta_m)
+    except OSError as e:
         raise SystemExit(
-            f"manifiesto de {os.path.getsize(_ruta_m)} "
+            f"manifiesto ilegible: {_ruta_m} "
+            f"({e.strerror or e})")
+    if _tam_m > (16 << 20):
+        raise SystemExit(
+            f"manifiesto de {_tam_m} "
             f"bytes > 16 MiB: {_ruta_m}")
     try:
         _fh_m = open(_ruta_m, encoding="utf-8")
@@ -606,11 +743,11 @@ def leer_manifiesto(ruta=None):
                 destino, repo, origen, digest = campos
             if not _ruta_segura(destino, "engine/"):
                 raise SystemExit(
-                    f"manifiesto línea {numero}: destino inseguro {destino!r}")
+                    f"manifiesto línea {numero}: destino inseguro {_corto(destino)}")
             if _es_generado(destino):
                 raise SystemExit(
                     f"manifiesto línea {numero}: destino en "
-                    f"generados {destino!r} (target/packer-stage/"
+                    f"generados {_corto(destino)} (target/packer-stage/"
                     "traductor bin-obj nunca es fuente ni "
                     "propio)")
             _baja = destino.casefold()
@@ -734,25 +871,25 @@ def leer_manifiesto(ruta=None):
                             _baja.split("/")))):
                 raise SystemExit(
                     f"manifiesto línea {numero}: destino "
-                    f"auto-importado/git/generado {destino!r} "
+                    f"auto-importado/git/generado {_corto(destino)} "
                     "(fuera de vendor nadie lo afirma)")
             if repo == "propio" and _nombre == ".gitignore":
                 raise SystemExit(
                     f"manifiesto línea {numero}: destino "
-                    f"propio .gitignore {destino!r} (anula "
+                    f"propio .gitignore {_corto(destino)} (anula "
                     "las negaciones del .gitignore de "
                     "ci-repo)")
             if repo != "propio" and repo not in REPOS:
                 raise SystemExit(
-                    f"manifiesto línea {numero}: repo desconocido {repo!r}")
+                    f"manifiesto línea {numero}: repo desconocido {_corto(repo)}")
             if repo != "propio" and (origen == "-"
                                      or not _ruta_segura(origen)):
                 raise SystemExit(
-                    f"manifiesto línea {numero}: origen inseguro {origen!r}")
+                    f"manifiesto línea {numero}: origen inseguro {_corto(origen)}")
             if repo == "propio" and origen != "-":
                 raise SystemExit(
                     f"manifiesto línea {numero}: propio con origen "
-                    f"{origen!r} != '-'")
+                    f"{_corto(origen)} != '-'")
             if destino in vistos:
                 raise SystemExit(
                     f"manifiesto línea {numero}: destino duplicado "
@@ -788,19 +925,50 @@ def leer_manifiesto(ruta=None):
     # Un destino no puede ser ancestro de otro
     # Todos los ancestros (r26).
     for clave, destino in vistos_caja.items():
-        partes = clave.split("/")
-        for i in range(1, len(partes)):
-            ancestro = "/".join(partes[:i])
-            if ancestro in vistos_caja:
+        # r119-6: "/".join(partes[:i]) por nivel era
+        # cuadratico en un destino profundo del
+        # manifiesto (16 MiB admiten decenas de miles de
+        # componentes; gemelo de r118-6 en verificar_ipa)
+        # y el error volcaba ambos destinos enteros.
+        # Prefijo incremental y destinos acotados.
+        prefijo = ""
+        for parte in clave.split("/")[:-1]:
+            prefijo = parte if not prefijo else \
+                prefijo + "/" + parte
+            if prefijo in vistos_caja:
                 raise SystemExit(
-                    f"manifiesto: destino {vistos_caja[ancestro]} es ancestro "
-                    f"de {destino}")
+                    f"manifiesto: destino "
+                    f"{vistos_caja[prefijo][:200]} es ancestro "
+                    f"de {destino[:200]}")
     return filas
+
+
+def _walk_error(e):
+    # r114-6: os.walk sin onerror se traga el scandir que
+    # falla y la carpeta ilegible desaparece del barrido:
+    # un archivo extra plantado dentro no salia como «en
+    # engine/ pero no en manifiesto» ni su symlink de
+    # carpeta, y comprobar podia dar verde sobre un arbol
+    # que no habia mirado entero.
+    raise SystemExit(
+        f"engine/ ilegible en el barrido: "
+        f"{e.filename or e}: {e.strerror or e}")
+
+
+def _walk_error_upstream(e):
+    # r115-3: el indice upstream de generar_manifiesto
+    # caminaba sin onerror; una subcarpeta ilegible
+    # desaparecia del indice y un engine/ identico a un
+    # archivo de ahi se clasificaba propio en silencio.
+    raise SystemExit(
+        f"upstream ilegible en el barrido: "
+        f"{e.filename or e}: {e.strerror or e}")
 
 
 def archivos_engine():
     out = []
-    for dp, dn, fn in os.walk(os.path.join(RAIZ, "engine")):
+    for dp, dn, fn in os.walk(os.path.join(RAIZ, "engine"),
+                              onerror=_walk_error):
         # Cachés locales: sin esto
         dn[:] = [d for d in dn if d.casefold() != "__pycache__"]
         for nombre in fn:
@@ -828,7 +996,8 @@ def symlinks_carpeta_engine():
     también la rechaza); dentro de un generado real no se
     desciende, como en archivos_engine/generar fuentes."""
     out = []
-    for dp, dn, _fn in os.walk(os.path.join(RAIZ, "engine")):
+    for dp, dn, _fn in os.walk(os.path.join(RAIZ, "engine"),
+                               onerror=_walk_error):
         dn[:] = [d for d in dn
                  if not _es_generado(os.path.relpath(
                      os.path.join(dp, d), RAIZ))
@@ -845,7 +1014,7 @@ def symlinks_carpeta_engine():
 def comprobar(upstream_dir=None, exigir_fuentes=True):
     """Compara engine/ contra el manifiesto. Devuelve lista de errores."""
     filas = leer_manifiesto()
-    errores = []
+    errores = _Errores()  # r121-2
     destinos = {}
     for destino, repo, origen, digest in filas:
         if destino in destinos:
@@ -856,8 +1025,11 @@ def comprobar(upstream_dir=None, exigir_fuentes=True):
             errores.append(f"symlink en engine/ (no se sigue): {destino}")
         elif not os.path.isfile(ruta):
             errores.append(f"falta en engine/: {destino} ({repo}:{origen})")
-        elif sha256(ruta) != digest:
-            errores.append(f"hash distinto en engine/: {destino}")
+        # r114-7: ilegible entre el isfile y el sha256
+        # (permiso/carrera) era traceback en vez de entrar
+        # en la lista de errores que comprobar devuelve.
+        elif _sha_o_none(ruta) != digest:
+            errores.append(f"hash distinto o ilegible en engine/: {destino}")
         if upstream_dir and repo != "propio":
             fuente = os.path.join(RAIZ, upstream_dir, repo, origen)
             if _componente_symlink(os.path.join(RAIZ, upstream_dir, repo),
@@ -865,8 +1037,8 @@ def comprobar(upstream_dir=None, exigir_fuentes=True):
                 errores.append(f"symlink en upstream (no se sigue): {repo}:{origen}")
             elif not os.path.isfile(fuente):
                 errores.append(f"falta origen upstream: {repo}:{origen} -> {destino}")
-            elif sha256(fuente) != digest:
-                errores.append(f"hash distinto en upstream: {repo}:{origen} -> {destino}")
+            elif _sha_o_none(fuente) != digest:
+                errores.append(f"hash distinto o ilegible en upstream: {repo}:{origen} -> {destino}")
         if upstream_dir and destino in PARCHES:
             # Parcheado (r95): la base debe ser la fijada y, si
             # el parche está (ci-repo/CI), debe reconstruir el
@@ -892,16 +1064,39 @@ def comprobar(upstream_dir=None, exigir_fuentes=True):
     if (not _componente_symlink(RAIZ, os.path.relpath(FUENTES, RAIZ))
             and os.path.isfile(FUENTES)):
         vistas = set()
-        with open(FUENTES, encoding="utf-8") as f:
-            for linea in f:
-                linea = linea.strip()
-                if not linea or linea.startswith("#"):
-                    continue
-                if linea in vistas:
-                    errores.append(f"fuentes-motor.txt duplicada: {linea}")
-                vistas.add(linea)
-                if linea not in destinos:
-                    errores.append(f"fuentes-motor.txt sin origen: {linea}")
+        # r114-7: ilegible o no UTF-8 entre el isfile y el
+        # open era traceback, no un error de la lista.
+        # r118-7: readlines() sin tope: un
+        # fuentes-motor.txt plantado enorme se cargaba
+        # entero y cada linea mala sumaba un error
+        # entero a la lista (el manifiesto ya tiene
+        # tope de 16 MiB/8192 por linea). Lectura en
+        # bytes acotada y linea acotada en el error.
+        try:
+            with open(FUENTES, "rb") as f:
+                _datos_fuentes = f.read((4 << 20) + 1)
+            if len(_datos_fuentes) > 4 << 20:
+                errores.append(
+                    "fuentes-motor.txt pasa de 4 MiB")
+                lineas_fuentes = []
+            else:
+                lineas_fuentes = _datos_fuentes.decode(
+                    "utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as e:
+            errores.append(
+                f"fuentes-motor.txt ilegible: {e}")
+            lineas_fuentes = []
+        for linea in lineas_fuentes:
+            linea = linea.strip()
+            if not linea or linea.startswith("#"):
+                continue
+            if linea in vistas:
+                errores.append(
+                    f"fuentes-motor.txt duplicada: {linea[:200]}")
+            vistas.add(linea)
+            if linea not in destinos:
+                errores.append(
+                    f"fuentes-motor.txt sin origen: {linea[:200]}")
     elif exigir_fuentes:
         errores.append("falta engine/manifests/fuentes-motor.txt")
     enlace = os.path.join(
@@ -914,6 +1109,37 @@ def comprobar(upstream_dir=None, exigir_fuentes=True):
         if error:
             errores.append(error)
     return filas, errores
+
+
+def _ya_en_sitio(fuente, ruta, digest):
+    # r243 (09-1): reunir recopiaba cada upstream y el
+    # arte aunque el destino ya casara hash y modo:
+    # re-ejecutar para recuperarse con el disco casi
+    # lleno moria de ENOSPC a mitad (traceback) pese a
+    # que el arbol ya era el afirmado, y cada pasada
+    # reescribia el motor entero. Si el destino regular
+    # (sin symlink) ya tiene el hash del manifiesto y
+    # el modo exacto del origen, no hay nada que
+    # escribir. Un origen con bits especiales no se
+    # salta: _copymode_sin_especiales lo sigue
+    # rechazando en la copia, como antes.
+    # r245 (09-3): un destino hardlink al origen (mismo
+    # hash y modo) se saltaba y quedaba alias del
+    # upstream: editar un nombre cambiaba el otro sin
+    # pasar por reunir. Antes la copia con replace
+    # siempre rompia el enlace; con nlink > 1 se copia.
+    try:
+        modo_fuente = os.stat(fuente).st_mode & 0o7777
+        datos_ruta = os.stat(ruta)
+        if modo_fuente & 0o7000 or os.path.islink(ruta) \
+                or not os.path.isfile(ruta) \
+                or datos_ruta.st_nlink != 1 \
+                or (datos_ruta.st_mode & 0o7777) \
+                != modo_fuente:
+            return False
+    except OSError:
+        return False
+    return _sha_o_none(ruta) == digest
 
 
 def reunir(upstream_dir):
@@ -1003,7 +1229,7 @@ def reunir(upstream_dir):
         if sha256(fuente_p) != digest:
             print(f"ERROR: hash de origen distinto (¿commit equivocado?): {repo}:{origen}")
             return 1
-    copiados = propios = 0
+    copiados = propios = ya = 0
     _dirs_fsync = set()
     for destino, repo, origen, digest in filas:
         ruta = os.path.join(RAIZ, destino)
@@ -1022,7 +1248,7 @@ def reunir(upstream_dir):
                         salida.write(reconstruidos[destino])
                         salida.flush()
                         os.fsync(salida.fileno())
-                    shutil.copymode(
+                    _copymode_sin_especiales(
                         os.path.join(
                             RAIZ, upstream_dir,
                             PARCHES[destino]["repo"],
@@ -1066,6 +1292,9 @@ def reunir(upstream_dir):
         if sha256(fuente) != digest:
             print(f"ERROR: hash de origen distinto (¿commit equivocado?): {repo}:{origen}")
             return 1
+        if _ya_en_sitio(fuente, ruta, digest):  # r243 (09-1)
+            ya += 1
+            continue
         os.makedirs(os.path.dirname(ruta), exist_ok=True)
         fd, temporal = tempfile.mkstemp(dir=RAIZ, prefix=".reunir-")
         try:
@@ -1074,7 +1303,7 @@ def reunir(upstream_dir):
                 salida.flush()
                 os.fsync(salida.fileno())
             # copyfile pierde el bit ejecutable
-            shutil.copymode(fuente, temporal)
+            _copymode_sin_especiales(fuente, temporal)
             _fd_cm = os.open(temporal, os.O_RDONLY)
             try:
                 os.fsync(_fd_cm)
@@ -1127,27 +1356,31 @@ def reunir(upstream_dir):
     fuente = os.path.join(RAIZ, upstream_dir, "peanuts-native",
                           ARTE_ORIGEN)
     destino = os.path.join(RAIZ, ARTE_DESTINO)
-    fd, temporal = tempfile.mkstemp(dir=RAIZ, prefix=".reunir-")
-    try:
-        with os.fdopen(fd, "wb") as salida, \
-                open(fuente, "rb") as entrada:
-            shutil.copyfileobj(entrada, salida)
-            salida.flush()
-            os.fsync(salida.fileno())
-        shutil.copymode(fuente, temporal)
-        if sha256(temporal) != ARTE_SHA256:
-            print(f"ERROR: copia corrupta: {ARTE_DESTINO}")
-            return 1
-        os.replace(temporal, destino)
-    finally:
-        if os.path.lexists(temporal):
-            os.unlink(temporal)
+    if _ya_en_sitio(fuente, destino, ARTE_SHA256):
+        ya += 1  # r243 (09-1): el arte tambien
+    else:
+        fd, temporal = tempfile.mkstemp(dir=RAIZ, prefix=".reunir-")
+        try:
+            with os.fdopen(fd, "wb") as salida, \
+                    open(fuente, "rb") as entrada:
+                shutil.copyfileobj(entrada, salida)
+                salida.flush()
+                os.fsync(salida.fileno())
+            _copymode_sin_especiales(fuente, temporal)
+            if sha256(temporal) != ARTE_SHA256:
+                print(f"ERROR: copia corrupta: {ARTE_DESTINO}")
+                return 1
+            os.replace(temporal, destino)
+        finally:
+            if os.path.lexists(temporal):
+                os.unlink(temporal)
     _fd_dir = os.open(os.path.dirname(destino), os.O_RDONLY)
     try:
         os.fsync(_fd_dir)
     finally:
         os.close(_fd_dir)
     print(f"motor reunido: {copiados} copiados, {propios} propios"
+          + (f", {ya} ya en su sitio" if ya else "")
           + (f" ({len(reconstruidos)} desde parche)"
              if reconstruidos else "")
           + f", {len(filas)} en total; controller-art.txt "
@@ -1171,7 +1404,8 @@ def generar_manifiesto(upstream_dir):
         if not os.path.isdir(base):
             print(f"ERROR: no existe {base}")
             return 1
-        for dp, dn, fn in os.walk(base):
+        for dp, dn, fn in os.walk(
+                base, onerror=_walk_error_upstream):
             dn[:] = [d for d in dn if d.casefold() != ".git"
                      and not os.path.islink(os.path.join(dp, d))]
             for nombre in fn:
@@ -1321,10 +1555,9 @@ def main():
     if args.check:
         # Sin --upstream-dir explícito no se exige el clon
         filas, errores = comprobar(args.upstream_dir)
-        for e in errores:
-            print("ERROR:", e)
+        _imprimir_errores(errores)  # r121-2
         if errores:
-            print(f"check: {len(errores)} diferencias exactas (arriba)")
+            print(f"check: {errores.total} diferencias exactas (arriba)")
             return 1
         propios = sum(1 for f in filas if f[1] == "propio")
         print(f"check OK: engine/ = manifiesto ({len(filas)} archivos, "
@@ -1335,8 +1568,7 @@ def main():
     if rc:
         return rc
     _filas, errores = comprobar(upstream, exigir_fuentes=False)
-    for e in errores:
-        print("ERROR:", e)
+    _imprimir_errores(errores)  # r121-2
     return 1 if errores else 0
 
 

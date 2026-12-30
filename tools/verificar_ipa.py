@@ -7,13 +7,214 @@ Actions. Se ejecuta con cwd ios/ y argv: versión del
 upstream y «run_number.run_attempt». Código idéntico al
 heredoc que vivía en ios.yml.
 """
-import ast, hashlib, io, json, os, plistlib, re, sys
+import ast, hashlib, io, json, os, plistlib, re, stat, sys
 import unicodedata, zipfile
-z = zipfile.ZipFile("PeanutsNative-iOS.ipa")
+# r107-2: sin argv no reventar al final con IndexError y
+# perder los errores acumulados; se anota y se sigue.
+errores_argv = []
+# r119-9: _imprimir_errores acota el numero (100) pero
+# no el tamano: un argv/nombre de entrada/valor de
+# plist de MB salia entero en su linea ERROR y el log
+# se inundaba igual que con millones de errores.
+def _corto(texto):
+    # r122-1: str() de una lista enorme (argv) se
+    # construia entero antes de cortar a 300.
+    if isinstance(texto, (list, tuple)):
+        texto = str([str(x)[:80] for x in texto[:10]])
+    else:
+        texto = str(texto)
+    return texto if len(texto) <= 300 else texto[:300] + "..."
+# r121-1: imprimir acotado (r117-1) no acotaba acumular:
+# una IPA con millones de entradas malas guardaba un
+# error (con su nombre largo) por entrada en RAM antes
+# de imprimir los 100 primeros. Guardar 1000 y contar
+# el total; el resto se cuenta, no se guarda.
+class _Errores(list):
+    # r122-1: r121-1 acoto el numero guardado, no el
+    # tamano de cada uno: 1000 errores con un valor de
+    # plist de 1 MiB o un nombre de 64 KiB eran ~1 GiB
+    # en RAM antes de imprimir los 100 primeros (que ya
+    # salen con _corto a 300). Guardar ya acotado.
+    def __init__(self, *a):
+        super().__init__(_corto(e) for e in a[0]) if a \
+            else super().__init__()
+        self.total = len(self)
+    def append(self, e):
+        self.total += 1
+        if len(self) < 1000:
+            super().append(_corto(e))
+if len(sys.argv) != 3:  # r108-2: un argv extra no se ignora
+    errores_argv.append(
+        "uso: verificar_ipa.py <version> <build> "
+        f"(argv={_corto(sys.argv[1:])})")
+version_esperada = sys.argv[1] if len(sys.argv) > 1 else None
+build_esperado = sys.argv[2] if len(sys.argv) > 2 else None
+# r108-2: sin IPA o con zip truncado, traceback en vez de la
+# lista ERROR que este script existe para dar.
+try:
+    z = zipfile.ZipFile("PeanutsNative-iOS.ipa")
+except Exception as e:
+    for _e in errores_argv:
+        print("ERROR IPA:", _corto(_e))  # r119-9
+    print("ERROR IPA: PeanutsNative-iOS.ipa ilegible "
+          f"({type(e).__name__}: {e})")
+    sys.exit(1)
 nombres = z.namelist()
-errores = []
+errores = _Errores(errores_argv)  # r121-1
+# r117-1: una IPA con millones de entradas malas
+# acumulaba un error por entrada y los imprimia todos
+# (y primer_nivel/en_pack/frameworks volcaban el
+# conjunto entero): el log de CI quedaba inundado y la
+# causa primera se perdia. Imprimir acotado con total.
+def _imprimir_errores(lista):
+    for _e in lista[:100]:
+        print("ERROR IPA:", _corto(_e))  # r119-9 tamano
+    _total = getattr(lista, "total", len(lista))  # r121-1
+    if _total > 100:
+        print(f"ERROR IPA: ... y {_total - 100} "
+              f"errores mas (total {_total})")
+# r113-2: los origenes en disco (licencias, recursos,
+# tools.zip, apple-tools) se leian con open().read() sin
+# red tras un isfile: ilegible entre ambos era traceback
+# y se perdia la lista ERROR, como r112-4 en el .app.
+def _origen_igual(ruta, datos):
+    # r115-7: antes _bytes_origen cargaba el origen
+    # entero sin tope siguiendo symlinks (isfile del
+    # llamante): un enlace a un archivo enorme se leia
+    # entero en memoria. Ahora O_NOFOLLOW, regular
+    # afirmado, tamano comparado antes de leer y
+    # comparacion por bloques contra los bytes ya
+    # leidos de la IPA/tools.zip. True/False = igual o
+    # distinto; None = ilegible (ya en errores).
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        errores.append(
+            f"origen ilegible o symlink: {ruta}: "
+            f"{e.strerror or e}")
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            errores.append(f"origen no regular: {ruta}")
+            return None
+        if st.st_size != len(datos):
+            return False
+        pos = 0
+        while pos < len(datos):
+            trozo = os.read(fd, min(1 << 20,
+                                    len(datos) - pos))
+            if not trozo or trozo != datos[
+                    pos:pos + len(trozo)]:
+                return False
+            pos += len(trozo)
+        return os.read(fd, 1) == b""
+    except OSError as e:
+        errores.append(
+            f"origen ilegible: {ruta}: {e.strerror or e}")
+        return None
+    finally:
+        os.close(fd)
+def _ipa_igual_disco(info, disco, zip_obj=None):  # r120-7: tambien tools.zip
+    # r116-2: el bucle IPA==.app leia el archivo del
+    # .app entero con open().read() siguiendo symlinks
+    # y la entrada de la IPA entera con z.read(): un
+    # symlink plantado a un archivo enorme se leia
+    # entero y podia dar la igualdad contra contenido
+    # que no es el del .app. O_NOFOLLOW, regular
+    # afirmado, tamano comparado antes y comparacion
+    # por bloques en los dos lados, como _origen_igual
+    # (r115-7). True/False = igual o distinto; None =
+    # ilegible (ya en errores).
+    try:
+        fd = os.open(disco, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        errores.append(
+            f"ilegible o symlink en el .app: "
+            f"{info.filename}: {e.strerror or e}")
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            errores.append(
+                f"no regular en el .app: {info.filename}")
+            return None
+        if st.st_size != info.file_size:
+            return False
+        with (zip_obj or z).open(info) as zh:
+            while True:
+                trozo_z = zh.read(1 << 20)
+                if not trozo_z:
+                    break
+                trozo_d = b""
+                while len(trozo_d) < len(trozo_z):
+                    parte = os.read(
+                        fd, len(trozo_z) - len(trozo_d))
+                    if not parte:
+                        return False
+                    trozo_d += parte
+                if trozo_d != trozo_z:
+                    return False
+        return os.read(fd, 1) == b""
+    except Exception as e:
+        errores.append(
+            f"ilegible al comparar IPA/.app: "
+            f"{info.filename}: {type(e).__name__}: {e}")
+        return None
+    finally:
+        os.close(fd)
+def _entrada_contiene(info, aguja):
+    # r120-6: buscar en una entrada por bloques con
+    # solape, sin z.read() entero (NOTICE plantado
+    # enorme se descomprimia entero en RAM).
+    cola = b""
+    try:
+        with z.open(info) as zh:
+            while True:
+                trozo = zh.read(1 << 20)
+                if not trozo:
+                    return False
+                datos = cola + trozo
+                if aguja in datos:
+                    return True
+                cola = datos[-(len(aguja) - 1):] if len(aguja) > 1 else b""
+    except Exception:
+        return False
 if len(nombres) != len(set(nombres)):
     errores.append("entradas duplicadas en la IPA")
+# r111-1: ancestro/archivo-carpeta: «a» y «a/b» (o «a» y
+# «a/») no son duplicados ni colision de caja, pero al
+# extraer se pisan y LiveContainer ve una de las dos.
+def _colision_ancestro(lista, donde):
+    # Solo las entradas archivo cuentan como ancestro:
+    # las de carpeta («Payload/») son el ancestro normal.
+    archivos = {n for n in lista if not n.endswith("/")}
+    carpetas = {n.rstrip("/") for n in lista
+                if n.endswith("/") and n.rstrip("/")}
+    if archivos & carpetas:
+        errores.append(f"archivo y carpeta con la misma "
+                       f"ruta en {donde}: "
+                       f"{sorted(archivos & carpetas)[:3]}")
+    for n in sorted(archivos | carpetas):
+        # r118-6: "/".join(partes[:i]) por nivel era
+        # cuadratico en una ruta profunda (20k
+        # componentes = segundos y cadenas de MB en
+        # el error). Prefijo incremental y nombre
+        # acotado en el error.
+        prefijo = ""
+        for parte in n.split("/")[:-1]:
+            prefijo = parte if not prefijo else \
+                prefijo + "/" + parte
+            if prefijo in archivos:
+                errores.append(
+                    f"ancestro que tambien es archivo en "
+                    f"{donde}: {prefijo[:200]} y {n[:200]}")
+                break
+_colision_ancestro(nombres, "la IPA")
 # Colisión caja/Unicode: dos entradas que solo difieren
 vistos = {}
 for n in nombres:
@@ -23,19 +224,37 @@ for n in nombres:
                        f"{n} y {vistos[clave]}")
     vistos[clave] = n
 # CRC de todas las entradas: solo se leían Info.plist y
-corrupta = z.testzip()
+# r112-1: testzip() no devuelve el nombre con una
+# entrada cifrada o un deflate corrupto: lanza
+# RuntimeError/zlib.error y el traceback perdia los
+# errores acumulados (simulado parcheando el flag).
+try:
+    corrupta = z.testzip()
+except Exception as e:
+    corrupta = None
+    errores.append(f"IPA ilegible al leerla entera: "
+                   f"{type(e).__name__}: {e}")
 if corrupta:
     errores.append(f"CRC roto en la IPA: {corrupta}")
 # Entradas que LiveContainer puede abrir (ronda 21):
+_ilegible = False
 for info in z.infolist():
     if info.flag_bits & 0x1:
+        _ilegible = True
         errores.append(
             f"entrada cifrada en la IPA: {info.filename}")
     if info.compress_type not in (0, 8):
+        _ilegible = True
         errores.append(
             f"método de compresión {info.compress_type} "
             f"en la IPA (solo store/deflate): "
             f"{info.filename}")
+# r112-1: seguir leyendo (PkgInfo, JSON, ast) una
+# entrada cifrada/no soportada reventaba igual; la
+# puerta ya falla, se imprime lo acumulado y fuera.
+if _ilegible:
+    _imprimir_errores(errores)  # r117-1
+    sys.exit(1)
 for n in nombres:
     if n.startswith("/") or ".." in n.split("/"):
         errores.append(f"ruta que escapa: {n}")
@@ -89,20 +308,35 @@ esperado_nivel = {
 if not esperado_nivel <= primer_nivel or \
         not primer_nivel <= esperado_nivel | {"PkgInfo"}:
     errores.append(
-        f"primer nivel del .app {sorted(primer_nivel)} "
+        f"primer nivel del .app "
+        f"{sorted(primer_nivel)[:10]}"
+        f"{'...' if len(primer_nivel) > 10 else ''} "
         f"!= {sorted(esperado_nivel)} (+PkgInfo)")
 # PkgInfo presente pero con otro tipo (ronda 21): se
-if base + "PkgInfo" in nombres and \
-        z.read(base + "PkgInfo") != b"APPL????":
-    errores.append(
-        f"PkgInfo != APPL???? en la IPA: "
-        f"{z.read(base + 'PkgInfo')!r}")
+# r116-4: se leia dos veces sin tope y su repr entero
+# iba al log; un PkgInfo enorme (debe ser APPL????,
+# 8 bytes) se descomprimia entero dos veces. Tamano
+# antes de leer, una sola lectura y solo el tamano
+# (o los 8 bytes) en el error.
+if base + "PkgInfo" in nombres:
+    _pkg_tam = z.getinfo(base + "PkgInfo").file_size
+    if _pkg_tam != 8:
+        errores.append(
+            f"PkgInfo != APPL???? en la IPA: "
+            f"{_pkg_tam} bytes")
+    else:
+        _pkg = z.read(base + "PkgInfo")
+        if _pkg != b"APPL????":
+            errores.append(
+                f"PkgInfo != APPL???? en la IPA: {_pkg!r}")
 # pack/ cerrado (ronda 10): el primer nivel cerraba
 en_pack = {n[len(base + "pack/"):] for n in nombres
            if n.startswith(base + "pack/")
            and n != base + "pack/"}
 if en_pack != {"tools.zip", "version.txt"}:
-    errores.append(f"pack/ en la IPA {sorted(en_pack)} "
+    errores.append(f"pack/ en la IPA "
+                   f"{sorted(en_pack)[:10]}"
+                   f"{'...' if len(en_pack) > 10 else ''} "
                    "!= tools.zip+version.txt")
 # Frameworks enteros (ronda 11): el primer nivel y
 frameworks_ipa = set()
@@ -111,6 +345,12 @@ for n in nombres:
                  r"Frameworks/([^/]+)\.framework/", n)
     if m:
         frameworks_ipa.add(m.group(1))
+# r109-3 ABIERTO: sin conjunto cerrado de frameworks (las
+# extensiones de la stdlib viajan como .framework y su lista
+# es del tarball CPython); inventario impreso para fijarla.
+print(f"IPA: frameworks {_corto(sorted(frameworks_ipa)[:20])}"  # r120-8
+      f"{'...' if len(frameworks_ipa) > 20 else ''} "
+      f"({len(frameworks_ipa)})")  # r117-1
 for fw in sorted(frameworks_ipa):
     binario_fw = (base + f"Frameworks/{fw}.framework/"
                   f"{fw}")
@@ -122,10 +362,13 @@ for fw in sorted(frameworks_ipa):
 for n in nombres:
     if n.startswith(base + "Frameworks/"):
         resto = n[len(base + "Frameworks/"):]
+        # r112-3: un archivo suelto «X.framework» (sin
+        # barra) pasaba por la exencion de carpeta y no
+        # contaba como framework; solo la entrada de
+        # carpeta «X.framework/» es normal.
         if resto and "/" not in resto.rstrip("/") \
                 and resto != "libcapstone.dylib" \
-                and not resto.rstrip("/").endswith(
-                    ".framework"):
+                and not resto.endswith(".framework/"):
             errores.append(
                 f"archivo suelto en Frameworks/: {n} "
                 "(sombra @rpath no afirmada)")
@@ -136,11 +379,27 @@ for fw in sorted(frameworks_ipa):
         errores.append(
             f"framework sin Info.plist en la IPA: {fw}")
         continue
+    # r117-4: piezas pequenas leidas enteras sin tope
+    # (plist de framework/app, JSON, version.txt,
+    # marcador lz4, amiibo_db): una entrada enorme se
+    # descomprimia entera en memoria en la puerta.
+    # Tamano antes de leer, como PkgInfo (r116-4).
+    if z.getinfo(plist_fw).file_size > (1 << 20):
+        errores.append(
+            f"Info.plist de {fw}.framework pasa de 1 MiB")
+        continue
     try:
         datos_fw = plistlib.loads(z.read(plist_fw))
     except Exception as e:
         errores.append(
             f"Info.plist de {fw}.framework ilegible: {e}")
+        continue
+    # r110-1: un plist lista/cadena reventaba en .get con
+    # traceback y se perdian los errores acumulados.
+    if not isinstance(datos_fw, dict):
+        errores.append(
+            f"Info.plist de {fw}.framework no es dict: "
+            f"{type(datos_fw)}")
         continue
     if datos_fw.get("CFBundleExecutable") not in (
             None, fw):
@@ -160,12 +419,22 @@ for fw in sorted(frameworks_ipa):
                 f"{fw}.framework MinimumOSVersion "
                 f"no string: {minos_fw!r}")
             continue
-        try:
-            partes = tuple(int(p) for p in
-                           minos_fw.split("."))
-        except ValueError:
-            partes = (99,)
-        if partes > (26, 0):
+        # r110-10: forma exacta; «-1» y « 26» pasaban por
+        # int() y «26.0.1» comparaba mayor que (26, 0) sin
+        # decir que es forma no afirmada, no solo mayor.
+        # r113-1: sin tope de digitos, un MinimumOSVersion
+        # de 5000 digitos pasaba la forma y reventaba en
+        # int() (limite de conversion), traceback.
+        if not re.fullmatch(
+                r"[0-9]{1,9}(\.[0-9]{1,9}){0,2}", minos_fw):
+            errores.append(
+                f"{fw}.framework MinimumOSVersion "
+                f"sin forma x[.y[.z]]: {minos_fw!r}")
+            continue
+        partes = tuple(int(p) for p in
+                       minos_fw.split("."))
+        partes += (0,) * (3 - len(partes))
+        if partes > (26, 0, 0):
             errores.append(
                 f"{fw}.framework MinimumOSVersion "
                 f"{minos_fw} > 26.0")
@@ -198,10 +467,17 @@ for n in sorted(nombres):
             set(n.split("/")):
         continue
     n_py_ipa += 1
+    # r120-3: z.read() sin tope antes de ast.parse: un
+    # .py plantado enorme se descomprimia entero (y el
+    # AST lo multiplicaba) en la puerta.
+    if z.getinfo(n).file_size > (16 << 20):
+        errores.append(f"Python de mas de 16 MiB en la IPA: {n}")
+        continue
     try:
         ast.parse(z.read(n), filename=n,
                   feature_version=(3, 14))
-    except (SyntaxError, ValueError) as e:
+    except (SyntaxError, ValueError, RecursionError,
+            MemoryError) as e:  # r111-2: 1+1+... profundo
         errores.append(
             f"Python no parsea en la IPA: {n}: {e}")
 print(f"IPA: {n_py_ipa} .py fuera de tools.zip "
@@ -241,9 +517,32 @@ ids_catalogo = None
 for f, suelo in (("catalogo.json", 250),
                  ("interruptores.json", 600)):
     if base + f in nombres:
+        if z.getinfo(base + f).file_size > (32 << 20):
+            errores.append(f"{f} pasa de 32 MiB en la IPA")
+            continue
         try:
+            # r113-3: sin object_pairs_hook, una clave
+            # repetida en una fila (titleID/nombre) se
+            # quedaba con la ultima en silencio y la IPA
+            # pasaba; comprobar_app ya lo afirma en la
+            # fuente, esta puerta es independiente.
+            def _sin_duplicadas(pares):
+                # r116-1: count() por clave era cuadratico
+                # (gemelo de r115-6 en comprobar_app); una
+                # pasada con vistos/duplicadas.
+                vistos, duplicadas = set(), set()
+                for c, _v in pares:
+                    if c in vistos:
+                        duplicadas.add(c)
+                    vistos.add(c)
+                if duplicadas:
+                    raise ValueError(
+                        "claves JSON duplicadas "
+                        f"{sorted(duplicadas)}")
+                return dict(pares)
             datos = json.loads(
                 z.read(base + f),
+                object_pairs_hook=_sin_duplicadas,
                 parse_constant=lambda c: (_ for _ in ()).throw(
                     ValueError(f"constante JSON no estricta {c}")))
             if not isinstance(datos, list) \
@@ -251,14 +550,48 @@ for f, suelo in (("catalogo.json", 250),
                 errores.append(f"{f} con "
                                f"{len(datos) if isinstance(datos, list) else '?'} "
                                f"filas < suelo {suelo}")
-            elif f == "catalogo.json":
-                ids_catalogo = {j.get("titleID")
-                                for j in datos
-                                if isinstance(j, dict)}
+            else:
+                # r110-2: el set de ids perdia duplicados y
+                # las filas no-dict se saltaban en silencio;
+                # un catalogo/interruptores con la fila
+                # repetida pasaba la puerta de la IPA.
+                _clave = ("titleID" if f == "catalogo.json"
+                          else "nombre")
+                _ids = [j.get(_clave) if isinstance(j, dict)
+                        else None for j in datos]
+                if any(not isinstance(i, str) or not i
+                       for i in _ids):
+                    errores.append(
+                        f"{f} con filas sin {_clave} string")
+                # r111-6: la forma que emite el generador;
+                # un titleID en minusculas o duplicado solo
+                # en caja pasaba r110-2 y moria despues en
+                # la igualdad contra perfiles (en mayusculas)
+                # con un mensaje que no nombraba la causa.
+                _forma = (r"[0-9A-F]{16}"
+                          if f == "catalogo.json"
+                          else r"[A-Z][A-Z0-9_]*(<n>)?")
+                if any(isinstance(i, str) and i
+                       and not re.fullmatch(_forma, i)
+                       for i in _ids):
+                    errores.append(
+                        f"{f} con {_clave} sin la forma "
+                        f"del generador ({_forma})")
+                if len(_ids) != len(set(_ids)):
+                    errores.append(
+                        f"{f} con {_clave} repetidos")
+                if f == "catalogo.json":
+                    ids_catalogo = set(_ids)
         except Exception as e:
             errores.append(f"{f} no parsea como JSON: {e}")
 if base + "amiibo_db.tsv" in nombres:
-    lineas = z.read(base + "amiibo_db.tsv").count(b"\n")
+    lineas = 0
+    with z.open(base + "amiibo_db.tsv") as _fh:
+        while True:
+            _trozo = _fh.read(1 << 20)
+            if not _trozo:
+                break
+            lineas += _trozo.count(b"\n")
     if lineas < 1000:
         errores.append(f"amiibo_db.tsv con {lineas} "
                        "líneas < suelo 1000")
@@ -280,16 +613,25 @@ for modulo in ("_version", "block/_block", "frame/_frame"):
     entradas = [n for n in nombres
                 if patron_lz4.fullmatch(n)
                 and z.getinfo(n).file_size]
+    # r111-9 ABIERTO: la etiqueta de plataforma del
+    # cpython-314-<tag> es libre ([a-z0-9_-]+): una
+    # extension de otra plataforma pasaria el conteo.
+    # Inventario impreso para fijar la etiqueta exacta
+    # con un log real, como frameworks r109-3.
+    print(f"IPA: lz4/{modulo} {_corto(entradas)}")  # r120-8
     if len(entradas) != 1:
         errores.append(f"extensión lz4/{modulo} ausente o duplicada en la IPA")
     elif entradas[0].endswith(".fwork"):
         try:
+            if z.getinfo(entradas[0]).file_size > 4096:
+                raise ValueError("marcador pasa de 4 KiB")
             relativo = z.read(entradas[0]).decode(
                 "utf-8").strip()
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, ValueError) as _e:
             relativo = ""
             errores.append(
-                f"marcador {entradas[0]} no es UTF-8")
+                f"marcador {entradas[0]} no es UTF-8 "
+                f"acotado: {_e}")
         esperado = {"lz4." + modulo.replace("/", "."),
                     modulo.rsplit("/", 1)[-1]}
         partes = relativo.split("/")
@@ -311,16 +653,18 @@ for f, origen in (("LICENSE", "../engine/peanuts/LICENSE"),
                   ("LICENSE-MIT-nxnative",
                    "../engine/apple/LICENSE")):
     if base + f in nombres and os.path.isfile(origen):
-        if z.read(base + f) != open(origen, "rb").read():
+        if _ipa_igual_disco(z.getinfo(base + f), origen) \
+                is False:  # r120-6: sin z.read() entero
             errores.append(f"{f} en la IPA != {origen}")
-if base + "NOTICE" in nombres and b"AmiiboAPI" not in z.read(
-        base + "NOTICE"):
+if base + "NOTICE" in nombres and not _entrada_contiene(
+        z.getinfo(base + "NOTICE"), b"AmiiboAPI"):  # r120-6
     errores.append("NOTICE en la IPA sin el aviso de AmiiboAPI")
 # NOTICE entero exacto contra su fuente (ronda 7): es
 if base + "NOTICE" in nombres and os.path.isfile(
         "../ios/PeanutsIOS/NOTICE"):
-    if z.read(base + "NOTICE") != open(
-            "../ios/PeanutsIOS/NOTICE", "rb").read():
+    if _ipa_igual_disco(z.getinfo(base + "NOTICE"),
+                        "../ios/PeanutsIOS/NOTICE") \
+            is False:  # r120-6
         errores.append("NOTICE en la IPA != "
                        "../ios/PeanutsIOS/NOTICE")
 # Licencias de capstone/lz4 dentro de la IPA (ronda 7):
@@ -361,10 +705,12 @@ for info in z.infolist():
     if n.endswith("/") or not n.startswith(base):
         continue
     disco = os.path.join(app_disco, n[len(base):])
-    if not os.path.isfile(disco):
+    if not os.path.lexists(disco):
         errores.append(f"en la IPA pero no en el .app: {n}")
-    elif hashlib.sha256(z.read(n)).digest() != hashlib.sha256(
-            open(disco, "rb").read()).digest():
+    elif _ipa_igual_disco(info, disco) is False:
+        # r116-2: por bloques y sin seguir symlinks
+        # (ver _ipa_igual_disco); r112-4: ilegible va a
+        # la lista, no traceback.
         errores.append(f"IPA != .app en disco: {n}")
     # Mach-O embebido con permiso de ejecución: solo se
     nombre = n.rsplit("/", 1)[-1]
@@ -376,17 +722,39 @@ for info in z.infolist():
         errores.append(f"Mach-O sin permiso x en la IPA: {n}")
 # Y al revés (ronda 6): la ronda 5 solo recorría las
 en_ipa = set(nombres)
-pila = [(app_disco, ())]
+# r107-2: sin .app en disco, listdir reventaba y los
+# errores acumulados nunca se imprimian.
+# r116-3: isdir/isfile seguian el enlace: un symlink a
+# carpeta se recorria como carpeta del .app y uno a
+# archivo contaba como presente, sin nombrarlo,
+# mientras la IPA si rechaza symlinks como entradas.
+# Enlace (tambien la raiz) = error nombrado, sin
+# descender.
+if os.path.islink(app_disco):
+    errores.append(f"symlink en el .app: {app_disco}")
+elif not os.path.isdir(app_disco):
+    errores.append(f"sin .app en disco: {app_disco}")
+pila = [(app_disco, ())] if os.path.isdir(app_disco) \
+    and not os.path.islink(app_disco) else []
 while pila:
     carpeta, ancestros = pila.pop()
     real = os.path.realpath(carpeta)
     if real in ancestros:
         continue
     ancestros = ancestros + (real,)
-    for nombre in sorted(os.listdir(carpeta)):
+    try:
+        _nombres_disco = sorted(os.listdir(carpeta))
+    except OSError as e:  # r112-4, como el hash de arriba
+        errores.append(
+            f"carpeta ilegible en el .app: {carpeta}: "
+            f"{e.strerror or e}")
+        continue
+    for nombre in _nombres_disco:
         ruta = os.path.join(carpeta, nombre)
         rel = os.path.relpath(ruta, app_disco)
-        if os.path.isdir(ruta):
+        if os.path.islink(ruta):  # r116-3
+            errores.append(f"symlink en el .app: {rel}")
+        elif os.path.isdir(ruta):
             if base + rel + "/" not in en_ipa:
                 errores.append(
                     f"carpeta del .app sin entrada en la IPA: {rel}")
@@ -405,7 +773,8 @@ for f in ("catalogo.json", "interruptores.json",
           "pack/tools.zip", "pack/version.txt"):
     origen = os.path.join("../ios/PeanutsIOS", f)
     if base + f in nombres and os.path.isfile(origen):
-        if z.read(base + f) != open(origen, "rb").read():
+        if _ipa_igual_disco(z.getinfo(base + f), origen) \
+                is False:  # r120-6: sin z.read() entero
             errores.append(f"{f} en la IPA != {origen}")
 # Y contra su origen real (ronda 8): exacto contra la
 for f, origen in (
@@ -419,10 +788,19 @@ for f, origen in (
     if base + f in nombres:
         if not os.path.isfile(origen):
             errores.append(f"sin origen de {f}: {origen}")
-        elif z.read(base + f) != open(origen, "rb").read():
-            errores.append(f"{f} en la IPA != {origen}")
+        else:
+            if _ipa_igual_disco(z.getinfo(base + f),
+                                origen) is False:  # r120-6
+                errores.append(f"{f} en la IPA != {origen}")
 # tools.zip anidado entero, no solo no-vacío (ronda 4):
-if base + "pack/tools.zip" in nombres:
+# r120-5: z.read() de tools.zip sin tope: una entrada
+# plantada de GB se descomprimia entera en RAM antes
+# de cualquier suelo. Tope holgado (real ~215 MB).
+if base + "pack/tools.zip" in nombres and \
+        z.getinfo(base + "pack/tools.zip").file_size > (1 << 30):
+    errores.append("pack/tools.zip pasa de 1 GiB en la IPA")
+if base + "pack/tools.zip" in nombres and \
+        z.getinfo(base + "pack/tools.zip").file_size <= (1 << 30):
     datos_tools = z.read(base + "pack/tools.zip")
     try:
         tz = zipfile.ZipFile(io.BytesIO(datos_tools))
@@ -484,6 +862,14 @@ if base + "pack/tools.zip" in nombres:
                 errores.append(
                     "entrada cifrada en tools.zip: "
                     f"{info.filename}")
+            # r112-2: la IPA afirmaba store/deflate y el
+            # zip anidado no: un bzip2/lzma pasaba el CRC
+            # aqui y el python del iPhone podia no abrirlo.
+            if info.compress_type not in (0, 8):
+                errores.append(
+                    f"método de compresión "
+                    f"{info.compress_type} en tools.zip "
+                    f"(solo store/deflate): {info.filename}")
             if modo_t & 0o170000 == 0o120000:
                 errores.append(
                     "symlink en tools.zip: "
@@ -496,6 +882,7 @@ if base + "pack/tools.zip" in nombres:
         lista_t = tz.namelist()
         if len(lista_t) != len(set(lista_t)):
             errores.append("entradas duplicadas en tools.zip")
+        _colision_ancestro(lista_t, "tools.zip")  # r111-1
         vistos_t = {}
         for n in lista_t:
             clave = unicodedata.normalize(
@@ -508,6 +895,21 @@ if base + "pack/tools.zip" in nombres:
             if n.startswith("/") or ".." in n.split("/"):
                 errores.append(
                     f"ruta que escapa en tools.zip: {n}")
+            # r112-2: espejo del chequeo de la IPA: «a//b»,
+            # «./a», barra invertida o bidi en tools.zip
+            # pasaban y al extraer se normalizaban/pisaban
+            # o disfrazaban el nombre.
+            _partes_t = n.rstrip("/").split("/")
+            if "\\" in n or any(
+                    p in ("", ".", "..") for p in _partes_t) \
+                    or any(unicodedata.category(c) in
+                           ("Cc", "Cf", "Zl", "Zp")
+                           or (unicodedata.category(c)
+                               == "Zs" and c != " ")
+                           for c in n):
+                errores.append(
+                    "componente vacío/./.. o bidi en "
+                    f"tools.zip: {n!r}")
             # Lista alineada con la de la IPA (ronda
             bajo_t = n.lower()
             nombre_t = bajo_t.rsplit("/", 1)[-1]
@@ -575,16 +977,25 @@ if base + "pack/tools.zip" in nombres:
                     errores.append(
                         f"sin origen de {f} en "
                         f"tools.zip: {origen}")
-                elif tz.read(f) != open(
-                        origen, "rb").read():
-                    errores.append(
-                        f"{f} en tools.zip != {origen}")
+                else:
+                    if _ipa_igual_disco(tz.getinfo(f),
+                                        origen, tz) \
+                            is False:  # r120-7
+                        errores.append(
+                            f"{f} en tools.zip != {origen}")
         # Eslabón Metal en tools.zip (ronda 23, sobre
         apple_fuente = {}
         carpeta_apple = "../engine/apple/tools"
         if os.path.isdir(carpeta_apple):
-            for nombre in sorted(os.listdir(
-                    carpeta_apple)):
+            try:  # r113-2: ilegible entre isdir y listdir
+                _nombres_apple = sorted(os.listdir(
+                    carpeta_apple))
+            except OSError as e:
+                errores.append(
+                    f"carpeta ilegible: {carpeta_apple}: "
+                    f"{e.strerror or e}")
+                _nombres_apple = []
+            for nombre in _nombres_apple:
                 if re.fullmatch(r"dmsh_.*\.py", nombre) \
                         or nombre == "dmsh_pull.metal":
                     apple_fuente["apple-tools/" + nombre] = \
@@ -617,15 +1028,19 @@ if base + "pack/tools.zip" in nombres:
                     f"{origen}")
             elif tz.getinfo(f).file_size == 0:
                 errores.append(f"tools.zip con {f} vacío")
-            elif tz.read(f) != open(
-                    origen, "rb").read():
-                errores.append(
-                    f"{f} en tools.zip != {origen}")
+            else:
+                if _ipa_igual_disco(tz.getinfo(f), origen,
+                                    tz) is False:  # r120-7
+                    errores.append(
+                        f"{f} en tools.zip != {origen}")
         cabecera_zip = "engine/apple/gfx/nvn/dmsh_chain.h"
         if cabecera_zip in tnombres:
+            # r120-7: cabecera leida entera sin tope.
             m_cadena = re.search(
                 rb'#define DMSH_CHAIN "([0-9a-f]{12})"',
-                tz.read(cabecera_zip))
+                tz.read(cabecera_zip)
+                if tz.getinfo(cabecera_zip).file_size
+                <= (1 << 20) else b"")
             if not m_cadena:
                 errores.append(
                     "dmsh_chain.h en tools.zip sin "
@@ -642,10 +1057,16 @@ if base + "pack/tools.zip" in nombres:
             if not n.endswith(".py"):
                 continue
             n_py += 1
+            # r120-4: gemelo de r120-3 en tools.zip.
+            if tz.getinfo(n).file_size > (16 << 20):
+                errores.append(
+                    f"Python de mas de 16 MiB en tools.zip: {n}")
+                continue
             try:
                 ast.parse(tz.read(n), filename=n,
                           feature_version=(3, 14))
-            except (SyntaxError, ValueError) as e:
+            except (SyntaxError, ValueError, RecursionError,
+                    MemoryError) as e:  # r111-2
                 errores.append(
                     f"Python no parsea en tools.zip: "
                     f"{n}: {e}")
@@ -656,8 +1077,11 @@ if base + "pack/tools.zip" in nombres:
     except Exception as e:
         errores.append(f"tools.zip ilegible: {e}")
     if base + "pack/version.txt" in nombres:
+        _tam_sello = z.getinfo(
+            base + "pack/version.txt").file_size
         sello = z.read(base + "pack/version.txt").decode(
-            "utf-8", "replace").strip()
+            "utf-8", "replace").strip() \
+            if _tam_sello <= 4096 else f"<{_tam_sello} bytes>"
         esperado = hashlib.sha256(
             b"tools.zip" + datos_tools).hexdigest()[:16]
         if sello != esperado:
@@ -666,18 +1090,35 @@ if base + "pack/tools.zip" in nombres:
 for info in z.infolist():
     if (info.external_attr >> 16) & 0o170000 == 0o120000:
         errores.append(f"symlink en la IPA (sin materializar): {info.filename}")
-info = z.getinfo(base + "PeanutsIOS")
-if not (info.external_attr >> 16) & 0o111:
-    errores.append("ejecutable sin permiso de ejecución en la IPA")
-plist = plistlib.loads(z.read(base + "Info.plist"))
+# r107-2: getinfo/read sin la pieza lanzaban KeyError y
+# los errores acumulados nunca se imprimian.
+if base + "PeanutsIOS" in nombres:
+    info = z.getinfo(base + "PeanutsIOS")
+    if not (info.external_attr >> 16) & 0o111:
+        errores.append("ejecutable sin permiso de ejecución en la IPA")
+    if info.file_size == 0:
+        errores.append("ejecutable vacío en la IPA")
+plist = {}
+if base + "Info.plist" in nombres:
+    if z.getinfo(base + "Info.plist").file_size > (1 << 20):
+        errores.append("Info.plist de la IPA pasa de 1 MiB")
+    try:
+        plist = plistlib.loads(z.read(base + "Info.plist")) \
+            if z.getinfo(base + "Info.plist").file_size \
+            <= (1 << 20) else {}
+    except Exception as e:
+        errores.append(f"Info.plist de la IPA ilegible: {e}")
+    if not isinstance(plist, dict):
+        errores.append(f"Info.plist de la IPA no es dict: {type(plist)}")
+        plist = {}
 if plist.get("CFBundleIdentifier") != "dev.peanuts.ios":
     errores.append(f"bundle id en IPA: {plist.get('CFBundleIdentifier')}")
-if plist.get("CFBundleShortVersionString") != sys.argv[1]:
-    errores.append(f"versión en IPA: {plist.get('CFBundleShortVersionString')} != {sys.argv[1]}")
-if plist.get("CFBundleVersion") != sys.argv[2]:
-    errores.append(f"build en IPA: {plist.get('CFBundleVersion')} != {sys.argv[2]}")
-if z.getinfo(base + "PeanutsIOS").file_size == 0:
-    errores.append("ejecutable vacío en la IPA")
+if version_esperada is not None and \
+        plist.get("CFBundleShortVersionString") != version_esperada:
+    errores.append(f"versión en IPA: {plist.get('CFBundleShortVersionString')} != {version_esperada}")
+if build_esperado is not None and \
+        plist.get("CFBundleVersion") != build_esperado:
+    errores.append(f"build en IPA: {plist.get('CFBundleVersion')} != {build_esperado}")
 # Peso por pieza (r82/r83), forma bundled actual:
 # tools.zip = 282 perfiles+tablas, 675 MiB crudos,
 # deflate 150-215 MB (suelo 100 MB; sin tablas
@@ -691,8 +1132,13 @@ for info in z.infolist():
             not info.filename.endswith("/"):
         pieza = info.filename[len(base):].split("/")[0]
         peso[pieza] = peso.get(pieza, 0) + info.file_size
-for pieza in sorted(peso, key=peso.get, reverse=True):
-    print(f"peso .app {pieza}: {peso[pieza]} B")
+# r120-8: una linea por pieza sin tope (millones de
+# primer nivel plantados inundaban el log; r117-1
+# acoto errores, no este inventario) y nombre sin cota.
+for pieza in sorted(peso, key=peso.get, reverse=True)[:20]:
+    print(f"peso .app {_corto(pieza)}: {peso[pieza]} B")
+if len(peso) > 20:
+    print(f"peso .app: ... y {len(peso) - 20} piezas mas")
 print(f"peso .app total sin comprimir: "
       f"{sum(peso.values())} B")
 suelos_peso = {
@@ -728,7 +1174,8 @@ for n in nombres:
             z.getinfo(n).file_size < 1000000:
         errores.append(
             f"peso {n} < suelo 1000000 B en la IPA")
-print(f"IPA: {len(nombres)} entradas, versión {plist.get('CFBundleShortVersionString')} build {plist.get('CFBundleVersion')}")
-for e in errores:
-    print("ERROR IPA:", e)
+# r121-8: version/build del plist (hasta 1 MiB) salian
+# enteros en la linea final, fuera del _corto de errores.
+print(f"IPA: {len(nombres)} entradas, versión {_corto(plist.get('CFBundleShortVersionString'))} build {_corto(plist.get('CFBundleVersion'))}")
+_imprimir_errores(errores)  # r117-1
 sys.exit(1 if errores else 0)

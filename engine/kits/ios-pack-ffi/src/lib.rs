@@ -3,8 +3,9 @@
 //! los crates `pnk`. Fork de `crates/android-pack-jni` de Peanuts Native
 //! 0.2.3-1 sin la capa JNI: la lógica (`trust`, `oldkit`, `feed` y las
 //! funciones de este módulo) es la del original y la frontera con Swift es
-//! la C ABI de `ffi.rs` / `include/PeanutsKits.h`, con los mismos JSON de
-//! entrada y salida que `PnkNative` en Android:
+//! la C ABI de `ffi.rs` / `include/PeanutsKits.h`, con los JSON de
+//! `PnkNative` en Android salvo las desviaciones declaradas en
+//! `engine/kits/README.md`:
 //! `{"ok":false,"code":…,"error":…}` cuando algo falla.
 //!
 //! Reglas del original, intactas: un kit es solo datos, nunca código (un
@@ -71,6 +72,31 @@ fn app_support() -> AppSupport<'static> {
     AppSupport::new(EPOCH_FLOOR, EPOCH_CURRENT, FEATURES)
 }
 
+/// Motivo de un fallo de E/S en español (r206-08.1): el
+/// `{e}` de `io::Error` sale en inglés («No such file or
+/// directory (os error 2)») en medio del aviso en español
+/// que Swift enseña tal cual. Solo el tipo, sin ruta.
+pub(crate) fn motivo_io_es(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    // ENOSPC/EDQUOT de Darwin: sin espacio no es un
+    // genérico, es lo que el jugador puede arreglar.
+    if matches!(e.raw_os_error(), Some(28) | Some(69)) {
+        return "no queda espacio libre en el iPhone";
+    }
+    match e.kind() {
+        ErrorKind::NotFound => "ya no está donde estaba",
+        ErrorKind::PermissionDenied => "iOS no dio permiso",
+        ErrorKind::AlreadyExists => "ya existe",
+        ErrorKind::InvalidData | ErrorKind::InvalidInput => {
+            "los datos no son válidos"
+        }
+        ErrorKind::Interrupted | ErrorKind::WouldBlock => {
+            "se interrumpió; inténtalo otra vez"
+        }
+        _ => "iOS lo rechazó",
+    }
+}
+
 /// Temporales de una sesión muerta a mitad (copia de kit,
 /// profile.bin, .pnk convertido): sin poda quedaban junto al
 /// destino para siempre, hasta 64-256 MB cada uno. Solo los
@@ -115,7 +141,14 @@ pub(crate) fn podar_temporales(padre: &Path, prefijo: &str) {
         if !pid_seq_temporal(resto, false) {
             continue;
         }
-        let Ok(meta) = entrada.metadata() else {
+        // symlink_metadata, no entrada.metadata()
+        // (r215-08.1): DirEntry::metadata sigue el
+        // enlace, así que el !is_symlink() de abajo
+        // era código muerto y un enlace con nombre
+        // de temporal a un archivo viejo se podaba
+        // por la fecha del destino, no por la suya.
+        let Ok(meta) = std::fs::symlink_metadata(entrada.path())
+        else {
             continue;
         };
         let vieja = meta
@@ -189,7 +222,14 @@ fn podar_staging_vendor(padre: &Path) {
         if !pid_seq_temporal(resto, false) {
             continue;
         }
-        let Ok(meta) = entrada.metadata() else { continue };
+        // symlink_metadata, no entrada.metadata()
+        // (r215-08.1): DirEntry::metadata sigue el
+        // enlace, así que el !is_symlink() de abajo
+        // era código muerto y un enlace con nombre
+        // de staging a una carpeta vieja se podaba
+        // por la fecha del destino, no por la suya.
+        let Ok(meta) = std::fs::symlink_metadata(entrada.path())
+        else { continue };
         let vieja = meta
             .modified()
             .ok()
@@ -229,39 +269,271 @@ pub(crate) fn app_baseline_window() -> BaselineWindow {
 
 /// `{"ok":true,…}`: los campos del resultado `pnk` tras la bandera que la
 /// app lee primero.
-pub(crate) fn with_ok(json: String) -> String {
+pub(crate) fn with_ok(mut json: String) -> String {
     // Solo un objeto JSON entero: un texto que empieza por
     // { sin cerrar salía con ok:true delante de basura.
-    if !json.ends_with('}') {
+    if !json.ends_with('}') || !json.starts_with('{') {
         return json;
     }
     // Ya trae ok: anteponer otro dejaba claves duplicadas
     // (Swift se queda con la última, el packer las rechaza).
     // ok en cualquier clave de primer nivel, no solo la
     // primera: {"a":1,"ok":false} recibía otro ok delante
-    // y las claves duplicadas volvían. Se parsea: un "ok"
-    // dentro de un texto no cuenta.
-    if serde_json::from_str::<serde_json::Value>(&json)
-        .is_ok_and(|v| v.get("ok").is_some())
-    {
+    // y las claves duplicadas volvían. Sin parsear el JSON
+    // entero a Value (r181-08.10): se escanean las claves
+    // de primer nivel saltando valores (cadenas con sus
+    // escapes y anidados) sin asignar; un "ok" dentro de
+    // un texto o anidado no cuenta, como al parsear.
+    if trae_ok_primer_nivel(&json) {
         return json;
     }
-    match json.strip_prefix('{') {
-        Some("}") => "{\"ok\":true}".to_string(),
-        Some(rest) => format!("{{\"ok\":true,{rest}"),
-        None => json,
+    // Antepuesto en el sitio, sin copiar el
+    // resto a otra cadena con format!.
+    if json == "{}" {
+        json.insert_str(1, "\"ok\":true");
+    } else {
+        json.insert_str(1, "\"ok\":true,");
+    }
+    json
+}
+
+/// ¿Trae «ok» como clave de primer nivel?
+/// Escaneo acotado a la estructura: claves
+/// de primer nivel una a una y valores
+/// saltados sin parsearlos. Ante algo que
+/// no casa con la forma de un objeto JSON
+/// se responde que no, como el parseo que
+/// fallaba y dejaba anteponer el ok.
+fn trae_ok_primer_nivel(json: &str) -> bool {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let saltar_blancos = |i: &mut usize| {
+        while *i < bytes.len()
+            && matches!(bytes[*i], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            *i += 1;
+        }
+    };
+    // Salta una cadena JSON desde su comilla
+    // inicial; devuelve si es exactamente
+    // «ok» ya desescapada y deja i tras la
+    // comilla final. None si no cierra.
+    fn saltar_cadena(
+        bytes: &[u8],
+        i: &mut usize,
+    ) -> Option<bool> {
+        if bytes.get(*i) != Some(&b'"') {
+            return None;
+        }
+        *i += 1;
+        // «ok» desescapado, sin asignar: se
+        // cuentan los caracteres y se guardan
+        // los dos primeros.
+        let mut cuenta = 0usize;
+        let mut primeros = [0u32; 2];
+        let mut anotar = |c: u32| {
+            if cuenta < 2 {
+                primeros[cuenta] = c;
+            }
+            cuenta += 1;
+        };
+        loop {
+            let b = *bytes.get(*i)?;
+            match b {
+                b'"' => {
+                    *i += 1;
+                    return Some(
+                        cuenta == 2
+                            && primeros == [b'o' as u32, b'k' as u32],
+                    );
+                }
+                b'\\' => {
+                    let escape = *bytes.get(*i + 1)?;
+                    *i += 2;
+                    match escape {
+                        b'"' => anotar(b'"' as u32),
+                        b'\\' => anotar(b'\\' as u32),
+                        b'/' => anotar(b'/' as u32),
+                        b'b' => anotar(8),
+                        b'f' => anotar(12),
+                        b'n' => anotar(b'\n' as u32),
+                        b'r' => anotar(b'\r' as u32),
+                        b't' => anotar(b'\t' as u32),
+                        b'u' => {
+                            let hex = bytes.get(*i..*i + 4)?;
+                            let mut valor = 0u32;
+                            for h in hex {
+                                valor = valor * 16
+                                    + (*h as char).to_digit(16)?;
+                            }
+                            *i += 4;
+                            // Pareja sustituta: un
+                            // carácter fuera del BMP,
+                            // nunca «o» ni «k».
+                            let pareja = (0xD800..0xDC00)
+                                .contains(&valor)
+                                && bytes.get(*i) == Some(&b'\\')
+                                && bytes.get(*i + 1) == Some(&b'u')
+                                && bytes
+                                    .get(*i + 2..*i + 6)
+                                    .is_some_and(|hex| {
+                                        hex.iter().all(|h| {
+                                            (*h as char)
+                                                .is_ascii_hexdigit()
+                                        })
+                                    });
+                            if pareja {
+                                *i += 6;
+                                anotar(0x110000);
+                            } else {
+                                anotar(valor);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    // Carácter UTF-8 entero: su
+                    // primer byte manda el largo;
+                    // para «ok» solo importa si es
+                    // o/k ASCII de un byte.
+                    let largo = if b < 0x80 {
+                        1
+                    } else if b >= 0xF0 {
+                        4
+                    } else if b >= 0xE0 {
+                        3
+                    } else {
+                        2
+                    };
+                    if *i + largo > bytes.len() {
+                        return None;
+                    }
+                    anotar(if largo == 1 {
+                        b as u32
+                    } else {
+                        0x110000
+                    });
+                    *i += largo;
+                }
+            }
+        }
+    }
+    saltar_blancos(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+    loop {
+        saltar_blancos(&mut i);
+        match bytes.get(i) {
+            Some(b'}') => return false,
+            Some(b'"') => {}
+            _ => return false,
+        }
+        let Some(es_ok) = saltar_cadena(bytes, &mut i) else {
+            return false;
+        };
+        if es_ok {
+            return true;
+        }
+        saltar_blancos(&mut i);
+        if bytes.get(i) != Some(&b':') {
+            return false;
+        }
+        i += 1;
+        // Saltar el valor sin parsearlo:
+        // cadenas enteras y anidados por
+        // profundidad; un primitivo acaba en
+        // coma o llave de primer nivel.
+        let mut profundidad = 0usize;
+        loop {
+            saltar_blancos(&mut i);
+            match bytes.get(i) {
+                None => return false,
+                Some(b'"') => {
+                    if saltar_cadena(bytes, &mut i).is_none() {
+                        return false;
+                    }
+                }
+                Some(b'{') | Some(b'[') => {
+                    profundidad += 1;
+                    i += 1;
+                }
+                Some(b'}') | Some(b']') => {
+                    if profundidad == 0 {
+                        return false;
+                    }
+                    profundidad -= 1;
+                    i += 1;
+                    if profundidad == 0 {
+                        break;
+                    }
+                }
+                Some(b',') => {
+                    if profundidad == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                Some(_) => {
+                    // Primitivo o signo de un
+                    // anidado: hasta el siguiente
+                    // separador estructural.
+                    while let Some(b) = bytes.get(i) {
+                        if matches!(
+                            b,
+                            b',' | b'}' | b']' | b'"'
+                                | b'{' | b'[' | b' '
+                                | b'\t' | b'\n' | b'\r'
+                        ) {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            if profundidad == 0 {
+                saltar_blancos(&mut i);
+                if matches!(bytes.get(i), Some(b',') | Some(b'}')) {
+                    break;
+                }
+            }
+        }
+        saltar_blancos(&mut i);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return false,
+            _ => return false,
+        }
     }
 }
 
 /// Lista de textos estricta: un elemento no texto en
 /// needs/missing se descartaba en silencio y el kit parecía
 /// no pedir nada (missing []).
-fn textos_estrictos(valor: Option<&serde_json::Value>) -> Option<Vec<String>> {
+fn missing_features_json(
+    valor: Option<&serde_json::Value>,
+) -> Option<Vec<String>> {
+    // Sin clonar los needs presentes
+    // (r192-08.8): textos_estrictos
+    // clonaba cada need de la ficha y
+    // missing_features clonaba otra vez
+    // los que faltan, al verificar y al
+    // instalar. Se juzga en el sitio y
+    // solo se clona lo que falta; un
+    // elemento no texto sigue
+    // rechazando la ficha entera,
+    // también tras un missing.
     let lista = valor?.as_array()?;
-    lista
-        .iter()
-        .map(|v| v.as_str().map(str::to_string))
-        .collect()
+    let mut missing = Vec::new();
+    for v in lista {
+        let need = v.as_str()?;
+        if !FEATURES.contains(&need) {
+            missing.push(need.to_string());
+        }
+    }
+    Some(missing)
 }
 
 /// Las características de `needs` que esta app no tiene.
@@ -291,8 +563,10 @@ pub fn caracteristicas_json() -> String {
 /// sale siempre, para que la ficha pueda decir la verdad).
 pub fn verificar_kit(pnk_path: &Path) -> Result<String, PnkError> {
     let json = trust::probe_kit_file_trusted(pnk_path)?;
-    let mut answer: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| PnkError::new("json", e.to_string()))?;
+    // Sin el detalle de serde en inglés (r207-08.4):
+    // Swift enseña este error tal cual en la ficha.
+    let mut answer: serde_json::Value = serde_json::from_str(&json)
+        .map_err(|_| PnkError::new("json", "la ficha del kit no es JSON legible"))?;
     // Sin objeto no hay donde poner missing: asignarlo a un
     // valor que no es objeto panica en serde_json y la ficha
     // salía como error interno en vez de motivo en español.
@@ -302,10 +576,10 @@ pub fn verificar_kit(pnk_path: &Path) -> Result<String, PnkError> {
             "la ficha del kit no es un objeto JSON",
         ));
     }
-    let needs = textos_estrictos(answer.get("needs")).ok_or_else(|| {
+    let missing = missing_features_json(answer.get("needs")).ok_or_else(|| {
         PnkError::new("json", "la ficha del kit trae needs que no son textos")
     })?;
-    answer["missing"] = missing_features(&needs).into();
+    answer["missing"] = missing.into();
     to_json_string(&answer)
 }
 
@@ -317,8 +591,8 @@ pub fn probe_kit_file(pnk_path: &Path, policy: &TrustPolicy) -> Result<String, P
     trust::revisar_nombres_kit(&trust::read_kit(pnk_path)?)?;
     let probe = kit_ops::probe_kit_file(pnk_path, policy, Some(app_baseline_window()))?;
     let missing = missing_features(&probe.needs);
-    let mut answer =
-        serde_json::to_value(&probe).map_err(|e| PnkError::new("json", e.to_string()))?;
+    let mut answer = serde_json::to_value(&probe)
+        .map_err(|_| PnkError::new("json", "la ficha del kit no es JSON legible"))?;
     answer["missing"] = missing.into();
     to_json_string(&answer).map(with_ok)
 }
@@ -361,7 +635,7 @@ pub fn instalar_kit(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(padre).map_err(|e| {
-        PnkError::new("io", format!("no se pudo preparar la instalación: {e}"))
+        PnkError::new("io", format!("no se pudo preparar la instalación: {}", motivo_io_es(&e)))
     })?;
     podar_temporales(padre, ".pnk-copia-");
     podar_staging_vendor(padre);
@@ -389,7 +663,7 @@ pub fn instalar_kit(
                     let _ = std::fs::remove_file(&candidata);
                     return Err(PnkError::new(
                         "io",
-                        format!("no se pudo preparar la instalación: {e}"),
+                        format!("no se pudo preparar la instalación: {}", motivo_io_es(&e)),
                     ));
                 }
                 copia = Some(candidata);
@@ -399,7 +673,7 @@ pub fn instalar_kit(
             Err(e) => {
                 return Err(PnkError::new(
                     "io",
-                    format!("no se pudo preparar la instalación: {e}"),
+                    format!("no se pudo preparar la instalación: {}", motivo_io_es(&e)),
                 ))
             }
         }
@@ -431,14 +705,13 @@ pub fn instalar_kit(
     let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let probe_json = probe_json?;
         let probe: serde_json::Value = serde_json::from_str(&probe_json)
-            .map_err(|e| PnkError::new("json", e.to_string()))?;
+            .map_err(|_| PnkError::new("json", "la ficha del kit no es JSON legible"))?;
         // La ficha del probe trae `needs`; `missing` lo calcula
         // verificar_kit y aquí no viene: leerlo rechazaba toda
         // instalación como «respuesta sin missing legible» (r49).
-        let needs = textos_estrictos(probe.get("needs")).ok_or_else(|| {
+        let missing = missing_features_json(probe.get("needs")).ok_or_else(|| {
             PnkError::new("json", "la ficha del kit trae needs que no son textos")
         })?;
-        let missing = missing_features(&needs);
         if !missing.is_empty() {
             return Err(PnkError::new(
                 "needs_newer_app",
@@ -470,7 +743,18 @@ pub fn instalar_kit(
                 "el kit no se puede instalar sobre un enlace",
             ));
         }
-        install_kit_file(&copia, dest_dir, &policy, allow_tier2)
+        // Nombres ya revisados sobre
+        // los bytes en memoria en
+        // policy_y_probe (r182-08.8) y
+        // la huella garantiza que la
+        // copia es el mismo kit:
+        // install_kit_file la releía
+        // entera (hasta 64 MB) solo
+        // para revisar_nombres_kit
+        // antes de que el vendor la
+        // lea otra vez.
+        install_kit_file_revisado(
+            &copia, dest_dir, &policy, allow_tier2)
     }));
     let _ = std::fs::remove_file(&copia);
     match resultado {
@@ -489,6 +773,21 @@ pub fn install_kit_file(
     // Antes de desempaquetar (r90): un prod.keys.txt o
     // un evil.py no quedan en el árbol instalado.
     trust::revisar_nombres_kit(&trust::read_kit(pnk_path)?)?;
+    install_kit_file_revisado(
+        pnk_path, dest_dir, policy, allow_tier2)
+}
+
+/// Instalar con los nombres ya
+/// revisados sobre los bytes en
+/// memoria (r182-08.8): sin releer
+/// el kit entero para
+/// revisar_nombres_kit.
+fn install_kit_file_revisado(
+    pnk_path: &Path,
+    dest_dir: &Path,
+    policy: &TrustPolicy,
+    allow_tier2: bool,
+) -> Result<String, PnkError> {
     to_json_string(&kit_ops::install_kit_file(
         pnk_path,
         dest_dir,
@@ -520,7 +819,7 @@ pub fn compile_profile_file(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(padre).map_err(|e| {
-        PnkError::new("io", format!("no se pudo preparar profile.bin: {e}"))
+        PnkError::new("io", format!("no se pudo preparar profile.bin: {}", motivo_io_es(&e)))
     })?;
     podar_temporales(padre, ".profile-bin-");
     // Una sola lectura acotada sin seguir enlaces y compilación
@@ -531,7 +830,7 @@ pub fn compile_profile_file(
     let bytes = {
         use std::io::Read;
         let meta = std::fs::symlink_metadata(runtime_toml).map_err(|e| {
-            PnkError::new("io", format!("no se pudo leer el perfil: {e}"))
+            PnkError::new("io", format!("no se pudo leer el perfil: {}", motivo_io_es(&e)))
         })?;
         if !meta.is_file() || meta.len() > pnk_format::MAX_MANIFEST_BYTES as u64 {
             return Err(PnkError::new(
@@ -544,7 +843,7 @@ pub fn compile_profile_file(
         // o un enlace entre medias.
         let mut archivo = crate::oldkit::abrir_sin_enlace(runtime_toml)
             .map_err(|e| {
-                PnkError::new("io", format!("no se pudo leer el perfil: {e}"))
+                PnkError::new("io", format!("no se pudo leer el perfil: {}", motivo_io_es(&e)))
             })?;
         if !archivo.metadata().is_ok_and(|m| m.is_file()) {
             return Err(PnkError::new(
@@ -557,7 +856,12 @@ pub fn compile_profile_file(
             .by_ref()
             .take(pnk_format::MAX_MANIFEST_BYTES as u64 + 1)
             .read_to_end(&mut datos)
-            .map_err(|e| PnkError::new("io", format!("no se pudo leer el perfil: {e}")))?;
+            .map_err(|e| {
+                PnkError::new(
+                    "io",
+                    format!("no se pudo leer el perfil: {}", motivo_io_es(&e)),
+                )
+            })?;
         if datos.len() > pnk_format::MAX_MANIFEST_BYTES {
             return Err(PnkError::new(
                 "size",
@@ -569,8 +873,9 @@ pub fn compile_profile_file(
     let runtime = pnk_profile::parse_runtime_toml(&bytes)?;
     let baseline = runtime.metadata.baseline;
     let bin = pnk_profile::compile_profile_bin(&runtime, baseline);
-    let hdr = pnk_profile::verify_profile_bin(&bin)
-        .map_err(|e| PnkError::new("profile", e.to_string()))?;
+    let hdr = pnk_profile::verify_profile_bin(&bin).map_err(|_| {
+        PnkError::new("profile", "el profile.bin compilado no se pudo comprobar")
+    })?;
     static SECUENCIA: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     let mut temporal = None;
@@ -592,7 +897,7 @@ pub fn compile_profile_file(
                     let _ = std::fs::remove_file(&candidata);
                     return Err(PnkError::new(
                         "io",
-                        format!("no se pudo preparar profile.bin: {e}"),
+                        format!("no se pudo preparar profile.bin: {}", motivo_io_es(&e)),
                     ));
                 }
                 temporal = Some(candidata);
@@ -602,7 +907,7 @@ pub fn compile_profile_file(
             Err(e) => {
                 return Err(PnkError::new(
                     "io",
-                    format!("no se pudo preparar profile.bin: {e}"),
+                    format!("no se pudo preparar profile.bin: {}", motivo_io_es(&e)),
                 ));
             }
         }
@@ -630,7 +935,15 @@ pub fn compile_profile_file(
             ));
         }
         std::fs::rename(&temporal, out_profile_bin)
-            .map_err(|e| PnkError::new("io", format!("profile.bin: {e}")))?;
+            .map_err(|e| {
+                PnkError::new(
+                    "io",
+                    format!(
+                        "no se pudo guardar profile.bin: {}",
+                        motivo_io_es(&e)
+                    ),
+                )
+            })?;
         // Rename hecho: profile.bin nuevo ya está puesto y
         // verificado; el fsync de la carpeta es durabilidad,
         // no motivo para devolver error con lo nuevo en su
@@ -667,6 +980,18 @@ pub fn diff_kit_impact_files(
     policy: &TrustPolicy,
 ) -> Result<String, PnkError> {
     trust::revisar_nombres_kit(&trust::read_kit(pnk_path)?)?;
+    diff_kit_impact_files_revisado(
+        pnk_path, current_pack_dir, policy)
+}
+
+/// Diferencia con los nombres ya
+/// revisados sobre los bytes en
+/// memoria (r182-08.8).
+fn diff_kit_impact_files_revisado(
+    pnk_path: &Path,
+    current_pack_dir: &Path,
+    policy: &TrustPolicy,
+) -> Result<String, PnkError> {
     to_json_string(&kit_ops::diff_kit_impact_files(
         pnk_path,
         current_pack_dir,
@@ -725,6 +1050,16 @@ pub fn diferencia_kit(pnk_path: &Path, current_pack_dir: &Path) -> Result<String
         PnkError::new("io", "no se pudo preparar la comparación del kit")
     })?;
     let huella_copia = pnk_format::sha256_hex(&bytes);
+    // Nombres sobre los bytes en
+    // memoria (r182-08.8): la
+    // diferencia releía la copia
+    // entera solo para
+    // revisar_nombres_kit. El
+    // veredicto se usa tras juzgar
+    // identidad y huella de la copia,
+    // que garantizan que es el mismo
+    // kit; mismo orden de errores.
+    let nombres = trust::revisar_nombres_kit(&bytes);
     // Los bytes ya están en la copia: soltarlos libera hasta
     // 64 MB mientras el vendor compara.
     drop(bytes);
@@ -737,7 +1072,9 @@ pub fn diferencia_kit(pnk_path: &Path, current_pack_dir: &Path) -> Result<String
             if temporal_intacto(&copia, copia_identidad)
                 && temporal_con_huella(&copia, &huella_copia)
             {
-                diff_kit_impact_files(&copia, current_pack_dir, &policy)
+                nombres?;
+                diff_kit_impact_files_revisado(
+                    &copia, current_pack_dir, &policy)
             } else {
                 Err(PnkError::new(
                     "io",
@@ -772,9 +1109,29 @@ pub fn verify_and_filter_feed_trusted(
     pubkey_hex: &str,
     installed_json: &str,
 ) -> String {
-    let trimmed = pubkey_hex.trim().to_ascii_lowercase();
+    // Sin copiar la ya recortada y en
+    // minúsculas (r184-08.8):
+    // to_ascii_lowercase copiaba la
+    // clave explícita entera en cada
+    // verificación, también en la
+    // forma normal. Misma clave.
+    let recortada = pubkey_hex.trim();
+    let trimmed: std::borrow::Cow<str> =
+        if recortada
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+        {
+            std::borrow::Cow::Owned(
+                recortada.to_ascii_lowercase(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(recortada)
+        };
     if !trimmed.is_empty() {
-        if !trust::active_feed_pubkeys_hex().contains(&trimmed) {
+        if !trust::active_feed_pubkeys_hex()
+            .iter()
+            .any(|k| k.as_str() == &*trimmed)
+        {
             return serde_json::json!({
                 "ok": false,
                 "error": "la clave del feed no está entre las de confianza activas",
@@ -788,13 +1145,19 @@ pub fn verify_and_filter_feed_trusted(
         let respuesta = verify_and_filter_feed_with_keys(
             feed_json,
             sig_hex,
-            &[trimmed.clone()],
+            // Sin clonar la clave
+            // (r183-08.2): el slice de una
+            // la toma prestada.
+            std::slice::from_ref(&trimmed),
             installed_json,
         );
         // Como la rama sin clave: si la confianza cambió
         // mientras se verificaba y la clave ya no está
         // activa, el feed no vale con la de antes.
-        if !trust::active_feed_pubkeys_hex().contains(&trimmed) {
+        if !trust::active_feed_pubkeys_hex()
+            .iter()
+            .any(|k| k.as_str() == &*trimmed)
+        {
             return serde_json::json!({
                 "ok": false,
                 "error": "la confianza del feed cambió mientras se verificaba: inténtalo otra vez",
@@ -814,7 +1177,19 @@ pub fn verify_and_filter_feed_trusted(
         let keys = trust::active_feed_pubkeys_hex();
         let respuesta =
             verify_and_filter_feed_with_keys(feed_json, sig_hex, &keys, installed_json);
-        if trust::active_feed_pubkeys_hex() == keys {
+        // Mismo Arc, mismas claves
+        // (r191-08.6): la igualdad
+        // comparaba el hex de cada clave
+        // (hasta 10 001) tras verificar,
+        // también sin cambio, que es lo
+        // normal. Si el Arc cambió manda
+        // la igualdad de siempre.
+        let claves_ahora =
+            trust::active_feed_pubkeys_hex();
+        if std::sync::Arc::ptr_eq(
+            &claves_ahora, &keys)
+            || claves_ahora == keys
+        {
             return respuesta;
         }
     }
@@ -829,10 +1204,62 @@ pub fn verify_and_filter_feed_trusted(
     .to_string()
 }
 
-fn verify_and_filter_feed_with_keys(
+/// Verifica y filtra el feed contra una confianza candidata
+/// sin activarla (r108-08.11): los documentos se juzgan
+/// contra los suelos y lo ya aceptado en el proceso, pero
+/// ACTIVE/MEMORIA no se tocan. Si el feed se rechaza, la
+/// confianza vigente sigue siendo la anterior y no hay nada
+/// que restaurar; solo si pasa, el llamador la activa con
+/// `pnk_fijar_confianza`. Documentos rechazados salen con
+/// `code: "confianza_rechazada"`, no como fallo de firma.
+pub fn verify_and_filter_feed_with_trust(
     feed_json: &str,
     sig_hex: &str,
-    keys: &[String],
+    installed_json: &str,
+    root_keys_toml: Option<&[u8]>,
+    delegations: Option<&[u8]>,
+    revocations: Option<&[u8]>,
+    min_delegations_serial: u64,
+    min_revocations_serial: u64,
+) -> String {
+    let candidata = trust::tienda_candidata(
+        root_keys_toml,
+        delegations,
+        revocations,
+        min_delegations_serial,
+        min_revocations_serial,
+    );
+    match candidata {
+        Ok(tienda) => {
+            // Compartidas por Arc
+            // (r183-08.1), como las activas.
+            let keys = tienda
+                .map(|s| s.claves_feed_hex(&trust::today_utc()))
+                .unwrap_or_default();
+            verify_and_filter_feed_with_keys(
+                feed_json,
+                sig_hex,
+                &keys,
+                installed_json,
+            )
+        }
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "code": "confianza_rechazada",
+            "error": crate::ffi::sanear_texto_error(&e.message),
+            "signature_verified": false,
+            "channel": "",
+            "generated_at": "",
+            "entries": []
+        })
+        .to_string(),
+    }
+}
+
+fn verify_and_filter_feed_with_keys<K: AsRef<str>>(
+    feed_json: &str,
+    sig_hex: &str,
+    keys: &[K],
     installed_json: &str,
 ) -> String {
     if keys.is_empty() {
@@ -849,13 +1276,18 @@ fn verify_and_filter_feed_with_keys(
     let mut last_err =
         "la firma del feed no verifica con ninguna clave de confianza activa".to_string();
     for key in keys {
-        let res =
-            feed::verify_and_evaluate_feed(feed_json, sig_hex, key, installed_json, &app_support());
+        let res = feed::verify_and_evaluate_feed(
+            feed_json,
+            sig_hex,
+            key.as_ref(),
+            installed_json,
+            &app_support(),
+        );
         if res.signature_verified {
-            return serde_json::to_string(&res).unwrap_or_else(|e| {
+            return serde_json::to_string(&res).unwrap_or_else(|_| {
                 serde_json::json!({
                     "ok": false,
-                    "error": format!("no se pudo escribir la respuesta: {e}"),
+                    "error": "no se pudo escribir la respuesta",
                     "signature_verified": false,
                     "channel": "",
                     "generated_at": "",

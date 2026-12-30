@@ -23,6 +23,9 @@
 // external linkage for mod_actions.cpp and mod_input.cpp (declared in mod_runtime_shared.h).
 
 #include <algorithm>
+#include <array> // r146 (05-5)
+#include <queue> // r146 (05-5)
+#include <unordered_map> // r146 (05-5)
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -30,6 +33,17 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <functional> // r127 (06-4): direct, not via transitive headers
+#include <mutex>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view> // r178 (05-7): BoundedForLog
+#include <atomic> // r130 (06-3): std::memory_order below, not via transitive headers
+#include <stddef.h> // r130 (06-3): size_t below, not via transitive headers
+#include <utility> // r132 (06-1): std::make_pair below, not via transitive headers
+#include <vector> // r209 (05-5): std::vector below, not via transitive headers
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -44,6 +58,21 @@
 namespace Core::Mods {
 
 namespace {
+// r178 (05-7): texto del paquete/consola sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 /// static_fields follows the method table by four pointers in every IL2CPP layout seen so far.
 constexpr s64 StaticFieldsAfterMethods = 0x20;
 /// A managed string keeps its length here and its UTF-16 characters just after.
@@ -167,6 +196,7 @@ std::string ModRuntime::DescribeGuestValue(u64 value) const {
     auto& memory = OwnerMemory();
     // A readable NUL-terminated ASCII run is the strongest signal there is.
     std::string text;
+    text.reserve(40); // r140 (05-5): el sondeo corta a 40
     for (u64 i = 0; i < 40 && AddressIsSane(value + i, 1); ++i) {
         const u8 ch = memory.Read8(value + i);
         if (ch == 0) {
@@ -209,64 +239,247 @@ bool ModRuntime::WalkList(VAddr list, const ChainHop& hop, s64 index, VAddr& out
         return false;
     }
     auto& memory = OwnerMemory();
-    if (!AddressIsSane(list + static_cast<VAddr>(hop.list_next), sizeof(u64))) {
+    // r121 (05-4): manifest offsets added raw wrapped past
+    // 2^64 (or below zero) onto another sane guest address
+    // instead of not resolving. AddGuestOffset, as the scaled
+    // hops already do.
+    VAddr next_at = list;
+    if (!AddGuestOffset(next_at, hop.list_next) || !AddressIsSane(next_at, sizeof(u64))) {
         return false;
     }
     // The distance from a node back to its object is stored in the list when the manifest does
     // not name it outright.
     s64 node_offset = hop.list_node_at;
     if (hop.list_node_at != 0) {
-        if (!AddressIsSane(list + static_cast<VAddr>(hop.list_node_at), sizeof(u32))) {
+        VAddr node_at = list;
+        if (!AddGuestOffset(node_at, hop.list_node_at) || !AddressIsSane(node_at, sizeof(u32))) {
             return false;
         }
-        node_offset = static_cast<s32>(memory.Read32(list + static_cast<VAddr>(hop.list_node_at)));
+        node_offset = static_cast<s32>(memory.Read32(node_at));
     }
     if (node_offset < 0 || node_offset > 0x1000) {
         return false;
     }
-    VAddr node = memory.Read64(list + static_cast<VAddr>(hop.list_next));
-    for (s64 k = 0; k <= index; ++k) {
+    // r146 (05-6): muestrear una lista con count=4096 e
+    // index_from_array pedía los índices 0..4095 y cada
+    // WalkList re-caminaba desde la cabeza: O(count^2/2)
+    // saltos guest por tick y point. Caché de un elemento
+    // por hilo: si el índice pedido es el siguiente del
+    // anterior, misma lista/hop/tick, se sigue desde ese
+    // nodo. El tick en la clave impide reusar nodos de un
+    // tick anterior si la lista guest cambió.
+    struct WalkCache {
+        const void* owner = nullptr;
+        VAddr list = 0;
+        s64 list_next = 0;
+        s64 node_offset = 0;
+        u64 tick = 0;
+        s64 index = -1;
+        VAddr node = 0;
+    };
+    static thread_local WalkCache walk_cache;
+    // r171 (05-2): la cabeza se leía también cuando la
+    // caché la descartaba (cada índice tras el primero);
+    // solo se lee si la caché no da el nodo siguiente.
+    VAddr node = 0;
+    s64 start_k = 0;
+    bool from_cache = false;
+    if (index > 0 && walk_cache.owner == this && walk_cache.list == list &&
+        walk_cache.list_next == hop.list_next &&
+        walk_cache.node_offset == node_offset &&
+        walk_cache.tick == tick_count &&
+        walk_cache.index == index - 1 && walk_cache.node != 0) {
+        VAddr hop_at = walk_cache.node;
+        if (AddGuestOffset(hop_at, hop.list_next) &&
+            AddressIsSane(hop_at, sizeof(u64))) {
+            node = memory.Read64(hop_at);
+            start_k = index;
+            from_cache = true;
+        }
+    }
+    if (!from_cache) {
+        node = memory.Read64(next_at);
+    }
+    for (s64 k = start_k; k <= index; ++k) {
         if (node == list || node == 0 || node < static_cast<VAddr>(node_offset)) {
             return false;
         }
         if (k == index) {
+            walk_cache = WalkCache{this, list, hop.list_next, node_offset,
+                                   tick_count, index, node};
             out = node - static_cast<VAddr>(node_offset);
             return true;
         }
-        if (!AddressIsSane(node + static_cast<VAddr>(hop.list_next), sizeof(u64))) {
+        VAddr hop_at = node;
+        if (!AddGuestOffset(hop_at, hop.list_next) || !AddressIsSane(hop_at, sizeof(u64))) {
             return false;
         }
-        node = memory.Read64(node + static_cast<VAddr>(hop.list_next));
+        node = memory.Read64(hop_at);
     }
     return false;
 }
 
 VAddr ModRuntime::ScanForU32Text(const TextScan& spec) const {
     // One codepoint per 32-bit word. Walks the game heap once; the caller caches the result.
-    auto& memory = OwnerMemory();
-    const VAddr Begin = HeapLow(), End = HeapLow() + 0x10000000ULL;
-    for (VAddr at = Begin; at < End; at += 4) {
-        if (!AddressIsSane(at, 4))
+    // r146 (05-5): el bucle anterior probaba cada candidato
+    // en cada palabra imprimible del heap de 256 MiB: con
+    // candidatos artesanales que comparten primer carácter
+    // (y heap lleno de ese carácter) el coste era
+    // posiciones x candidatos, reintentado cada 240 ticks
+    // si no aparecía. Aho-Corasick sobre las palabras:
+    // una pasada, coste lineal en el heap. Se conserva el
+    // veredicto anterior: gana la coincidencia que empieza
+    // antes y, a igual inicio, el candidato anterior en la
+    // lista; el primer carácter debe ser imprimible y cada
+    // palabra de la coincidencia debe ser sane, como antes.
+    struct Node {
+        std::unordered_map<u32, int> next;
+        int link = 0;
+        size_t best_len = 0;
+        size_t best_cand = 0;
+    };
+    std::vector<Node> nodes(1);
+    size_t max_len = 0;
+    size_t total_bytes = 0;
+    for (const auto& want : spec.candidates) {
+        total_bytes += want.size();
+    }
+    nodes.reserve(total_bytes + 1);
+    for (size_t ci = 0; ci < spec.candidates.size(); ++ci) {
+        const auto& want = spec.candidates[ci];
+        if (want.empty()) {
             continue;
-        const u32 first = memory.Read32(at);
-        if (first < 0x20 || first > 0x7E)
-            continue;
-        for (const auto& want : spec.candidates) {
-            if (want.empty() || static_cast<u32>(want[0]) != first)
-                continue;
-            bool all = true;
-            for (size_t k = 1; k < want.size(); ++k) {
-                const VAddr c = at + static_cast<u32>(k) * 4;
-                if (!AddressIsSane(c, 4) || memory.Read32(c) != static_cast<u32>(want[k])) {
-                    all = false;
-                    break;
-                }
-            }
-            if (all) {
-                LOG_INFO(Core, "DSMod: text_scan matched '{}' at {:012X}", want, at);
-                return at;
+        }
+        const u32 first = static_cast<u32>(want[0]);
+        if (first < 0x20 || first > 0x7E) {
+            continue; // antes nunca coincidía: el inicio se juzgaba imprimible
+        }
+        max_len = std::max(max_len, want.size());
+        int state = 0;
+        for (const char ch : want) {
+            const u32 key = static_cast<u32>(ch);
+            const auto it = nodes[state].next.find(key);
+            if (it == nodes[state].next.end()) {
+                const int created = static_cast<int>(nodes.size());
+                nodes[state].next.emplace(key, created);
+                nodes.emplace_back();
+                state = created;
+            } else {
+                state = it->second;
             }
         }
+        if (nodes[state].best_len < want.size() ||
+            (nodes[state].best_len == want.size() && ci < nodes[state].best_cand)) {
+            nodes[state].best_len = want.size();
+            nodes[state].best_cand = ci;
+        }
+    }
+    if (max_len == 0) {
+        LOG_WARNING(Core, "DSMod: text_scan found none of its candidates");
+        return 0;
+    }
+    // Enlaces de fallo (BFS) y mejor salida por nodo: de los
+    // candidatos que terminan en el nodo o en un sufijo suyo
+    // gana el más largo (empieza antes a igual fin) y, a
+    // igual largo, el anterior en la lista.
+    std::array<int, 128> root_next;
+    root_next.fill(-1);
+    std::queue<int> queue;
+    for (const auto& [key, child] : nodes[0].next) {
+        nodes[child].link = 0;
+        if (key < root_next.size()) {
+            root_next[key] = child;
+        }
+        queue.push(child);
+    }
+    while (!queue.empty()) {
+        const int state = queue.front();
+        queue.pop();
+        const int link = nodes[state].link;
+        if (nodes[link].best_len > nodes[state].best_len ||
+            (nodes[link].best_len == nodes[state].best_len &&
+             nodes[link].best_len > 0 &&
+             nodes[link].best_cand < nodes[state].best_cand)) {
+            nodes[state].best_len = nodes[link].best_len;
+            nodes[state].best_cand = nodes[link].best_cand;
+        }
+        for (const auto& [key, child] : nodes[state].next) {
+            /* r161 (05-2): contains+find sondaban cada
+             * nodo del fallback dos veces al construir
+             * los enlaces; un find por nodo, mismo enlace. */
+            int fallback = link;
+            auto it = nodes[fallback].next.find(key);
+            while (fallback != 0 && it == nodes[fallback].next.end()) {
+                fallback = nodes[fallback].link;
+                it = nodes[fallback].next.find(key);
+            }
+            nodes[child].link = it != nodes[fallback].next.end() ? it->second : 0;
+            queue.push(child);
+        }
+    }
+    auto& memory = OwnerMemory();
+    const VAddr Begin = HeapLow(), End = HeapLow() + 0x10000000ULL;
+    // Antes una coincidencia podía cruzar End si las
+    // palabras siguientes eran sane; se escanea ese margen.
+    const VAddr scan_end = End + static_cast<VAddr>(max_len - 1) * 4;
+    int state = 0;
+    VAddr best_at = 0;
+    size_t best_cand = 0;
+    bool have_best = false;
+    for (VAddr at = Begin; at < scan_end; at += 4) {
+        if (have_best && at > best_at + static_cast<VAddr>(max_len - 1) * 4) {
+            break; // ninguna coincidencia futura puede empezar antes o igual
+        }
+        if (!AddressIsSane(at, 4)) {
+            state = 0; // ninguna coincidencia puede abarcar una palabra no sane
+            continue;
+        }
+        const u32 word = memory.Read32(at);
+        if (state == 0) {
+            state = word < root_next.size() ? root_next[word] : -1;
+            if (state < 0) {
+                state = 0;
+                continue;
+            }
+        } else {
+            /* r161 (05-1): contains+find por palabra del
+             * escaneo (256 MiB de heap); un find por nodo
+             * visitado, mismo estado resultante. */
+            auto it = nodes[state].next.find(word);
+            while (state != 0 && it == nodes[state].next.end()) {
+                state = nodes[state].link;
+                it = nodes[state].next.find(word);
+            }
+            if (it == nodes[state].next.end()) {
+                state = word < root_next.size() && root_next[word] >= 0
+                            ? root_next[word]
+                            : 0;
+                if (state == 0) {
+                    continue;
+                }
+            } else {
+                state = it->second;
+            }
+        }
+        const Node& node = nodes[state];
+        if (node.best_len == 0) {
+            continue;
+        }
+        const VAddr start = at - static_cast<VAddr>(node.best_len - 1) * 4;
+        if (start >= End) {
+            continue; // el inicio se juzgaba dentro del heap
+        }
+        if (!have_best || start < best_at ||
+            (start == best_at && node.best_cand < best_cand)) {
+            have_best = true;
+            best_at = start;
+            best_cand = node.best_cand;
+        }
+    }
+    if (have_best) {
+        LOG_INFO(Core, "DSMod: text_scan matched '{}' at {:012X}",
+                 BoundedForLog(spec.candidates[best_cand]), best_at); // r178 (05-7)
+        return best_at;
     }
     LOG_WARNING(Core, "DSMod: text_scan found none of its candidates");
     return 0;
@@ -283,13 +496,18 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
         if (root == sequence_addresses.end() || root->second == 0) {
             return false;
         }
-        address = static_cast<VAddr>(root->second) + static_cast<VAddr>(point.chain.front());
+        address = static_cast<VAddr>(root->second);
+        if (!AddGuestOffset(address, point.chain.front())) {
+            return false;
+        }
     } else if (!point.class_name.empty()) {
         const auto slot = FindClassSlotByName(point.class_name);
         if (!slot) {
             return false;
         }
-        address += static_cast<VAddr>(*slot);
+        if (!AddGuestOffset(address, *slot)) {
+            return false;
+        }
     } else if (point.text_scan.Valid()) {
         // Found once and remembered: the scan is expensive, and the buffer keeps its address for
         // as long as the game is running.
@@ -304,20 +522,37 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
             if (last != text_scan_attempt.end() && tick_count - last->second < RetryTicks) {
                 return false;
             }
-            text_scan_attempt[&point] = tick_count;
+            /* r161 (05-3): find+operator[] re-hasheaban
+             * &point en attempt y en cache; el iterador
+             * ya hallado asigna, emplace solo si falta. */
+            if (last != text_scan_attempt.end()) {
+                last->second = tick_count;
+            } else {
+                text_scan_attempt.emplace(&point, tick_count);
+            }
             at = ScanForU32Text(point.text_scan);
             if (at == 0) {
                 return false;
             }
-            text_scan_cache[&point] = at;
+            if (cached != text_scan_cache.end()) {
+                cached->second = at; // r161 (05-3)
+            } else {
+                text_scan_cache.emplace(&point, at);
+            }
         }
-        address = at + static_cast<VAddr>(point.text_scan.offset);
+        address = at;
+        if (!AddGuestOffset(address, point.text_scan.offset)) {
+            return false;
+        }
     } else if (point.player.Valid()) {
         const auto node = FindPlayerNode(point.player);
         if (!node) {
             return false;
         }
-        address = static_cast<VAddr>(*node) + static_cast<VAddr>(point.player.pos_offset);
+        address = static_cast<VAddr>(*node);
+        if (!AddGuestOffset(address, point.player.pos_offset)) {
+            return false;
+        }
     } else if (point.array.Valid()) {
         const auto base = FindEntryArray(point.array, point.offset);
         if (!base) {
@@ -337,10 +572,13 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
             return false;
         }
         // A heap match is already absolute; adding the module base to it would land nowhere.
-        address =
-            point.find.heap ? static_cast<VAddr>(*scanned) : address + static_cast<VAddr>(*scanned);
-    } else {
-        address += static_cast<VAddr>(point.chain.front());
+        if (point.find.heap) {
+            address = static_cast<VAddr>(*scanned);
+        } else if (!AddGuestOffset(address, *scanned)) {
+            return false;
+        }
+    } else if (!AddGuestOffset(address, point.chain.front())) {
+        return false;
     }
     if (!point.hops.empty()) {
         for (const auto& hop : point.hops) {
@@ -350,8 +588,10 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
                 // object we want sits a fixed distance behind its node, and the list itself says
                 // how far. No dereference first -- the head is inside the object we are already
                 // standing on.
-                if (!WalkList(address + static_cast<VAddr>(hop.offset), hop,
-                              hop.index_from_array ? array_index : hop.index, address)) {
+                VAddr list_at = address;
+                if (!AddGuestOffset(list_at, hop.offset) ||
+                    !WalkList(list_at, hop, hop.index_from_array ? array_index : hop.index,
+                              address)) {
                     return false;
                 }
                 continue;
@@ -365,7 +605,10 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
                 if (!methods_offset) {
                     return false;
                 }
-                address += static_cast<VAddr>(*methods_offset + StaticFieldsAfterMethods);
+                if (!AddGuestOffset(address, *methods_offset) ||
+                    !AddGuestOffset(address, StaticFieldsAfterMethods)) {
+                    return false;
+                }
                 continue;
             }
             s64 index = hop.index;
@@ -389,7 +632,9 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
                 return false;
             }
         }
-        address += static_cast<VAddr>(point.offset);
+        if (!AddGuestOffset(address, point.offset)) {
+            return false;
+        }
         address_out = address;
         return true;
     }
@@ -406,10 +651,15 @@ bool ModRuntime::ResolvePoint(const DataPoint& point, VAddr& address_out, s64 ar
             if (!methods_offset) {
                 return false;
             }
-            address += static_cast<VAddr>(*methods_offset + StaticFieldsAfterMethods);
+            if (!AddGuestOffset(address, *methods_offset) ||
+                !AddGuestOffset(address, StaticFieldsAfterMethods)) {
+                return false;
+            }
             continue;
         }
-        address += static_cast<VAddr>(point.chain[i]);
+        if (!AddGuestOffset(address, point.chain[i])) {
+            return false;
+        }
     }
     {
         s64 scaled{};
@@ -480,17 +730,20 @@ s64 NormaliseToType(ValueType type, s64 value) {
     }
 }
 
-bool ModRuntime::ReadPoint(const DataPoint& point, s64& value_out, s64 array_index) const {
-    VAddr address{};
-    if (!ResolvePoint(point, address, array_index)) {
-        return false;
-    }
+// r171 (05-1): SampleState resolvía el punto para publicar
+// su dirección y ReadPoint/ReadPointText lo resolvían otra
+// vez por elemento (cadena, hops e index_bind enteros, hasta
+// el presupuesto de 262.144 por tick). La lectura va sobre la
+// dirección ya resuelta; si la primera resolución falla se
+// sigue por la vía de antes, que reintenta.
+template <typename Memory, typename Sane>
+bool ReadPointAt(const DataPoint& point, VAddr address, Memory& memory, Sane sane,
+                 s64& value_out, u32* raw_float = nullptr) {
     if (point.is_pointer) {
         value_out = static_cast<s64>(address);
         return true;
     }
-    auto& memory = OwnerMemory();
-    const auto read = [&](u64 size) { return AddressIsSane(address, size); };
+    const auto read = [&](u64 size) { return sane(address, size); };
     if (const u32 width = IntegerWidth(point.type); width != 0 && point.HasModifiers()) {
         if (!read(width)) {
             return false;
@@ -548,6 +801,9 @@ bool ModRuntime::ReadPoint(const DataPoint& point, s64& value_out, s64 array_ind
         if (!read(4))
             return false;
         const u32 raw = memory.Read32(address);
+        if (raw_float != nullptr) {
+            *raw_float = raw; // r171 (05-1): sin releerlo en SampleState
+        }
         f32 as_float{};
         std::memcpy(&as_float, &raw, sizeof(as_float));
         value_out = SaturatingToS64(as_float);
@@ -557,22 +813,22 @@ bool ModRuntime::ReadPoint(const DataPoint& point, s64& value_out, s64 array_ind
     return false;
 }
 
+
 /// Reads a string the game owns. A managed string keeps its length at +0x10 and UTF-16 characters
 /// from +0x14; the chain lands on the field holding the reference, so that is dereferenced first.
-std::optional<std::string> ModRuntime::ReadPointText(const DataPoint& point,
-                                                     s64 array_index) const {
-    VAddr address{};
-    if (!ResolvePoint(point, address, array_index) || !AddressIsSane(address, sizeof(u64))) {
+template <typename Memory, typename Sane>
+std::optional<std::string> ReadPointTextAt(const DataPoint& point, VAddr address,
+                                           Memory& memory, Sane sane) {
+    if (!sane(address, sizeof(u64))) {
         return std::nullopt;
     }
-    auto& memory = OwnerMemory();
     if (point.type == ValueType::Utf32String) {
         // The game keeps some UI labels as one codepoint per 32-bit word, inline at the address
         // rather than behind a handle -- read straight through until the terminator.
         std::string text;
         for (u32 i = 0; i < MaxTextLength; ++i) {
             const VAddr at = address + i * 4;
-            if (!AddressIsSane(at, 4))
+            if (!sane(at, 4))
                 break;
             const u32 c = memory.Read32(at);
             if (c == 0 || c < 0x20 || c > 0x7E)
@@ -585,28 +841,58 @@ std::optional<std::string> ModRuntime::ReadPointText(const DataPoint& point,
     }
     if (point.type == ValueType::CString) {
         const VAddr target = memory.Read64(address);
-        if (!AddressIsSane(target, 1)) {
+        if (!sane(target, 1)) {
             return std::nullopt;
         }
         return memory.ReadCString(target, MaxTextLength);
     }
 
     const VAddr object = memory.Read64(address);
-    if (!AddressIsSane(object, Il2CppStringChars)) {
+    if (!sane(object, Il2CppStringChars)) {
         return std::nullopt;
     }
     const u32 length = memory.Read32(object + Il2CppStringLength);
     if (length == 0 || length > MaxTextLength) {
         return std::nullopt;
     }
+    // r121 (05-5): only the header was judged sane; a corrupt
+    // length under the cap read units past the mapped object,
+    // where the UTF-32 path judges every codepoint. The whole
+    // character range must be mapped.
+    VAddr chars = object;
+    if (!AddGuestOffset(chars, Il2CppStringChars) ||
+        !sane(chars, static_cast<u64>(length) * sizeof(u16))) {
+        return std::nullopt;
+    }
     std::string text;
     text.reserve(length);
     for (u32 i = 0; i < length; ++i) {
-        const u16 unit = memory.Read16(object + Il2CppStringChars + i * sizeof(u16));
+        const u16 unit = memory.Read16(chars + i * sizeof(u16));
         // Sprite and scene names are ASCII in practice; anything else is shown as '?'.
         text.push_back(unit < 0x80 ? static_cast<char>(unit) : '?');
     }
     return text;
+}
+
+
+bool ModRuntime::ReadPoint(const DataPoint& point, s64& value_out, s64 array_index) const {
+    VAddr address{};
+    if (!ResolvePoint(point, address, array_index)) {
+        return false;
+    }
+    return ReadPointAt(point, address, OwnerMemory(),
+                       [this](VAddr at, u64 size) { return AddressIsSane(at, size); },
+                       value_out);
+}
+
+std::optional<std::string> ModRuntime::ReadPointText(const DataPoint& point,
+                                                     s64 array_index) const {
+    VAddr address{};
+    if (!ResolvePoint(point, address, array_index)) {
+        return std::nullopt;
+    }
+    return ReadPointTextAt(point, address, OwnerMemory(),
+                           [this](VAddr at, u64 size) { return AddressIsSane(at, size); });
 }
 
 void ModRuntime::SampleState(StateSnapshot& out) {
@@ -631,7 +917,20 @@ void ModRuntime::SampleState(StateSnapshot& out) {
     for (const auto& [cname, cval] : counters) {
         out.ints[counter_keys(cname)] = cval;
     }
+    // r146 (05-3): points acotados a 4096 (r145) y count a
+    // 4096 por point, pero el producto no: 4096 points
+    // mínimos con count=4096 muestreaban 16,7M elementos
+    // por tick, cada uno resolviendo cadena y escribiendo
+    // en los mapas del snapshot (cuelgue/bad_alloc).
+    // Presupuesto total de elementos por tick; cota
+    // defensiva nueva, no verificada contra el paquete
+    // legítimo mayor. Al agotarse, el resto no se muestrea
+    // en este tick.
+    size_t sample_budget = 262144;
     for (const auto& [name, point] : manifest.points) {
+        if (sample_budget == 0) {
+            break;
+        }
         // A plain point is an array of one, so both kinds go through the same loop. How many
         // elements can itself be a reading -- an inventory's length is not known in advance.
         s64 count = std::max<s64>(1, point.count);
@@ -641,28 +940,49 @@ void ModRuntime::SampleState(StateSnapshot& out) {
             }
         }
         for (s64 i = 0; i < count; ++i) {
+            if (sample_budget == 0) {
+                break;
+            }
+            --sample_budget;
             const std::string& key = point.count > 1 || !point.count_bind.empty()
                                           ? element_keys(name, static_cast<size_t>(i))
                                           : name;
             VAddr address{};
-            out.addresses[key] = ResolvePoint(point, address, i) ? address : 0;
+            const bool resolved = ResolvePoint(point, address, i); // r171 (05-1)
+            out.addresses[key] = resolved ? address : 0;
+            const auto sane = [this](VAddr at, u64 size) {
+                return AddressIsSane(at, size);
+            };
             if (point.type == ValueType::Utf16String || point.type == ValueType::CString ||
                 point.type == ValueType::Utf32String) {
-                if (const auto text = ReadPointText(point, i)) {
+                const auto text = resolved
+                                      ? ReadPointTextAt(point, address, OwnerMemory(), sane)
+                                      : ReadPointText(point, i);
+                if (text) {
                     out.texts[key] = *text;
                 }
                 continue;
             }
             s64 value{};
-            if (ReadPoint(point, value, i)) {
+            u32 raw_float = 0;
+            const bool read_ok =
+                resolved ? ReadPointAt(point, address, OwnerMemory(), sane, value,
+                                       &raw_float)
+                         : ReadPoint(point, value, i);
+            if (read_ok) {
                 out.ints[key] = value;
                 if (key == manifest.gameplay_point && value > 0 && value < 10000) {
                     last_read_gameplay_signal = static_cast<f32>(value);
                 }
                 // A float point keeps its fraction. Truncating a position held in metres to whole
                 // metres quantises a map marker to visible steps.
-                if (point.type == ValueType::F32 && AddressIsSane(address, 4)) {
-                    const u32 raw = OwnerMemory().Read32(address);
+                if (point.type == ValueType::F32 && resolved &&
+                    AddressIsSane(address, 4)) {
+                    // r171 (05-1): el raw ya leído, sin otra lectura
+                    // guest (un punto puntero no lo lee: como antes).
+                    const u32 raw = point.is_pointer
+                                        ? OwnerMemory().Read32(address)
+                                        : raw_float;
                     f32 exact{};
                     std::memcpy(&exact, &raw, sizeof(exact));
                     out.floats[key] = exact;
@@ -689,70 +1009,172 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
         for (size_t i = 0; i < list.size(); ++i) {
             derived_index[list[i].name] = i;
         }
+        // r146 (05-7): el orden se calculaba con pasadas que
+        // re-buscaban cada dependencia por nombre (hash) en
+        // cada pasada: con 4096 derived en cadena inversa
+        // eran ~16M búsquedas hash solo para ordenar, una
+        // vez por lista. Dependencias precalculadas como
+        // índices una sola vez; mismas pasadas y mismo
+        // orden resultante, comprobando enteros.
+        std::vector<std::vector<size_t>> order_deps(list.size());
+        const auto add_dep = [&](size_t i, const std::string& src) {
+            const auto it = derived_index.find(src);
+            if (it != derived_index.end() && it->second != i) {
+                order_deps[i].push_back(it->second);
+            }
+        };
+        for (size_t i = 0; i < list.size(); ++i) {
+            const DerivedPoint& d = list[i];
+            if (!d.select.empty()) {
+                add_dep(i, d.select);
+                if (!d.select_then.empty()) {
+                    add_dep(i, d.select_then);
+                }
+                if (!d.select_else.empty()) {
+                    add_dep(i, d.select_else);
+                }
+            } else if (!d.hold_last_nonzero.empty()) {
+                add_dep(i, d.hold_last_nonzero);
+                if (!d.hold_gate.empty()) {
+                    add_dep(i, d.hold_gate);
+                }
+            } else if (!d.cmp_op.empty()) {
+                if (!d.cmp_a.is_const) {
+                    add_dep(i, d.cmp_a.name);
+                }
+                if (!d.cmp_b.is_const) {
+                    add_dep(i, d.cmp_b.name);
+                }
+            } else if (!d.nonzero_sources.empty()) {
+                for (const auto& src : d.nonzero_sources) {
+                    add_dep(i, src);
+                }
+            } else if (!d.countdown_now.empty()) {
+                if (!d.countdown_target.is_const) {
+                    add_dep(i, d.countdown_target.name);
+                }
+                add_dep(i, d.countdown_now);
+            } else if (d.expr_program) {
+                for (const auto& ref : d.expr_program->refs) {
+                    add_dep(i, ref);
+                }
+            } else {
+                for (const auto& term : d.terms) {
+                    add_dep(i, term.first);
+                }
+            }
+        }
         derived_order.clear();
         derived_order.reserve(list.size());
         derived_done.assign(list.size(), 0);
-        for (size_t pass = 0; pass <= list.size(); ++pass) {
-            bool left = false;
-            for (size_t i = 0; i < list.size(); ++i) {
-                if (derived_done[i] != 0) {
+        // r148 (05-7): las pasadas reescaneaban lista ×
+        // dependencias; una cadena inversa con muchas
+        // dependencias por entrada lo hacía cuadrático al
+        // construir el orden. Mismo orden sin reescanear: la
+        // pasada de i es max sobre deps de pasada(dep) más 1
+        // si dep va después de i (en esa pasada i ya se
+        // escaneó); quien está en un ciclo o depende de uno
+        // sale forzado al final, en orden de índice, como la
+        // última pasada. DFS iterativo: la cadena puede ser
+        // tan larga como la lista.
+        {
+            const size_t n = list.size();
+            std::vector<size_t> pass_no(n, 0);
+            std::vector<char> state(n, 0); // 0 sin ver, 1 en pila, 2 hecho, 3 forzado
+            struct Frame {
+                size_t i;
+                size_t next_dep;
+                size_t best;
+                bool forced;
+            };
+            std::vector<Frame> stack;
+            for (size_t root = 0; root < n; ++root) {
+                if (state[root] != 0) {
                     continue;
                 }
-                const DerivedPoint& d = list[i];
-                const auto waits = [&](const std::string& src) {
-                    const auto it = derived_index.find(src);
-                    return it != derived_index.end() && it->second != i &&
-                           derived_done[it->second] == 0;
-                };
-                bool wait = false;
-                if (!d.select.empty()) {
-                    wait = waits(d.select) || (!d.select_then.empty() && waits(d.select_then)) ||
-                           (!d.select_else.empty() && waits(d.select_else));
-                } else if (!d.hold_last_nonzero.empty()) {
-                    wait =
-                        waits(d.hold_last_nonzero) || (!d.hold_gate.empty() && waits(d.hold_gate));
-                } else if (!d.cmp_op.empty()) {
-                    wait = (!d.cmp_a.is_const && waits(d.cmp_a.name)) ||
-                           (!d.cmp_b.is_const && waits(d.cmp_b.name));
-                } else if (!d.nonzero_sources.empty()) {
-                    for (const auto& src : d.nonzero_sources) {
-                        wait = wait || waits(src);
+                state[root] = 1;
+                stack.push_back({root, 0, 0, false});
+                while (!stack.empty()) {
+                    Frame& frame = stack.back();
+                    const size_t i = frame.i;
+                    if (frame.next_dep < order_deps[i].size()) {
+                        const size_t dep = order_deps[i][frame.next_dep++];
+                        if (state[dep] == 2) {
+                            frame.best = std::max(frame.best,
+                                                  pass_no[dep] + (dep > i ? 1 : 0));
+                        } else if (state[dep] == 3 || state[dep] == 1) {
+                            frame.forced = true; // ciclo o depende de uno
+                        } else {
+                            state[dep] = 1;
+                            stack.push_back({dep, 0, 0, false});
+                        }
+                        continue;
                     }
-                } else if (!d.countdown_now.empty()) {
-                    wait = (!d.countdown_target.is_const && waits(d.countdown_target.name)) ||
-                           waits(d.countdown_now);
-                } else if (d.expr_program) {
-                    // An expression may name derived values declared after it: like every other
-                    // form it waits for them (topological), so declaration order does not matter.
-                    for (const auto& ref : d.expr_program->refs) {
-                        wait = wait || waits(ref);
-                    }
-                } else {
-                    for (const auto& term : d.terms) {
-                        wait = wait || waits(term.first);
+                    pass_no[i] = frame.best;
+                    state[i] = frame.forced ? 3 : 2;
+                    const bool forced = frame.forced;
+                    stack.pop_back();
+                    if (!stack.empty()) {
+                        Frame& parent = stack.back();
+                        if (forced) {
+                            parent.forced = true;
+                        } else {
+                            parent.best = std::max(
+                                parent.best, pass_no[i] + (i > parent.i ? 1 : 0));
+                        }
                     }
                 }
-                if (wait && pass < list.size()) {
-                    left = true;
-                    continue;
+            }
+            std::vector<u32> acyclic;
+            acyclic.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (state[i] == 2) {
+                    acyclic.push_back(static_cast<u32>(i));
+                }
+            }
+            std::sort(acyclic.begin(), acyclic.end(), [&](u32 a, u32 b) {
+                return pass_no[a] != pass_no[b] ? pass_no[a] < pass_no[b] : a < b;
+            });
+            derived_order.insert(derived_order.end(), acyclic.begin(), acyclic.end());
+            for (size_t i = 0; i < n; ++i) {
+                if (state[i] == 3) {
+                    derived_order.push_back(static_cast<u32>(i));
                 }
                 derived_done[i] = 1;
-                derived_order.push_back(static_cast<u32>(i));
-            }
-            if (!left) {
-                break;
             }
         }
         derived_order_list = list.data();
         derived_order_size = list.size();
         // Which values the post-tap pass must recompute.
-        derived_volatile.assign(list.size(), 0);
+        // r134 (06-6): reserva+push_back; assign ponia a cero
+        // las marcas que el bucle sobrescribe enteras.
+        derived_volatile.clear();
+        derived_volatile.reserve(list.size());
         const auto is_volatile_key = [](const std::string& name) {
             // The runtime 16 clock keys and the runtime 21 device / perf keys are published
             // before the first pass and do not change between the two: reading them does not
             // make a value volatile.
-            return (name.starts_with('@') && !IsClockKey(name) && !IsHostValueKey(name)) ||
-                   name.starts_with("view_custom:");
+            // r162 (05-10): reloj (c/g) y host (d/p/s) se
+            // probaban ambos por nombre derivado; la
+            // segunda letra deja un solo juez, y un nombre
+            // con @ nunca es view_custom:.
+            if (name.starts_with('@')) {
+                if (name.size() < 2) {
+                    return true;
+                }
+                switch (name[1]) {
+                case 'c':
+                case 'g':
+                    return !IsClockKey(name);
+                case 'd':
+                case 'p':
+                case 's':
+                    return !IsHostValueKey(name);
+                default:
+                    return true;
+                }
+            }
+            return name.starts_with("view_custom:");
         };
         for (size_t i = 0; i < list.size(); ++i) {
             const DerivedPoint& d = list[i];
@@ -763,17 +1185,28 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
                        is_volatile_key(d.hold_gate) ||
                        (!d.cmp_a.is_const && is_volatile_key(d.cmp_a.name)) ||
                        (!d.cmp_b.is_const && is_volatile_key(d.cmp_b.name));
-            for (const auto& src : d.nonzero_sources)
-                vol = vol || is_volatile_key(src);
-            for (const auto& term : d.terms)
-                vol = vol || is_volatile_key(term.first);
-            vol = vol || (!d.countdown_target.is_const && is_volatile_key(d.countdown_target.name)) ||
-                  is_volatile_key(d.countdown_now);
-            if (d.expr_program) {
-                for (const auto& ref : d.expr_program->refs)
-                    vol = vol || is_volatile_key(ref);
+            // r181 (05-10): is_volatile_key es pura; con
+            // vol cierto el resto no cambia la marca.
+            for (const auto& src : d.nonzero_sources) {
+                if (vol) break;
+                vol = is_volatile_key(src);
             }
-            derived_volatile[i] = vol ? 1 : 0;
+            for (const auto& term : d.terms) {
+                if (vol) break;
+                vol = is_volatile_key(term.first);
+            }
+            if (!vol) {
+                vol = (!d.countdown_target.is_const &&
+                       is_volatile_key(d.countdown_target.name)) ||
+                      is_volatile_key(d.countdown_now);
+            }
+            if (!vol && d.expr_program) {
+                for (const auto& ref : d.expr_program->refs) {
+                    if (vol) break;
+                    vol = is_volatile_key(ref);
+                }
+            }
+            derived_volatile.push_back(vol ? 1 : 0); // r134 (06-6)
         }
         // A value computed from a volatile derived value is volatile itself. Every derived-typed
         // source the evaluation reads must count here, not only the ones the ordering waits on.
@@ -807,16 +1240,35 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
                     one(ref);
             }
         };
-        for (bool changed = true; changed;) {
-            changed = false;
+        // r146 (05-7): la propagación anterior re-escaneaba
+        // la lista entera (con búsqueda hash por fuente) en
+        // cada pasada hasta que nada cambiaba: miles de
+        // pasadas con una cadena inversa. Adyacencia inversa
+        // una vez y BFS desde los volátiles; el conjunto
+        // final es el mismo.
+        {
+            std::vector<std::vector<size_t>> dependents(list.size());
             for (size_t i = 0; i < list.size(); ++i) {
-                if (derived_volatile[i] != 0)
-                    continue;
-                bool vol = false;
-                all_derived_sources(i, [&](size_t j) { vol = vol || derived_volatile[j] != 0; });
-                if (vol) {
-                    derived_volatile[i] = 1;
-                    changed = true;
+                all_derived_sources(i, [&](size_t j) {
+                    if (j != i) {
+                        dependents[j].push_back(i);
+                    }
+                });
+            }
+            std::vector<size_t> stack;
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (derived_volatile[i] != 0) {
+                    stack.push_back(i);
+                }
+            }
+            while (!stack.empty()) {
+                const size_t j = stack.back();
+                stack.pop_back();
+                for (const size_t i : dependents[j]) {
+                    if (derived_volatile[i] == 0) {
+                        derived_volatile[i] = 1;
+                        stack.push_back(i);
+                    }
                 }
             }
         }
@@ -844,6 +1296,13 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
         snapshot.floats[name] = v;
         snapshot.ints[name] = static_cast<s64>(std::clamp(v, -9.2e18, 9.2e18));
     };
+    // r227 (05-2): presupuesto total de escaneos any_eq por
+    // pasada, como el de muestreo de r146: 4096 derived con
+    // count 4097 eran 16,7M busquedas por pasada aunque cada
+    // count ya este topado. Al agotarse, ese derived no se
+    // publica en esta pasada (ausente, como un elemento que
+    // falta), no un parcial falso.
+    s64 any_eq_budget = 262144;
     for (const u32 i : derived_order) {
         if (volatile_only && derived_volatile[i] == 0) {
             // Inputs of a non-volatile value have not changed since this tick's first pass, so its
@@ -853,6 +1312,10 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
         {
             const DerivedPoint& d = list[i];
             if (!d.any_eq_array.empty()) {
+                if (d.any_eq_count > any_eq_budget) {
+                    continue;
+                }
+                any_eq_budget -= std::max<s64>(d.any_eq_count, 0);
                 // How many elements of an array point equal the value (missing element = missing).
                 s64 hits = 0;
                 bool missing = d.any_eq_count <= 0;
@@ -884,7 +1347,13 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
                 const auto gate = d.hold_gate.empty() ? src : lookup(d.hold_gate);
                 const auto held = derived_held.find(d.name);
                 if (src && gate && *gate != 0.0) {
-                    derived_held[d.name] = *src;
+                    // r161 (05-5): find+operator[] por derived
+                    // retenido y tick; asigna el iterador.
+                    if (held != derived_held.end()) {
+                        held->second = *src;
+                    } else {
+                        derived_held.emplace(d.name, *src);
+                    }
                     publish(d.name, *src);
                 } else if (held != derived_held.end()) {
                     publish(d.name, held->second);
@@ -906,18 +1375,26 @@ void ModRuntime::EvaluateDerived(StateSnapshot& snapshot, bool volatile_only) {
                 if (a && b) {
                     constexpr f64 Eps = 1e-6;
                     bool result = false;
-                    if (d.cmp_op == "eq") {
-                        result = std::fabs(*a - *b) < Eps;
-                    } else if (d.cmp_op == "ne") {
-                        result = std::fabs(*a - *b) >= Eps;
-                    } else if (d.cmp_op == "ge") {
-                        result = *a >= *b - Eps;
-                    } else if (d.cmp_op == "gt") {
-                        result = *a > *b + Eps;
-                    } else if (d.cmp_op == "le") {
-                        result = *a <= *b + Eps;
-                    } else if (d.cmp_op == "lt") {
-                        result = *a < *b - Eps;
+                    /* r161 (05-4): seis comparaciones de
+                     * cadena por derived y tick; los seis
+                     * operadores son de dos letras y el
+                     * par las decide, otro texto da false
+                     * como antes. */
+                    if (d.cmp_op.size() == 2) {
+                        const char c0 = d.cmp_op[0], c1 = d.cmp_op[1];
+                        if (c0 == 'e' && c1 == 'q') {
+                            result = std::fabs(*a - *b) < Eps;
+                        } else if (c0 == 'n' && c1 == 'e') {
+                            result = std::fabs(*a - *b) >= Eps;
+                        } else if (c0 == 'g' && c1 == 'e') {
+                            result = *a >= *b - Eps;
+                        } else if (c0 == 'g' && c1 == 't') {
+                            result = *a > *b + Eps;
+                        } else if (c0 == 'l' && c1 == 'e') {
+                            result = *a <= *b + Eps;
+                        } else if (c0 == 'l' && c1 == 't') {
+                            result = *a < *b - Eps;
+                        }
                     }
                     publish(d.name, result ? 1.0 : 0.0);
                 }
@@ -1165,7 +1642,34 @@ std::optional<s64> ModRuntime::FindEntryArray(const ArrayFind& spec, s64 value_o
     }
     const auto key = std::make_pair(spec.vtable, spec.stride);
     if (const auto cached = entry_array_cache.find(key); cached != entry_array_cache.end()) {
-        return cached->second == 0 ? std::nullopt : std::optional<s64>{cached->second};
+        if (cached->second == 0) {
+            return std::nullopt;
+        }
+        // r221 (05-2): la direccion cacheada se servia sin
+        // revalidar: un array liberado y reusado por otros
+        // datos (ABA) seguia leyendose como inventario, y la
+        // clave (vtable, stride) no lleva min_run, asi que
+        // una corrida corta cacheada por otro point servia a
+        // uno que exige mas. Se revalida la corrida entera
+        // que el barrido exigio; si ya no esta, fuera y a
+        // barrer de nuevo desde el principio.
+        const VAddr start = static_cast<VAddr>(cached->second);
+        const u64 vtable = main_region_begin + static_cast<u64>(spec.vtable);
+        auto& memory = OwnerMemory();
+        int length = 0;
+        while (length < 256 && length < spec.min_run &&
+               AddressIsSane(start + length * spec.stride, 8) &&
+               memory.Read64(start + length * spec.stride) == vtable) {
+            ++length;
+        }
+        const bool first = !(AddressIsSane(start - spec.stride, 8) &&
+                             memory.Read64(start - spec.stride) == vtable);
+        if (length >= spec.min_run && first) {
+            return cached->second;
+        }
+        entry_array_cache.erase(cached);
+        entry_array_cursor[key] = HeapLow();
+        entry_array_swept_tick.erase(key);
     }
     // This is called from point resolution, which runs every frame from boot, so the sweep must
     // not be a gigabyte in one go. It used to be, guarded by an InGameplay() gate -- and that
@@ -1184,7 +1688,14 @@ std::optional<s64> ModRuntime::FindEntryArray(const ArrayFind& spec, s64 value_o
     if (swept != entry_array_swept_tick.end() && tick_count - swept->second < 2) {
         return std::nullopt; // at most one slice every other frame, per key
     }
-    entry_array_swept_tick[key] = tick_count;
+    // r186 (05-9): find y operator[] hasheaban la
+    // clave dos veces por barrido; el iterador
+    // basta si ya estaba, inserción si no.
+    if (swept != entry_array_swept_tick.end()) {
+        swept->second = tick_count;
+    } else {
+        entry_array_swept_tick[key] = tick_count;
+    }
     auto& cursor = entry_array_cursor[key];
     if (cursor < HeapBegin || cursor >= HeapEnd) {
         cursor = HeapBegin;
@@ -1509,10 +2020,10 @@ void ModRuntime::ApplyEnforceRules(const StateSnapshot& snapshot) {
         // ahead of the polled sequences.
         const auto it = manifest.actions.find(dev.cmd_action);
         if (it == manifest.actions.end()) {
-            LOG_INFO(Core, "DSMod action '{}': no such action", dev.cmd_action);
+            LOG_INFO(Core, "DSMod action '{}': no such action", BoundedForLog(dev.cmd_action)); // r178 (05-7)
             dev.cmd_action.clear();
         } else if (call_state == CallState::Idle && (!dev.cmd_action_ingame || last_in_game != 0)) {
-            LOG_INFO(Core, "DSMod action '{}': running", dev.cmd_action);
+            LOG_INFO(Core, "DSMod action '{}': running", BoundedForLog(dev.cmd_action)); // r178 (05-7)
             RunAction(it->second, snapshot);
             dev.cmd_action.clear();
         }

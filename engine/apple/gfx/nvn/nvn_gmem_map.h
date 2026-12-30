@@ -135,7 +135,7 @@ static inline void nvn_gmem_plan(
     uint32_t after_l1 = (uint32_t)(p->l1_word_off + p->l1_words);
     p->l2_pad_words = (4u - (after_l1 & 3u)) & 3u;
     p->l2_word_off = after_l1 + (uint32_t)p->l2_pad_words;
-    p->l2_words = (size_t)(1u + p->l2_blocks) * NVN_GMEM_BLK_WORDS;
+    p->l2_words = ((size_t)1 + p->l2_blocks) * NVN_GMEM_BLK_WORDS;   /* r134 (03-3): 1u+blocks envolvia a 0 con blocks=UINT32_MAX */
     p->total_words = p->l1_words + p->l2_pad_words + p->l2_words;
     if ((uint64_t)p->l1_word_off + p->l1_words + p->l2_pad_words > UINT32_MAX) { p->l1l2_valid = 0; if (nr) p->need_radix = 1; }   // r33: l2_word_off wrapped onto the header/entries
 }
@@ -153,11 +153,15 @@ static inline void nvn_gmem_fill(
     uint32_t hdr12[DMSH_GMEM_HDR_WORDS],
     uint32_t *tail)
 {
+    if (hdr12) memset(hdr12, 0, DMSH_GMEM_HDR_WORDS * sizeof(uint32_t));   /* r196 (03-6): la guarda salia con la cabecera del fill anterior */
     if (!p || !hdr12 || !tail || (nr && !ranges)) return;   // r33
-    memset(hdr12, 0, DMSH_GMEM_HDR_WORDS * sizeof(uint32_t));
-    if (p->l1_ncells > (NVN_GMEM_MAX_SPAN >> NVN_GMEM_L1_SHIFT) || p->l2_pad_words > 3 ||
+    /* r143 (03-8): l2_blocks sin cota: un plan forjado coherente en
+     * l2_words/total pasaba y el memset de abajo salia del tail.
+     * El plan real nunca pasa de un bloque por celda L1 (el bloque
+     * compartido cubre celdas enteras, los parciales son por celda). */
+    if (p->l1_ncells > (NVN_GMEM_MAX_SPAN >> NVN_GMEM_L1_SHIFT) || p->l2_blocks > p->l1_ncells || p->l2_pad_words > 3 ||
         p->l1_words != (p->l1_ncells ? (size_t)p->l1_ncells : 1u) ||
-        p->l2_words != (size_t)(1u + p->l2_blocks) * NVN_GMEM_BLK_WORDS ||
+        p->l2_words != ((size_t)1 + p->l2_blocks) * NVN_GMEM_BLK_WORDS ||   /* r134 (03-3): idem, la validacion aceptaba el plan forjado con l2_words=0 y fill escribia pasado el tail */
         p->total_words != p->l1_words + p->l2_pad_words + p->l2_words ||
         (p->l1l2_valid && p->l1_span != ((uint64_t)p->l1_ncells << NVN_GMEM_L1_SHIFT))) return;   // a plan fill cannot trust: header zeroed, tail untouched
     memset(tail, 0, p->total_words * sizeof(uint32_t));
@@ -259,7 +263,7 @@ static inline void nvn_gmem_fill(
 }
 
 static inline uint32_t nvn_gmem_radix_alloc(uint32_t **rad, size_t *len, size_t *cap, uint32_t radix_base_word) {
-    if (!rad || !len || !cap || *len > *cap || *len > UINT32_MAX - 512u || radix_base_word > UINT32_MAX - (uint32_t)*len - 512u) return 0;   // r33: offsets are u32 words; wrapping aliased the root
+    if (!rad || !len || !cap || (*cap && !*rad) || *len > *cap || *len > UINT32_MAX - 512u || radix_base_word > UINT32_MAX - (uint32_t)*len - 512u) return 0;   // r33: offsets are u32 words; wrapping aliased the root; r194 (03-4): cap>0 con rad NULL memseteaba NULL sin pasar por realloc
     if (*len + 512 > *cap) {
         size_t ncap = *cap ? *cap * 2 : 4096;
         if (*cap > SIZE_MAX / 2) return 0;
@@ -337,7 +341,8 @@ static inline uint32_t *nvn_gmem_radix_build(
             if (!slot) {
                 rad[l2_pos] = 0x80000000u | (uint32_t)k;
             } else if (slot & 0x80000000u) {
-                uint32_t prev_k = slot & (uint32_t)(DMSH_GMEM_MAP_ENTRIES - 1);
+                uint32_t prev_k = slot & 0x7fffffffu;   /* r109: la mascara ENTRIES-1 solo vale si ENTRIES es potencia de dos; sin el bit de hoja, k entero */
+                if (prev_k >= (uint32_t)n_entries) { free(rad); return NULL; }
                 uint32_t l3_w = nvn_gmem_radix_alloc(&rad, &rlen, &rcap, radix_base_word);
                 if (!l3_w) { free(rad); return NULL; }
                 rad[l2_pos] = l3_w;

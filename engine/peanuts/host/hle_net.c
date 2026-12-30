@@ -10,12 +10,91 @@
 /* r94: guest out-pointers in this file were written in place: one at a
  * page end (or read-only) crashed the host instead of failing the call.
  * Copy out through plat_mem_write; 1 when the whole value landed. */
+#define NET_LOG(...) do { static _Atomic unsigned said_; if (atomic_load_explicit(&said_, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said_, 1, memory_order_relaxed) < 8) LOG(__VA_ARGS__); } while (0)   /* r162 (04-6/04-7): aviso/log por llamada guest acotado a 8 por sitio */
 static int sk_out(void *dst, const void *src, size_t n) { return dst && !plat_mem_write((uint64_t)(uintptr_t)dst, src, n); }
+/* r131 (04-6): los buffers/sockaddr/opts guest pasaban tal cual al
+ * modulo vendor coop (recvfrom/sendto/bind/connect/sockopt/ioctl en
+ * hle_net y hle_offline): el modulo los leia/escribia en sitio y un
+ * puntero corto/desmapeado tumbaba el host. Staging host acotado;
+ * ilegible = -EFAULT del vendor, sin tocar el socket. Cotas solo
+ * ante tamanos abusivos (datagrama maximo 65507). */
+#define COOP_STAGE_MAX (1u << 20)
+int dm_coop_send_guest(int s, const void *b, unsigned long n, int f, const void *a, unsigned al) {
+    if (n > COOP_STAGE_MAX || al > 256) return -14;
+    uint8_t *hb = malloc(n ? n : 1); uint8_t ha[256];
+    if (!hb) return -14;
+    if ((n && plat_mem_read((uint64_t)(uintptr_t)b, hb, n)) || (al && plat_mem_read((uint64_t)(uintptr_t)a, ha, al))) { free(hb); return -14; }
+    int r = coop_vnet_sendto(dm_coop_node(), s, hb, n, f, al ? ha : NULL, al);
+    free(hb); return r;
+}
+int dm_coop_recv_guest(int s, void *b, unsigned long n, int f, void *a, unsigned *al) {
+    unsigned long cap = n > COOP_STAGE_MAX ? COOP_STAGE_MAX : n;
+    unsigned hal = 0; uint8_t ha[256];
+    if (al && plat_mem_read((uint64_t)(uintptr_t)al, &hal, sizeof hal)) return -14;
+    if (hal > sizeof ha) hal = sizeof ha;
+    uint8_t *hb = malloc(cap ? cap : 1);
+    if (!hb) return -14;
+    unsigned hal2 = hal;
+    int r = coop_vnet_recvfrom(dm_coop_node(), s, hb, cap, f, a ? ha : NULL, al ? &hal2 : NULL);
+    if (r > 0 && plat_mem_write((uint64_t)(uintptr_t)b, hb, (size_t)r)) r = -14;
+    if (r >= 0 && a && hal2 && plat_mem_write((uint64_t)(uintptr_t)a, ha, hal2 < hal ? hal2 : hal)) r = -14;
+    if (r >= 0 && al && plat_mem_write((uint64_t)(uintptr_t)al, &hal2, sizeof hal2)) r = -14;
+    free(hb); return r;
+}
+int dm_coop_sa_in_guest(int s, const void *a, unsigned n, int connect_) {
+    if (n > 256) return -14;
+    uint8_t ha[256];
+    if (n && plat_mem_read((uint64_t)(uintptr_t)a, ha, n)) return -14;
+    return connect_ ? coop_vnet_connect(dm_coop_node(), s, ha, n) : coop_vnet_bind(dm_coop_node(), s, ha, n);
+}
+int dm_coop_sa_out_guest(int s, void *a, unsigned *n, int peer) {
+    unsigned hn = 0; uint8_t ha[256];
+    if (n && plat_mem_read((uint64_t)(uintptr_t)n, &hn, sizeof hn)) return -14;
+    if (hn > sizeof ha) hn = sizeof ha;
+    unsigned hn2 = hn;
+    int r = peer ? coop_vnet_getpeername(dm_coop_node(), s, ha, &hn2) : coop_vnet_getsockname(dm_coop_node(), s, ha, &hn2);
+    if (r >= 0 && a && hn2 && plat_mem_write((uint64_t)(uintptr_t)a, ha, hn2 < hn ? hn2 : hn)) return -14;
+    if (r >= 0 && n && plat_mem_write((uint64_t)(uintptr_t)n, &hn2, sizeof hn2)) return -14;
+    return r;
+}
+int dm_coop_setopt_guest(int s, int l, int o, const void *v, unsigned n) {
+    if (n > 65536) return -14;
+    uint8_t *hv = malloc(n ? n : 1);
+    if (!hv) return -14;
+    if (n && plat_mem_read((uint64_t)(uintptr_t)v, hv, n)) { free(hv); return -14; }
+    int r = coop_vnet_setsockopt(dm_coop_node(), s, l, o, hv, n);
+    free(hv); return r;
+}
+int dm_coop_getopt_guest(int s, int l, int o, void *v, unsigned *n) {
+    unsigned hn = 0;
+    if (n && plat_mem_read((uint64_t)(uintptr_t)n, &hn, sizeof hn)) return -14;
+    if (hn > 65536) hn = 65536;
+    uint8_t *hv = malloc(hn ? hn : 1);
+    if (!hv) return -14;
+    unsigned hn2 = hn;
+    int r = coop_vnet_getsockopt(dm_coop_node(), s, l, o, hv, &hn2);
+    if (r >= 0 && v && hn2 && plat_mem_write((uint64_t)(uintptr_t)v, hv, hn2 < hn ? hn2 : hn)) r = -14;
+    if (r >= 0 && n && plat_mem_write((uint64_t)(uintptr_t)n, &hn2, sizeof hn2)) r = -14;
+    free(hv); return r;
+}
+int dm_coop_ioctl_guest(int s, uint32_t req, void *d) {
+    uint32_t hd = 0;
+    if (d && plat_mem_read((uint64_t)(uintptr_t)d, &hd, sizeof hd)) return -14;
+    int r = coop_vnet_ioctl(dm_coop_node(), s, req, d ? &hd : NULL);
+    if (r >= 0 && d && plat_mem_write((uint64_t)(uintptr_t)d, &hd, sizeof hd)) return -14;
+    return r;
+}
 
-HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; return RES_OK; }
+
+/* r127 (04-9): Initialize aceptaba cfg nulo y la interna cualquier n con
+ * RES_OK. cfg debe existir y ser legible; n es un tamano/cuenta del
+ * servicio: negativo o cero no inicializa nada. */
+HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) {
+    uint64_t w; return cfg && !plat_mem_read((uint64_t)(uintptr_t)cfg, &w, sizeof w) ? RES_OK : RES_FAIL;
+}
 // SDK 21 (Star Fox) inlines nn::socket::Initialize(const Config &) into the game, and the service connection is this call
-HLE_FORCE("_ZN2nn6socket8internal10InitializeEi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_InitializeInternal, int n) { (void)n; return RES_OK; }
-HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn6socket8internal10InitializeEi", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_InitializeInternal, int n) { return n > 0 ? RES_OK : RES_FAIL; }
+HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { NET_LOG("[RED] nifm::Initialize: offline on the host, no network management session"); return RES_OK; }   /* r186 (04-9): exito mudo offline */
 // The request is asynchronous on Horizon: SubmitNetworkRequest only hands it to the nifm service, and IsNetworkRequestOnHold stays true until the service has evaluated it, so a query
 // right after the submission finds it on hold. Pikmin 4 (Unreal Engine 4.26, main+0x203f3b0) relies on that: it starts its BCAT thread, whose Run (main+0x203f510) sets its status
 // to 2, submits, waits while on hold and sets 6 (done, offline), and only then stores status 1 itself; answered at once, a thread that ran first finished before that store, the 1 stayed,
@@ -42,15 +121,23 @@ HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: unavailable; in local n
     int r = atomic_load(&g_nifm_local) && dm_coop_node() != NULL; if (r) dm_coop_trace(__func__, r); return r; }
 
 // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
-HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen", unsigned, h_nifm_HandleErr, void) { return 0; }
-HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { uint32_t z = 0; (void)sk_out(a, &z, sizeof z); return RES_FAIL; }   // r94
-HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen", unsigned, h_nifm_HandleErr, void) { NET_LOG("[RED] nifm::HandleNetworkRequestErrorResult: no system network screen on the host, the error is not resolved"); return 0; } /* r187 (04-8) */
+HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { uint32_t z = 0; if (!sk_out(a, &z, sizeof z)) NET_LOG("[RED] nifm GetCurrentPrimaryIpAddress: the zero address out is not writable: the guest keeps its previous address"); return RES_FAIL; }   /* r94; r162 (04-6): out de fallo mudo */
+HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; NET_LOG("[RED] nifm::GetCurrentProxySetting: offline, no proxy setting, the out is left untouched"); return RES_FAIL; }   /* r186 (04-9) */
 // The C wrappers forward to the C++ SSL lifecycle on Horizon. Keep the same count
 // offline: Sonic X Shadow Generations drains old references before it initializes.
 enum { SSL_NOT_INITIALIZED = 0xca7b, SSL_ALREADY_INITIALIZED = 0x1927b };
 static _Atomic unsigned g_ssl_refs;
 static Result ssl_init(void) {
-    return atomic_fetch_add(&g_ssl_refs, 1) ? SSL_ALREADY_INITIALIZED : RES_OK;
+    /* r182 (04-2): fetch_add sin cota envolvia a 0 tras 2^32 inits y
+     * la siguiente respondia RES_OK como la primera. Saturar en el
+     * tope con CAS, respondiendo ALREADY sin envolver. */
+    unsigned refs = atomic_load(&g_ssl_refs);
+    while (refs < ~0u) {
+        if (atomic_compare_exchange_weak(&g_ssl_refs, &refs, refs + 1))
+            return refs ? SSL_ALREADY_INITIALIZED : RES_OK;
+    }
+    return SSL_ALREADY_INITIALIZED;
 }
 static Result ssl_fini(void) {
     unsigned refs = atomic_load(&g_ssl_refs);
@@ -102,23 +189,34 @@ static int sk_idle(int64_t ms) { sk_sleep_ns((ms < 0 ? 100 : ms) * 1000000); ret
 enum { EFD_BASE = 512, EFD_MAX = 64, EFD_SEMAPHORE = 1, EFD_NONBLOCK = 4, SK_O_NONBLOCK = 4, SK_F_GETFD = 1, SK_F_SETFD = 2, SK_F_GETFL = 3, SK_F_SETFL = 4 };
 enum { SK_EBADF = 9, SK_EAGAIN = 11, SK_EINVAL = 22, LIBC_EBADF = 9, LIBC_EAGAIN = 11, LIBC_EINVAL = 22 };   // SK_EAGAIN Linux's (SK_ENETDOWN)
 enum { SK_POLLIN = 1, SK_POLLOUT = 4, SK_POLLNVAL = 0x20, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 0x100 };   // the guest's poll events are Linux's (pn_net.c's header): WRNORM is 0x100, not FreeBSD's POLLOUT alias, so a Poll for POLLOUT | POLLWRNORM (0x104) is answered with both bits and a WRNORM-only Poll is ready at all
-static struct { int used, nonblock, sem; uint64_t count; } g_efd[EFD_MAX];
+static struct { int used, nonblock, sem; uint64_t count; uint32_t gen; } g_efd[EFD_MAX];   /* r111: gen distingue una reapertura del mismo descriptor */
 static pthread_mutex_t g_efd_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_efd_cv = PTHREAD_COND_INITIALIZER;   // broadcast on every change of a counter
+static pthread_cond_t g_efd_cv;   // broadcast on every change of a counter; r127 (04-5): monotónica, ver efd_cv_init
+__attribute__((constructor)) static void efd_cv_init(void) { plat_cond_init_mono(&g_efd_cv); }
 static int efd_slot(int fd) { int i = fd - EFD_BASE; return i >= 0 && i < EFD_MAX && g_efd[i].used ? i : -1; }   // caller holds g_efd_mu
 static int efd_err(int sk, int libc) {   // -1 with the socket error code and the guest's errno
-    static int *(*loc)(void); t_skerr = sk;
-    if (!loc) loc = guest_sym("__errno_location");
-    if (loc) *loc() = libc;
+    /* r120 (04-10): loc pelado con carrera en el primer fallo de dos
+     * hilos, y *loc() sin comprobar que devolviera un sitio. */
+    static _Atomic(int *(*)(void)) loc; t_skerr = sk;
+    int *(*f)(void) = atomic_load_explicit(&loc, memory_order_acquire);
+    if (!f) { f = guest_sym("__errno_location"); if (f) { int *(*expect)(void) = NULL; if (!atomic_compare_exchange_strong_explicit(&loc, &expect, f, memory_order_acq_rel, memory_order_acquire)) f = expect; } }
+    /* r127 (04-4): *at=libc en sitio con solo comprobar no-nulo: un
+     * retorno desalineado, de solo lectura o fuera de pagina tumbaba el
+     * host justo al reportar el error. Escritura acotada; si no
+     * aterriza, solo queda el codigo de socket. */
+    if (f) { int *at = f(); if (!at || ((uintptr_t)at & 3) || plat_mem_write((uint64_t)(uintptr_t)at, &libc, sizeof libc)) { static _Atomic int said; if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed)) LOG("[RED] net: the guest errno slot is null, unaligned or not writable: errno not set"); } }   /* r161 (04-8) */
     return -1;
 }
 void dm_sk_seterr(int e) { efd_err(e, e); }   // a failed co-op socket call sets the C library's errno too, as the eventfds do (Linux numbers both)
 static int efd_wait(int64_t ms) {   // waits for a change of any counter, at most ms (< 0: 100 ms, as an endless wait, sk_idle); 0 when the time is up. Caller holds g_efd_mu
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    /* r127 (04-5): CLOCK_REALTIME para la condvar mientras el deadline de
+     * poll es monotónico: un ajuste de hora acortaba o alargaba la
+     * espera. Condvar monotónica como fontll. */
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t ns = ts.tv_nsec + (ms < 0 || ms > 100 ? 100 : ms) * 1000000;
     ts.tv_sec += ns / 1000000000; ts.tv_nsec = ns % 1000000000;
     dm_thread_native_wait(1);   // a native wait (sk_sleep_ns above)
-    int r = pthread_cond_timedwait(&g_efd_cv, &g_efd_mu, &ts);
+    int r = plat_cond_timedwait_mono(&g_efd_cv, &g_efd_mu, &ts);
     // leave the native wait without holding g_efd_mu so a pause wait cannot block other eventfd callers
     pthread_mutex_unlock(&g_efd_mu);
     dm_thread_native_wait(0);
@@ -127,45 +225,76 @@ static int efd_wait(int64_t ms) {   // waits for a change of any counter, at mos
     return r != ETIMEDOUT;
 }
 static int efd_close(int fd) {   // 1 when fd was an eventfd (now closed)
-    pthread_mutex_lock(&g_efd_mu); int i = efd_slot(fd); if (i >= 0) g_efd[i].used = 0; pthread_mutex_unlock(&g_efd_mu);
+    /* r111: cerrar no despertaba a nadie: un Poll sin timeout sobre
+     * el eventfd quedaba en el bucle para siempre (revents 0, left
+     * -1) y un Read/Write bloqueado tardaba su slice de 100 ms o
+     * tomaba el contador de una reapertura del mismo descriptor.
+     * Broadcast y gen nueva al cerrar y al abrir. */
+    pthread_mutex_lock(&g_efd_mu); int i = efd_slot(fd);
+    if (i >= 0) { g_efd[i].used = 0; g_efd[i].gen++; pthread_cond_broadcast(&g_efd_cv); }
+    pthread_mutex_unlock(&g_efd_mu);
     return i >= 0;
 }
 static int efd_fcntl(int fd, int cmd, long arg, int *out) {   // 1 when fd was an eventfd (*out: the result)
+    /* r128 (04-6): la rama de comando invalido llamaba a efd_err con
+     * g_efd_mu tomado, y efd_err llama al __errno_location guest: si
+     * ese codigo tocaba un eventfd/Poll/HLE con g_efd_mu, deadlock, y
+     * un guest lento bloqueaba todos los eventfds. El error se aplica
+     * fuera del lock, como al salir de Read/Write. */
+    int bad_cmd = 0;
     pthread_mutex_lock(&g_efd_mu); int i = efd_slot(fd);
     if (i >= 0) {
         if (cmd == SK_F_GETFL) *out = g_efd[i].nonblock ? SK_O_NONBLOCK : 0;
         else if (cmd == SK_F_SETFL) { g_efd[i].nonblock = (arg & SK_O_NONBLOCK) != 0; *out = 0; }
         else if (cmd == SK_F_GETFD || cmd == SK_F_SETFD) *out = 0;   // close-on-exec: no exec here
-        else *out = efd_err(SK_EINVAL, LIBC_EINVAL);
+        else bad_cmd = 1;
     }
-    pthread_mutex_unlock(&g_efd_mu); return i >= 0;
+    pthread_mutex_unlock(&g_efd_mu);
+    if (bad_cmd) *out = efd_err(SK_EINVAL, LIBC_EINVAL);
+    return i >= 0;
 }
 HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "eventfd: a local counter (no network needed)", int, h_sk_EventFd, uint64_t v, int f) {
+    /* r190 (04-3): crear con UINT64_MAX dejaba un contador que ninguna
+     * escritura valida produce (write lo rechaza, el maximo es
+     * UINT64_MAX-1): lectura de UINT64_MAX y poll nunca escribible. */
+    if (v == UINT64_MAX) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] eventfd: initial value UINT64_MAX refused (EINVAL)"); return efd_err(SK_EINVAL, LIBC_EINVAL); }
     pthread_mutex_lock(&g_efd_mu); int i = 0;
     while (i < EFD_MAX && g_efd[i].used) i++;
-    if (i < EFD_MAX) { g_efd[i].used = 1; g_efd[i].count = v; g_efd[i].nonblock = (f & EFD_NONBLOCK) != 0; g_efd[i].sem = (f & EFD_SEMAPHORE) != 0; }
+    if (i < EFD_MAX) { g_efd[i].used = 1; g_efd[i].count = v; g_efd[i].nonblock = (f & EFD_NONBLOCK) != 0; g_efd[i].sem = (f & EFD_SEMAPHORE) != 0; g_efd[i].gen++; }   /* r111 */
     pthread_mutex_unlock(&g_efd_mu);
-    if (i == EFD_MAX) { LOG("[RED] eventfd: more than %d open", EFD_MAX); return efd_err(24, 24); }   // EMFILE
+    if (i == EFD_MAX) { static _Atomic int said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-9): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] eventfd: more than %d open", EFD_MAX); return efd_err(24, 24); }   /* EMFILE; r156 (04-7): log por llamada con la tabla llena */
     { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("eventfd: served by the host (first: descriptor %d, flags %#x)", EFD_BASE + i, f); }
     return EFD_BASE + i;
 }
 HLE_FORCE("_ZN2nn6socket11EventFdReadEiPm", "eventfd: takes the counter (or 1 with the semaphore flag)", int, h_sk_EventFdRead, int fd, uint64_t *v) {
-    pthread_mutex_lock(&g_efd_mu); int i;
-    while ((i = efd_slot(fd)) >= 0 && !g_efd[i].count && !g_efd[i].nonblock) efd_wait(-1);
+    pthread_mutex_lock(&g_efd_mu); int i = efd_slot(fd); uint32_t gen = i >= 0 ? g_efd[i].gen : 0;   /* r111 */
+    while ((i = efd_slot(fd)) >= 0 && g_efd[i].gen == gen && !g_efd[i].count && !g_efd[i].nonblock) efd_wait(-1);
+    if (i >= 0 && g_efd[i].gen != gen) i = -1;   /* r111: cerrado (y quiza reabierto) mientras esperaba */
     int r = i < 0 ? -2 : !g_efd[i].count ? -1 : 0;
-    if (!r) { uint64_t take = g_efd[i].sem ? 1 : g_efd[i].count;
-        /* r94: *v was written in place after the counter was taken: a bad
-         * guest pointer crashed the host and lost the count. Copy out
-         * first; a pointer that does not take it leaves the count. */
-        if (v && !sk_out(v, &take, sizeof take)) r = -3;
+    uint64_t take = 0;
+    if (!r) { take = g_efd[i].sem ? 1 : g_efd[i].count;
+        if (!v) r = -3;   // r103: v NULL consumía el contador
         else { g_efd[i].count -= take; pthread_cond_broadcast(&g_efd_cv); } }
     pthread_mutex_unlock(&g_efd_mu);
+    /* r128 (04-6): la copia guest (sk_out) salia con g_efd_mu tomado.
+     * Se reserva el contador bajo el lock, se entrega fuera y si no
+     * aterriza se devuelve (r94: un puntero malo no pierde la cuenta;
+     * si el fd se cerro entretanto, la cuenta muere con el). */
+    if (!r && !sk_out(v, &take, sizeof take)) {
+        pthread_mutex_lock(&g_efd_mu);
+        int j = efd_slot(fd);
+        if (j >= 0 && g_efd[j].gen == gen) { g_efd[j].count += take; pthread_cond_broadcast(&g_efd_cv); }
+        pthread_mutex_unlock(&g_efd_mu);
+        r = -3;
+    }
     return r == -3 ? efd_err(14, 14) : r == -2 ? efd_err(SK_EBADF, LIBC_EBADF) : r ? efd_err(dm_coop_node_made() ? SK_EAGAIN : SK_EAGAIN_OFF, LIBC_EAGAIN) : 0;   // 35 without a co-op node, the C errno 11 either way
 }
 HLE_FORCE("_ZN2nn6socket12EventFdWriteEim", "eventfd: adds to the counter", int, h_sk_EventFdWrite, int fd, uint64_t v) {
     pthread_mutex_lock(&g_efd_mu); int i;
     if (v == UINT64_MAX) { pthread_mutex_unlock(&g_efd_mu); return efd_err(SK_EINVAL, LIBC_EINVAL); }
-    while ((i = efd_slot(fd)) >= 0 && g_efd[i].count > UINT64_MAX - 1 - v && !g_efd[i].nonblock) efd_wait(-1);
+    i = efd_slot(fd); uint32_t gen = i >= 0 ? g_efd[i].gen : 0;   /* r111 */
+    while ((i = efd_slot(fd)) >= 0 && g_efd[i].gen == gen && g_efd[i].count > UINT64_MAX - 1 - v && !g_efd[i].nonblock) efd_wait(-1);
+    if (i >= 0 && g_efd[i].gen != gen) i = -1;   /* r111 */
     int r = i < 0 ? -2 : g_efd[i].count > UINT64_MAX - 1 - v ? -1 : 0;
     if (!r) { g_efd[i].count += v; pthread_cond_broadcast(&g_efd_cv); }
     pthread_mutex_unlock(&g_efd_mu);
@@ -183,7 +312,19 @@ static int efd_ready(int i, int ev) {   // the poll events an eventfd has now. C
 // the virtual ones (coop_vnet_poll with no wait), the eventfd table for the others. A wait of -1 is the usual 100 ms idle, as sk_idle. The list is passed to the module 64 descriptors at
 // a time, so one of any length gets every revents written
 static int coop_mixed_poll(coop_node *cn, sk_pollfd *p, uint64_t n, int ms) {
+    /* r201 (04-8): left bajaba 2 ms por slice aunque el escaneo de
+     * hasta 65536 entradas y el sleep tardaran mas: el timeout se
+     * estiraba sin cota. Deadline monotono, como dm_sk_poll. */
+    struct timespec ts0; clock_gettime(CLOCK_MONOTONIC, &ts0);
+    int64_t deadline = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000 + (ms < 0 ? 100 : ms);
     int64_t left = ms < 0 ? 100 : ms;
+    /* r112: esta via no tenia el snapshot de r111: un eventfd cerrado
+     * durante la espera no daba POLLNVAL y uno reabierto en el mismo
+     * descriptor se leia como el viejo (ABA). */
+    uint64_t was_used = 0; uint32_t was_gen[EFD_MAX];
+    pthread_mutex_lock(&g_efd_mu);
+    for (int k = 0; k < EFD_MAX; k++) { was_gen[k] = g_efd[k].gen; if (g_efd[k].used) was_used |= 1ull << k; }
+    pthread_mutex_unlock(&g_efd_mu);
     for (;;) {
         int ready = 0;
         for (uint64_t base = 0; base < n;) {
@@ -204,7 +345,9 @@ static int coop_mixed_poll(coop_node *cn, sk_pollfd *p, uint64_t n, int ms) {
                 if (v[i].fd >= 0) p[at].revents = v[i].revents;
                 else {
                     int k = p[at].fd >= 0 ? efd_slot(p[at].fd) : -1;
-                    p[at].revents = (int16_t)(k >= 0 ? efd_ready(k, p[at].events) : 0);
+                    int slot = p[at].fd - EFD_BASE;
+                    if (k >= 0 && g_efd[k].gen == was_gen[k]) p[at].revents = (int16_t)efd_ready(k, p[at].events);
+                    else p[at].revents = slot >= 0 && slot < EFD_MAX && (was_used >> slot & 1) ? SK_POLLNVAL : 0;   /* r112 */
                 }
                 ready += p[at].revents != 0;
             }
@@ -213,32 +356,87 @@ static int coop_mixed_poll(coop_node *cn, sk_pollfd *p, uint64_t n, int ms) {
         }
         if (ready || left <= 0) return ready;
         sk_sleep_ns(2000000);   // a native wait (sk_sleep_ns)
-        left -= 2;
+        { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); left = deadline - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000); }   /* r201 (04-8) */
     }
 }
 int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain pollfd form
-    if (n > 65536) n = 65536;   /* r42: n guest leía/escribía fds[] sin cota (select ya capaba a 1024) */
+    /* r127 (04-5): n>65536 se recortaba en silencio y las entradas tras
+     * el corte conservaban su revents anterior. EINVAL, como poll. */
+    if (n > 65536) return efd_err(SK_EINVAL, LIBC_EINVAL);
     { coop_node *cn = dm_coop_node(); if (cn) { sk_pollfd *q = fds; for (uint64_t i = 0; i < n; i++) if (q[i].fd >= COOP_FD_BASE && coop_vnet_is(cn, q[i].fd)) return coop_mixed_poll(cn, q, n, ms); } }
-    sk_pollfd *p = fds; int any = 0;
+    sk_pollfd *p = fds;
+    /* r111: que eventfds eran validos al entrar (y su gen): uno que
+     * se cierra durante la espera da POLLNVAL y despierta el Poll
+     * (efd_close hace broadcast); sin esto, un Poll sin timeout
+     * sobre un descriptor cerrado no volvia nunca. Un descriptor
+     * que el host nunca hizo sigue sin evento (Star Fox, arriba). */
+    uint64_t was_used = 0; uint32_t was_gen[EFD_MAX];
+    /* r149 (04-7): hasta 65536 entradas se reescaneaban y reescribian
+     * bajo g_efd_mu en cada despertar (duplicados guest del mismo fd
+     * multiplicaban el trabajo y otro hilo senalando eventfds
+     * provocaba despertares repetidos). Solo hay EFD_MAX eventfds:
+     * se agregan conteos por (slot, clase de eventos) en una pasada
+     * de entrada, cada despertar mira como mucho 64x16 clases y
+     * revents se expande una vez al salir. El conteo ready sigue
+     * siendo por entrada duplicada y POLLNVAL/ABA (r111) se
+     * conserva por slot. La via coop sigue escaneando por slice:
+     * parcial declarado. */
+    static const int ev_bit[4] = {SK_POLLIN, SK_POLLRDNORM, SK_POLLOUT, SK_POLLWRNORM};
+    unsigned cnt[EFD_MAX][16] = {{0}};
     pthread_mutex_lock(&g_efd_mu);
-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0) {
-        if (efd_slot(p[i].fd) >= 0) { any = 1; continue; }
-        static int once; if (!once++) LOG("socket: Poll of %llu descriptors with one the host never made (fd %d, events %#x; %d ms): nothing ready at the timeout", (unsigned long long)n, p[i].fd, p[i].events, ms);
+    for (int k = 0; k < EFD_MAX; k++) { was_gen[k] = g_efd[k].gen; if (g_efd[k].used) was_used |= 1ull << k; }
+    int any = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        int slot = p[i].fd - EFD_BASE;
+        if (slot >= 0 && slot < EFD_MAX && (was_used >> slot & 1)) {
+            int cls = 0; for (int b = 0; b < 4; b++) if (p[i].events & ev_bit[b]) cls |= 1 << b;
+            cnt[slot][cls]++; any = 1;
+        } else if (p[i].fd >= 0) {
+            static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("socket: Poll of %llu descriptors with one the host never made (fd %d, events %#x; %d ms): nothing ready at the timeout", (unsigned long long)n, p[i].fd, p[i].events, ms);
+        }
     }
     if (!any) { pthread_mutex_unlock(&g_efd_mu); for (uint64_t i = 0; i < n; i++) p[i].revents = 0; return sk_idle(ms); }
     int ready;
+    /* r112: left bajaba 100 ms por despertar, aunque el broadcast
+     * fuera inmediato y ajeno (otro eventfd): despertares repetidos
+     * acortaban un timeout largo a casi nada. Deadline monotono. */
+    struct timespec ts0; clock_gettime(CLOCK_MONOTONIC, &ts0);
+    int64_t deadline = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000 + (ms > 0 ? ms : 0);
+    int in_ready[EFD_MAX], out_ready[EFD_MAX], nval[EFD_MAX];
     for (int64_t left = ms;;) {
         ready = 0;
-        for (uint64_t i = 0; i < n; i++) { int k = p[i].fd >= 0 ? efd_slot(p[i].fd) : -1; p[i].revents = (int16_t)(k >= 0 ? efd_ready(k, p[i].events) : 0); ready += p[i].revents != 0; }
+        for (int k = 0; k < EFD_MAX; k++) {
+            int live = (was_used >> k & 1) && g_efd[k].used && g_efd[k].gen == was_gen[k];
+            in_ready[k] = live && g_efd[k].count != 0;
+            out_ready[k] = live && g_efd[k].count < UINT64_MAX - 1;
+            nval[k] = (was_used >> k & 1) && !live;
+            for (int cls = 0; cls < 16; cls++) if (cnt[k][cls]) {
+                if (nval[k] || ((cls & 3) && in_ready[k]) || ((cls & 12) && out_ready[k])) ready += (int)cnt[k][cls];
+            }
+        }
         if (ready || !left || !efd_wait(left)) break;   // ready, a zero timeout, or a slice passed with no change
-        if (left > 0) left = left > 100 ? left - 100 : 0;
+        if (left > 0) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            left = deadline - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+            if (left < 0) left = 0; }
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        int slot = p[i].fd - EFD_BASE;
+        /* Mismo lock que el ultimo escaneo: el estado no cambio entre
+         * contar y expandir; efd_ready da los bits exactos por entrada. */
+        if (slot >= 0 && slot < EFD_MAX && (was_used >> slot & 1))
+            p[i].revents = nval[slot] ? SK_POLLNVAL : (int16_t)efd_ready(slot, p[i].events);
+        else p[i].revents = 0;
     }
     pthread_mutex_unlock(&g_efd_mu);
     return ready;
 }
 int dm_sk_select(int nfds, const uint64_t *r, const uint64_t *w, const uint64_t *e, const int64_t *tv) {   // fd_set: 1024 bits; timeval: {i64 seconds, i64 microseconds}
     uint64_t *sets[3] = {(uint64_t *)r, (uint64_t *)w, (uint64_t *)e}, want[3][16] = {{0}}; int any = 0;
-    if (nfds > 1024) nfds = 1024;
+    /* r128 (04-9): nfds>1024 se recortaba en silencio (descriptores
+     * >=1024 fuera sin decirlo, bits sin limpiar ni marcar) y
+     * tv_usec>=1.000.000 se normalizaba en silencio, mientras Poll
+     * con n>65536 ya da EINVAL desde r127. EINVAL como poll. */
+    if (nfds < 0 || nfds > 1024 || (tv && (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000))) return efd_err(SK_EINVAL, LIBC_EINVAL);   // r103; r128 (04-9)
     coop_node *cn = dm_coop_node();   // made (once) before the eventfd lock is taken
     pthread_mutex_lock(&g_efd_mu);
     for (int k = 0; k < 3; k++) for (int fd = 0; sets[k] && fd < nfds; fd++) if (sets[k][fd >> 6] >> (fd & 63) & 1) {
@@ -271,8 +469,8 @@ int dm_sk_select(int nfds, const uint64_t *r, const uint64_t *w, const uint64_t 
  * and the timeval are guest memory, and were read/written in place -- an
  * array ending at a page boundary crashed the host mid-wait instead of
  * failing with EFAULT. Copy in, wait on the copy, copy back. */
-static int sk_poll_guest(void *f, uint64_t n, int ms) {
-    if (n > 65536) n = 65536;
+int dm_sk_poll_guest(void *f, uint64_t n, int ms) {   /* r128 (04-5): tambien las sobrecargas plain de hle_offline */
+    if (n > 65536) return efd_err(SK_EINVAL, LIBC_EINVAL);   /* r127 (04-5): antes de malloc/copia */
     if (!n) return dm_sk_poll(NULL, 0, ms);
     if (!f) return efd_err(14, 14);
     sk_pollfd *p = malloc((size_t)n * sizeof *p);
@@ -283,8 +481,9 @@ static int sk_poll_guest(void *f, uint64_t n, int ms) {
     free(p);
     return r;
 }
-static int sk_select_guest(int nfds, void *r, void *w, void *e, void *t) {
-    int words = nfds <= 0 ? 0 : ((nfds > 1024 ? 1024 : nfds) + 63) / 64;
+int dm_sk_select_guest(int nfds, void *r, void *w, void *e, void *t) {   /* r128 (04-5) */
+    if (nfds > 1024) return efd_err(SK_EINVAL, LIBC_EINVAL);   /* r128 (04-9): antes de copiar un fd_set recortado */
+    int words = nfds <= 0 ? 0 : (nfds + 63) / 64;
     uint64_t sets[3][16] = {{0}}; int64_t tv[2] = {0, 0};
     void *guest[3] = {r, w, e};
     for (int k = 0; k < 3; k++) if (guest[k] && words && plat_mem_read((uint64_t)(uintptr_t)guest[k], sets[k], (size_t)words * 8)) return efd_err(14, 14);
@@ -295,37 +494,55 @@ static int sk_select_guest(int nfds, void *r, void *w, void *e, void *t) {
     return got;
 }
 SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { coop_node *cn = dm_coop_node(); if (cn) return dm_coop_ret(coop_vnet_socket(cn, a, b, c)); return sk_fail(); }
-SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_bind(dm_coop_node(), s, a, n)); return sk_fail(); }
-SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_connect(dm_coop_node(), s, a, n)); return sk_fail(); }   // a co-op datagram socket's default destination
-SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { (void)s; (void)n; return sk_fail(); }
-SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return sk_fail(); }
+SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_sa_in_guest(s, a, n, 0)); return sk_fail(); }
+SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_sa_in_guest(s, a, n, 1)); return sk_fail(); }   // a co-op datagram socket's default destination
+/* r127 (04-9): con nodo co-op, Bind/Connect/Close delegan pero
+ * Listen/Accept fallaban siempre incluso sobre un vfd co-op, sin decir
+ * que el modulo no los sirve. Fallo en rojo explicito sobre vfd co-op
+ * (el modulo no expone listen/accept: delegar cuando exista). */
+SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) {
+    if (n < 0) return efd_err(SK_EINVAL, LIBC_EINVAL);
+    if (dm_coop_vfd(s)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] socket: Listen on a co-op socket is not served by the co-op module"); }
+    return sk_fail();
+}
+SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) {
+    if (dm_coop_vfd(s)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] socket: Accept on a co-op socket is not served by the co-op module"); }
+    (void)a; (void)n; return sk_fail();
+}
 SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_close(dm_coop_node(), s)); return efd_close(s) ? 0 : sk_fail(); }
-SKF("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", h_sk_GetPeerName, int s, void *a, unsigned *n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_getpeername(dm_coop_node(), s, a, n)); return sk_fail(); }   // its connected peer
-SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_getsockname(dm_coop_node(), s, a, n)); return sk_fail(); }
-SKF("_ZN2nn6socket10GetSockOptEiNS0_5LevelENS0_6OptionEPvPj", h_sk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_getsockopt(dm_coop_node(), s, l, o, v, n)); return sk_fail(); }
-SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_setsockopt(dm_coop_node(), s, l, o, v, n)); return sk_fail(); }
+SKF("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", h_sk_GetPeerName, int s, void *a, unsigned *n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_sa_out_guest(s, a, n, 1)); return sk_fail(); }   // its connected peer
+SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_sa_out_guest(s, a, n, 0)); return sk_fail(); }
+SKF("_ZN2nn6socket10GetSockOptEiNS0_5LevelENS0_6OptionEPvPj", h_sk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_getopt_guest(s, l, o, v, n)); return sk_fail(); }
+SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_setopt_guest(s, l, o, v, n)); return sk_fail(); }
 SKF("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", h_sk_Fcntl, int s, int c, long a) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_fcntl(dm_coop_node(), s, c, (int)a)); int r; return efd_fcntl(s, c, a, &r) ? r : sk_fail(); }
 // SDK 21 overloads Star Fox imports: plain sockaddr, the ShutdownMethod enum, Read / Write and a name lookup without options; SetAllocator keeps nothing, as no session is created
 SKF("_ZN2nn6socket11GetPeerNameEiP8sockaddrPj", h_sk_GetPeerName21, int s, void *a, unsigned *n) { return h_sk_GetPeerName(s, a, n); }   // as the SockAddr overload
-SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) { (void)how; if (dm_coop_vfd(s)) return 0; return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "bsd socket service (cut)", long, h_sk_Read, int s, void *b, unsigned long n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_recvfrom(dm_coop_node(), s, b, n, 0, NULL, NULL)); return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "bsd socket service (cut)", long, h_sk_Write, int s, const void *b, unsigned long n) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_sendto(dm_coop_node(), s, b, n, 0, NULL, 0)); return sk_fail(); }
+SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) {
+    /* r127 (04-9): devolvia 0 sin delegar ni validar how: el juego creia
+     * cerrado un socket que sigue abierto en el modulo. how valido
+     * (Receive/Send/Both = 0/1/2) y fallo en rojo sobre vfd co-op. */
+    if (how < 0 || how > 2) return efd_err(SK_EINVAL, LIBC_EINVAL);
+    if (dm_coop_vfd(s)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] socket: Shutdown on a co-op socket is not served by the co-op module; the socket stays open there"); }
+    return sk_fail();
+}
+HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "bsd socket service (cut)", long, h_sk_Read, int s, void *b, unsigned long n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_recv_guest(s, b, n, 0, NULL, NULL)); return sk_fail(); }
+HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "bsd socket service (cut)", long, h_sk_Write, int s, const void *b, unsigned long n) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_send_guest(s, b, n, 0, NULL, 0)); return sk_fail(); }
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution (cut): NULL", void *, h_sk_GetHostEnt21, const char *n) { (void)n; t_skerr = sk_enetdown(); return NULL; }   // sk_enetdown
-HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no session is created, ignored", void, h_sk_SetAlloc, void *r) { (void)r; }
-SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return sk_poll_guest(f, n, t); }   // r94
+HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no session is created, ignored", void, h_sk_SetAlloc, void *r) { (void)r; NET_LOG("[RED] socket::SetAllocator: no socket session is created on the host, the allocator is not kept%s", r ? "" : " (no allocator)"); } /* r187 (04-8) */
+SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll_guest(f, n, t); }   // r94
 // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
 // to the host's Poll too
-SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return sk_poll_guest(f, n, t); }   // r94
-SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return sk_select_guest(n, r, w, e, t); }   // r94
+SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return dm_sk_poll_guest(f, n, t); }   // r94
+SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return dm_sk_select_guest(n, r, w, e, t); }   // r94
 SKF("_ZN2nn6socket17ResolverGetOptionEPNS0_14ResolverOptionENS0_17ResolverOptionKeyE", h_sk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, const void *o) { (void)o; return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "bsd socket service (cut)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_recvfrom(dm_coop_node(), s, b, n, f, NULL, NULL)); return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "bsd socket service (cut)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_recvfrom(dm_coop_node(), s, b, n, f, a, al)); return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "bsd socket service (cut)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_sendto(dm_coop_node(), s, b, n, f, NULL, 0)); return sk_fail(); }
+HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "bsd socket service (cut)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_recv_guest(s, b, n, f, NULL, NULL)); return sk_fail(); }
+HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "bsd socket service (cut)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_recv_guest(s, b, n, f, a, al)); return sk_fail(); }
+HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "bsd socket service (cut)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_send_guest(s, b, n, f, NULL, 0)); return sk_fail(); }
 HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
-    (void)h; (void)s; (void)hint; void *z = NULL; (void)sk_out(res, &z, sizeof z); return 4;   // EAI_FAIL, r94
+    (void)h; (void)s; (void)hint; void *z = NULL; if (!sk_out(res, &z, sizeof z)) NET_LOG("[RED] socket GetAddrInfo: the null result out is not writable: the guest keeps its previous result"); return 4;   /* EAI_FAIL, r94; r162 (04-6) */
 }
-HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
+HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; if (ai) NET_LOG("[RED] socket::FreeAddrInfo: GetAddrInfo is cut on the host, the address info was not allocated here"); } /* r187 (04-8) */
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = sk_enetdown(); return NULL; }   // sk_enetdown
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
 // C interface
@@ -338,11 +555,11 @@ SKF("nnsocketGetSockName", h_nsk_GetSockName, int s, void *a, unsigned *n) { ret
 SKF("nnsocketGetSockOpt", h_nsk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return h_sk_GetSockOpt(s, l, o, v, n); }
 SKF("nnsocketSetSockOpt", h_nsk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return h_sk_SetSockOpt(s, l, o, v, n); }
 SKF("nnsocketFcntl", h_nsk_Fcntl, int s, int c, long a) { return h_sk_Fcntl(s, c, a); }
-SKF("nnsocketPoll", h_nsk_Poll, void *f, unsigned long n, int t) { return sk_poll_guest(f, n, t); }   // r94
+SKF("nnsocketPoll", h_nsk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll_guest(f, n, t); }   // r94
 SKF("nnsocketResolverGetOption", h_nsk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("nnsocketResolverSetOption", h_nsk_ResSet, const void *o) { (void)o; return sk_fail(); }
-HLE_FORCE("nnsocketRecv", "bsd socket service (cut)", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_recvfrom(dm_coop_node(), s, b, n, f, NULL, NULL)); return sk_fail(); }
-HLE_FORCE("nnsocketSend", "bsd socket service (cut)", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(coop_vnet_sendto(dm_coop_node(), s, b, n, f, NULL, 0)); return sk_fail(); }
+HLE_FORCE("nnsocketRecv", "bsd socket service (cut)", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_recv_guest(s, b, n, f, NULL, NULL)); return sk_fail(); }
+HLE_FORCE("nnsocketSend", "bsd socket service (cut)", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { if (dm_coop_vfd(s)) return dm_coop_ret(dm_coop_send_guest(s, b, n, f, NULL, 0)); return sk_fail(); }
 HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = sk_enetdown(); return NULL; }   // sk_enetdown
 HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
 HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
@@ -350,30 +567,34 @@ HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_
 // ---------- ssl: offline, Initialize tracks references and a context's Create / Destroy succeed, everything else that contacts the service fails ----------
 // A context is a session of the local ssl service, so on Horizon Create works with no network and only a connection needs one; DRAGON QUEST BUILDERS 2 ends its startup when Create fails (main+0x861260).
 // Not cut: Context / Connection construction and destruction, Context::GetContextId (only read and write game objects).
-#define SSF(m, cname, ...) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, __VA_ARGS__)
+#define SSF(m, cname, ...) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, __VA_ARGS__) /* r187 (04-8): cada SSF loguea su fallo abajo */
 HLE_FORCE("_ZN2nn3ssl10InitializeEv", "same lifecycle as nnsslInitialize, creates no session (cut)", Result, h_ssl_InitCpp, void) { return ssl_init(); }
 HLE_FORCE("_ZN2nn3ssl8FinalizeEv", "pairs with Initialize (cut)", Result, h_ssl_FinCpp, void) { return ssl_fini(); }
-HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "a session of the local ssl service: succeeds offline, connects to nothing (cut)", Result, h_ssl_CtxCreate, void *self, int v) { (void)self; (void)v; return RES_OK; }
-HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "pairs with Create (cut)", Result, h_ssl_CtxDestroy, void *self) { (void)self; return RES_OK; }
-SSF("_ZN2nn3ssl7Context19RegisterInternalPkiEPmNS1_11InternalPkiE", h_ssl_CtxRegPki, void *self, uint64_t *id, int p) { (void)self; (void)id; (void)p; return RES_FAIL; }
-SSF("_ZN2nn3ssl7Context9RemovePkiEm", h_ssl_CtxRemovePki, void *self, uint64_t id) { (void)self; (void)id; return RES_FAIL; }
-SSF("_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj", h_ssl_BiBufSize, uint32_t *o, void *ids, unsigned n) { (void)ids; (void)n; uint32_t z = 0; (void)sk_out(o, &z, sizeof z); return RES_FAIL; }   // r94
-SSF("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj", h_ssl_BiCerts, void **o, uint8_t *b, unsigned bs, void *ids, unsigned n) { (void)o; (void)b; (void)bs; (void)ids; (void)n; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE", h_ssl_CnCreate, void *self, void *ctx) { (void)self; (void)ctx; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection7DestroyEv", h_ssl_CnDestroy, void *self) { (void)self; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection11DoHandshakeEv", h_ssl_CnHandshake, void *self) { (void)self; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection11SetHostNameEPKcj", h_ssl_CnHost, void *self, const char *h, unsigned n) { (void)self; (void)h; (void)n; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE", h_ssl_CnIoMode, void *self, int m) { (void)self; (void)m; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection19SetSessionCacheModeENS1_16SessionCacheModeE", h_ssl_CnCache, void *self, int m) { (void)self; (void)m; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection19SetSocketDescriptorEi", h_ssl_CnSock, void *self, int s) { (void)self; (void)s; return RES_FAIL; }
-SSF("_ZN2nn3ssl10Connection12GetLastErrorEPNS_6ResultE", h_ssl_CnLastErr, void *self, uint32_t *r) { (void)self; uint32_t z = RES_FAIL; (void)sk_out(r, &z, sizeof z); return RES_FAIL; }   // r94
-SSF("_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE", h_ssl_CnVerifyErr, void *self, uint32_t *r) { (void)self; uint32_t z = RES_FAIL; (void)sk_out(r, &z, sizeof z); return RES_FAIL; }   // r94
-SSF("_ZN2nn3ssl10Connection4PeekEPcPij", h_ssl_CnPeek, void *self, char *b, int *o, unsigned n) { (void)self; (void)b; (void)n; int z = 0; (void)sk_out(o, &z, sizeof z); return RES_FAIL; }   // r94
-SSF("_ZN2nn3ssl10Connection4PollEPNS1_9PollEventES3_j", h_ssl_CnPoll, void *self, void *o, void *i, unsigned t) { (void)self; (void)o; (void)i; (void)t; return RES_FAIL; }
-HLE_FORCE("_ZN2nn3ssl10Connection4ReadEPcj", "ssl service (cut): read returns -1", int, h_ssl_CnRead, void *self, char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
-HLE_FORCE("_ZN2nn3ssl10Connection5WriteEPKcj", "ssl service (cut): write returns -1", int, h_ssl_CnWrite, void *self, const char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
+/* r182 (04-1): Create/Destroy devolvian RES_OK con objeto nulo y sin
+ * ssl::Initialize alguna vez. Sin objeto o sin referencias de
+ * inicializacion, RES_FAIL; el caso valido offline (DQB2) no cambia.
+ * El dominio de la version no consta: no se inventa. */
+HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "a session of the local ssl service: succeeds offline, connects to nothing (cut)", Result, h_ssl_CtxCreate, void *self, int v) { int ok = self && atomic_load(&g_ssl_refs); NET_LOG("[RED] ssl::Context::Create version %d: %s", v, ok ? "a local context only, it connects to nothing on the host" : "no object or ssl not initialized, refused"); return ok ? RES_OK : RES_FAIL; } /* r187 (04-8) */
+HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "pairs with Create (cut)", Result, h_ssl_CtxDestroy, void *self) { int ok = self && atomic_load(&g_ssl_refs); if (!ok) NET_LOG("[RED] ssl::Context::Destroy: no object or ssl not initialized, refused"); return ok ? RES_OK : RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl7Context19RegisterInternalPkiEPmNS1_11InternalPkiE", h_ssl_CtxRegPki, void *self, uint64_t *id, int p) { (void)self; (void)id; (void)p; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl7Context9RemovePkiEm", h_ssl_CtxRemovePki, void *self, uint64_t id) { (void)self; (void)id; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj", h_ssl_BiBufSize, uint32_t *o, void *ids, unsigned n) { (void)ids; (void)n; uint32_t z = 0; if (!sk_out(o, &z, sizeof z)) NET_LOG("[RED] ssl GetBuiltInCertificateBufSize: the zero size out is not writable: the guest keeps its previous size"); NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */   /* r94; r162 (04-7): outs ssl de fallo mudos (este y los tres siguientes) */
+SSF("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj", h_ssl_BiCerts, void **o, uint8_t *b, unsigned bs, void *ids, unsigned n) { (void)o; (void)b; (void)bs; (void)ids; (void)n; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE", h_ssl_CnCreate, void *self, void *ctx) { (void)self; (void)ctx; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection7DestroyEv", h_ssl_CnDestroy, void *self) { (void)self; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection11DoHandshakeEv", h_ssl_CnHandshake, void *self) { (void)self; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection11SetHostNameEPKcj", h_ssl_CnHost, void *self, const char *h, unsigned n) { (void)self; (void)h; (void)n; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE", h_ssl_CnIoMode, void *self, int m) { (void)self; (void)m; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection19SetSessionCacheModeENS1_16SessionCacheModeE", h_ssl_CnCache, void *self, int m) { (void)self; (void)m; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection19SetSocketDescriptorEi", h_ssl_CnSock, void *self, int s) { (void)self; (void)s; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+SSF("_ZN2nn3ssl10Connection12GetLastErrorEPNS_6ResultE", h_ssl_CnLastErr, void *self, uint32_t *r) { (void)self; uint32_t z = RES_FAIL; if (!sk_out(r, &z, sizeof z)) NET_LOG("[RED] ssl Connection GetLastError: the error out is not writable: the guest keeps its previous error"); NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */   /* r94; r162 (04-7) */
+SSF("_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE", h_ssl_CnVerifyErr, void *self, uint32_t *r) { (void)self; uint32_t z = RES_FAIL; if (!sk_out(r, &z, sizeof z)) NET_LOG("[RED] ssl Connection GetVerifyCertError: the error out is not writable: the guest keeps its previous error"); NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */   /* r94; r162 (04-7) */
+SSF("_ZN2nn3ssl10Connection4PeekEPcPij", h_ssl_CnPeek, void *self, char *b, int *o, unsigned n) { (void)self; (void)b; (void)n; int z = 0; if (!sk_out(o, &z, sizeof z)) NET_LOG("[RED] ssl Connection Peek: the zero count out is not writable: the guest keeps its previous count"); NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */   /* r94; r162 (04-7) */
+SSF("_ZN2nn3ssl10Connection4PollEPNS1_9PollEventES3_j", h_ssl_CnPoll, void *self, void *o, void *i, unsigned t) { (void)self; (void)o; (void)i; (void)t; NET_LOG("[RED] ssl service call fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
+HLE_FORCE("_ZN2nn3ssl10Connection4ReadEPcj", "ssl service (cut): read returns -1", int, h_ssl_CnRead, void *self, char *b, unsigned n) { (void)self; (void)b; (void)n; NET_LOG("[RED] ssl::Connection::Read: no ssl connection on the host, answering -1"); return -1; } /* r187 (04-8) */
+HLE_FORCE("_ZN2nn3ssl10Connection5WriteEPKcj", "ssl service (cut): write returns -1", int, h_ssl_CnWrite, void *self, const char *b, unsigned n) { (void)self; (void)b; (void)n; NET_LOG("[RED] ssl::Connection::Write: no ssl connection on the host, answering -1"); return -1; } /* r187 (04-8) */
 // C interface: all return nnResult
-#define SSC(m, cname) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, void) { return RES_FAIL; }
+#define SSC(m, cname) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, void) { NET_LOG("[RED] ssl C call " #cname " fails on the host (cut)"); return RES_FAIL; } /* r187 (04-8) */
 SSC("nnsslConnectionCreate", h_nssl_Create) SSC("nnsslConnectionDestroy", h_nssl_Destroy)
 SSC("nnsslConnectionDoHandshakeWithCertBuffer", h_nssl_Handshake) SSC("nnsslConnectionGetConnectionId", h_nssl_GetId)
 SSC("nnsslConnectionGetNextAlpnProto", h_nssl_GetAlpn) SSC("nnsslConnectionGetVerifyCertError", h_nssl_VerifyErr)

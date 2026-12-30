@@ -1,7 +1,12 @@
 #include "PeanutsMotor.h"
 #include "ArranqueHost.h"
 
+/* r200 (01-8): pn_arranque_ruta_registro, declarada en
+ * ArranqueHost.h desde r205 (01-10). */
+
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -9,12 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #if !TARGET_OS_OSX
 #include <os/proc.h>   /* os_proc_available_memory: iOS/tvOS/watchOS/visionOS */
 #endif
@@ -23,37 +30,19 @@
 /*
  * Puente Swift<->motor (tandas 5-6, estado veraz y sonda después).
  *
- * El motor entero ya enlaza en el target PeanutsMotor (núcleo C de
+ * El motor entero enlaza en el target PeanutsMotor (núcleo C de
  * Peanuts 0.2.3 + mitad Apple/Metal de nxnative + terceros, shim
- * gpb_*->mtl_* reconciliado con traductor de records). Lo que este
- * puente aún no hace es arrancar el host ni el packer desde la app:
- * eso exige cablear directorio_pack/env.txt al arranque real
- * (peanuts_host_main). Hasta entonces el estado es
- * ENLAZADO_SIN_ARRANQUE y construir/lanzar devuelven
- * PN_MOTOR_SIN_ARRANQUE con el motivo exacto, sin fingir resultados.
- * r27: pn_motor_aplicar_env se retiró (sin llamadores; solo guardaba
- * el env en la lista de ámbitos y decía que el arranque real no
- * estaba cableado, ya falso: el env.txt real entra por
- * pn_arranque_preparar). guardar_env queda para construir/lanzar.
- * Sí son reales: versión, estado, env guardado por ámbito (global y
- * por title ID, sin pisarse), registro y la sonda JIT/memoria.
+ * gpb_*->mtl_* reconciliado con traductor de records). El arranque
+ * real va por ArranqueHost (pn_arranque_preparar, env.txt en sus
+ * parámetros) y la construcción por el constructor; este puente da
+ * versión, estado (el del host), parada, registro y la sonda
+ * JIT/memoria. r27/r102: aplicar-env y construir/lanzar se
+ * retiraron (sin llamadores; solo guardaban el env en una lista
+ * muerta y decían que el arranque no estaba cableado, ya falso).
  */
 
-static const char *const kMotivoSinArranque =
-    "El motor ya enlaza en la app, pero el arranque del host/packer "
-    "desde este puente aún no está cableado (falta conectar el "
-    "directorio del pack y el env.txt al arranque real). No se ha "
-    "construido ni lanzado nada.";
-
-/* env.txt por ámbito y registro. Todo bajo g_mu. */
+/* Registro del puente. Todo bajo g_mu. */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-
-struct env_ambito {
-    char *title_id;   /* NULL = ámbito global */
-    char *env;
-    struct env_ambito *siguiente;
-};
-static struct env_ambito *g_envs;
 
 static char g_registro[8192];
 static size_t g_registro_n;
@@ -70,58 +59,6 @@ static void registrar(const char *linea) {
     g_registro_n += n;
     g_registro[g_registro_n] = '\0';
     pthread_mutex_unlock(&g_mu);
-}
-
-static int vacio(const char *texto) {
-    return texto == NULL || texto[0] == '\0';
-}
-
-/* Guarda el env en su ámbito (global si title_id vacío); los demás
- * ámbitos no se tocan. env_txt NULL limpia solo ese ámbito. */
-static void guardar_env(const char *title_id, const char *env_txt) {
-    const char *clave = vacio(title_id) ? NULL : title_id;
-    pthread_mutex_lock(&g_mu);
-    struct env_ambito **p = &g_envs;
-    while (*p) {
-        int mismo = (clave == NULL && (*p)->title_id == NULL) ||
-                    (clave != NULL && (*p)->title_id != NULL &&
-                     strcmp(clave, (*p)->title_id) == 0);
-        if (mismo) break;
-        p = &(*p)->siguiente;
-    }
-    if (!*p) {
-        *p = calloc(1, sizeof **p);
-        if (!*p) { pthread_mutex_unlock(&g_mu); return; }
-        (*p)->title_id = clave ? strdup(clave) : NULL;
-        if (clave && !(*p)->title_id) {
-            /* Sin duplicar la clave el nodo parecería el ámbito global
-             * y pisaría su env: mejor no guardar nada. */
-            free(*p); *p = NULL;
-            pthread_mutex_unlock(&g_mu); return;
-        }
-    }
-    if (env_txt) {
-        char *copia = strdup(env_txt);
-        if (!copia) { pthread_mutex_unlock(&g_mu); return; }  /* el anterior queda */
-        free((*p)->env);
-        (*p)->env = copia;
-    } else {
-        free((*p)->env);
-        (*p)->env = NULL;
-    }
-    pthread_mutex_unlock(&g_mu);
-}
-
-static void escribir_error(char *error, size_t capacidad, const char *texto) {
-    if (error == NULL || capacidad == 0) {
-        return;
-    }
-    size_t longitud = strlen(texto);
-    if (longitud >= capacidad) {
-        longitud = capacidad - 1;
-    }
-    memcpy(error, texto, longitud);
-    error[longitud] = '\0';
 }
 
 const char *pn_motor_version_original(void) {
@@ -151,53 +88,6 @@ const char *pn_motor_estado_texto(void) {
     return pn_arranque_estado_texto();
 }
 
-pn_motor_resultado_t pn_motor_construir(const char *title_id,
-                                        const char *directorio_pack,
-                                        const char *env_txt,
-                                        char *error,
-                                        size_t capacidad_error) {
-    (void)directorio_pack;
-    guardar_env(title_id, env_txt);
-    char linea[160];
-    snprintf(linea, sizeof linea,
-             "[puente] construir pedido (%s); arranque aún no cableado\n",
-             vacio(title_id) ? "todo" : title_id);
-    registrar(linea);
-    escribir_error(error, capacidad_error, kMotivoSinArranque);
-    return PN_MOTOR_SIN_ARRANQUE;
-}
-
-pn_motor_resultado_t pn_motor_lanzar(const char *title_id,
-                                     const char *directorio_pack,
-                                     const char *env_txt,
-                                     char *error,
-                                     size_t capacidad_error) {
-    (void)directorio_pack;
-    /* Validar antes de guardar: un lanzamiento sin title ID no pisa
-     * el env guardado de ningún ámbito. */
-    if (vacio(title_id)) {
-        registrar("[puente] lanzar rechazado: falta el title ID\n");
-        escribir_error(error, capacidad_error,
-                       "Falta el title ID del juego que se quiere lanzar.");
-        return PN_MOTOR_ARGUMENTO_INVALIDO;
-    }
-    guardar_env(title_id, env_txt);
-    /* Lanzar de verdad exige RomFS, perfil y rutas del contenedor,
-     * que esta firma no trae: la vía real es pn_arranque_preparar
-     * (VentanaJuego.swift) y presentar la ventana del juego. Aquí no
-     * se finge un lanzamiento con solo el title ID. */
-    char linea[160];
-    snprintf(linea, sizeof linea,
-             "[puente] lanzar pedido (%s) sin rutas: falta preparar el arranque\n",
-             title_id);
-    registrar(linea);
-    escribir_error(error, capacidad_error,
-                   "Para jugar hay que preparar el arranque con el pack, "
-                   "el RomFS y el perfil del juego (botón Jugar de la "
-                   "página del juego).");
-    return PN_MOTOR_SIN_ARRANQUE;
-}
-
 pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error) {
     /* Parada segura real: salida limpia del host (no vuelve si hay
      * juego en marcha, como en el original). */
@@ -207,16 +97,86 @@ pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error) {
 }
 
 size_t pn_motor_registro(char *buffer, size_t capacidad) {
+    /* r200 (01-8): esto solo servia el buffer del puente
+     * (lineas de sonda/parar); el registro del motor que la
+     * cabecera promete («tal cual lo emite el host») vive en
+     * el archivo de log que ArranqueHost abrio y dup2 a
+     * stdout/stderr, y nadie lo leia de vuelta: compartir el
+     * registro mandaba dos lineas de sonda y ninguna del
+     * juego, y toda la redaccion de PuenteMotor (mp:/disc:/
+     * online:/entorno) era codigo muerto. Se sirve el
+     * puente y despues el archivo; si no cabe entero va la
+     * cola del archivo (lo ultimo que paso), no la cabeza,
+     * y el retorno sigue siendo el total para la nota de
+     * truncado de Swift. */
+    char puente[sizeof g_registro];
     pthread_mutex_lock(&g_mu);
-    size_t longitud = g_registro_n;
+    size_t pn = g_registro_n;
+    memcpy(puente, g_registro, pn);
+    pthread_mutex_unlock(&g_mu);
+
+    const char *ruta = pn_arranque_ruta_registro();
+    int fd = ruta ? open(ruta, O_RDONLY | O_NOFOLLOW |
+                               O_NONBLOCK | O_CLOEXEC) : -1;
+    size_t flen = 0;
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size > 0)
+            flen = (size_t)st.st_size;
+    }
+    size_t total = pn + flen;
     if (buffer != NULL && capacidad > 0) {
-        size_t copiar = longitud;
-        if (copiar >= capacidad) copiar = capacidad - 1;
-        memcpy(buffer, g_registro, copiar);
+        size_t hueco = capacidad - 1;
+        size_t copiar = pn < hueco ? pn : hueco;
+        memcpy(buffer, puente, copiar);
+        size_t resto = hueco - copiar;
+        if (fd >= 0 && resto && flen) {
+            size_t leer = flen < resto ? flen : resto;
+            size_t desde = flen - leer;
+            if (lseek(fd, (off_t)desde, SEEK_SET) >= 0) {
+                size_t hecho = 0;
+                while (hecho < leer) {
+                    ssize_t k = read(fd, buffer + copiar + hecho,
+                                     leer - hecho);
+                    if (k < 0 && errno == EINTR) continue;
+                    if (k <= 0) break;
+                    hecho += (size_t)k;
+                }
+                /* Cola a media linea: fuera el trozo inicial
+                 * o la primera linea compartida sale cortada
+                 * (y un patron de redaccion por linea puede
+                 * no casar en ella). */
+                if (desde && hecho) {
+                    /* r201 (01-4): buscar el salto solo en los
+                     * primeros 4096 dejaba una linea parcial
+                     * mas larga sin su prefijo (mp:/disc:/...),
+                     * y los patrones de redaccion por linea no
+                     * casaban en ella. Se busca en todo el
+                     * trozo; sin salto, el parcial se descarta. */
+                    char *nl = memchr(buffer + copiar, '\n', hecho);
+                    if (nl) {
+                        size_t salto = (size_t)(nl - (buffer + copiar)) + 1;
+                        memmove(buffer + copiar, buffer + copiar + salto,
+                                hecho - salto);
+                        hecho -= salto;
+                    } else {
+                        hecho = 0;
+                    }
+                }
+                copiar += hecho;
+            }
+        }
+        /* r202 (01-5): un NUL en el log del host cortaba
+         * el registro compartido ahi (textoDeBufferC lee
+         * hasta el primer cero) y se perdia todo lo
+         * posterior; se sirve como '?' y el resto llega. */
+        for (size_t i = 0; i < copiar; i++)
+            if (!buffer[i]) buffer[i] = '?';
         buffer[copiar] = '\0';
     }
-    pthread_mutex_unlock(&g_mu);
-    return longitud;
+    if (fd >= 0) close(fd);
+    return total;
 }
 
 /* ---- Sonda JIT/memoria ----
@@ -255,12 +215,21 @@ static void sonda_manejador(int sig, siginfo_t *info, void *ctx) {
      * un previo SIG_DFL se tragaba el fallo ajeno (el hilo volvía a
      * la instrucción que falló y re-fallaba en bucle) y un SIG_IGN se
      * llamaba como función en la dirección 1. */
-    if (previa->sa_handler == SIG_IGN) return;
-    if ((previa->sa_flags & SA_SIGINFO) && previa->sa_sigaction) {
+    /* r105: SIG_IGN previo no se devuelve tal cual: en
+     * una senal sincrona (SIGBUS/SIGSEGV de otro hilo)
+     * volver re-ejecuta la instruccion que fallo y el
+     * hilo gira para siempre dentro de la ventana de la
+     * sonda. Cae al camino sin manejador: defecto y
+     * re-disparo, como habria muerto sin sonda. */
+    if (previa->sa_handler != SIG_IGN
+        && previa->sa_handler != SIG_DFL
+        && (previa->sa_flags & SA_SIGINFO)
+        && previa->sa_sigaction) {
         previa->sa_sigaction(sig, info, ctx);
         return;
     }
-    if (previa->sa_handler && previa->sa_handler != SIG_DFL) {
+    if (previa->sa_handler && previa->sa_handler != SIG_DFL
+        && previa->sa_handler != SIG_IGN) {
         previa->sa_handler(sig);
         return;
     }
@@ -272,20 +241,101 @@ static void sonda_manejador(int sig, siginfo_t *info, void *ctx) {
 }
 
 static void sonda_detalle(pn_motor_sonda_t *s, const char *motivo) {
+    /* Techo aproximado: huella + disponible. Sin él, «900 MB
+     * disponibles» no dice si es el techo ampliado casi lleno
+     * o el normal; con él se ve el límite que iOS aplica. */
+    uint64_t techo = s->huella_fisica && s->memoria_disponible
+        ? s->huella_fisica + s->memoria_disponible : 0;
     snprintf(s->detalle, sizeof s->detalle,
-             "JIT ejecutable: %s; alias RW: %s; memoria disponible: "
-             "%llu MiB; huella física: %llu MiB%s%s",
+             "JIT ejecutable: %s; arena del loader: %s; "
+             "resellado: %s; alias RW: %s; alias de página RX: %s; "
+             "memoria disponible: %llu MiB; huella física: "
+             "%llu MiB; techo aprox.: %llu MiB%s%s",
              s->ejecutar ? "sí" : "no",
+             s->arena_ok ? "sí" : "no",
+             s->resellado_ok ? "sí" : "no",
              s->alias_rw ? "sí" : "no",
+             s->alias_rx_rw ? "sí" : "no",
              (unsigned long long)(s->memoria_disponible >> 20),
              (unsigned long long)(s->huella_fisica >> 20),
+             (unsigned long long)(techo >> 20),
              motivo && *motivo ? ". " : "",
              motivo ? motivo : "");
+}
+
+/* Ejecuta la función generada en p tras el mismo guardián de
+ * señales de la sonda de una página: 1 si devuelve lo esperado. */
+static int sonda_ejecutar_en(uint8_t *p, int esperado) {
+    struct sigaction sa, vieja_bus, vieja_segv;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = sonda_manejador;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    g_sonda_hilo = pthread_self();
+    /* r244 (10-3): la consulta previa sin comprobar dejaba
+     * vieja_* sin inicializar si fallaba: el manejador
+     * entregaba el fallo ajeno a una struct basura y la
+     * restauracion instalaba eso. Sin previa legible no se
+     * ejecuta, como sin manejadores. */
+    if (sigaction(SIGBUS, NULL, &vieja_bus) != 0 ||
+        sigaction(SIGSEGV, NULL, &vieja_segv) != 0)
+        return 0;
+    g_sonda_previa_bus = vieja_bus;
+    g_sonda_previa_segv = vieja_segv;
+    if (sigaction(SIGBUS, &sa, NULL) != 0 ||
+        sigaction(SIGSEGV, &sa, NULL) != 0) {
+        struct sigaction actual;
+        if (sigaction(SIGBUS, NULL, &actual) == 0 &&
+            (actual.sa_flags & SA_SIGINFO) &&
+            actual.sa_sigaction == sonda_manejador)
+            sigaction(SIGBUS, &vieja_bus, NULL);
+        if (sigaction(SIGSEGV, NULL, &actual) == 0 &&
+            (actual.sa_flags & SA_SIGINFO) &&
+            actual.sa_sigaction == sonda_manejador)
+            sigaction(SIGSEGV, &vieja_segv, NULL);
+        return 0;
+    }
+    g_sonda_armada = 1;
+    int ok = 0;
+    if (sigsetjmp(g_sonda_salto, 1) == 0)
+        ok = ((int (*)(void))(void *)p)() == esperado;
+    g_sonda_armada = 0;
+    struct sigaction actual;
+    if (sigaction(SIGBUS, NULL, &actual) == 0 &&
+        (actual.sa_flags & SA_SIGINFO) &&
+        actual.sa_sigaction == sonda_manejador)
+        sigaction(SIGBUS, &vieja_bus, NULL);
+    if (sigaction(SIGSEGV, NULL, &actual) == 0 &&
+        (actual.sa_flags & SA_SIGINFO) &&
+        actual.sa_sigaction == sonda_manejador)
+        sigaction(SIGSEGV, &vieja_segv, NULL);
+    return ok;
+}
+
+static void sonda_escribir_fn(uint8_t *p, int valor) {
+#if defined(__aarch64__)
+    uint32_t fn[2] = {0x52800000u | ((uint32_t)valor << 5),
+                      0xd65f03c0u};   /* mov w0,#valor; ret */
+    memcpy(p, fn, sizeof fn);
+#elif defined(__x86_64__)
+    uint8_t fn[6] = {0xb8, (uint8_t)valor, 0, 0, 0, 0xc3};
+    memcpy(p, fn, sizeof fn);
+#else
+    (void)p; (void)valor;
+#endif
 }
 
 static int g_sonda_cache_ok;
 static pn_motor_sonda_t g_sonda_cache;
 static char g_sonda_cache_motivo[160];
+static struct timespec g_sonda_cache_cuando;   /* monotónico, r102 */
+
+static double sonda_cache_edad_s(void) {
+    struct timespec ahora;
+    clock_gettime(CLOCK_MONOTONIC, &ahora);
+    return (double)(ahora.tv_sec - g_sonda_cache_cuando.tv_sec)
+        + (double)(ahora.tv_nsec - g_sonda_cache_cuando.tv_nsec) / 1e9;
+}
 
 pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
     if (!salida) return PN_MOTOR_ARGUMENTO_INVALIDO;
@@ -297,6 +347,21 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
     long pg = sysconf(_SC_PAGESIZE);
     size_t pagina = pg > 0 ? (size_t)pg : 16384;
 
+    /* r102 (01-6): la caché no es para siempre fuera de partida.
+     * Un éxito viejo (el JIT pudo perderse, p. ej. se cerró el
+     * depurador que lo adjunta en LiveContainer) se re-sonda a
+     * los 10 min, y un fallo cacheado con el juego en marcha deja
+     * de valer cuando ya no hay partida. Con el juego preparado/
+     * en marcha no se re-sonda: pisaría la cadena de señales del
+     * host, que es por lo que se cacheaba. */
+    if (g_sonda_cache_ok
+        && pn_arranque_estado() != PN_ARRANQUE_EN_MARCHA
+        && pn_arranque_estado() != PN_ARRANQUE_PREPARADO
+        && (!g_sonda_cache.ejecutar
+            || sonda_cache_edad_s() > (g_sonda_cache.alias_rx_rw
+                                       ? 600 : 60)))
+        g_sonda_cache_ok = 0;
+
     if (g_sonda_cache_ok) {
         /* Solo se cachea el veredicto ejecutable (JIT + alias): la
          * memoria de abajo se remide siempre. */
@@ -304,6 +369,9 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
         salida->mprotect_rx = g_sonda_cache.mprotect_rx;
         salida->ejecutar = g_sonda_cache.ejecutar;
         salida->alias_rw = g_sonda_cache.alias_rw;
+        salida->arena_ok = g_sonda_cache.arena_ok;
+        salida->resellado_ok = g_sonda_cache.resellado_ok;
+        salida->alias_rx_rw = g_sonda_cache.alias_rx_rw;
         snprintf(motivo, sizeof motivo, "%s", g_sonda_cache_motivo);
         goto memoria;
     }
@@ -352,21 +420,26 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
              * la sonda puesto y g_sonda_previa_* aún con el valor de
              * la sonda anterior (o cero): un fallo de otro hilo ahí
              * se entregaba a un manejador que ya no era el vigente. */
-            sigaction(SIGBUS, NULL, &vieja_bus);
-            sigaction(SIGSEGV, NULL, &vieja_segv);
-            g_sonda_previa_bus = vieja_bus;
-            g_sonda_previa_segv = vieja_segv;
-            if (sigaction(SIGBUS, &sa, NULL) != 0 ||
+            /* r244 (10-3): idem sonda_ejecutar_en. */
+            int previa_ok = sigaction(SIGBUS, NULL, &vieja_bus) == 0 &&
+                sigaction(SIGSEGV, NULL, &vieja_segv) == 0;
+            if (previa_ok) {
+                g_sonda_previa_bus = vieja_bus;
+                g_sonda_previa_segv = vieja_segv;
+            }
+            if (!previa_ok || sigaction(SIGBUS, &sa, NULL) != 0 ||
                 sigaction(SIGSEGV, &sa, NULL) != 0) {
                 /* Sin manejadores no se ejecuta: sería morir, no veredicto.
                  * Restaurar solo el que quedó nuestro, como abajo: el
                  * otro pudo cambiarlo el host entre medias. */
                 struct sigaction actual;
-                if (sigaction(SIGBUS, NULL, &actual) == 0 &&
+                /* r244 (10-3): sin previa legible no se instalo
+                 * nada y vieja_* puede no valer: no restaurar. */
+                if (previa_ok && sigaction(SIGBUS, NULL, &actual) == 0 &&
                     (actual.sa_flags & SA_SIGINFO) &&
                     actual.sa_sigaction == sonda_manejador)
                     sigaction(SIGBUS, &vieja_bus, NULL);
-                if (sigaction(SIGSEGV, NULL, &actual) == 0 &&
+                if (previa_ok && sigaction(SIGSEGV, NULL, &actual) == 0 &&
                     (actual.sa_flags & SA_SIGINFO) &&
                     actual.sa_sigaction == sonda_manejador)
                     sigaction(SIGSEGV, &vieja_segv, NULL);
@@ -437,20 +510,126 @@ alias:
         snprintf(motivo, sizeof motivo, "alias vm_remap RW no disponible");
 #endif
 
+    /* 2b) Miniatura del loader (loader.c arena_reserve/map_image/
+     * xmod): reserva PROT_NONE de varias páginas, MAP_FIXED RW
+     * dentro, sellado RX, ejecución, alias RW de esa página RX
+     * (cheats/hooks) y reapertura RW + resellado RX del texto ya
+     * ejecutado. La sonda de una página no probaba nada de esto;
+     * si la miniatura falla, el detalle lo dice en Ayuda y en el
+     * registro antes de que el loader muera sin mensaje. No es
+     * una puerta nueva: el arranque sigue exigiendo solo el JIT
+     * ejecutable, hasta verla en el iPhone de Sebastian. */
+#if defined(__aarch64__) || defined(__x86_64__)
+    {
+        uint8_t *arena = mmap(NULL, pagina * 4, PROT_NONE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (arena != MAP_FAILED) {
+            uint8_t *mod = mmap(arena + pagina, pagina * 2,
+                                PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                                -1, 0);
+            if (mod == arena + pagina) {
+                sonda_escribir_fn(mod, 42);
+                if (mprotect(mod, pagina,
+                             PROT_READ | PROT_EXEC) == 0) {
+#if defined(__APPLE__)
+                    sys_icache_invalidate(mod, pagina);
+#else
+                    __builtin___clear_cache((char *)mod,
+                                            (char *)mod + pagina);
+#endif
+                    salida->arena_ok =
+                        sonda_ejecutar_en(mod, 42);
+#if defined(__APPLE__)
+                    if (salida->arena_ok) {
+                        vm_address_t alias = 0;
+                        vm_prot_t cur = 0, max = 0;
+                        if (vm_remap(mach_task_self(), &alias,
+                                     (vm_size_t)pagina, 0,
+                                     VM_FLAGS_ANYWHERE,
+                                     mach_task_self(),
+                                     (vm_address_t)mod, FALSE,
+                                     &cur, &max,
+                                     VM_INHERIT_NONE)
+                                == KERN_SUCCESS &&
+                            vm_protect(mach_task_self(), alias,
+                                       (vm_size_t)pagina, FALSE,
+                                       VM_PROT_READ | VM_PROT_WRITE)
+                                == KERN_SUCCESS) {
+                            /* Escribir el mismo byte por el
+                             * alias: prueba escritura sin
+                             * cambiar el código sellado. */
+                            uint8_t mismo = mod[0];
+                            salida->alias_rx_rw =
+                                vm_write(mach_task_self(), alias,
+                                         (vm_offset_t)&mismo, 1)
+                                == KERN_SUCCESS;
+                        }
+                        if (alias)
+                            vm_deallocate(mach_task_self(), alias,
+                                          (vm_size_t)pagina);
+                    }
+#endif
+                    if (salida->arena_ok &&
+                        mprotect(mod, pagina,
+                                 PROT_READ | PROT_WRITE) == 0) {
+                        sonda_escribir_fn(mod, 43);
+                        if (mprotect(mod, pagina,
+                                     PROT_READ | PROT_EXEC) == 0) {
+#if defined(__APPLE__)
+                            sys_icache_invalidate(mod, pagina);
+#else
+                            __builtin___clear_cache(
+                                (char *)mod, (char *)mod + pagina);
+#endif
+                            salida->resellado_ok =
+                                sonda_ejecutar_en(mod, 43);
+                        }
+                    }
+                }
+            }
+            munmap(arena, pagina * 4);
+        }
+        if (!salida->arena_ok && !*motivo)
+            snprintf(motivo, sizeof motivo,
+                     "la arena del loader (reserva PROT_NONE + "
+                     "MAP_FIXED + sellado RX) no se pudo probar");
+        else if (salida->arena_ok && !salida->alias_rx_rw &&
+                 !*motivo)
+            /* r107-14: sin motivo propio, el detalle decia
+             * «alias de pagina RX: no» sin causa y ese parcial
+             * se cachea 60 s. */
+            snprintf(motivo, sizeof motivo,
+                     "alias RW de la pagina RX (cheats/hooks) "
+                     "no se pudo probar");
+        else if (salida->arena_ok && !salida->resellado_ok &&
+                 !*motivo)
+            snprintf(motivo, sizeof motivo,
+                     "reabrir y resellar texto ya ejecutado "
+                     "no se pudo probar");
+    }
+#endif
+
     /* Solo se cachea el éxito (o el fallo con el juego ya en marcha,
      * cuando repetir pisaría la cadena de señales del host): un fallo
      * antes de arrancar puede ser JIT aún no adjunto por LiveContainer,
      * y cachearlo condenaba el proceso a «sin JIT» para siempre aunque
      * el JIT llegara después. */
-    if (salida->ejecutar && salida->alias_rw) {
+    if (salida->ejecutar && salida->alias_rw && salida->arena_ok &&
+        salida->resellado_ok) {
+        /* r103: también el parcial sin alias_rx_rw se cachea;
+         * la lectura lo caduca a los 60 s (abajo), no reinstala
+         * manejadores en cada apertura de Ayuda. */
         g_sonda_cache = *salida;
         snprintf(g_sonda_cache_motivo, sizeof g_sonda_cache_motivo, "%s", motivo);
         g_sonda_cache_ok = 1;
+        clock_gettime(CLOCK_MONOTONIC, &g_sonda_cache_cuando);
     } else if (pn_arranque_estado() == PN_ARRANQUE_EN_MARCHA ||
                pn_arranque_estado() == PN_ARRANQUE_PREPARADO) {
         g_sonda_cache = *salida;
         snprintf(g_sonda_cache_motivo, sizeof g_sonda_cache_motivo, "%s", motivo);
         g_sonda_cache_ok = 1;
+        clock_gettime(CLOCK_MONOTONIC, &g_sonda_cache_cuando);
     }
 
 memoria:
@@ -470,8 +649,25 @@ memoria:
     sonda_detalle(salida, motivo);
     pthread_mutex_unlock(&g_sonda_mu);
 
-    char linea[320];
+    char linea[384];
     snprintf(linea, sizeof linea, "[puente] sonda: %s\n", salida->detalle);
     registrar(linea);
     return PN_MOTOR_OK;
+}
+
+uint64_t pn_motor_huella_fisica(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  (task_info_t)&info, &cnt) == KERN_SUCCESS)
+        return (uint64_t)info.phys_footprint;
+#endif
+    return 0;
+}
+
+void pn_motor_soltar_presion_memoria(void) {
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(NULL, 0);
+#endif
 }

@@ -26,6 +26,8 @@
 #include "nx_internal.h"
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h> /* r213 (06-3): size_t/NULL abajo, no de rebote por nx_internal.h */
+#include <stdint.h> /* r213 (06-3): uint8_t/uint64_t/UINT64_MAX abajo */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

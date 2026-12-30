@@ -47,6 +47,7 @@ void dm_joy_attach(int pad, uint32_t sides);   // sides | DM_JOY_2: they are Joy
 void dm_joy_colors(int pad, int side, const uint8_t rgb[9]);
 void dm_joy_set(int pad, int side, uint64_t buttons, int32_t sx, int32_t sy);   // side 0 left, 1 right
 void dm_motion_set_joy(int pad, int side, const float acc[3], const float rot[3], uint64_t sample_ns);   // like dm_motion_set_hid, for one Joy-Con's sensor
+void dm_motion_phone_mode(int mode, int off);   // r115-13: el front publica por partida el modo gyro del telefono releido del env (-1 auto, 0 nunca, 1 siempre; off = DM_MOTION=0); el host ya no se queda con el de la primera partida
 void dm_motion_clear_joy(int pad, int side);
 // A Joy-Con's mouse sensor (the Joy-Con 2's, on its rail side): the movement since the last report, in sensor counts (x right, y toward the player), and its state (DM_JOYMOUSE_*).
 // The game reads it as that Joy-Con's JcmsState ring (hle_hid.c); nothing is reported for a Joy-Con that never calls this

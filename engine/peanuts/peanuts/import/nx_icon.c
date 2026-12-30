@@ -10,6 +10,8 @@
 #include "../../third_party/stb/stb_image_write.h"
 #include "nx_internal.h"
 #include <limits.h>
+#include <stddef.h>   /* r211 (06-8): size_t abajo, no de rebote por stb/nx_internal.h */
+#include <stdint.h>   /* r211 (06-8): uint8_t/int64_t abajo */
 
 int nx_jpeg_to_png(const uint8_t *jpg, size_t n, const char *out_png) {
     int w = 0, h = 0, comp = 0;

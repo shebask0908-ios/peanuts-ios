@@ -28,6 +28,7 @@ static inline int pso_ds_valid(uint32_t depth, uint32_t stencil) {
 static inline int pso_color_valid(uint32_t format) {
     switch (format) {
         case 0:
+        case 1:   /* r115 (03-10): MTLPixelFormatA8Unorm, renderizable y de 1 byte (nvn_capture.inc); sin el, una clave PSO con attachment A8 nunca entraba por prewarm */
         case 10: case 11: case 12: case 13: case 14:
         case 20: case 22: case 23: case 24: case 25:
         case 30: case 31: case 32: case 33: case 34:

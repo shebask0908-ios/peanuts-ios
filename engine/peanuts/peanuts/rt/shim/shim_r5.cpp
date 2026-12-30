@@ -9,6 +9,8 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#include <cstddef> // r128 (06-6): std::size_t below, not via transitive headers
+#include <stddef.h> // r129 (06-6): direct, not via transitive headers
 
 #include <dlfcn.h>
 
@@ -93,11 +95,13 @@ void DecryptSharedFontToTTF(const std::vector<u32>& input, std::vector<u8>& outp
         return;
     }
     const u32 key = input[0] ^ EXPECTED_RESULT;
-    std::vector<u32> transformed(input.size());
-    std::transform(input.begin(), input.end(), transformed.begin(),
-                   [key](u32 word) { return Common::swap32(word ^ key); });
-    const std::size_t bytes = std::min(output.size(), (transformed.size() - 2) * sizeof(u32));
-    std::memcpy(output.data(), transformed.data() + 2, bytes);
+    // r132 (06-7): directo a output; el vector intermedio asignaba
+    // y ponía a cero la fuente entera (~20 MiB) para copiarla luego.
+    const std::size_t bytes = std::min(output.size(), (input.size() - 2) * sizeof(u32));
+    for (std::size_t at = 0; at < bytes; at += sizeof(u32)) {
+        const u32 word = Common::swap32(input[2 + at / sizeof(u32)] ^ key);
+        std::memcpy(output.data() + at, &word, std::min(sizeof(u32), bytes - at));
+    }
 }
 } // namespace Service::NS
 

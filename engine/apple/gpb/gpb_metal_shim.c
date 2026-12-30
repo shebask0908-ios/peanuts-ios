@@ -185,7 +185,14 @@ static int esp_esperar_fisico(void *ctx, uint64_t fence, uint64_t timeout_ns, in
 }
 static int esp_esperar_gl(void *ctx, uint64_t handle, uint64_t timeout_ns) {
     (void)ctx;
-    return nvn_gl_sync_wait ? nvn_gl_sync_wait(handle, timeout_ns) : 1;
+    /* r244 (02-3): sin nvn_gl_sync_wait enlazado se devolvia 1
+     * (espera cumplida) sin hueco: la pieza aparcada se
+     * reproducía sin que la fence GL hubiera senalado, contra
+     * la promesa de cabecera de no fingir trabajo. Como las
+     * esperas fisicas sin backend: 0 y el hueco dicho una vez;
+     * gpb_esperas sigue como valvula, ya no en silencio. */
+    if (!nvn_gl_sync_wait) { hueco("esperar_gl"); return 0; }
+    return nvn_gl_sync_wait(handle, timeout_ns);
 }
 static uint64_t esp_ahora(void *ctx) {
     (void)ctx; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -201,7 +208,16 @@ static void esp_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&g_sub_mu); 
 
 /* Hilo poll: libera aparcadas por señal CPU/almacén directo y por tope
  * aunque no llegue otra sumisión (qsched sondea cada 1 ms). Pausado en
- * suspensión (gpb_drain): no se emite GPU en segundo plano. */
+ * suspensión (gpb_drain): no se emite GPU en segundo plano.
+ * r246 (02-1/02-2): g_poll_pausa es el nivel de suspensión
+ * gráfica, no un aviso: lo pone dm_gfx_suspend antes de cerrar
+ * la puerta (gpb_gfx_suspendido(1)) y solo lo quita la
+ * reanudación a cero dueños (gpb_gfx_resumed) o una sumisión/
+ * present ya dentro de la puerta. Antes lo quitaba cualquier
+ * espera/señal CPU, que corre fuera de la puerta: con piezas
+ * aparcadas vivas (el drenaje ya no puede forzarlas siempre,
+ * ver gpb_drain) una SyncWait en fondo las reproducía y
+ * emitía GPU en segundo plano. */
 static void *esp_poll_main(void *arg) {
     (void)arg;
     for (;;) {
@@ -295,37 +311,74 @@ void gpb_queue_activate(uint64_t serial) {
     if (!esperas_on()) { if (mtl_queue_activate) mtl_queue_activate(serial); else hueco("queue_activate"); }
 }
 void gpb_queue_forget(uint64_t serial) {   /* g_sub_mu tomado (nvn_sync.c) */
-    if (esperas_on()) esp_forzar_cola(serial, ESP_FORZAR_FORGET);
+    /* r246 (02-2): finalizar una queue en fondo forzaba sus
+     * aparcadas y emitía GPU suspendido; quedan aparcadas y
+     * se reproducen al reanudar, en su orden. */
+    if (esperas_on() && !atomic_load(&g_poll_pausa)) esp_forzar_cola(serial, ESP_FORZAR_FORGET);
     if (mtl_queue_forget) mtl_queue_forget(serial); else hueco("queue_forget");
 }
 void gpb_queue_wait_fence(uint64_t serial, uint64_t fence) {   /* g_sub_mu tomado */
     if (esperas_on()) { esp_espera_cola(serial, fence); return; }
     if (mtl_wait) mtl_wait(fence, UINT64_MAX); else hueco("queue_wait_fence");
 }
+/* r246 (02-1/02-2): nivel de suspensión para el shim, ver el
+ * comentario del hilo poll. dm_gfx_suspend lo pone antes de
+ * cerrar la puerta y lo quita al reanudar a cero dueños, así
+ * una espera/señal que llega entre el cierre y el drenaje ya
+ * no fuerza aparcadas. */
+void gpb_gfx_suspendido(int on) { if (on) atomic_store(&g_poll_pausa, 1); }
+void gpb_gfx_resumed(void) { atomic_store(&g_poll_pausa, 0); }
 void gpb_event_cpu_signal(void) {
-    /* r83: tras gpb_drain (suspensión) el poll quedaba pausado hasta
-     * el siguiente sub_begin/present; si al volver el juego espera un
-     * evento cuyo productor ya aterrizó sin enviar ni presentar, la
-     * aparcada no se liberaba nunca. La actividad que ya fuerza o
-     * drena por sí misma (señal CPU, esperas) reanuda el poll, como
-     * sub_begin/present. */
-    atomic_store(&g_poll_pausa, 0);
-    if (esperas_on()) esp_senal_cpu();
+    /* r83: al volver, una señal CPU libera la aparcada cuyo
+     * productor aterrizó sin enviar ni presentar. r246
+     * (02-2): suspendido no, la señal ya quedó escrita en
+     * memoria y el poll la libera al reanudar; drenar aquí
+     * reproducía la aparcada y emitía GPU en fondo. */
+    if (!atomic_load(&g_poll_pausa) && esperas_on()) esp_senal_cpu();
+}
+static int gpb_wait_suspendido(uint64_t fence, uint64_t timeout_ns, int acq) {
+    /* Suspendido, esp_esperar_logico con timeout forzaba lo
+     * aparcado (el productor no viene mientras este hilo
+     * espera) y emitía GPU en fondo. Sondear sin forzar
+     * (timeout 0 no fuerza) hasta que el fence conste, se
+     * agote el plazo o se reanude; al reanudar, la espera de
+     * siempre con el plazo que quede. */
+    uint64_t t0 = esp_ahora(NULL);
+    while (atomic_load(&g_poll_pausa)) {
+        if (esperas_on() ? esp_esperar_logico(fence, 0, acq)
+                         : (acq ? mtl_wait_acq && mtl_wait_acq(fence, 0)
+                                : mtl_wait && mtl_wait(fence, 0))) return 1;
+        if (timeout_ns != UINT64_MAX) {
+            uint64_t pasado = esp_ahora(NULL) - t0;
+            if (pasado >= timeout_ns) return 0;
+        }
+        usleep(1000);
+    }
+    if (timeout_ns != UINT64_MAX) {
+        uint64_t pasado = esp_ahora(NULL) - t0;
+        timeout_ns = pasado >= timeout_ns ? 0 : timeout_ns - pasado;
+    }
+    if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, acq);
+    if (acq ? mtl_wait_acq : mtl_wait) return acq ? mtl_wait_acq(fence, timeout_ns) : mtl_wait(fence, timeout_ns);
+    hueco(acq ? "wait_acq" : "wait"); return 0;
 }
 int gpb_wait(uint64_t fence, uint64_t timeout_ns) {
-    atomic_store(&g_poll_pausa, 0);   /* r83: ver gpb_event_cpu_signal */
+    if (atomic_load(&g_poll_pausa)) return gpb_wait_suspendido(fence, timeout_ns, 0);   /* r246 (02-2) */
     if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, 0);
     if (mtl_wait) return mtl_wait(fence, timeout_ns);
     hueco("wait"); return 0;
 }
 int gpb_wait_acq(uint64_t fence, uint64_t timeout_ns) {
-    atomic_store(&g_poll_pausa, 0);   /* r83: ver gpb_event_cpu_signal */
+    if (atomic_load(&g_poll_pausa)) return gpb_wait_suspendido(fence, timeout_ns, 1);   /* r246 (02-2) */
     if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, 1);
     if (mtl_wait_acq) return mtl_wait_acq(fence, timeout_ns);
     hueco("wait_acq"); return 0;
 }
 void gpb_finish(void) {
-    if (esperas_on()) {
+    /* r246 (02-2): QueueFinish en fondo forzaba lo aparcado;
+     * lo ya enviado se drenó al suspender y lo aparcado se
+     * reproduce al reanudar, en orden con lo que sigue. */
+    if (esperas_on() && !atomic_load(&g_poll_pausa)) {
         pthread_mutex_lock(&g_sub_mu); esp_forzar(ESP_FORZAR_FINISH); pthread_mutex_unlock(&g_sub_mu);
     }
     if (mtl_finish) mtl_finish(); else hueco("finish");
@@ -333,7 +386,21 @@ void gpb_finish(void) {
 void gpb_drain(void) {
     atomic_store(&g_poll_pausa, 1);   /* suspensión: el poll no emite GPU */
     if (esperas_on()) {
-        pthread_mutex_lock(&g_sub_mu); esp_forzar(ESP_FORZAR_FINISH); pthread_mutex_unlock(&g_sub_mu);
+        /* r246 (02-1): tomar g_sub_mu aquí interbloqueaba el
+         * fondo. Una sumisión en gpb_prepare lo tiene fuera de
+         * la puerta (minutos en el primer arranque) y al
+         * terminar espera la puerta cerrada con el cerrojo
+         * puesto; el drenaje, en main, esperaba el cerrojo y
+         * la reanudación que abre la puerta también va en
+         * main: nadie avanzaba. Si el cerrojo está ocupado no
+         * se fuerza: lo aparcado queda aparcado (el poll y las
+         * esperas ya no lo reproducen suspendido) y se libera
+         * al reanudar; lo ya enviado lo drena mtl_drain. */
+        if (!pthread_mutex_trylock(&g_sub_mu)) {
+            esp_forzar(ESP_FORZAR_FINISH); pthread_mutex_unlock(&g_sub_mu);
+        } else {
+            fprintf(stderr, "[peanuts-ios] drenaje en suspensión sin el cerrojo de sumisión: lo aparcado espera a la reanudación\n");
+        }
     }
     if (mtl_drain) mtl_drain(); else hueco("drain");
 }

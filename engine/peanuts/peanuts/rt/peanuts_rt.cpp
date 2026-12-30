@@ -16,6 +16,11 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <cstddef> // r128 (06-1): std::size_t below, not via transitive headers
+#include <system_error> // r128 (06-1): std::error_code below, not via transitive headers
+#include <utility> // r128 (06-1): std::move/std::pair below, not via transitive headers
+#include <stdint.h> // r129 (06-4): direct, not via transitive headers
+#include <stddef.h> // r129 (06-4): direct, not via transitive headers
 
 #include "common/fs/path_util.h"
 #include "common/hex_util.h"
@@ -247,6 +252,8 @@ PnRt* pn_rt_create(const PnRtConfig* config) {
     if (config->romfs_overlay_dirs != nullptr && *config->romfs_overlay_dirs != 0) {
         std::vector<FileSys::VirtualDir> layers;
         const std::string all{config->romfs_overlay_dirs};
+        // r140 (05-9): un tramo por ':' más uno, y la raíz base.
+        layers.reserve(static_cast<size_t>(std::count(all.begin(), all.end(), ':')) + 2);
         for (size_t at = 0; at <= all.size();) {
             const size_t end = std::min(all.find(':', at), all.size());
             if (end > at) {

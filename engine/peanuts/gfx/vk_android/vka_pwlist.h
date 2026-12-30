@@ -65,7 +65,10 @@ static inline int vka_pw_header(const uint8_t *d, size_t len, size_t *first, uin
     pwhdr2 h; memset(&h, 0, sizeof h);
     if (!d || !first || !n || len < sizeof(pwhdr)) return VKA_PW_SHORT;
     memcpy(&h, d, len < sizeof h ? sizeof(pwhdr) : sizeof h);
-    int v2 = !memcmp(h.magic, VKA_PW_MAGIC2, 8) && len >= sizeof(pwhdr2), v1 = !memcmp(h.magic, VKA_PW_MAGIC, 8);
+    /* r142 (03-6): una cabecera v2 truncada (16..23 bytes) salia
+     * FORMAT, no SHORT: el llamante no distinguia corte de formato. */
+    if (!memcmp(h.magic, VKA_PW_MAGIC2, 8) && len < sizeof(pwhdr2)) return VKA_PW_SHORT;
+    int v2 = !memcmp(h.magic, VKA_PW_MAGIC2, 8), v1 = !memcmp(h.magic, VKA_PW_MAGIC, 8);
     if (!v1 && !v2) return VKA_PW_FORMAT;
     if (h.gkey_size != sizeof(vka_gkey) || (v2 && (h.layout != vka_pw_layout() || h.pad))) return VKA_PW_LAYOUT;   // r79
     *first = v2 ? sizeof(pwhdr2) : sizeof(pwhdr); *n = h.n;

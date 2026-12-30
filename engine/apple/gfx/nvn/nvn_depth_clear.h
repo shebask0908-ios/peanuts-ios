@@ -9,7 +9,7 @@
 
 static inline double nvn_clear_depth_value(double depth) {   // r57: every depth format, not only Depth16 (r32 clamped only inside the D16 helper, Depth32Float took the guest value raw)
     uint64_t b; memcpy(&b, &depth, 8);
-    if ((b & 0x7fffffffffffffffULL) >= 0x7ff0000000000000ULL) return 1.0;   // r81: NaN/Inf por bits (isfinite se borra con finite-math-only); farthest is the safe clear
+    if ((b & 0x7fffffffffffffffULL) >= 0x7ff0000000000000ULL) return (b >> 63) && !(b & 0x000fffffffffffffULL) ? 0.0 : 1.0;   /* r193 (03-1): -Inf caia en el 1.0 de NaN/+Inf; acotado es 0 como todo depth<0 */ // r81: NaN/Inf por bits
     return depth < 0.0 ? 0.0 : depth > 1.0 ? 1.0 : depth;   // Metal takes [0,1]
 }
 static inline double nvn_depth16_clear_value(double depth) {

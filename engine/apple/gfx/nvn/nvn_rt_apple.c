@@ -1,11 +1,12 @@
 // Time-constraint (real-time) policy for the threads that carry a frame: nxnative's rt_* from hle_nvn.c, extracted whole (tanda 32, CI #73) because
 // Peanuts' split HLE has no equivalent -- Android declared the deadline through ADPF (dm_perf_time_constraint, below). The encode thread joins with
-// nvn_rt_join and ticks before each piece of work (nvn_rec.h); the acquire thread declares through dm_perf_time_constraint, which Peanuts calls when
-// the present period changes. Adaptations only: the frame count is Peanuts' dm_nvn_frame_count(), now_ns is local, LOG is dm_log.
+// nvn_rt_join and ticks before each piece of work (nvn_rec.h); the acquire thread declares through dm_perf_time_constraint, which Peanuts calls on
+// every acquire (r241 (02-1): only on a period change, the stall timer retired it). Adaptations only: the frame count is Peanuts' dm_nvn_frame_count(), now_ns is local, LOG is dm_log.
 #include "nvn_rt.h"
 #include <stdatomic.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>   /* r145 (02-3): strnlen propio */
 #include <time.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -23,14 +24,33 @@ static int rt_env_flag(_Atomic int *slot, const char *name) {
     int v = atomic_load_explicit(slot, memory_order_acquire);
     if (v < 0) {
         const char *e = getenv(name);
-        int nv = !(e && !strcmp(e, "0"));
+        /* r124 (03-3): encendido por defecto, pero solo "0" apagaba:
+         * "false"/"off"/basura dejaban la politica RT puesta. Bool
+         * exacto; basura en rojo y el defecto (encendido).
+         * r139 (02-1): con recorte de espacios/CRLF de env.txt, como
+         * el resto de lectores: " 0" dejaba la politica puesta. */
+        char eb[16]; const char *ev = NULL;
+        /* r145 (02-3): strlen entero de un env enorme; pasado 256
+         * es basura (ev centinela que no casa ningun bool). */
+        size_t en = e ? strnlen(e, 257) : 0;   /* r163 (02-8): strnlen y luego strlen entero del mismo valor ya acotado (idem DM_RT_COMP) */
+        if (e && en > 256) ev = "largo";
+        else if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') { e++; en--; } size_t el = en;   /* r143 (02-1): CRLF de cabeza */
+            while (el && (e[el - 1] == ' ' || e[el - 1] == '\t' || e[el - 1] == '\r' || e[el - 1] == '\n')) el--;
+            if (el && el < sizeof eb) { memcpy(eb, e, el); eb[el] = 0; ev = eb; }
+            else if (el) ev = e; }
+        /* r167 (02-6): seis strcmp contra el mismo valor; la primera letra acota (ev no vacio si no es NULL) */
+        int es_off = ev && ((ev[0] == '0' && !ev[1]) || !strcmp(ev, "false") || (ev[0] == 'o' && ev[1] == 'f' && ev[2] == 'f' && !ev[3]));
+        int es_on = ev && ((ev[0] == '1' && !ev[1]) || !strcmp(ev, "true") || (ev[0] == 'o' && ev[1] == 'n' && !ev[2]));
+        int nv = !es_off;
+        if (ev && nv && !es_on)
+            LOG("[RED] %s: not a boolean (want 1/true/on or 0/false/off); on (the default)", name);
         if (atomic_compare_exchange_strong_explicit(slot, &v, nv,
                 memory_order_acq_rel, memory_order_acquire)) v = nv;
     }
     return v;
 }
-static int rt_on(void) { static _Atomic int v = -1; int r = rt_env_flag(&v, "DM_RT"); if (!r) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_RT=0: no thread gets a time-constraint policy (QoS only)"); } return r; }
-static int rt_frame_on(void) { static _Atomic int v = -1; int r = rt_env_flag(&v, "DM_RT_FRAME"); if (!r && rt_on()) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_RT_FRAME=0: only the acquire thread declares a time-constraint policy"); } return r; }
+static int rt_on(void) { static _Atomic int v = -1; int r = rt_env_flag(&v, "DM_RT"); if (!r) { static _Atomic int said; if (!atomic_load(&said) && !atomic_exchange(&said, 1)) LOG("[nvn] DM_RT off: no thread gets a time-constraint policy (QoS only)"); } return r; }   /* r160 (02-3): exchange por tick con la opcion apagada; cargar primero */
+static int rt_frame_on(void) { static _Atomic int v = -1; int r = rt_env_flag(&v, "DM_RT_FRAME"); if (!r && rt_on()) { static _Atomic int said; if (!atomic_load(&said) && !atomic_exchange(&said, 1))   /* r160 (02-3) */ LOG("[nvn] DM_RT_FRAME off: only the acquire thread declares a time-constraint policy"); } return r; }
 static int rt_comp_fixed_ms(void) {   // −1 = auto
     static _Atomic int v = -2;
     int cur = atomic_load_explicit(&v, memory_order_acquire);
@@ -38,7 +58,14 @@ static int rt_comp_fixed_ms(void) {   // −1 = auto
         const char *e = getenv("DM_RT_COMP");
         /* r92: atoi de un valor enorme es UB; strtol con tope */
         int nv = -1;
-        if (e && *e && strcmp(e, "auto")) { char *end; long v = strtol(e, &end, 10); nv = end != e && !*end && v > 0 && v <= 1000 ? (int)v : -1; }
+        /* r139 (02-1): "auto "/" 250 " de env.txt caian a auto con [RED] */
+        char eb[32]; size_t en = e ? strnlen(e, 257) : 0;   /* r163 (02-8) */
+        if (e && en > 256) e = "largo";   /* r145 (02-3): idem, cae a auto con [RED] */
+        else if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') { e++; en--; } size_t el = en;   /* r143 (02-1) */
+            while (el && (e[el - 1] == ' ' || e[el - 1] == '\t' || e[el - 1] == '\r' || e[el - 1] == '\n')) el--;
+            if (el < sizeof eb) { memcpy(eb, e, el); eb[el] = 0; e = eb; } }
+        if (e && *e && strcmp(e, "auto")) { char *end; long v = strtol(e, &end, 10); nv = end != e && !*end && v > 0 && v <= 1000 ? (int)v : -1;
+            if (nv < 0) LOG("[RED] DM_RT_COMP: want auto or 1..1000 ms; auto"); }   /* r124 (03-3): basura caia a auto en silencio */
         if (atomic_compare_exchange_strong_explicit(&v, &cur, nv,
                 memory_order_acq_rel, memory_order_acquire)) cur = nv;
     }
@@ -82,11 +109,12 @@ static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
     /* period_ns * denom desbordaba y el cast a uint32 truncaba la
      * política a un periodo absurdo: capar a 1 s (ningún frame). */
     if (period_ns > 1000000000ull) period_ns = 1000000000ull;
-    double cap = period_ns * 0.9 / 1e6; if (comp_ms > cap) comp_ms = cap; if (comp_ms < 1) comp_ms = 1;
+    double cap = period_ns * 0.9 / 1e6; if (comp_ms > cap) comp_ms = cap; if (comp_ms < (cap < 1 ? cap : 1)) comp_ms = cap < 1 ? cap : 1;   /* r113: el suelo de 1 ms pisaba el cap de un periodo < ~1.1 ms (residual de r110 en la declaracion) */
     uint64_t comp_ns = (uint64_t)(comp_ms * 1e6);
+    uint32_t period_tb = (uint32_t)(period_ns * tb.denom / tb.numer);   /* r163 (02-8): periodo y constraint son el mismo cociente, calculado dos veces por declaracion */
     thread_time_constraint_policy_data_t p = {
-        .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
-        .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
+        .period = period_tb, .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
+        .constraint = period_tb, .preemptible = 1};
     kern_return_t kr = thread_policy_set(t->port, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
     if (kr == KERN_SUCCESS) { t->r.comp_ms = comp_ms; atomic_store(&t->period_ns, period_ns); atomic_store(&t->comp_us, comp_ns / 1000); if (t->acq) g_rt_comp_ms = comp_ms; }
     if (++t->ndecl <= 20 || kr != KERN_SUCCESS)
@@ -96,20 +124,30 @@ static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
 static void rt_tick(rt_thr *t, uint64_t period_ns) { if (!t) return;   /* r92 */
     uint64_t f = dm_nvn_frame_count(), declared = atomic_load_explicit(&t->period_ns, memory_order_relaxed);
     int period_moved = period_ns && period_ns != declared && (t->acq || t->r.comp_ms > 0);
-    if (f == t->r.frame && !period_moved) return;
-    if (f != t->r.frame) {
+    uint64_t frame0 = t->r.frame;   /* r166 (02-5): t->r.frame leido cuatro veces por tick antes de la muestra */
+    if (f == frame0 && !period_moved) return;
+    if (f != frame0) {
         uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), ins, cyc; thr_counts(&ins, &cyc);
-        if (t->r.frame && f > t->r.frame) {
+        if (frame0 && f > frame0) {
             thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
             if (thread_info(t->port, THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS) {
                 atomic_store(&t->pri, xi.pth_curpri); atomic_store(&t->base, xi.pth_priority); atomic_store(&t->pol, xi.pth_policy);
                 if (declared && xi.pth_curpri < 97) atomic_fetch_add(&t->demoted, 1);   // 97: BASEPRI_RTQUEUES, where a time-constraint thread runs
             }
-            atomic_fetch_add(&t->frames, 1); atomic_fetch_add(&t->cpu_ns, cpu - t->r.cpu); atomic_fetch_add(&t->cycles, cyc - t->cyc);
+            atomic_fetch_add(&t->frames, 1); uint64_t cpu0 = t->r.cpu, cyc0 = t->cyc; if (cpu >= cpu0) atomic_fetch_add(&t->cpu_ns, cpu - cpu0); if (cyc >= cyc0) atomic_fetch_add(&t->cycles, cyc - cyc0);   /* r166 (02-5): cpu/cyc anteriores leidos dos veces */   /* r113: reloj/contador que retrocede envolvia las estadisticas (la muestra ya se guardaba) */
         }
         t->cyc = cyc;
         double c = nvn_rt_sample(&t->r, f, cpu, (double)(period_ns ? period_ns : declared) / 1e6);
-        if (c > 0 && period_ns && rt_allowed(t) && !(t->acq && rt_comp_fixed_ms() > 0) && (declared || !t->acq)) { rt_declare(t, period_ns, c); return; }
+        /* r164 (02-5): rt_comp_fixed_ms se pedia en la muestra y
+         * otra vez al declarar por periodo movido, mismo tick. */
+        int fx = -2;
+        if (c > 0 && period_ns && rt_allowed(t) && !(t->acq && (fx = rt_comp_fixed_ms()) > 0) && (declared || !t->acq)) { rt_declare(t, period_ns, c); return; }
+        if (period_moved && rt_allowed(t)) {
+            int fxx = fx != -2 ? fx : t->acq ? rt_comp_fixed_ms() : -1;
+            rt_declare(t, period_ns, fxx > 0 ? fxx : t->r.comp_ms > 0 ? t->r.comp_ms : 2);
+            return;
+        }
+        return;
     }
     if (period_moved && rt_allowed(t)) {   // a new period: the acquire thread declares at once (DM_RT_COMP, what it declared so far, or 2 ms the first time), a frame thread with what it measured
         int fx = t->acq ? rt_comp_fixed_ms() : -1;
@@ -118,20 +156,40 @@ static void rt_tick(rt_thr *t, uint64_t period_ns) { if (!t) return;   /* r92 */
 }
 // Back from a time-constraint policy, set from another thread. That policy took the thread's QoS away, which the standard policy does not restore and the thread cannot set again
 // itself (EPERM), so it would run at priority 31 beside guest threads at user-interactive (47). Importance 15 gives it 46; its next time-constraint declaration replaces it
-static void rt_standard(thread_act_t port) {
-    thread_standard_policy_data_t st = {0}; thread_policy_set(port, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT);
-    thread_precedence_policy_data_t pr = {15}; thread_policy_set(port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pr, THREAD_PRECEDENCE_POLICY_COUNT);
+/* r244 (02-2): los dos thread_policy_set se ignoraban y el
+ * llamante retiraba el slot y logueaba «back to the standard
+ * policy» aunque el hilo siguiera en time-constraint. */
+static int rt_standard(thread_act_t port) {
+    thread_standard_policy_data_t st = {0};
+    kern_return_t kr = thread_policy_set(port, THREAD_STANDARD_POLICY, (thread_policy_t)&st, THREAD_STANDARD_POLICY_COUNT);
+    thread_precedence_policy_data_t pr = {15};
+    kern_return_t kr2 = thread_policy_set(port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pr, THREAD_PRECEDENCE_POLICY_COUNT);
+    return kr == KERN_SUCCESS && kr2 == KERN_SUCCESS;
 }
 // Under g_rt_mu, on the acquire thread `self`: another acquire thread that has not acquired for a whole window of frames goes back to the standard policy. It no longer carries
 // the frame, and a time-constraint policy left on it would keep the deadline and the computation it declared for whatever it runs now. Its port is used only while it still
 // names that thread (a thread that ended leaves its port name free for reuse). The slot is reused for the next new acquire thread, or by its own thread when it acquires again
-static void rt_retire(const rt_thr *self) {
-    uint64_t f = dm_nvn_frame_count(); int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
+static void rt_retire(const rt_thr *self, int force) {
+    uint64_t f = dm_nvn_frame_count();
+    /* r163 (02-9): el barrido de slots corria en cada acquire bajo
+     * g_rt_mu aunque el frame no hubiera avanzado: sin frame nuevo
+     * ningun otro slot cruza RT_WIN (su r.frame solo sube). Se
+     * barre al cambiar el frame, y forzado cuando un slot se
+     * registra/reutiliza en este acquire. */
+    static uint64_t last_f; static int scanned;
+    if (!force && scanned && f == last_f) return;
+    scanned = 1; last_f = f;
+    int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
     for (int i = 0; i < nt; i++) { rt_thr *o = &g_rtt[i];
         if (o == self || !atomic_load(&o->ready) || !o->acq || o->retired || f < o->r.frame + RT_WIN) continue;
         thread_identifier_info_data_t ii; mach_msg_type_number_t ic = THREAD_IDENTIFIER_INFO_COUNT; int same = thread_info(o->port, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &ic) == KERN_SUCCESS && ii.thread_id == o->tid;
-        if (same && atomic_load(&o->period_ns)) rt_standard(o->port);
-        LOG("[nvn] acquire thread %llu stopped acquiring %llu frames ago%s", (unsigned long long)o->tid, (unsigned long long)(f - o->r.frame), same ? (atomic_load(&o->period_ns) ? ": back to the standard policy" : "") : " and has ended");
+        uint64_t period_ns = atomic_load(&o->period_ns);   /* r164 (02-4): dos cargas atomicas del mismo slot en el barrido */
+        int back = same && period_ns ? rt_standard(o->port) : 1;
+        if (!back) {   /* r244 (02-2): sigue en RT; no retirar, se reintenta al cambiar el frame */
+            static int nl; if (nl < 8) { nl++; LOG("[nvn] [RED] acquire thread %llu could not go back to the standard policy", (unsigned long long)o->tid); }
+            continue;
+        }
+        LOG("[nvn] acquire thread %llu stopped acquiring %llu frames ago%s", (unsigned long long)o->tid, (unsigned long long)(f - o->r.frame), same ? (period_ns ? ": back to the standard policy" : "") : " and has ended");
         o->retired = 1; atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0);
     }
 }
@@ -162,19 +220,39 @@ static void rt_stall_check(uint64_t now) {
         uint64_t pn = atomic_load(&o->period_ns), seen = atomic_load(&o->seen_ns);
         if (!pn || !seen || now < seen + rt_stall_wait(pn)) continue;
         thread_identifier_info_data_t ii; mach_msg_type_number_t ic = THREAD_IDENTIFIER_INFO_COUNT; int same = thread_info(o->port, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &ic) == KERN_SUCCESS && ii.thread_id == o->tid;
-        if (same) rt_standard(o->port);
-        static int nl; if (nl++ < 8) LOG("[nvn] acquire thread %llu has not acquired for %.0f ms%s", (unsigned long long)o->tid, (now - seen) / 1e6, same ? ": back to the standard policy until it acquires again" : " and has ended");
+        int back = same ? rt_standard(o->port) : 1;   /* r244 (02-2): idem en el stall */
+        if (!back) {
+            static int nl2; if (nl2 < 8) { nl2++; LOG("[nvn] [RED] acquire thread %llu could not go back to the standard policy", (unsigned long long)o->tid); }
+            atomic_store(&o->seen_ns, now); continue;   /* el timer lo reintenta tras otra ventana de stall, no cada 100 ms */
+        }
+        static int nl; if (nl < 8) { nl++;   /* r162 (02-5): nl++ sin cota envolvia el int y resucitaba el log */ LOG("[nvn] acquire thread %llu has not acquired for %.0f ms%s", (unsigned long long)o->tid, (now - seen) / 1e6, same ? ": back to the standard policy until it acquires again" : " and has ended"); }
         o->retired = 1; atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0);
     }
     pthread_mutex_unlock(&g_rt_mu);
 }
 #ifndef RT_STALL_NO_TIMER   // t_rt_comp and t_rt_stall drive rt_stall_check themselves: a late timer on a loaded machine would change the policy counts they check
-static void rt_stall_tick(void *unused) { (void)unused; rt_stall_check(now_ns()); }
 static dispatch_source_t g_rt_stall_timer;   // held for good: this file is also built under ARC by tests that include it, where a local would end the timer
+static int g_rt_stall_running;   /* r240 (02-1): bajo g_rt_mu; el timer de 100 ms despertaba una cola utility 10 veces/s para siempre, tambien pausado/en fondo/sin hilos acquire vivos tras el primer acquire. Se suspende cuando ningun slot puede atascarse y rt_acquire lo reanuda */
+static void rt_stall_tick(void *unused) {
+    (void)unused; rt_stall_check(now_ns());
+    pthread_mutex_lock(&g_rt_mu);
+    int activo = 0, nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
+    for (int i = 0; i < nt && !activo; i++) { rt_thr *o = &g_rtt[i];
+        activo = atomic_load(&o->ready) && o->acq && !o->retired && atomic_load(&o->period_ns) && atomic_load(&o->seen_ns); }
+    if (!activo && g_rt_stall_running) { g_rt_stall_running = 0; dispatch_suspend(g_rt_stall_timer); }
+    pthread_mutex_unlock(&g_rt_mu);
+}
+static void rt_stall_resume(void) {
+    pthread_mutex_lock(&g_rt_mu);
+    if (g_rt_stall_timer && !g_rt_stall_running) { g_rt_stall_running = 1; dispatch_resume(g_rt_stall_timer); }
+    pthread_mutex_unlock(&g_rt_mu);
+}
 static void rt_stall_init(void *unused) {
     (void)unused; g_rt_stall_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     dispatch_source_set_timer(g_rt_stall_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler_f(g_rt_stall_timer, rt_stall_tick); dispatch_resume(g_rt_stall_timer);
+    dispatch_source_set_event_handler_f(g_rt_stall_timer, rt_stall_tick);
+    pthread_mutex_lock(&g_rt_mu); g_rt_stall_running = 1; pthread_mutex_unlock(&g_rt_mu);   /* r240 (02-1) */
+    dispatch_resume(g_rt_stall_timer);
 }
 #endif
 // The acquire threads, every acquire. Each thread that acquires has its own slot: a thread's CPU clock and its policy are its own, so a game that acquires from a new thread
@@ -183,18 +261,19 @@ static void rt_stall_init(void *unused) {
 static void rt_acquire(uint64_t period_ns) {
     static _Thread_local rt_thr *t; static _Thread_local uint64_t tid; static int full;
     if (!tid) tid = rt_self_tid();
-    atomic_store_explicit(&g_rt_frame_ns, period_ns, memory_order_relaxed);
+    if (atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed) != period_ns) atomic_store_explicit(&g_rt_frame_ns, period_ns, memory_order_relaxed);   /* r162 (02-10): store por acquire aunque el periodo no cambiara */
     pthread_mutex_lock(&g_rt_mu);
+    int slot_new = 0;   /* r163 (02-9) */
     if (t && t->tid != tid) t = NULL;   // its slot went to another acquire thread after it stopped acquiring
-    if (!t) {   // this thread's first acquire, or its first since its slot was reused: a retired slot, else a new one
+    if (!t) { slot_new = 1;   // this thread's first acquire, or its first since its slot was reused: a retired slot, else a new one
         int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
         for (int i = 0; i < nt && !t; i++) if (atomic_load(&g_rtt[i].ready) && g_rtt[i].acq && g_rtt[i].retired) { t = &g_rtt[i]; rt_init(t, "acquire thread", 1, tid); }
         if (!t && !(t = rt_register("acquire thread", 1)) && !full) { full = 1; LOG("[nvn] [RED] no time-constraint slot is left for another acquire thread (%d slots)", RT_THREADS); }
     } else if (t->retired) { t->r.frame = 0; t->retired = 0; }   // acquiring again: the computation it had, declared at once, and a new baseline, so the time away is no sample. The window stays: a thread away once in every 120 frames would never finish one
-    if (t) { atomic_store(&t->seen_ns, now_ns()); rt_tick(t, period_ns); rt_retire(t); }
+    if (t) { atomic_store(&t->seen_ns, now_ns()); rt_tick(t, period_ns); rt_retire(t, slot_new); }   /* r163 (02-9) */
     pthread_mutex_unlock(&g_rt_mu);
 #ifndef RT_STALL_NO_TIMER
-    if (rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); }
+    if (rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); rt_stall_resume(); }   /* r240 (02-1): seen/retired ya puestos bajo g_rt_mu arriba: o el tick ve el slot activo o este resume deshace su suspension */
 #endif
 }
 void *nvn_rt_join(const char *name) { return rt_register(name ? name : "frame thread", 0); }   /* r92: %s de NULL en el log de declare */

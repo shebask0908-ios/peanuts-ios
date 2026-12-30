@@ -5,6 +5,7 @@
 //! `.pnk` kit, which the app then imports like any other kit file (`OldKit`). Each file goes where peanuts-kits puts it
 //! (its `kitctl import`), and `profile/runtime.toml` is made from the kit's game.tsv.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -37,8 +38,11 @@ const SHADER_TABLES: [&str; 17] = [
 ];
 
 /// Profile files that no build kit carries, old or new (build.gradle's nxKits leaves them out).
-const LEFT_OUT: [&str; 4] = [
-    "README.md",
+/// Ya plegado (r160-08.10): place()
+/// replegaba cada nombre por entrada del
+/// kit para compararlo con sub plegado.
+const LEFT_OUT_PLEGADO: [&str; 4] = [
+    "readme.md",
     "vk_prewarm.bin",
     "vk_programs.bin",
     "pc_build.tsv",
@@ -59,7 +63,13 @@ fn not_converted() -> PnkError {
 }
 
 fn io_error(e: io::Error) -> PnkError {
-    PnkError::new("io", format!("No se pudo leer o guardar el kit: {e}"))
+    PnkError::new(
+        "io",
+        format!(
+            "No se pudo leer o guardar el kit: {}",
+            crate::motivo_io_es(&e)
+        ),
+    )
 }
 
 /// Abre sin seguir enlaces: walk() rechaza enlaces, pero un
@@ -168,20 +178,35 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
     // Una fila repetida no se resuelve quedándose con la primera:
     // un kit.tsv con dos title_id/format convertía como el primero
     // y el segundo (otro juego, otro formato) no lo miraba nadie.
-    for key in ["format", "title_id", "kind", "version"] {
-        if head
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .filter(|(k, _)| *k == key)
-            .count()
-            > 1
-        {
-            return Err(not_kit());
+    // En una pasada (r161-08.9): contar
+    // repetidas y leer las cuatro claves
+    // recorría la cabecera (hasta 1 MiB)
+    // ocho veces. Mismo rechazo por
+    // duplicada y mismos valores recortados.
+    let mut filas: [Option<&str>; 4] = [None; 4];
+    let mut repetida = false;
+    for (k, v) in head.lines().filter_map(|l| l.split_once('\t')) {
+        let indice = match k {
+            "format" => 0,
+            "title_id" => 1,
+            "kind" => 2,
+            "version" => 3,
+            _ => continue,
+        };
+        if filas[indice].is_some() {
+            repetida = true;
+        } else {
+            filas[indice] = Some(v.trim());
         }
     }
-    let row = |key: &str| {
-        let mut rows = head.lines().filter_map(|l| l.split_once('\t'));
-        rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+    if repetida {
+        return Err(not_kit());
+    }
+    let row = |key: &str| match key {
+        "format" => filas[0],
+        "title_id" => filas[1],
+        "kind" => filas[2],
+        _ => filas[3],
     };
     let id = row("title_id")
         .filter(|t| is_title_id(t))
@@ -200,8 +225,46 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
     // (o É/é) son el mismo archivo al instalar y to_ascii_lowercase
     // los dejaba pasar como dos entradas del .pnk.
     let mut total: u64 = 0;
-    for (rel, path) in walk(dir).map_err(io_error)? {
-        if let Some(to) = place(&rel, id)? {
+    // Lo que place() deja fuera se nombra en la respuesta
+    // (r102-08.9): descartarlo en silencio perdía archivos
+    // del kit antiguo sin que el jugador lo supiera. El
+    // kit.tsv no cuenta: es el manifiesto que se consume.
+    let mut descartados: Vec<String> = Vec::new();
+    let mut total_descartados: u64 = 0;
+    // En flujo (r181-08.2): cada archivo se
+    // procesa al encontrarlo, sin retener
+    // el Vec de todos antes del primero.
+    for entrada in paseo_kit(dir) {
+        let (rel, path) = entrada.map_err(io_error)?;
+        let Some(to) = place(&rel, id)? else {
+            if rel != "kit.tsv" {
+                total_descartados += 1;
+            }
+            if rel != "kit.tsv" {
+                // Los 64 menores, no los 64
+                // primeros del paseo
+                // (r235-08.1): read_dir no
+                // promete orden y con más de
+                // 64 descartados la lista que
+                // se enseña cambiaba entre
+                // conversiones del mismo kit.
+                let nombre: String =
+                    sanear_texto_kit(&rel)
+                        .chars()
+                        .take(256)
+                        .collect();
+                if descartados.len() < 64 {
+                    descartados.push(nombre);
+                } else if let Some(mayor) =
+                    descartados.iter_mut().max()
+                    && nombre < *mayor
+                {
+                    *mayor = nombre;
+                }
+            }
+            continue;
+        };
+        {
             if !vistos.insert(clave_ruta(&to)) {
                 return Err(other_game());
             }
@@ -218,15 +281,19 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
             } else {
                 256 * 1024 * 1024
             };
-            if fs::symlink_metadata(&path).map_err(io_error)?.len() > tope_archivo {
+            // Metadata una vez (r161-08.10):
+            // dos lstat por archivo para la
+            // misma longitud.
+            let largo = fs::symlink_metadata(&path)
+                .map_err(io_error)?
+                .len();
+            if largo > tope_archivo {
                 return Err(PnkError::new(
                     "size",
                     "Este kit antiguo trae un archivo demasiado grande.",
                 ));
             }
-            if total + fs::symlink_metadata(&path).map_err(io_error)?.len()
-                > 256 * 1024 * 1024
-            {
+            if total + largo > 256 * 1024 * 1024 {
                 return Err(PnkError::new(
                     "size",
                     "Este kit antiguo descomprime a más de 256 MB.",
@@ -282,8 +349,14 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
     // el duplicado del vendor, con el código genérico de
     // conversión en vez de other_game: en APFS es el mismo
     // archivo que el generado, así que se compara por clave_ruta.
-    let clave_runtime = clave_ruta("profile/runtime.toml");
-    if files.keys().any(|p| clave_ruta(p) == clave_runtime) {
+    // vistos ya trae la clave de cada
+    // destino colocado (r161-08.10):
+    // replegar cada clave de files para
+    // buscar el runtime era otra pasada
+    // entera; un runtime descartado por
+    // place() no está en ninguno de los
+    // dos, como antes.
+    if vistos.contains(&clave_ruta("profile/runtime.toml")) {
         return Err(other_game());
     }
     files.insert("profile/runtime.toml".into(), runtime.into_bytes());
@@ -426,7 +499,16 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
         let _ = fs::remove_file(&temporal);
     }
     verificar?;
-    let answer = serde_json::json!({"title_id": id, "name": name, "version": version});
+    // En orden, no en el del paseo
+    // (r235-08.1, arriba).
+    descartados.sort();
+    let answer = serde_json::json!({
+        "title_id": id,
+        "name": name,
+        "version": version,
+        "descartados": descartados,
+        "total_descartados": total_descartados,
+    });
     Ok(crate::with_ok(answer.to_string()))
 }
 
@@ -434,6 +516,16 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
 /// acentuada descompuesta en base + marca combinante, para que
 /// NFC y NFD casen. Sin crate de normalización en el árbol.
 fn clave_ruta(ruta: &str) -> String {
+    // Vía ASCII (r179-08.7): la ruta normal
+    // del kit es ASCII y se decodificaba
+    // carácter a carácter con to_lowercase
+    // por archivo (hasta 4 096); sin no
+    // ASCII no hay descomposición ni
+    // Hangul que aplicar y la clave es la
+    // ruta en minúsculas ASCII. Misma clave.
+    if ruta.is_ascii() {
+        return ruta.to_ascii_lowercase();
+    }
     let mut clave = String::with_capacity(ruta.len());
     for c in ruta.chars().flat_map(char::to_lowercase) {
         // Griega con tonos/diéresis y cirílica compuesta: la
@@ -535,9 +627,17 @@ fn clave_ruta(ruta: &str) -> String {
 /// Texto del kit viejo que entra en kit.toml/respuesta:
 /// sin controles, bidi ni invisibles de formato que
 /// falsifiquen la ficha (name/marker ya; builds no).
-fn sanear_texto_kit(texto: &str) -> String {
-    texto.replace(
-        |c: char| {
+fn sanear_texto_kit(texto: &str) -> Cow<'_, str> {
+    // Sin copia si nada se sanea
+    // (r193-08.8): replace asignaba y
+    // copiaba el texto entero también
+    // limpio, que es lo normal, por
+    // campo de cada build (hasta
+    // 1.024) y por nombre/marker. Con
+    // algo que sanear manda el
+    // replace de siempre; el texto
+    // saneado es el mismo.
+    fn se_sanea(c: char) -> bool {
             c.is_control()
                 || ('\u{200b}'..='\u{200f}').contains(&c)
                 || matches!(c, '\u{00ad}' | '\u{180e}' | '\u{2060}' | '\u{feff}')
@@ -556,9 +656,34 @@ fn sanear_texto_kit(texto: &str) -> String {
                 | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
                 | '\u{3164}' | '\u{ffa0}' | '\u{e0001}')
                 || c == '\u{2028}' || c == '\u{2029}'
-        },
-        " ",
-    )
+    }
+    // Una pasada (r195-08.10): any
+    // escaneaba y replace reescaneaba
+    // desde el principio. Se copia el
+    // prefijo limpio solo al primer
+    // carácter saneable; limpio sigue
+    // prestado. Mismo texto saneado.
+    let mut salida: Option<String> = None;
+    for (i, c) in texto.char_indices() {
+        if se_sanea(c) {
+            match &mut salida {
+                Some(s) => s.push(' '),
+                None => {
+                    let mut s =
+                        String::with_capacity(texto.len());
+                    s.push_str(&texto[..i]);
+                    s.push(' ');
+                    salida = Some(s);
+                }
+            }
+        } else if let Some(s) = &mut salida {
+            s.push(c);
+        }
+    }
+    match salida {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(texto),
+    }
 }
 
 fn other_game() -> PnkError {
@@ -588,15 +713,25 @@ fn is_semver(v: &str) -> bool {
         None => (v, None),
     };
     let ids_ok = |parte: &str, numerico_sin_ceros: bool| {
+        // Una pasada por id (r164-08.10): los
+        // bytes se recorrían dos veces (clase
+        // y todo-dígitos).
         !parte.is_empty()
             && parte.split('.').all(|id| {
-                !id.is_empty()
-                    && id.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && !(numerico_sin_ceros
-                        && id.bytes().all(|b| b.is_ascii_digit())
-                        && id.len() > 1
-                        && id.starts_with('0'))
+                if id.is_empty() {
+                    return false;
+                }
+                let mut todo_digitos = true;
+                for b in id.bytes() {
+                    if !(b.is_ascii_alphanumeric() || b == b'-') {
+                        return false;
+                    }
+                    todo_digitos &= b.is_ascii_digit();
+                }
+                !(numerico_sin_ceros
+                    && todo_digitos
+                    && id.len() > 1
+                    && id.starts_with('0'))
             })
     };
     if build.is_some_and(|b| !ids_ok(b, false)) {
@@ -609,50 +744,132 @@ fn is_semver(v: &str) -> bool {
     if pre.is_some_and(|p| !ids_ok(p, true)) {
         return false;
     }
-    let core: Vec<&str> = nucleo.split('.').collect();
-    core.len() == 3
-        && core.iter().all(|n| {
-            // Semver de verdad: sin ceros a la izquierda en
-            // el nucleo («01.2.3» no abria como version).
-            !n.is_empty()
-                && n.bytes().all(|b| b.is_ascii_digit())
-                && (n.len() == 1 || !n.starts_with('0'))
-        })
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+    // Sin Vec ni siete contains
+    // (r164-08.10): el núcleo se
+    // materializaba en un Vec y cada par
+    // prohibido reescaneaba la versión por
+    // kit juzgado; contar partes y mirar
+    // los pares en la misma pasada de
+    // clase dice lo mismo.
+    let mut partes_nucleo = 0usize;
+    let nucleo_ok = nucleo.split('.').all(|n| {
+        partes_nucleo += 1;
+        // Semver de verdad: sin ceros a la izquierda en
+        // el nucleo («01.2.3» no abria como version).
+        !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && (n.len() == 1 || !n.starts_with('0'))
+    }) && partes_nucleo == 3;
+    let mut anterior = 0u8;
+    let clase_y_pares_ok = v.bytes().all(|b| {
+        let par_malo = matches!(
+            (anterior, b),
+            (b'.', b'.')
+                | (b'-', b'.')
+                | (b'.', b'-')
+                | (b'-', b'+')
+                | (b'+', b'-')
+                | (b'+', b'.')
+                | (b'.', b'+')
+        );
+        anterior = b;
+        !par_malo
+            && (b.is_ascii_alphanumeric() || b".-+".contains(&b))
+    });
+    nucleo_ok
+        && clase_y_pares_ok
         // Prerelease/build no vacíos ni con segmentos vacíos:
         // «1.2.3-» pasaba y el .pnk convertido no abría.
         && !v.ends_with(['-', '+', '.'])
-        && !v.contains("..")
-        && !v.contains("-.")
-        && !v.contains(".-")
-        && !v.contains("-+")
-        && !v.contains("+-")
-        && !v.contains("+.")
-        && !v.contains(".+")
 }
 
-/// Every file below `dir`, by its path relative to `dir` with `/` separators.
-fn walk(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
-    let (mut out, mut dirs) = (Vec::new(), vec![(String::new(), dir.to_path_buf())]);
-    let mut carpetas = 0usize;
-    while let Some((prefix, d)) = dirs.pop() {
-        carpetas += 1;
-        // Sin tope de carpetas, un millón de carpetas vacías
-        // retenían la conversión; el de archivos no las contaba.
-        if carpetas > 4096 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "demasiadas carpetas en el kit",
-            ));
-        }
-        for entry in fs::read_dir(d)? {
-            let entry = entry?;
+/// Every file below `dir`, by its path relative to `dir` with `/` separators,
+/// en flujo (r181-08.2): walk retenía el Vec de todos los archivos (hasta
+/// 4 096 parejas rel/PathBuf) y la cola de carpetas antes de procesar el
+/// primero, también cuando el primer archivo ya rechazaba. Mismo orden de
+/// paseo (carpeta a carpeta, subcarpetas en pila como antes), mismos topes
+/// de carpetas/archivos/ruta y mismos rechazos por entrada.
+struct PaseoKit {
+    dirs: Vec<(String, PathBuf)>,
+    actual: Option<(String, fs::ReadDir)>,
+    carpetas: usize,
+    archivos: usize,
+    terminado: bool,
+}
+
+fn paseo_kit(dir: &Path) -> PaseoKit {
+    PaseoKit {
+        dirs: vec![(String::new(), dir.to_path_buf())],
+        actual: None,
+        carpetas: 0,
+        archivos: 0,
+        terminado: false,
+    }
+}
+
+impl Iterator for PaseoKit {
+    type Item = io::Result<(String, PathBuf)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.terminado {
+                return None;
+            }
+            if self.actual.is_none() {
+                let (prefix, d) = self.dirs.pop()?;
+                self.carpetas += 1;
+                // Sin tope de carpetas, un millón de carpetas vacías
+                // retenían la conversión; el de archivos no las contaba.
+                if self.carpetas > 4096 {
+                    self.terminado = true;
+                    return Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "demasiadas carpetas en el kit",
+                    )));
+                }
+                match fs::read_dir(d) {
+                    Ok(entradas) => {
+                        self.actual = Some((prefix, entradas));
+                    }
+                    Err(e) => {
+                        self.terminado = true;
+                        return Some(Err(e));
+                    }
+                }
+                continue;
+            }
+            // Entrada siguiente sin retener el
+            // préstamo de la carpeta actual al
+            // mutar el paseo después.
+            let siguiente = self
+                .actual
+                .as_mut()
+                .expect("actual presente")
+                .1
+                .next();
+            let entry = match siguiente {
+                None => {
+                    self.actual = None;
+                    continue;
+                }
+                Some(Err(e)) => {
+                    self.terminado = true;
+                    return Some(Err(e));
+                }
+                Some(Ok(entry)) => entry,
+            };
             // Nombre no UTF-8: lossy lo renombraba y podía colisionar
             // con otro archivo o colocar mal el suyo.
-            let nombre = entry.file_name().into_string().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "nombre no UTF-8 en el kit")
-            })?;
+            let nombre = match entry.file_name().into_string() {
+                Ok(nombre) => nombre,
+                Err(_) => {
+                    self.terminado = true;
+                    return Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "nombre no UTF-8 en el kit",
+                    )));
+                }
+            };
             // Controles/bidi en el nombre: entraban en el
             // .pnk y al instalar creaban archivos que
             // falsifican listas (pack_ios los rechaza).
@@ -676,69 +893,121 @@ fn walk(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
                     | '\u{3164}' | '\u{ffa0}' | '\u{e0001}')
                     || c == '\u{2028}' || c == '\u{2029}'
             }) {
-                return Err(io::Error::new(
+                self.terminado = true;
+                return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "nombre con controles en el kit",
-                ));
+                )));
             }
-            let rel = format!("{prefix}{nombre}");
-            let tipo = entry.file_type()?;
+            // Relativa montada una vez, con sitio
+            // para la barra de carpeta: format!
+            // por entrada y rel + "/" copiaban
+            // el prefijo dos veces.
+            let mut rel = {
+                let prefix = &self
+                    .actual
+                    .as_ref()
+                    .expect("actual presente")
+                    .0;
+                let mut rel = String::with_capacity(
+                    prefix.len() + nombre.len() + 1,
+                );
+                rel.push_str(prefix);
+                rel.push_str(&nombre);
+                rel
+            };
+            let tipo = match entry.file_type() {
+                Ok(tipo) => tipo,
+                Err(e) => {
+                    self.terminado = true;
+                    return Some(Err(e));
+                }
+            };
             // Un enlace se leía siguiendo su destino fuera de la
             // carpeta, y un FIFO bloqueaba la lectura para siempre.
             if tipo.is_symlink() || (!tipo.is_dir() && !tipo.is_file()) {
-                return Err(io::Error::new(
+                self.terminado = true;
+                return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "enlace o archivo especial en el kit",
-                ));
+                )));
             }
             if rel.len() > 512 {
                 // Ruta imposible en el .pnk (512 bytes): sin
                 // tope, un árbol profundo construía prefijos
                 // cada vez más largos (cuadrático en memoria).
-                return Err(io::Error::new(
+                self.terminado = true;
+                return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "ruta demasiado larga en el kit",
-                ));
+                )));
             }
             if tipo.is_dir() {
                 // La cola también cuenta: un millón de carpetas
                 // en una sola se encolaban enteras antes de que
                 // el tope de carpetas mirara ninguna.
-                if dirs.len() + carpetas > 4096 {
-                    return Err(io::Error::new(
+                if self.dirs.len() + self.carpetas > 4096 {
+                    self.terminado = true;
+                    return Some(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "demasiadas carpetas en el kit",
-                    ));
+                    )));
                 }
-                dirs.push((rel + "/", entry.path()));
+                rel.push('/');
+                self.dirs.push((rel, entry.path()));
             } else {
-                out.push((rel, entry.path()));
-                if out.len() > 4096 {
-                    return Err(io::Error::new(
+                self.archivos += 1;
+                if self.archivos > 4096 {
+                    self.terminado = true;
+                    return Some(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "demasiadas entradas en el kit",
-                    ));
+                    )));
                 }
+                return Some(Ok((rel, entry.path())));
             }
         }
     }
-    Ok(out)
+}
+
+/// El paseo entero recogido, solo para los tests que lo juzgan así.
+#[cfg(test)]
+fn walk(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    paseo_kit(dir).collect()
 }
 
 /// Minúsculas con el plegado APFS que to_lowercase no hace
 /// (ſ->s, ς->σ, µ->μ): evil.ſo/prod.keyſ son evil.so/
 /// prod.keys en el iPhone y la guarda ASCII los dejaba pasar
 /// a profile/ del .pnk convertido.
-pub(crate) fn plegar_caso_apfs(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'ſ' => 's',
-            'ς' => 'σ',
-            'µ' => 'μ',
-            _ => c,
-        })
-        .collect()
+pub(crate) fn plegar_caso_apfs(s: &str) -> Cow<'_, str> {
+    // Vía rápida ASCII (r162-08.10): sin
+    // mayúsculas ASCII ni caracteres no
+    // ASCII (ſ/ς/µ incluidos) el plegado
+    // es la propia cadena, y chars() +
+    // to_lowercase la decodificaba entera
+    // por archivo (hasta 4 096, y trust
+    // juzga cada entrada con ella).
+    // Prestada si no cambia (r196-08.1):
+    // to_string() la copiaba igual en
+    // esa vía, que es la normal, y los
+    // llamadores solo la leen.
+    if s.bytes()
+        .all(|b| b < 128 && !b.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.chars()
+            .flat_map(char::to_lowercase)
+            .map(|c| match c {
+                'ſ' => 's',
+                'ς' => 'σ',
+                'µ' => 'μ',
+                _ => c,
+            })
+            .collect(),
+    )
 }
 
 /// Where a file of the older kit goes in the `.pnk`, or None when no `.pnk` carries it. Its compiled profile.bin stays
@@ -756,7 +1025,17 @@ pub(crate) fn nombre_prohibido(lower: &str) -> bool {
     // Barra invertida como separador, como el packer:
     // «profile\main» o «profile\romfs\datos.bin» no
     // casaban por componentes aquí (r95).
-    let lower = &lower.replace('\\', "/");
+    // Sin barra no hay copia (r159-08.10):
+    // replace asignaba el nombre entero por
+    // entrada (4 096, y trust juzga central
+    // y local de cada una).
+    let con_barras;
+    let lower = if lower.contains('\\') {
+        con_barras = lower.replace('\\', "/");
+        &con_barras
+    } else {
+        lower
+    };
     // Particiones de firmware sin extensión (r95).
     const NOMBRES: &[&str] = &[
         "prod.keys", "title.keys", "dev.keys", "main.npdm",
@@ -792,12 +1071,8 @@ pub(crate) fn nombre_prohibido(lower: &str) -> bool {
         "id_ecdsa_sk", "id_xmss", ".codex", ".claude", ".vault-token",
         ".bash_history", ".python_history", ".zsh_history",
     ];
-    // Claves sin extensión o con sufijo (r95).
-    const PREFIJOS: &[&str] = &[
-        "master_key", "masterkey", "master-key", "titlekey",
-        "title_key", "keyblob", "tsec_key", "biskey",
-        "bis_key", "console_key", "device_key",
-    ];
+    // Claves sin extensión o con sufijo (r95),
+    // por primera letra abajo (r197-08.7).
     // Como _nombre_prohibido_kit (r91): la lista del
     // vendor dejaba pasar ticket/cert/nacp/cnmt/npdm
     // (datos y clave del juego) y elf/ips/dll/exe/kip
@@ -1025,10 +1300,20 @@ pub(crate) fn nombre_prohibido(lower: &str) -> bool {
     // convertido y, vía trust, en el árbol instalado.
     // Solo el componente final: sdk/ o main/ con tablas
     // dentro es carpeta de perfil, no un módulo.
-    let ultimo = lower
-        .split('/')
-        .filter(|c| !c.is_empty())
-        .last()
+    // Último tramo sin partir entero
+    // (r189-08.2): split+filter recorría
+    // la ruta entera y montaba el
+    // iterador por entrada juzgada
+    // (trust juzga central y local de
+    // cada una, 4 096). Quitar las
+    // barras finales y tomar tras la
+    // última da el mismo último
+    // componente no vacío. Mismo
+    // veredicto.
+    let sin_barras = lower.trim_end_matches('/');
+    let ultimo = sin_barras
+        .rsplit('/')
+        .next()
         .unwrap_or("")
         .trim_end_matches([' ', '.', '~']);
     if matches!(ultimo, "main" | "rtld" | "sdk")
@@ -1040,22 +1325,166 @@ pub(crate) fn nombre_prohibido(lower: &str) -> bool {
     {
         return true;
     }
+    // Índices de la guarda (r143-08.13, espejo del
+    // packer): prefijos por punto × ~1033 extensiones
+    // seguía siendo cuadrático dentro del tope de 512
+    // bytes de r142 —un nombre de solo puntos y una
+    // letra probaba 511 prefijos contra toda la lista,
+    // y trust juzga central y local de cada entrada—.
+    // Casi toda extensión empieza por punto y ninguna
+    // trae otro punto dentro, así que solo puede casar
+    // empezando en un punto del nombre y acabando en
+    // otro punto o al final: basta probar esos
+    // candidatos (≤17 bytes) en un conjunto. La única
+    // sin punto inicial («history») se prueba aparte y
+    // los nombres exactos solo en prefijos no más
+    // largos que el nombre prohibido más largo. Misma
+    // semántica que prefijos × extensiones.
+    // Nombres exactos en conjunto
+    // (r180-08.5): NOMBRES.contains
+    // escaneaba la lista entera por punto
+    // de cada componente juzgado (4.096
+    // entradas, central y local en trust).
+    // Mismo veredicto.
+    static DATOS: std::sync::OnceLock<(
+        std::collections::HashSet<&'static str>,
+        usize,
+        Vec<&'static str>,
+        usize,
+        std::collections::HashSet<&'static str>,
+    )> = std::sync::OnceLock::new();
+    // nombre_max también una vez
+    // (r159-08.10): se recorría NOMBRES
+    // entero por entrada juzgada.
+    let (ext_set, ext_max, sin_punto, nombre_max,
+         nombres_set) =
+        DATOS.get_or_init(|| {
+        (
+            EXT.iter().copied().collect(),
+            EXT.iter()
+                .filter(|e| {
+                    e.starts_with('.') && !e[1..].contains('.')
+                })
+                .map(|e| e.len())
+                .max()
+                .unwrap_or(0),
+            EXT.iter()
+                .copied()
+                .filter(|e| {
+                    !e.starts_with('.') || e[1..].contains('.')
+                })
+                .collect(),
+            NOMBRES.iter().map(|n| n.len()).max().unwrap_or(0),
+            NOMBRES.iter().copied().collect(),
+        )
+    });
     lower.split('/').any(|comp| {
         let pelada = comp.trim_end_matches([' ', '.', '~']);
-        let mut prefijos: Vec<&str> = pelada
-            .char_indices()
-            .filter(|(_, c)| *c == '.')
-            .map(|(i, _)| &pelada[..i])
-            .collect();
-        prefijos.push(pelada);
         // romfs/exefs/firmware a secas, no por prefijo
         // de punto: romfs.tsv es del perfil (r95).
-        matches!(pelada, "romfs" | "exefs" | "firmware")
-            || PREFIJOS.iter().any(|p| pelada.starts_with(p))
-            || prefijos.iter().any(|x| {
-                NOMBRES.contains(x)
-                    || EXT.iter().any(|e| x.ends_with(e))
+        if matches!(pelada, "romfs" | "exefs" | "firmware")
+            // Prefijos por primera letra
+            // (r197-08.7): los once
+            // starts_with se probaban por
+            // componente de cada entrada
+            // juzgada (4 096, central y
+            // local en trust). Mismos
+            // prefijos y mismo veredicto.
+            || (match pelada.as_bytes().first() {
+                Some(b'm') => {
+                    pelada.starts_with("master_key")
+                        || pelada.starts_with("masterkey")
+                        || pelada.starts_with("master-key")
+                }
+                Some(b't') => {
+                    pelada.starts_with("titlekey")
+                        || pelada.starts_with("title_key")
+                        || pelada.starts_with("tsec_key")
+                }
+                Some(b'k') => {
+                    pelada.starts_with("keyblob")
+                }
+                Some(b'b') => {
+                    pelada.starts_with("biskey")
+                        || pelada.starts_with("bis_key")
+                }
+                Some(b'c') => {
+                    pelada.starts_with("console_key")
+                }
+                Some(b'd') => {
+                    pelada.starts_with("device_key")
+                }
+                _ => false,
             })
+        {
+            return true;
+        }
+        // Puntos en una pasada (r162-08.9,
+        // r181-08.9): puntos() se recreaba
+        // tres veces por componente y, en
+        // sin_punto, por cada extensión sin
+        // punto probando ends_with por punto
+        // (trust juzga central y local de
+        // cada entrada, 4 096). Nombres,
+        // extensiones y sin_punto se juzgan
+        // en la misma pasada sobre los
+        // puntos; mismo veredicto.
+        // Puntos por bytes (r194-08.10):
+        // char_indices decodificaba cada
+        // carácter del componente y el
+        // contains('.') del candidato lo
+        // reescaneaba por largo probado, en
+        // cada entrada juzgada (4 096,
+        // central y local en trust). El
+        // punto es ASCII: su byte solo es
+        // él, y como fin crece de uno en
+        // uno, un segundo punto en el
+        // candidato es justo el byte final
+        // al entrar (antes ya se paró).
+        for d in pelada.bytes().enumerate().filter_map(
+            |(d, b)| (b == b'.').then_some(d),
+        ) {
+            if d <= *nombre_max
+                && nombres_set.contains(&pelada[..d])
+            {
+                return true;
+            }
+            if sin_punto
+                .iter()
+                .any(|e| pelada[..d].ends_with(e))
+            {
+                return true;
+            }
+            let mut fin = d + 2;
+            while fin <= pelada.len() && fin - d <= *ext_max {
+                if !pelada.is_char_boundary(fin) {
+                    fin += 1;
+                    continue;
+                }
+                let candidato = &pelada[d..fin];
+                if pelada.as_bytes()[fin - 1] == b'.' {
+                    // Todo candidato más largo desde
+                    // este punto también trae ese
+                    // segundo punto.
+                    break;
+                }
+                if ext_set.contains(candidato)
+                    && (fin == pelada.len()
+                        || pelada[fin..].starts_with('.'))
+                {
+                    return true;
+                }
+                fin += 1;
+            }
+        }
+        if pelada.len() <= *nombre_max
+            && nombres_set.contains(pelada)
+        {
+            return true;
+        }
+        sin_punto
+            .iter()
+            .any(|e| pelada.ends_with(e))
     })
 }
 
@@ -1076,7 +1505,15 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
     if rel == "kit.tsv" {
         return Ok(None);
     }
-    if let Some(play) = rel.strip_prefix(&format!("profiles/{id}.")) {
+    // Prefijos por tramos (r161-08.8):
+    // format! asignaba dos cadenas por
+    // archivo (hasta 4 096) para casar
+    // prefijos fijos con el id.
+    if let Some(play) = rel
+        .strip_prefix("profiles/")
+        .and_then(|r| r.strip_prefix(id))
+        .and_then(|r| r.strip_prefix('.'))
+    {
         return match plegar_caso_apfs(play).as_str() {
             "seed" => Ok(Some("seeds/vk_prewarm.bin".into())), // the profile's vk_prewarm.bin, byte for byte
             "profile.bin" | "programs" => Ok(None),
@@ -1084,11 +1521,21 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
         };
     }
     let sub = rel
-        .strip_prefix(&format!("dm/games/{id}/"))
+        .strip_prefix("dm/games/")
+        .and_then(|r| r.strip_prefix(id))
+        .and_then(|r| r.strip_prefix('/'))
         .ok_or_else(other_game)?;
-    let base = plegar_caso_apfs(sub.rsplit('/').next().unwrap_or(sub));
+    // Base desde el plegado entero
+    // (r160-08.10): se replegaba la base y
+    // luego sub entero, y LEFT_OUT y cada
+    // componente se replegaban por entrada
+    // (4 096), aunque lower ya trae la ruta
+    // plegada tramo a tramo (el plegado es
+    // por carácter y «/» no cambia).
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
     if sub.contains(':')
-        || ((base == "game.tsv" || base == "patches.tsv") && sub != base)
+        || ((base == "game.tsv" || base == "patches.tsv")
+            && sub != base)
     {
         return Err(other_game());
     }
@@ -1097,17 +1544,19 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
     // el archivo que el host/packer abre por el nombre en
     // minúsculas, y con la comparación exacta entraban como
     // profile/ saltándose el «se queda fuera» del original.
-    let sub_lower = plegar_caso_apfs(sub);
+    // sub plegado sin replegar: es la cola de
+    // lower tras el prefijo plegado; el
+    // prefijo «dm/games/<id>/» es ASCII y el
+    // id ya viene en mayúsculas, así que su
+    // plegado mide lo mismo en bytes.
+    let sub_lower = &lower[rel.len() - sub.len()..];
     let build_output = |p: &str| {
-        ["__pycache__", ".ds_store", "bin", "obj"]
-            .contains(&plegar_caso_apfs(p).as_str())
+        ["__pycache__", ".ds_store", "bin", "obj"].contains(&p)
     };
     Ok(
-        if LEFT_OUT
-            .iter()
-            .any(|f| plegar_caso_apfs(f) == sub_lower)
+        if LEFT_OUT_PLEGADO.contains(&sub_lower)
             || sub_lower.starts_with("mod_ports/")
-            || sub.split('/').any(build_output)
+            || sub_lower.split('/').any(build_output)
         {
             None
         } else if SHADER_TABLES.contains(&sub_lower.as_str()) {
@@ -1119,12 +1568,62 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
 }
 
 /// Text as a TOML string: JSON's escapes are TOML's too, and `s` has no control characters (DEL is the one that differs).
+/// Escapado en el sitio (r181-08.8): se
+/// montaba un serde_json::Value, se
+/// serializaba a String y replace copiaba
+/// la cadena entera otra vez, también sin
+/// ningún DEL que reemplazar (3-4 llamadas
+/// por build, 1 024, más nombre y marcador
+/// al montar kit.toml). Mismos escapes que
+/// serde_json (comillas, barra, \b \t \n
+/// \f \r y \u00XX en minúsculas para el
+/// resto de controles) y DEL como
+/// \\u007F: JSON lo deja crudo y TOML lo
+/// prohíbe en una cadena básica, un
+/// display/main con DEL daba un kit.toml
+/// que no abre. Mismo kit.toml byte a byte.
+fn escribir_toml_str(salida: &mut String, s: &str) {
+    // Por tramos de bytes (r195-08.10):
+    // chars() decodificaba y push
+    // recodificaba cada carácter, y los
+    // escapes son solo ASCII. El tramo
+    // sin escapes (multibyte incluido)
+    // se copia tal cual. Mismos escapes.
+    salida.push('"');
+    let bytes = s.as_bytes();
+    let mut inicio = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escape: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            8 => Some("\\b"),
+            b'\t' => Some("\\t"),
+            b'\n' => Some("\\n"),
+            12 => Some("\\f"),
+            b'\r' => Some("\\r"),
+            0x7f => Some("\\u007F"),
+            _ => None,
+        };
+        if escape.is_some() || b < 0x20 {
+            salida.push_str(&s[inicio..i]);
+            match escape {
+                Some(e) => salida.push_str(e),
+                None => {
+                    use std::fmt::Write as _;
+                    let _ = write!(salida, "\\u{:04x}", b);
+                }
+            }
+            inicio = i + 1;
+        }
+    }
+    salida.push_str(&s[inicio..]);
+    salida.push('"');
+}
+
 fn toml_str(s: &str) -> String {
-    // JSON deja DEL (0x7F) crudo y TOML lo prohíbe en una cadena
-    // básica: un display/main con DEL daba un kit.toml que no abre.
-    serde_json::Value::from(s)
-        .to_string()
-        .replace('\u{7f}', "\\u007F")
+    let mut salida = String::with_capacity(s.len() + 2);
+    escribir_toml_str(&mut salida, s);
+    salida
 }
 
 /// kit.toml as peanuts-kits writes it for the same profile, without what the older file does not say: no authors, licence,
@@ -1137,14 +1636,31 @@ fn kit_toml(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<String, PnkError> {
     let meta = &profile.metadata;
-    let mut t = format!(
-        "format = \"pnk/1\"\nid = \"peanuts/{}\"\ntitle_id = \"{id}\"\nname = {}\nversion = \"{version}\"\n\n\
-         [abi]\ncore_api = 2\nmin_app = \"0.2.3\"\nprofile_schema = 8\nshader_chain = 2\n",
-        id.to_ascii_lowercase(),
-        toml_str(name),
+    // Nombre escapado sobre la salida
+    // (r181-08.8), sin cadena intermedia.
+    // Sin format! intermedio (r194-08.9):
+    // cada t += &format! asignaba la línea
+    // para copiarla a la salida, y el id
+    // en minúsculas asignaba otra cadena.
+    // Mismo kit.toml.
+    use std::fmt::Write as _;
+    let mut t = String::new();
+    t += "format = \"pnk/1\"\nid = \"peanuts/";
+    if id.is_ascii() {
+        for b in id.bytes() {
+            t.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        t += &id.to_ascii_lowercase();
+    }
+    let _ = write!(t, "\"\ntitle_id = \"{id}\"\nname = ");
+    escribir_toml_str(&mut t, name);
+    let _ = write!(
+        t,
+        "\nversion = \"{version}\"\n\n[abi]\ncore_api = 2\nmin_app = \"0.2.3\"\nprofile_schema = 8\nshader_chain = 2\n"
     );
     if meta.baseline > 0 {
-        t += &format!("engine_baseline = {}\n", meta.baseline);
+        let _ = write!(t, "engine_baseline = {}\n", meta.baseline);
     }
     let engine = match profile.engine.family.as_str() {
         "nintendo_sead" => "nintendo",
@@ -1153,13 +1669,15 @@ fn kit_toml(
         f if f.starts_with("unity") => "unity",
         _ => "custom",
     };
-    t += &format!("\n[game]\nprogram_id = \"{id}\"\nengine = \"{engine}\"\n");
+    let _ = write!(t, "\n[game]\nprogram_id = \"{id}\"\nengine = \"{engine}\"\n");
     if !meta.romfs_marker.is_empty() {
         let marker = sanear_texto_kit(&meta.romfs_marker);
         if marker.len() > 512 {
             return Err(not_converted());
         }
-        t += &format!("romfs_marker = {}\n", toml_str(&marker));
+        t += "romfs_marker = ";
+        escribir_toml_str(&mut t, &marker);
+        t.push('\n');
     }
     // Builds acotados: miles de filas build con la misma
     // display hacían crecer la clave generada sin tope
@@ -1169,30 +1687,86 @@ fn kit_toml(
     }
     let mut seen = BTreeSet::new();
     let mut seen_keys = BTreeSet::new();
+    // Una pasada por build y escritura en
+    // el sitio (r180-08.10): cols
+    // materializaba los campos y main=/sdk=
+    // reescaneaban la fila, y cada línea
+    // se montaba en un format! intermedio
+    // antes de anexarla (1.024 builds).
+    // Mismo kit.toml.
     for build in &meta.builds {
-        let cols: Vec<&str> = build.split('\t').collect();
-        let tag_saneado = sanear_texto_kit(cols[0]);
-        let tag = tag_saneado.as_str();
-        let display_saneado =
-            sanear_texto_kit(cols.get(1).copied().unwrap_or(""));
-        let display = display_saneado.as_str();
-        let col = |p: &str| cols.iter().find_map(|c| c.strip_prefix(p));
-        let main_saneado =
-            sanear_texto_kit(col("main=").ok_or_else(not_converted)?);
-        let main = main_saneado.as_str();
+        let mut tag_crudo = "";
+        let mut display_crudo = "";
+        let mut main_crudo = None;
+        let mut sdk_crudo = None;
+        for (i, c) in build.split('\t').enumerate() {
+            if i == 0 {
+                tag_crudo = c;
+            } else if i == 1 {
+                display_crudo = c;
+            }
+            if main_crudo.is_none() {
+                main_crudo = c.strip_prefix("main=");
+            }
+            if sdk_crudo.is_none() {
+                sdk_crudo = c.strip_prefix("sdk=");
+            }
+        }
+        let tag_saneado = sanear_texto_kit(tag_crudo);
+        let tag = &*tag_saneado;
+        let display_saneado = sanear_texto_kit(display_crudo);
+        let display = &*display_saneado;
+        let main_saneado = sanear_texto_kit(
+            main_crudo.ok_or_else(not_converted)?);
+        let main = &*main_saneado;
         if tag.len() > 256 || display.len() > 256 || main.len() > 256 {
             return Err(not_converted());
         }
         // a display version two builds share (or none) is told apart by the build's own tag
-        let mut key = if display.is_empty() || !seen.insert(display.to_string()) {
-            format!("{display} ({tag})").trim().to_string()
+        // Sin clonar la repetida
+        // (r192-08.9): insert clonaba la
+        // display (hasta 256 bytes)
+        // también cuando ya estaba, en
+        // hasta 1.024 builds. El conjunto
+        // queda igual: la vacía no entra
+        // y la nueva entra una vez.
+        let repetida = !display.is_empty()
+            && seen.contains(display);
+        if !display.is_empty() && !repetida {
+            seen.insert(display.to_string());
+        }
+        let mut key = if display.is_empty() || repetida {
+            // Recorte en el sitio (r194-08.9):
+            // trim().to_string() copiaba la
+            // clave montada otra vez por build
+            // repetida/vacía (hasta 1 024). Los
+            // paréntesis quedan siempre, así
+            // que el recorte no la vacía.
+            let mut k = format!("{display} ({tag})");
+            let inicio = k.len() - k.trim_start().len();
+            let fin = k.trim_end().len();
+            if inicio > 0 {
+                k.replace_range(..inicio, "");
+            }
+            k.truncate(fin - inicio);
+            k
         } else {
             display.to_string()
         };
         // Una display literal «1.0.0 (1)» chocaba con la clave
         // generada para la segunda «1.0.0»: [builds] duplicado y
         // el kit convertido no abría.
-        while !seen_keys.insert(key.clone()) {
+        // Sin clonar la clave que choca
+        // (r193-08.7): insert clonaba la
+        // clave (hasta 512 bytes) en
+        // cada vuelta del bucle de
+        // choque, en hasta 1.024 builds.
+        // Contains primero y clon solo
+        // al insertar la que vale; el
+        // conjunto y la clave final son
+        // los mismos, y el tope se juzga
+        // igual tras cada crecimiento.
+        while seen_keys.contains(&key) {
             key = format!("{key} ({tag})");
             // Tope de clave: 1024 builds con la misma display
             // la hacían crecer cuadrática hasta MiB.
@@ -1200,12 +1774,20 @@ fn kit_toml(
                 return Err(not_converted());
             }
         }
-        t += &format!("\n[builds.{}]\nmain = {}\n", toml_str(&key), toml_str(main));
-        if let Some(sdk) = col("sdk=") {
+        seen_keys.insert(key.clone());
+        t += "\n[builds.";
+        escribir_toml_str(&mut t, &key);
+        t += "]\nmain = ";
+        escribir_toml_str(&mut t, main);
+        t.push('\n');
+        if let Some(sdk) = sdk_crudo {
             if sdk.len() > 256 {
                 return Err(not_converted());
             }
-            t += &format!("sdk = {}\n", toml_str(&sanear_texto_kit(sdk)));
+            t += "sdk = ";
+            escribir_toml_str(
+                &mut t, &sanear_texto_kit(sdk));
+            t.push('\n');
         }
         t += "status = \"supported\"\nshaders = \"base\"\n";
     }
@@ -1220,7 +1802,9 @@ fn kit_toml(
             "shaders" => "shaders",
             _ => "play", // seeds
         };
-        t += &format!("{module} = {{ sha256 = \"{digest}\", impact = \"{impact}\" }}\n");
+        let _ = write!(
+            t,
+            "{module} = {{ sha256 = \"{digest}\", impact = \"{impact}\" }}\n");
     }
     Ok(t)
 }

@@ -9,9 +9,17 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <ios> // r130 (06-9): std::ios/std::streamsize below, not via transitive headers
 #include <memory>
 #include <string>
 #include <vector>
+#include <stddef.h> // r129 (06-5): direct, not via transitive headers
+#include <stdint.h> // r129 (06-5): direct, not via transitive headers
+#include <cstddef> // r128 (06-4): std::size_t below, not via transitive headers
+#include <filesystem> // r128 (06-4): std::filesystem below, not via transitive headers
+#include <string_view> // r128 (06-4): std::string_view below, not via transitive headers
+#include <system_error> // r128 (06-4): std::error_code below, not via transitive headers
+#include <utility> // r128 (06-4): std::move/std::pair below, not via transitive headers
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -120,9 +128,25 @@ u64 CityHash64(const char* buf, size_t len) {
 namespace FileSys {
 
 std::vector<u8> VfsFile::ReadBytes(std::size_t size, std::size_t offset) const {
-    std::vector<u8> out(size);
-    const std::size_t got = Read(out.data(), size, offset);
-    out.resize(got);
+    // r131 (06-6): read in chunks into reserved capacity -- the
+    // vector(size) zero-filled the whole request (a whole file
+    // for ReadAllBytes) and allocated it even when the read
+    // came back far short. A short chunk ends it, as the single
+    // Read's short return did.
+    std::vector<u8> out;
+    out.reserve(std::min<std::size_t>(size, 1024 * 1024));
+    const auto chunk = std::unique_ptr<u8[]>(new u8[64 * 1024]);
+    while (out.size() < size) {
+        const std::size_t want = std::min<std::size_t>(64 * 1024, size - out.size());
+        const std::size_t got = std::min(Read(chunk.get(), want, offset + out.size()), want);
+        if (got == 0) {
+            break;
+        }
+        out.insert(out.end(), chunk.get(), chunk.get() + got);
+        if (got < want) {
+            break;
+        }
+    }
     return out;
 }
 std::vector<u8> VfsFile::ReadAllBytes() const {
@@ -331,7 +355,9 @@ public:
         std::vector<VirtualFile> out;
         std::set<std::string> seen;
         for (const auto& l : layers) {
-            for (auto& f : l->GetFiles()) {
+            auto files = l->GetFiles(); // r141 (05-8): conteo conocido
+            out.reserve(out.size() + files.size());
+            for (auto& f : files) {
                 if (f && seen.insert(f->GetName()).second) out.push_back(std::move(f));
             }
         }
@@ -341,7 +367,9 @@ public:
         std::vector<VirtualDir> out;
         std::set<std::string> seen;
         for (const auto& l : layers) {
-            for (const auto& d : l->GetSubdirectories()) {
+            const auto subdirs = l->GetSubdirectories(); // r141 (05-8)
+            out.reserve(out.size() + subdirs.size());
+            for (const auto& d : subdirs) {
                 if (d && seen.insert(d->GetName()).second) {
                     if (auto sub = GetSubdirectory(d->GetName())) out.push_back(std::move(sub));
                 }
@@ -468,7 +496,9 @@ public:
     }
     std::vector<VirtualFile> GetFiles() const override {
         std::vector<VirtualFile> out;
-        for (const auto& [name, is_dir] : List()) {
+        const auto entries = List(); // r141 (05-9): conteo conocido
+        out.reserve(entries.size());
+        for (const auto& [name, is_dir] : entries) {
             if (!is_dir) {
                 if (auto f = GetFile(name)) {
                     out.push_back(std::move(f));
@@ -479,7 +509,9 @@ public:
     }
     std::vector<VirtualDir> GetSubdirectories() const override {
         std::vector<VirtualDir> out;
-        for (const auto& [name, is_dir] : List()) {
+        const auto entries = List(); // r141 (05-9): conteo conocido
+        out.reserve(entries.size());
+        for (const auto& [name, is_dir] : entries) {
             if (is_dir) {
                 out.push_back(MakeProviderDir(state, ProviderJoin(path, name)));
             }
@@ -698,6 +730,7 @@ bool Memory::WriteBlock(VAddr dest_addr, const void* src_buffer, std::size_t siz
 }
 std::string Memory::ReadCString(VAddr vaddr, std::size_t max_length) {
     std::string out;
+    out.reserve(max_length); // r141 (05-10): tope del sondeo
     for (std::size_t i = 0; i < max_length; ++i) {
         u8 c{};
         if (!backend.read || !backend.read(backend.user, vaddr + i, &c, 1) || c == 0) {

@@ -10,16 +10,18 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 
-static inline void front_hdr_layer_apply(CAMetalLayer *layer, int hdr) {
-    if (!layer) return;
+static inline BOOL front_hdr_layer_apply(CAMetalLayer *layer, int hdr) {
+    if (!layer) return NO;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(hdr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
+    if (!cs) return NO;   /* r194 (04-10): crear despues de cambiar formato/EDR dejaba la capa mezclada (formato nuevo, espacio viejo); los tres van juntos o ninguno. r242 (01-1): el llamante no debe dar el modo por aplicado si esto falla */
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.wantsExtendedDynamicRangeContent = hdr != 0;
     layer.pixelFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(hdr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
-    if (cs) layer.colorspace = cs;   // r32: a failed create set NULL, which the header says never happens (colour matching off)
+    layer.colorspace = cs;
     CGColorSpaceRelease(cs);
     [CATransaction commit];
+    return YES;
 }
 
 static inline const char *front_hdr_space_name(CGColorSpaceRef cs, char *buf, size_t n) {

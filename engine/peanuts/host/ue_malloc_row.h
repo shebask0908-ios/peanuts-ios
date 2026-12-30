@@ -4,10 +4,25 @@
 // (packer/tests/test_ue_malloc_row.py, tests/test_profile_ue_malloc.py)
 #ifndef DM_UE_MALLOC_ROW_H
 #define DM_UE_MALLOC_ROW_H
+/* r191 (04-5): autosuficiente con -std=c11 estricto (strtok_r/
+ * pread/O_CLOEXEC no se declaran sin feature macros; residual
+ * de r190 04-6, que cubrio romfs/nsp/pack pero no esta). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+char *strtok_r(char *str, const char *delim, char **saveptr);   /* r191 (04-5): si string.h entro antes sin feature macros, la macro de arriba llega tarde */
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r197: si string.h entro antes sin feature macros */
+#endif
+#endif
 
 // The slot layouts of hle_uemalloc.c (k_lay), by the names a profile row uses
 enum { UE5, UE4_27, UE5_6, UE3, UE4_20, UE_NLAYOUT };   // UE4_20
@@ -30,12 +45,20 @@ static inline int uem_hex(const char *s, uint64_t *v) {   // 0x and 1 to 16 hex 
 static inline int uem_parse(const char *spec, const char *build, struct uem_row *out) {
     struct uem_row got = {0}; int found = 0, nrows = 0;
     char seen[UEM_SPEC_SIZE / 40][33];   // the builds of the rows so far (a row is longer than 40 bytes): one row per build
-    if (!spec || !*spec) return 0;
+    if (out) memset(out, 0, sizeof *out);   /* r191 (04-6): spec vacio/ausente dejaba la fila anterior en out */
+    if (!spec) return 0;
+    /* r191 (04-6): env.txt llega con espacios/CRLF alrededor, como
+     * en los demas parsers de filas; solo-espacios es no puesto. */
+    if (strnlen(spec, UEM_SPEC_SIZE + 257) > UEM_SPEC_SIZE + 256) return -1;   /* r197 (04-3): recorte/strlen escaneaban un spec enorme entero antes del tope de 1024 (como aspect r195) */
+    while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;
+    size_t sl = strlen(spec);
+    while (sl && (spec[sl - 1] == ' ' || spec[sl - 1] == '\t' || spec[sl - 1] == '\r' || spec[sl - 1] == '\n')) sl--;
+    if (!sl) return 0;
     if (!out) return -1;
     char buf[UEM_SPEC_SIZE];
-    if (strlen(spec) >= sizeof buf || spec[0] == ';' ||
-        spec[strlen(spec) - 1] == ';' || strstr(spec, ";;")) return -1;
-    strcpy(buf, spec);
+    if (sl >= sizeof buf || spec[0] == ';' || spec[sl - 1] == ';') return -1;
+    memcpy(buf, spec, sl); buf[sl] = 0;
+    if (strstr(buf, ";;")) return -1;
     char *rs = NULL;
     for (char *row = strtok_r(buf, ";", &rs); row; row = strtok_r(NULL, ";", &rs)) {
         char *f[7]; int n = 0; char *p = row;
@@ -70,6 +93,8 @@ static inline const char *uem_check(const struct uem_row *r, unsigned nslot, uin
     if (r->vtable < ro_off || r->vtable > size || (size - r->vtable) / 8 < nslot) return "its vtable is not in main's read-only or data segments";
     if (r->obj < data_off || r->obj > size - 8) return "its object is not in main's data";
     if (r->obj >= r->vtable && (r->obj - r->vtable) / 8 < nslot) return "its object is inside its vtable";   // r77
+    if (r->vtable < text_end) return "its vtable overlaps main's code";   /* r193 (04-10): vtable/obj podian caer sobre el codigo (ro/data antes de text_end) */
+    if (r->obj < text_end) return "its object overlaps main's code";   /* r193 (04-10) */
     return NULL;
 }
 

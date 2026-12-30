@@ -80,13 +80,14 @@ typedef struct {
     double relapse_s;   // sustain: seconds from the won probe to the longer hold that armed it last
     int lapsed;         // sustain: arming lapsed (GPU_KEEP_ARMED_NS), so the next won probe arms it again; cleared when armed or disarmed by failed sustains
     uint32_t rearms;    // sustain: times a won probe armed it again after a lapse
+    uint64_t t_period;  // r231 (03-5): when the last present's period was noted (0 = none yet)
 } nvn_gpu_keep;
 
 static inline double nvn_gpu_keep_min(const nvn_gpu_keep *k) { if (!k) return 0; double m = k->p_min > 0 && k->p_cap > k->p_min ? k->p_cap : k->p_min; return isfinite(m) && m > 0 ? m : 0; }   // r33: an Inf period/cap poisoned p_min and nothing was ever longer again
-static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { double m = nvn_gpu_keep_min(k); return k && m > 0 && isfinite(k->period) && k->period > m * GPU_KEEP_LONGER; }
-static inline int nvn_gpu_keep_scripted(const nvn_gpu_keep *k) { double m = nvn_gpu_keep_min(k); return k && m > 0 && isfinite(k->period) && k->period >= m * GPU_KEEP_SCRIPTED; }
+static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { double m = nvn_gpu_keep_min(k); return k && m > 0 && isfinite(k->period) && k->period / m > GPU_KEEP_LONGER; }   /* r197 (03-3): m finito enorme desbordaba m*1.5 a inf y ningun hold era largo; el cociente no */
+static inline int nvn_gpu_keep_scripted(const nvn_gpu_keep *k) { double m = nvn_gpu_keep_min(k); return k && m > 0 && isfinite(k->period) && k->period / m >= GPU_KEEP_SCRIPTED; }   /* r197 (03-3) */
 static inline int nvn_gpu_keep_spin(const nvn_gpu_keep *k) { return k && (k->state == GPU_KEEP_PROBE || k->state == GPU_KEEP_SUSTAIN); }
-static inline void nvn_gpu_keep_sustain_start(nvn_gpu_keep *k, uint64_t now) { if (!k) return; k->state = GPU_KEEP_SUSTAIN; k->t_state = now; k->t_light = 0; k->t_armed = now; k->sustains++; }
+static inline void nvn_gpu_keep_sustain_start(nvn_gpu_keep *k, uint64_t now) { if (!k) return; k->state = GPU_KEEP_SUSTAIN; k->t_state = now; k->t_light = 0; k->t_armed = now; if (k->sustains < UINT32_MAX) k->sustains++; }   /* r195 (03-8): contadores uint32 de estadistica envolviendo a 0 */
 static inline void nvn_gpu_keep_sustain_end(nvn_gpu_keep *k, uint64_t now) { if (!k) return; k->state = GPU_KEEP_IDLE; k->t_armed = now; }
 
 // Active host frame-rate cap's minimum period (seconds; 0 = uncapped). Keeps a lower cap (e.g., DM_FPS_TARGET=30 after a 60 fps movie)
@@ -97,10 +98,10 @@ static inline void nvn_gpu_keep_cap(nvn_gpu_keep *k, double cap_period) {
     double old_m = nvn_gpu_keep_min(k);
     k->p_cap = cap_period;
     double new_m = nvn_gpu_keep_min(k);
-    if (new_m > old_m * 1.01) {
+    if (old_m ? new_m / old_m > 1.01 : new_m > 0) {   /* r197 (03-3) */
         if (k->state == GPU_KEEP_PROBE || k->state == GPU_KEEP_SUSTAIN) k->cap_raised = 1;
         k->t_won = 0; k->t_light = 0; k->armed = 0; k->lapsed = 0;
-    } else if (new_m < old_m * 0.99) {
+    } else if (old_m && new_m / old_m < 0.99) {   /* r197 (03-3) */
         k->cap_raised = 0;
     }
 }
@@ -115,10 +116,27 @@ static inline void nvn_gpu_keep_try_clear(nvn_gpu_keep *k, uint64_t now) {
 // Each present's period (the minimum time it is shown; 0 = unlimited, not a hold) and the caller's clock (ns).
 static inline void nvn_gpu_keep_period(nvn_gpu_keep *k, double period, uint64_t now) {
     if (!k || !(period > 0) || !isfinite(period)) return;
+    /* r231 (03-5): una pausa (o presents sin hold, period 0, que
+     * salen arriba sin tocar t_period) maduraba el hold corto:
+     * short_n de antes + now-t_short >= HOLD limpiaba losses sin
+     * que el hold corto hubiera durado eso en presents. Un hueco
+     * mayor que HOLD, o el reloj hacia atras, reinicia la racha. */
+    if (k->t_period && (now < k->t_period || now - k->t_period > GPU_KEEP_HOLD_NS)) k->short_n = 0;
+    k->t_period = now ? now : 1;
     k->period = period;
-    if (k->run > 0 && period > k->run * 0.99 && period < k->run * 1.01) { if (k->run_n < UINT32_MAX) k->run_n++; }
+    if (k->run > 0 && period / k->run > 0.99 && period / k->run < 1.01) { if (k->run_n < UINT32_MAX) k->run_n++; }   /* r197 (03-3) */
     else { k->run = period; k->run_n = 1; }
-    if (k->run_n >= GPU_KEEP_SETTLE && (!(k->p_min > 0) || k->run < k->p_min * 0.99)) k->p_min = k->run;
+    if (k->run_n >= GPU_KEEP_SETTLE && (!(k->p_min > 0) || k->run / k->p_min < 0.99)) k->p_min = k->run;   /* r197 (03-3) */
+    /* r107 (03-10, sospecha): p_min solo bajaba; si la sesion pasa de
+     * una pantalla de 120 Hz a una de 60, el hold normal quedaba como
+     * "mas largo" para siempre. Un periodo mayor sostenido no basta
+     * para olvidarlo (es tambien un hold largo del juego, y subirlo
+     * ahi apagaria el keeper): se olvida solo cuando las sondas ya
+     * se agotaron (DONE) contra ese periodo y sigue sostenido, que
+     * es cuando el hold corto aprendido ya no se puede recuperar. */
+    else if (k->run_n >= GPU_KEEP_SETTLE && k->p_min > 0 && k->run / k->p_min > GPU_KEEP_LONGER && k->state == GPU_KEEP_DONE) {   /* r197 (03-3) */
+        k->p_min = k->run; k->losses = 0; k->cool_ns = 0; k->state = GPU_KEEP_IDLE; k->short_n = 0; k->t_won = 0;
+    }
     if (nvn_gpu_keep_longer(k)) { k->short_n = 0; }
     else if (nvn_gpu_keep_min(k) > 0) {
         if (!k->short_n) k->t_short = now;
@@ -130,6 +148,12 @@ static inline void nvn_gpu_keep_period(nvn_gpu_keep *k, double period, uint64_t 
 // One step: now (ns), gpu_ms a frame's recent GPU time (< 0: not known), allowed (see above). Returns the event, GPU_KEEP_EV_*.
 static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms, int allowed) {
     if (!k) return GPU_KEEP_EV_NONE;
+    /* r139 (03-4): un estado fuera del enum caia en el default
+     * (DONE) para siempre y losses/fails negativos desarmaban el
+     * backoff; sanear como el resto de campos corruptos. */
+    if (k->state < GPU_KEEP_IDLE || k->state > GPU_KEEP_SUSTAIN) k->state = GPU_KEEP_IDLE;
+    if (k->losses < 0) k->losses = 0;
+    if (k->fails < 0) k->fails = 0;
     if (!isfinite(gpu_ms)) gpu_ms = -1;   // r33: Inf gpu_ms started a probe/sustain that never ended; unknown is < 0
     double m = nvn_gpu_keep_min(k);
     int cap_raised = k->cap_raised; k->cap_raised = 0;
@@ -140,16 +164,25 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
     if (!nvn_gpu_keep_longer(k)) {   // back at the shortest hold: an active probe has won; back-off clears only once the shorter hold lasts GPU_KEEP_HOLD_NS
         int ev = k->state == GPU_KEEP_PROBE ? GPU_KEEP_EV_WON : GPU_KEEP_EV_NONE;
         if (ev) {
-            k->won++; k->state = GPU_KEEP_IDLE;
-            if (k->sustain && k->lapsed && !k->armed && allowed && now >= k->t_block) { k->armed = 1; k->lapsed = 0; k->rearms++; }   // a lapse remembers the relapse that armed it
+            if (k->won < UINT32_MAX) k->won++;
+            k->state = GPU_KEEP_IDLE;   /* r195 (03-8) */
+            if (k->sustain && k->lapsed && !k->armed && allowed && now >= k->t_block) { k->armed = 1; k->lapsed = 0; if (k->rearms < UINT32_MAX) k->rearms++; }   /* r195 (03-8) */   // a lapse remembers the relapse that armed it
             if (k->sustain && k->armed && allowed) { k->t_won = 0; nvn_gpu_keep_sustain_start(k, now); }
             else k->t_won = now ? now : 1;
         }
         nvn_gpu_keep_try_clear(k, now);
+        /* r141 (02-1): un sustain activo cuyo sustain/armed ya no
+         * lo sostienen (opcion apagada entre partidas o estado
+         * inconsistente) salia por el retorno de abajo sin
+         * terminar: spin seguia a 1 en el hold corto sin fin. */
+        if (k->state == GPU_KEEP_SUSTAIN && (!k->sustain || !k->armed)) {
+            nvn_gpu_keep_sustain_end(k, now);
+            return GPU_KEEP_EV_SUSTAIN_END;
+        }
         if (ev || !k->sustain || !k->armed) return ev;
         if (k->state == GPU_KEEP_SUSTAIN) {
             if (!allowed) { nvn_gpu_keep_sustain_end(k, now); return GPU_KEEP_EV_SUSTAIN_END; }
-            if (gpu_ms < 0 || gpu_ms >= GPU_KEEP_LIGHT * m * 1e3) { k->t_light = 0; return GPU_KEEP_EV_NONE; }
+            if (gpu_ms >= 0 && m > 0 && gpu_ms / 1e3 / m >= GPU_KEEP_LIGHT) { k->t_light = 0; return GPU_KEEP_EV_NONE; }   /* r197 (03-3): m*1e3 a inf contaba toda GPU como luz */   /* r116 (03-7): gpu desconocida (<0) cuenta como luz para el temporizador, no como ocupada: si no, el sustain no caducaba nunca sin lecturas */
             if (!k->t_light) { k->t_light = now ? now : 1; return GPU_KEEP_EV_NONE; }
             if (now < k->t_light || now - k->t_light < GPU_KEEP_LIGHT_NS) return GPU_KEEP_EV_NONE;
             k->fails = 0; k->block_ns = 0;   // it held the shortest hold until the GPU went light
@@ -157,13 +190,19 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         }
         if (k->state != GPU_KEEP_IDLE) return GPU_KEEP_EV_NONE;
         if (now >= k->t_armed && now - k->t_armed >= GPU_KEEP_ARMED_NS) { k->armed = 0; k->lapsed = 1; return GPU_KEEP_EV_NONE; }   // lapsed: nothing to keep up for a while; the next won probe arms it again
-        if (allowed && gpu_ms > GPU_KEEP_FIT * m * 1e3) { nvn_gpu_keep_sustain_start(k, now); return GPU_KEEP_EV_SUSTAIN; }
+        if (allowed && m > 0 && gpu_ms / 1e3 / m > GPU_KEEP_FIT) { nvn_gpu_keep_sustain_start(k, now); return GPU_KEEP_EV_SUSTAIN; }   /* r197 (03-3) */
         return GPU_KEEP_EV_NONE;
     }
     if (k->state == GPU_KEEP_SUSTAIN) {   // stepped up despite it (or a scripted hold): the sustain ends here, and an ordinary probe decides from the next step
-        if (!nvn_gpu_keep_scripted(k)) {
+        /* r136 (03-2): con allowed=0 el paso a un hold largo contaba
+         * como fallo del sustain y podia desarmarlo, aunque el caller
+         * lo habia parado (ventana sin foco/termica): termina sin juzgar. */
+        if (allowed && !nvn_gpu_keep_scripted(k)) {
             if (now >= k->t_state && now - k->t_state < GPU_KEEP_RELAPSE_NS) {
-                if (++k->fails >= GPU_KEEP_SUSTAIN_TRIES) {   // it does not hold the shortest hold here: disarmed, with a growing wait
+                /* r141 (02-1): fails corrupto en INT_MAX desbordaba
+                 * el ++ con signo (UB); saturar como losses. */
+                if (k->fails < INT32_MAX) k->fails++;
+                if (k->fails >= GPU_KEEP_SUSTAIN_TRIES) {   // it does not hold the shortest hold here: disarmed, with a growing wait
                     k->armed = 0; k->lapsed = 0; k->fails = 0;
                     k->block_ns = !k->block_ns ? GPU_KEEP_SUSTAIN_COOL_NS : k->block_ns > UINT64_MAX / 2 ? UINT64_MAX : k->block_ns * 2; k->t_block = now > UINT64_MAX - k->block_ns ? UINT64_MAX : now + k->block_ns;   // r33: doubling wrapped the wait to ~0
                 }
@@ -172,21 +211,23 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         k->t_won = 0; nvn_gpu_keep_sustain_end(k, now);
         return GPU_KEEP_EV_SUSTAIN_END;
     }
-    if (k->t_won) {   // the first longer hold after a won probe: a GPU-bound controller fallback soon after it arms sustain (not a scripted hold or a light GPU)
-        if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * m * 1e3 && now >= k->t_won && now - k->t_won < GPU_KEEP_RELAPSE_NS && now >= k->t_block) {
-            k->armed = 1; k->lapsed = 0; k->t_armed = now; k->relapses++; k->relapse_s = (now - k->t_won) / 1e9;
+    if (k->t_won && allowed) {   // the first longer hold after a won probe: a GPU-bound controller fallback soon after it arms sustain (not a scripted hold or a light GPU)
+        if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && m > 0 && gpu_ms / 1e3 / m > GPU_KEEP_FIT &&   /* r197 (03-3) */ now >= k->t_won && now - k->t_won < GPU_KEEP_RELAPSE_NS && now >= k->t_block) {
+            k->armed = 1; k->lapsed = 0; k->t_armed = now; if (k->relapses < UINT32_MAX) k->relapses++; k->relapse_s = (now - k->t_won) / 1e9;   /* r195 (03-8) */
         }
-        k->t_won = 0;
+        k->t_won = 0;   /* r110: con allowed=0 (ventana sin foco) el primer hold largo consumia la recaida sin juzgarla; la ventana de recaida ya caduca sola por tiempo */
     }
     switch (k->state) {
     case GPU_KEEP_IDLE:
-        if (allowed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * m * 1e3) { k->state = GPU_KEEP_PROBE; k->t_state = now; k->probes++; return GPU_KEEP_EV_START; }
+        if (allowed && !nvn_gpu_keep_scripted(k) && m > 0 && gpu_ms / 1e3 / m > GPU_KEEP_FIT) { k->state = GPU_KEEP_PROBE;   /* r197 (03-3) */ k->t_state = now; if (k->probes < UINT32_MAX) k->probes++; return GPU_KEEP_EV_START; }   /* r195 (03-8) */
         return GPU_KEEP_EV_NONE;
     case GPU_KEEP_PROBE:
         if (!allowed) { k->state = GPU_KEEP_IDLE; return GPU_KEEP_EV_STOPPED; }   // not a loss: the probe did not get its time
         if (nvn_gpu_keep_scripted(k)) { k->state = GPU_KEEP_IDLE; return GPU_KEEP_EV_SCRIPTED; }   // the game chose a much longer hold meanwhile: neither won nor lost
         if (now < k->t_state || now - k->t_state < GPU_KEEP_PROBE_NS) return GPU_KEEP_EV_NONE;
-        k->lost++; if (k->losses < INT32_MAX) k->losses++; k->t_state = now;
+        if (k->lost < UINT32_MAX) k->lost++;
+        if (k->losses < INT32_MAX) k->losses++;
+        k->t_state = now;   /* r195 (03-8) */
         k->cool_ns = !k->cool_ns ? GPU_KEEP_COOL_NS : k->cool_ns > UINT64_MAX / 2 ? UINT64_MAX : k->cool_ns * 2;
         k->state = k->losses >= GPU_KEEP_TRIES ? GPU_KEEP_DONE : GPU_KEEP_COOL;
         return GPU_KEEP_EV_LOST;

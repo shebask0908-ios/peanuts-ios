@@ -5,6 +5,14 @@
 //   PFS0 (magic, count, string table size; entries: offset, size, name offset), NCA3 header 0xC00 (content type 0x205, program ID 0x210, section table 0x240,
 //   FS headers 0x400 + 0x200 * i: fs type, hash type, encryption), a RomFS section's data level at the last IVFC level, the CNMT (id, version, type, contents).
 #pragma once
+/* r190 (04-6): antes de cualquier include (romfs_image.h llega despues
+ * de stdio/string y sus macros llegarian tarde para strnlen/pread). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +31,10 @@ static int nsp_ent_cmp(const void *a, const void *b) { return strcmp((*(nsp_ent 
 static int nsp_ent_off_cmp(const void *a, const void *b) { const nsp_ent *x = *(nsp_ent *const *)a, *y = *(nsp_ent *const *)b; return (x->off > y->off) - (x->off < y->off); }
 static int nsp_plain_name(const uint8_t *s, size_t n) {   // r76: RomFS/PFS0 names the TOC consumer treats as one component
     if (!n || (n == 1 && s[0] == '.') || (n == 2 && !memcmp(s, "..", 2))) return 0;
-    for (size_t i = 0; i < n; i++) if (s[i] < 0x20 || s[i] == 0x7F || s[i] == '/') return 0;
+    /* r143 (04-3): '\\' pasaba aqui y romfs_image lo rechaza; el
+     * guest lo convierte a '/' (hle_fs fwd_slashes), asi que un
+     * nombre con '\\' era inalcanzable y podia disfrazar un "..\\x". */
+    for (size_t i = 0; i < n; i++) if (s[i] < 0x20 || s[i] == 0x7F || s[i] == '/' || s[i] == '\\') return 0;
     return 1;
 }
 static int nsp_pfs(int fd, uint64_t fsize, uint64_t base, uint64_t size, nsp_ent **out, uint32_t *cnt, char *why, size_t wn) {
@@ -62,7 +73,7 @@ static int nsp_pfs(int fd, uint64_t fsize, uint64_t base, uint64_t size, nsp_ent
 
 // The sections of the NCA at off: *ctype, *tid and up to 4 sections; 0 with why on a failure (an encrypted NCA, an unknown filesystem)
 static int nsp_nca(int fd, uint64_t fsize, const nsp_ent *n, uint8_t *ctype, uint64_t *tid, nsp_sec sec[4], int *ns, char *why, size_t wn) {
-    uint8_t h[0xC00]; if (!n || !ctype || !tid || !sec || !ns || !why || !wn) return 0; *ns = 0;
+    uint8_t h[0xC00]; if (!n || !ctype || !tid || !sec || !ns || !why || !wn) return 0; *ns = 0; *ctype = 0; *tid = 0;   /* r197 (04-7): un fallo antes de leer la cabecera dejaba ctype/tid del NCA anterior */
     if (n->size < 0xC00 || !nsp_rd(fd, fsize, h, 0xC00, n->off)) { snprintf(why, wn, "%s: shorter than an NCA header", n->name); return 0; }
     if (memcmp(h + 0x200, "NCA3", 4)) { snprintf(why, wn, "%s: no plain NCA3 header (an encrypted, retail NCA: only plaintext NSPs are read, with no keys)", n->name); return 0; }
     *ctype = h[0x205]; *tid = nsp_u64(h + 0x210);
@@ -172,7 +183,7 @@ static int nsp_romfs(int fd, uint64_t fsize, nsp_b *b, uint64_t off, uint64_t si
      * sparse NSP claiming gigabytes of tables OOM'd (or, reading
      * zeros, walked a cyclic file chain for billions of steps). */
     if (dt < 0x50 || ft < 0x50 || data < 0x50 || dt > size || ds > size - dt || ft > size || fs > size - ft || data > size || ds < 0x18 || ds + fs > (256ull << 20) ||
-        (dt < ft + fs && ft < dt + ds)) { snprintf(why, wn, "RomFS tables out of bounds"); return 0; }
+        (dt < ft + fs && ft < dt + ds) || (data < dt + ds && dt < size) || (data < ft + fs && ft < size)) { snprintf(why, wn, "RomFS tables out of bounds"); return 0; }   /* r193 (04-8): data solapando las tablas leia extents sobre la propia tabla */
     uint8_t *tab = malloc((size_t)(ds + fs + 1));
     if (!tab) { snprintf(why, wn, "out of memory"); return 0; }
     if (!nsp_rd(fd, fsize, tab, ds, off + dt) || !nsp_rd(fd, fsize, tab + ds, fs, off + ft)) { free(tab); snprintf(why, wn, "cannot read the RomFS tables"); return 0; }
@@ -186,9 +197,16 @@ static int nsp_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_si
     if (!toc || !toc_size || !npk || !why || !wn) return 0;
     *toc = NULL; *toc_size = 0; *npk = 0; why[0] = 0;
     nsp_ent *ents = NULL; uint32_t ne = 0; nsp_b b; memset(&b, 0, sizeof b);
-    struct { uint64_t tid; uint32_t ver, root, romfs; uint8_t kind, flags; } pk[64]; uint32_t np = 0;
+    struct { uint64_t tid; uint32_t ver, root, romfs; uint8_t kind, flags; } pk[64]; uint32_t np = 0; nsp_ent **by_name = NULL;   /* r173 (04-5): declarado antes de todo goto done */
     int ok = 0;
     if (!nsp_pfs(fd, fsize, 0, fsize, &ents, &ne, why, wn)) goto done;
+    /* r173 (04-5): buscar cada contenido del .cnmt escaneando todas
+     * las entradas era cuadratico con un NSP forjado (cnt x ne);
+     * indice ordenado por nombre y busqueda binaria, sin tocar el
+     * orden de ents (el orden de paquetes no cambia). */
+    if (ne > 1) { by_name = malloc((size_t)ne * sizeof *by_name); if (!by_name) { snprintf(why, wn, "out of memory"); goto done; }
+        for (uint32_t i = 0; i < ne; i++) by_name[i] = &ents[i];
+        qsort(by_name, ne, sizeof *by_name, nsp_ent_cmp); }
     for (uint32_t i = 0; i < ne; i++) {
         size_t L = strlen(ents[i].name);
         if (L < 9 || strcmp(ents[i].name + L - 9, ".cnmt.nca")) continue;
@@ -209,7 +227,9 @@ static int nsp_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_si
             if (r[0x36] != want) continue;   // a game's Program NCA, a DLC's Data NCA; the control NCA and the rest hold nothing the host reads
             for (int q = 0; q < 16; q++) snprintf(nm + 2 * q, 3, "%02x", r[0x20 + q]);
             strcat(nm, ".nca");
-            nsp_ent *n = NULL; for (uint32_t q = 0; q < ne; q++) if (!strcmp(ents[q].name, nm)) n = &ents[q];
+            nsp_ent *n = NULL;
+            if (by_name) { uint32_t lo = 0, hi = ne; while (lo < hi) { uint32_t mid = lo + (hi - lo) / 2; int cmp = strcmp(nm, by_name[mid]->name); if (!cmp) { n = by_name[mid]; break; } if (cmp < 0) hi = mid; else lo = mid + 1; } }
+            else if (ne && !strcmp(ents[0].name, nm)) n = &ents[0];   /* r173 (04-5) */
             if (!n) { free(c); snprintf(why, wn, "content %s is not in the NSP", nm); goto done; }
             nsp_sec s2[4]; int n2; uint8_t t2; uint64_t tid2;
             if (!nsp_nca(fd, fsize, n, &t2, &tid2, s2, &n2, why, wn)) { free(c); goto done; }
@@ -258,6 +278,6 @@ static int nsp_toc_build(int fd, uint64_t fsize, uint8_t **toc, uint64_t *toc_si
         *toc = t; *toc_size = total; *npk = np; ok = 1;
     }
 done:
-    free(ents); free(b.d); free(b.f); free(b.k); free(b.pool);
+    free(by_name); free(ents); free(b.d); free(b.f); free(b.k); free(b.pool);   /* r173 (04-5) */
     return ok;
 }

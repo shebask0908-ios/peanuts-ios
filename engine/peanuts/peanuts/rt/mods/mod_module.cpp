@@ -12,6 +12,14 @@
 #include <mutex>
 #include <stdexcept>
 #include <vector>
+#include <exception> // r128 (05-1): std::exception below, not via transitive headers
+#include <filesystem> // r128 (05-1): std::filesystem below, not via transitive headers
+#include <memory> // r128 (05-1): std::unique_ptr below, not via transitive headers
+#include <ranges> // r128 (05-1): std::ranges below, not via transitive headers
+#include <string> // r128 (05-1): std::string below, not via transitive headers
+#include <string_view> // r128 (05-1): std::string_view below, not via transitive headers
+#include <system_error> // r128 (05-1): std::error_code below, not via transitive headers
+#include <utility> // r128 (05-1): std::move below, not via transitive headers
 
 #include <nlohmann/json.hpp>
 #include <openssl/sha.h>
@@ -21,6 +29,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <stddef.h> // r131 (05-4): size_t below, not via transitive headers
+#include <stdlib.h> // r132 (05-1): mkdtemp below is POSIX stdlib.h, not <cstdlib>
+#include <sys/types.h> // r132 (05-1): ssize_t below, not via transitive headers
 #endif
 
 #include "common/fs/path_util.h"
@@ -33,6 +44,31 @@
 
 namespace Core::Mods {
 namespace {
+// r177 (05-1): texto del paquete/modulo sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
+std::string BoundedCStringForLog(const char* text) {
+    size_t n = 0;
+    while (n < 81 && text[n] != '\0') {
+        ++n;
+    }
+    if (n <= 80) {
+        return BoundedForLog(std::string_view{text, n});
+    }
+    return BoundedForLog(std::string_view{text, 80}) + "... (>80 bytes)";
+}
 std::mutex cache_mutex;
 std::filesystem::path module_cache;
 
@@ -114,8 +150,12 @@ std::string Digest(const std::vector<u8>& bytes) {
     SHA256(bytes.data(), bytes.size(), hash.data());
     std::string result;
     result.reserve(hash.size() * 2);
+    // r184 (05-3): std::format por byte del digest;
+    // tabla hex directa, mismo texto en minusculas.
+    constexpr char kHex[] = "0123456789abcdef";
     for (const auto byte : hash) {
-        result += std::format("{:02x}", byte);
+        result.push_back(kHex[byte >> 4]);
+        result.push_back(kHex[byte & 15]);
     }
     return result;
 }
@@ -170,7 +210,13 @@ void SetModuleCacheDirectory(const std::filesystem::path& directory) {
         return;
     }
     const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::minutes{10};
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+    // r113 (05-5): collect before removing -- removing inside the
+    // enumeration can skip entries, and the iterator's increment
+    // throws on a vanished entry, out of a setter with no handler.
+    std::vector<std::filesystem::path> stale;
+    for (std::filesystem::directory_iterator it{directory, error}, end; !error && it != end;
+         it.increment(error)) {
+        const auto& entry = *it;
         const auto name = entry.path().filename().string();
         std::error_code entry_error;
         // r89: is_directory follows symlinks: a planted link named module-* passed as a
@@ -181,7 +227,15 @@ void SetModuleCacheDirectory(const std::filesystem::path& directory) {
             entry.last_write_time(entry_error) > cutoff || entry_error) {
             continue;
         }
-        std::filesystem::remove_all(entry.path(), entry_error);
+        stale.push_back(entry.path());
+    }
+    for (const auto& path : stale) {
+        std::error_code entry_error;
+        // Still a real directory, not a link swapped in meanwhile.
+        if (!std::filesystem::is_symlink(path, entry_error) &&
+            std::filesystem::is_directory(path, entry_error) && !entry_error) {
+            std::filesystem::remove_all(path, entry_error);
+        }
     }
 }
 
@@ -206,36 +260,76 @@ std::unique_ptr<GameModule> GameModule::Load(FileSys::VirtualDir assets, u64 tit
         if (manifest.is_discarded()) {
             throw std::runtime_error("manifest.json is not valid JSON or is nested too deeply");
         }
-        if (!manifest.contains("module")) {
-            if (manifest.value("requires_module", false)) {
+        // r156 (05-7): module/requires_module/title_id/abi/
+        // build_ids/libraries/path/sha256 se buscaban dos o
+        // tres veces, y title_id/path/sha256 se copiaban
+        // enteros (artesanales, de megas) antes de juzgar su
+        // largo o compararlos; un find y referencia. El
+        // title que sigue es la copia ya juzgada de 16.
+        const auto module_it = manifest.find("module");
+        if (module_it == manifest.end()) {
+            // r120 (05-9): value<bool> on a mistyped key threw
+            // nlohmann's generic message as the module error;
+            // judge it, as texture_readback below already does.
+            const auto requires_it = manifest.find("requires_module");
+            if (requires_it != manifest.end() &&
+                !requires_it->is_boolean()) {
+                throw std::runtime_error("requires_module must be true or false");
+            }
+            if (requires_it != manifest.end() &&
+                requires_it->get<bool>()) {
                 throw std::runtime_error(
                     "this dual-screen package is missing its required reader module");
             }
             return nullptr;
         }
         const auto title = std::format("{:016X}", title_id);
-        const auto declared_title = manifest.at("title_id").get<std::string>();
+        const auto title_it = manifest.find("title_id");
+        if (title_it == manifest.end() || !title_it->is_string()) {
+            throw std::runtime_error("module title ID is missing or not a string");
+        }
+        const auto& declared_title =
+            title_it->get_ref<const std::string&>();
         if (!IsHex(declared_title, 16) || Upper(declared_title) != title) {
             throw std::runtime_error("module title ID does not match the running game");
         }
-        const auto& module = manifest.at("module");
+        const auto& module = *module_it;
+        if (!module.is_object()) {
+            throw std::runtime_error("module entry is not an object");
+        }
         // r89: get<u32> truncated an abi of 2^32+version to the version and passed the gate
-        if (!module.at("abi").is_number_unsigned() ||
-            module.at("abi").get<u64>() != EDEN_DSMOD_MODULE_ABI_VERSION) {
+        const auto abi_it = module.find("abi");
+        if (abi_it == module.end() || !abi_it->is_number_unsigned() ||
+            abi_it->get<u64>() != EDEN_DSMOD_MODULE_ABI_VERSION) {
             throw std::runtime_error("unsupported dual-screen module ABI; update the package");
         }
         const std::string build = Upper(std::string{build_id});
         if (!IsHex(build, build.size()) || build.size() < 16 || build.size() > 64) {
             throw std::runtime_error("invalid running game build ID");
         }
-        const auto builds = module.at("build_ids").get<std::vector<std::string>>();
-        if (builds.empty() || builds.size() > 256 ||
-            !std::ranges::all_of(builds,
+        const auto build_ids_it = module.find("build_ids");
+        if (build_ids_it == module.end() || !build_ids_it->is_array() ||
+            !std::ranges::all_of(*build_ids_it,
+                                 [](const auto& b) { return b.is_string(); })) {
+            throw std::runtime_error("module build_ids must be a list of strings");
+        }
+        // r122 (05-4): the whole list was copied out of the
+        // JSON before its size and each entry's length were
+        // judged -- thousands of megabyte strings were
+        // duplicated to then be refused. Judge in place;
+        // only a list that passes is copied.
+        const auto& build_ids = *build_ids_it;
+        if (build_ids.empty() || build_ids.size() > 256 ||
+            !std::ranges::all_of(build_ids,
                                  [](const auto& b) {
-                                     return (b.size() == 16 || b.size() == 64) &&
-                                            IsHex(b, b.size());
-                                 }) ||
-            !std::ranges::any_of(builds, [&](const auto& b) {
+                                     const std::string& s = b.get_ref<const std::string&>();
+                                     return (s.size() == 16 || s.size() == 64) &&
+                                            IsHex(s, s.size());
+                                 })) {
+            throw std::runtime_error("dual-screen module does not support this game build");
+        }
+        const auto builds = build_ids.get<std::vector<std::string>>();
+        if (!std::ranges::any_of(builds, [&](const auto& b) {
                 // PNRT: the host knows a build by its first 8 bytes (16 hex digits, padded to 64 with zeros), a manifest may list the whole 20-byte id: either
                 // is accepted as a prefix of the other, never below 16 digits
                 const std::string B = Upper(b);
@@ -249,18 +343,37 @@ std::unique_ptr<GameModule> GameModule::Load(FileSys::VirtualDir assets, u64 tit
         if (platform.empty()) {
             throw std::runtime_error("native dual-screen modules are unsupported on this platform");
         }
-        const auto& libraries = module.at("libraries");
-        if (!libraries.contains(platform)) {
+        const auto libraries_it = module.find("libraries");
+        if (libraries_it == module.end() || !libraries_it->is_object()) {
+            throw std::runtime_error("module libraries entry is missing or not an object");
+        }
+        const auto& libraries = *libraries_it;
+        const auto entry_it = libraries.find(platform);
+        if (entry_it == libraries.end()) {
             throw std::runtime_error(std::format("package has no {} module", platform));
         }
-        const auto& entry = libraries.at(platform);
+        const auto& entry = *entry_it;
         const auto expected_path = std::format("modules/{}/{}.so", platform, title);
-        if (entry.at("path").get<std::string>() != expected_path) {
+        const auto path_it = entry.find("path");
+        if (!entry.is_object() || path_it == entry.end() ||
+            !path_it->is_string() ||
+            path_it->get_ref<const std::string&>() != expected_path) {
             throw std::runtime_error("invalid title-ID module filename");
         }
-        const auto expected_hash = entry.at("sha256").get<std::string>();
+        const auto hash_it = entry.find("sha256");
+        if (hash_it == entry.end() || !hash_it->is_string()) {
+            throw std::runtime_error("dual-screen module checksum is missing or not a string");
+        }
+        const auto& expected_hash =
+            hash_it->get_ref<const std::string&>();
+        // r122 (05-4): a hash that is not 64 hex was judged
+        // only after the module (up to 64 MiB) was read and
+        // digested. Judge the spelling first.
+        if (!IsHex(expected_hash, 64)) {
+            throw std::runtime_error("dual-screen module checksum mismatch; reinstall the package");
+        }
         const auto bytes = ReadBounded(assets->GetFileRelative(expected_path), MaxNativeModuleBytes);
-        if (!IsHex(expected_hash, 64) || Upper(Digest(bytes)) != Upper(expected_hash)) {
+        if (Upper(Digest(bytes)) != Upper(expected_hash)) {
             throw std::runtime_error("dual-screen module checksum mismatch; reinstall the package");
         }
         auto loaded = std::unique_ptr<GameModule>{new GameModule};
@@ -269,7 +382,8 @@ std::unique_ptr<GameModule> GameModule::Load(FileSys::VirtualDir assets, u64 tit
         if (!loaded->library.Open(filename.string().c_str())) {
 #ifndef _WIN32
             const char* detail = dlerror();
-            LOG_ERROR(Core, "DSMod module loader: {}", detail ? detail : "unknown loader error");
+            LOG_ERROR(Core, "DSMod module loader: {}",
+                      detail ? BoundedCStringForLog(detail) : "unknown loader error");
 #endif
             throw std::runtime_error("cannot load dual-screen module for this device");
         }
@@ -339,15 +453,16 @@ std::unique_ptr<GameModule> GameModule::Load(FileSys::VirtualDir assets, u64 tit
             loaded->texture_readback_declared = declared->get<bool>();
         }
         LOG_INFO(Core, "DSMod module: loaded {} for title {} build {} ({})",
-                 api->name ? api->name : "unnamed", title, build, platform);
+                 api->name ? BoundedCStringForLog(api->name) : "unnamed", BoundedForLog(title),
+                 BoundedForLog(build), platform);
         return loaded;
     } catch (const std::exception& exception) {
         error = exception.what();
-        LOG_ERROR(Core, "DSMod module: {}", error);
+        LOG_ERROR(Core, "DSMod module: {}", BoundedForLog(error));
         return nullptr;
     } catch (...) {
         error = "dual-screen module threw while loading";
-        LOG_ERROR(Core, "DSMod module: {}", error);
+        LOG_ERROR(Core, "DSMod module: {}", BoundedForLog(error));
         return nullptr;
     }
 }
@@ -362,9 +477,9 @@ ModuleActionOutcome CallModuleAction(const EdenDsmodModuleExtensions* extensions
         if (extensions->on_action(instance, name.c_str(), argument)) {
             return ModuleActionOutcome::Accepted;
         }
-        LOG_INFO(Core, "DSMod: module declined action '{}'", name);
+        LOG_INFO(Core, "DSMod: module declined action '{}'", BoundedForLog(name));
     } catch (...) {
-        LOG_ERROR(Core, "DSMod: module action '{}' threw", name);
+        LOG_ERROR(Core, "DSMod: module action '{}' threw", BoundedForLog(name));
     }
     return ModuleActionOutcome::Declined;
 }

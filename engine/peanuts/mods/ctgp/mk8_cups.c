@@ -6,6 +6,8 @@
 #include "ctgp.h"
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>   /* r212 (05-8): _Atomic abajo, no de rebote por ctgp.h ni por la TU de hle_mod.c */
+#include <stdint.h>      /* r212 (05-8): uint32_t/int32_t/uint64_t/uintptr_t abajo */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>

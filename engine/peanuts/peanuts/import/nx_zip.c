@@ -5,6 +5,8 @@
 #include "nx_internal.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h> /* r213 (06-4): size_t/NULL abajo, no de rebote por nx_internal.h */
+#include <stdint.h> /* r213 (06-4): uint8_t/uint64_t/int64_t abajo */
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>

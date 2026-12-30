@@ -17,6 +17,9 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include <cstdio> // r128 (06-5): std::FILE/std::fopen below, not via transitive headers
+#include <stddef.h> // r129 (06-7): direct, not via transitive headers
+#include <stdint.h> // r129 (06-7): direct, not via transitive headers
 
 #include "../../../gfx/vk_android/vka_readback.h"
 #include "common/logging.h"

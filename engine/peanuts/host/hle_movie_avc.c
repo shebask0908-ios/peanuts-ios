@@ -24,7 +24,7 @@ struct mavc {
     movie_vt_history history;    // compressed input since the last IDR, to rebuild the session if VideoToolbox invalidates it
 };
 
-mavc *mavc_new(void) { mavc *a = calloc(1, sizeof *a); if (!a) die("movie: AVC decoder allocation failed"); a->history.control = &a->control; return a; }
+mavc *mavc_new(void) { mavc *a = calloc(1, sizeof *a); if (!a) return NULL; a->history.control = &a->control; return a; }   /* r146 (04-2): NULL ya lo toleran decode/take/param_sets/set_rgba/drop/free */
 static void close_session(mavc *a) {
     if (a->vs) { VTDecompressionSessionWaitForAsynchronousFrames(a->vs); VTDecompressionSessionInvalidate(a->vs); CFRelease(a->vs); a->vs = NULL; }
     if (a->fd) { CFRelease(a->fd); a->fd = NULL; }
@@ -101,7 +101,13 @@ static size_t next_sc(const uint8_t *p, size_t n, size_t i) { for (; i + 3 <= n;
 static void each_nal(const uint8_t *p, size_t n, void (*fn)(void *, const uint8_t *, size_t), void *ctx) {
     if (!p || !fn) return;
     size_t s = next_sc(p, n, 0);
-    if (s < n && s <= 1) {
+    /* r121 (04-2): Annex B admite leading_zero_8bits arbitrarios; con
+     * 2+ ceros antes del primer start code se caia al parseo por
+     * longitudes y el paquete se perdia. Todo cero antes del start
+     * code es Annex B (una longitud 4-byte asi seria 0, invalida). */
+    int annexb = s < n;
+    for (size_t i = 0; annexb && i < s; i++) if (p[i]) annexb = 0;
+    if (annexb) {
         while (s < n) {
             size_t b = s + 3, e = next_sc(p, n, b), end = e;
             while (end > b && !p[end - 1]) end--;
@@ -120,10 +126,34 @@ void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { if (a) each_nal(p, n
 void mavc_avcc(mavc *a, const uint8_t *p, size_t n) {
     if (!a) return;
     if (!p || n < 7 || p[0] != 1) { if (!a->red++) LOG("[RED] movie: unrecognized avcC record (%zu bytes, version %d)", n, p && n ? p[0] : -1); return; }
+    /* r121 (04-1): el lengthSize (p[4]&3) se ignoraba y open_session
+     * crea la descripcion siempre con longitud 4: un avcC con otro
+     * lengthSize se interpretaba mal en silencio. Y un registro
+     * truncado dejaba los sets anteriores ya guardados (dirty) y
+     * aceptaba parcial si el conteo excedia lo que cabia. Validar el
+     * registro entero antes de aplicar ningun set. */
+    if ((p[4] & 3) != 3) { if (!a->red++) LOG("[RED] movie: avcC NAL length size %d, the host decodes 4-byte lengths; record refused", (p[4] & 3) + 1); return; }
     size_t i = 5;
-    for (int set = 0; set < 2 && i < n; set++) {
-        int cnt = set ? p[i] : p[i] & 31; i++;
-        for (int k = 0; k < cnt && i + 2 <= n; k++) { size_t len = (size_t)p[i] << 8 | p[i + 1]; i += 2; if (len > n - i) return; if (len) keep_ps(a, p + i, len); i += len; }
+    for (int pass = 0; pass < 2; pass++) {
+        i = 5;
+        for (int set = 0; set < 2; set++) {
+            if (i >= n) { if (!a->red++) LOG("[RED] movie: avcC record truncated before the %s count", set ? "PPS" : "SPS"); return; }
+            int cnt = set ? p[i] : p[i] & 31; i++;
+            for (int k = 0; k < cnt; k++) {
+                if (i + 2 > n) { if (!a->red++) LOG("[RED] movie: avcC record truncated in a parameter set length"); return; }
+                size_t len = (size_t)p[i] << 8 | p[i + 1]; i += 2;
+                if (len > n - i) { if (!a->red++) LOG("[RED] movie: avcC parameter set of %zu bytes overruns the %zu-byte record", len, n); return; }
+                /* r236 (04-2): un set vacio o del tipo contrario
+                 * (PPS en la lista SPS) se ignoraba en keep_ps y el
+                 * registro se aceptaba como si lo trajera. */
+                if (!len || (p[i] & 31) != (set ? 8 : 7)) { if (!a->red++) LOG("[RED] movie: avcC %s entry is not a %s parameter set; record refused", set ? "PPS" : "SPS", set ? "PPS" : "SPS"); return; }
+                if (pass) keep_ps(a, p + i, len);
+                i += len;
+            }
+        }
+        /* r236 (04-2): bytes tras el ultimo PPS no son parte del
+         * registro y se aceptaban en silencio. */
+        if (i != n) { if (!a->red++) LOG("[RED] movie: avcC record has %zu trailing bytes; record refused", n - i); return; }
     }
 }
 
@@ -161,15 +191,18 @@ static int open_session(mavc *a) {
     LOG("[movie] AVC: VideoToolbox decoding %d×%d, profile %d, reorder depth %d", dm.width, dm.height, a->nsps > 1 ? a->sps[1] : 0, a->depth);
     a->dirty = 0; return 1;
 }
-typedef struct { mavc *a; size_t len; int idr, picture; } au_ctx;
+typedef struct { mavc *a; size_t len; int idr, picture, oom; } au_ctx;   /* r146 (04-2) */
 static void au_add(void *ctx, const uint8_t *nal, size_t n) {
     au_ctx *c = ctx; if (!c || !c->a || !nal || !n) return; mavc *a = c->a; int t = nal[0] & 31;
     if (t == 7 || t == 8) { keep_ps(a, nal, n); return; }
     if (t == 9 || t == 10 || t == 11) return;   // access unit delimiter, end of sequence, end of stream (no picture; a sample holding only one is rejected by VideoToolbox)
+    /* r121 (04-2): picture/idr se marcaban antes del tope de tamano:
+     * un IDR descartado por enorme aun limpiaba el history y marcaba
+     * key en mavc_decode. Marcar solo el NAL que entra en el AU. */
+    if (n > (size_t)256 << 20 || c->len > ((size_t)256 << 20) - 4 - n) { if (!a->red++) LOG("[RED] movie: AVC access unit too large, dropped"); return; }
     if (t >= 1 && t <= 5) c->picture = 1;
     if (t == 5) c->idr = 1;
-    if (n > (size_t)256 << 20 || c->len > ((size_t)256 << 20) - 4 - n) { if (!a->red++) LOG("[RED] movie: AVC access unit too large, dropped"); return; }
-    if (c->len + 4 + n > a->aucap) { size_t cap = (c->len + 4 + n) * 2; uint8_t *au = realloc(a->au, cap); if (!au) die("movie: AVC buffer allocation failed"); a->au = au; a->aucap = cap; }
+    if (c->len + 4 + n > a->aucap) { size_t cap = (c->len + 4 + n) * 2; uint8_t *au = realloc(a->au, cap); if (!au) { c->oom = 1; if (!a->red++) LOG("[RED] movie: AVC access unit dropped, no host memory"); return; } a->au = au; a->aucap = cap; }   /* r146 (04-2): paquete guest enorme sin memoria era die(); el AU se descarta entero */
     uint8_t *o = a->au + c->len; o[0] = (uint8_t)(n >> 24); o[1] = (uint8_t)(n >> 16); o[2] = (uint8_t)(n >> 8); o[3] = (uint8_t)n;
     memcpy(o + 4, nal, n); c->len += 4 + n;
 }
@@ -185,7 +218,8 @@ static void avc_picture_sequence(mavc *a, int idr) {
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
     if (!a || !p || n <= 0) return 0;
     au_ctx c = {a, 0}; each_nal(p, (size_t)n, au_add, &c);
-    if (!c.len) return 0;
+    if (c.oom) return -1;   /* r146 (04-2): AU incompleto, no se somete a medias */
+    if (!c.len || !c.picture) return 0;   /* r121 (04-2): un paquete solo SEI/filler se sometia a VideoToolbox sin picture y volvia -1; como AUD/EOS, se ignora sin tocar history ni secuencia */
     if (a->dirty || c.idr) { movie_vt_clear(&a->history); a->history.key = c.idr; }
     if (a->dirty || !a->vs) { int opened = open_session(a); if (opened < 0) return 0; if (!opened) return -1; }   // cancelled: the packet is not an error, the lifecycle wait was
     if (c.picture) avc_picture_sequence(a, c.idr);
@@ -220,7 +254,7 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
     if (cw < w || chh < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
     for (int r = 0; r < chh; r++) {
         const uint8_t *s = src + r * ss; uint8_t *o = dst + (size_t)r * w * 4; int x = 0;
-        for (; x + 16 <= cw; x += 16) { uint8x16x4_t v = vld4q_u8(s + 4 * x); uint8x16_t t = v.val[0]; v.val[0] = v.val[2]; v.val[2] = t; vst4q_u8(o + 4 * x, v); }
+        for (; x + 16 <= cw; x += 16) { uint8x16x4_t v = vld4q_u8(s + 4 * x); uint8x16_t t = v.val[0]; v.val[0] = v.val[2]; v.val[2] = t; v.val[3] = vdupq_n_u8(255); vst4q_u8(o + 4 * x, v); }   /* r121 (04-3): la ruta NEON conservaba el alpha BGRA y la escalar fuerza 255 */
         for (; x < cw; x++) { o[4 * x] = s[4 * x + 2]; o[4 * x + 1] = s[4 * x + 1]; o[4 * x + 2] = s[4 * x]; o[4 * x + 3] = 255; }
     }
 }

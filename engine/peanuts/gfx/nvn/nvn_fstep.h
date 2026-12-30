@@ -68,15 +68,26 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (shown > 3600) shown = 3600;   // r80: a huge finite cost cast to int (UB) and poisoned since/run with Inf
     if (cost > 3600) cost = 3600;
     if (!isfinite(s->debt)) s->debt = 0;
-    if (!isfinite(s->shown_slack) || s->shown_slack < 0) s->shown_slack = 0;
+    /* r191 (03-4): valores finitos enormes (estado corrupto) hacian
+     * dropped/since/run Inf al sumar y las comparaciones de trial/
+     * probe dejaban de significar nada; mismas cotas que shown. */
+    if (s->debt > 3600) s->debt = 3600;
+    if (s->debt < -3600) s->debt = -3600;
+    /* r172 (03-6): shown_slack finito enorme juzgaba todo frame
+     * a tiempo por el lado shown (es un refresh, <= 2 vsyncs), y
+     * cref_at[] no se saneaba: al cambiar kmin restauraba un
+     * cref NaN/enorme que nvn_fstep_same ya no dejaba comparar
+     * nunca (sin probes por misma escena para ese kmin). */
+    if (!isfinite(s->shown_slack) || s->shown_slack < 0 || s->shown_slack > 2) s->shown_slack = 0;
+    for (int i = 0; i <= FSTEP_MAX; i++) if (!isfinite(s->cref_at[i]) || s->cref_at[i] < 0 || s->cref_at[i] > 3600) s->cref_at[i] = 0;
     if (!isfinite(s->hold) || s->hold < 0) s->hold = 0;
-    if (!isfinite(s->since) || s->since < 0) s->since = 0;
-    if (!isfinite(s->run) || s->run < 0) s->run = 0;
-    if (!isfinite(s->crun) || s->crun < 0) s->crun = 0;
-    if (!isfinite(s->ccur) || s->ccur < 0) { s->ccur = 0; s->cn = 0; }
+    if (!isfinite(s->since) || s->since < 0 || s->since > 3600) s->since = s->since > 3600 ? 3600 : 0;   /* r191 (03-4) */
+    if (!isfinite(s->run) || s->run < 0 || s->run > 3600) s->run = s->run > 3600 ? 3600 : 0;
+    if (!isfinite(s->crun) || s->crun < 0 || s->crun > 3600) s->crun = 0;
+    if (!isfinite(s->ccur) || s->ccur < 0 || s->ccur > 3600) { s->ccur = 0; s->cn = 0; }   /* r194 (03-5): ccur finito enorme no se saneaba como crun/cref y la media tardaba ~8x por frame en bajar: same() nunca */
     if (s->cn < 0 || s->cn > 1000000) s->cn = 0;
-    if (!isfinite(s->cref) || s->cref < 0) s->cref = 0;
-    if (!isfinite(s->dropped) || s->dropped < 0) s->dropped = 0;
+    if (!isfinite(s->cref) || s->cref < 0 || s->cref > 3600) s->cref = 0;   /* r191 (03-4) */
+    if (!isfinite(s->dropped) || s->dropped < 0 || s->dropped > 1e12) s->dropped = 0;
     if (s->hold > FSTEP_HOLD_MAX) s->hold = FSTEP_HOLD_MAX;   // r80: a corrupt hold postponed every trial
     if (s->late_run < 0 || s->late_run > 1000000) s->late_run = 0;   // r80: INT_MAX runs overflowed on ++
     if (s->fit_run < 0 || s->fit_run > 1000000) s->fit_run = 0;
@@ -137,7 +148,12 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
         else if (s->probe == 2) s->hold = FSTEP_HOLD0;   // the probe's run at kmin lasted
         if (held == kmin && s->run >= FSTEP_HOLD_MAX) s->cref = s->crun;   // kmin held 8 s at this cost
         s->k = want; s->ups++; s->late_run = s->fit_run = 0; s->since = 0; s->probe = 0;
-    } else if (s->trial && !grace && !--s->trial) { if (s->probe) { s->probe = 2; s->since = 0; } else s->hold = FSTEP_HOLD0; }   // the trial held (a probe's run at kmin is judged at the next step up)
+    /* r189 (03-9): con late_run >= 3 pero k == kmax no hay paso
+     * arriba posible y el trial se descontaba igual: un trial que
+     * fallaba en el techo contaba como aguantado (hold al minimo,
+     * probe dado por bueno). El trial solo se descuenta sin esa
+     * racha; con ella espera a un frame a tiempo. */
+    } else if (s->trial && !grace && s->late_run < 3 && !--s->trial) { if (s->probe) { s->probe = 2; s->since = 0; } else s->hold = FSTEP_HOLD0; }   // the trial held (a probe's run at kmin is judged at the next step up)
     if (!late) s->fit_run = s->k > kmin && cost <= FSTEP_FIT * (s->k - 1) ? s->fit_run + 1 : 0;
     if (s->fit_run >= FSTEP_RUN && s->since >= s->hold && !s->trial) { s->k--; s->downs++; s->trial = FSTEP_RUN; s->fit_run = 0; }
     else if ((slow == 1 || nvn_fstep_same(s))   /* r80 */ && s->k > kmin && s->since >= s->hold && !s->trial) {   // probe: straight to kmin, so the controller sees the whole deadline
@@ -157,15 +173,16 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
 #define FSTEP_GPU_SLOW 1.3    // GPU time at the longer hold against its time at kmin
 #define FSTEP_GPU_N 30        // frames at the longer hold before the comparison counts
 typedef struct { double ref, cur; int n, k; double ref_at[FSTEP_MAX + 1]; } nvn_fgpu;   // GPU time at kmin (running mean; of every kmin in ref_at); at the current hold k and its frame count
-static inline int nvn_fgpu_slow(const nvn_fgpu *g) { return g && g->n >= FSTEP_GPU_N && isfinite(g->ref) && isfinite(g->cur) && g->ref > 0 && g->cur >= FSTEP_GPU_SLOW * g->ref && g->cur > FSTEP_FIT * (g->k - 1); }
+static inline int nvn_fgpu_slow(const nvn_fgpu *g) { return g && g->k >= 1 && g->k <= FSTEP_MAX && g->n >= FSTEP_GPU_N && isfinite(g->ref) && isfinite(g->cur) && g->ref > 0 && g->cur >= FSTEP_GPU_SLOW * g->ref && g->cur > FSTEP_FIT * (g->k - 1); }   /* r191 (03-5): k almacenado corrupto juzgaba el slow contra un hold que nunca fue */
 // Once per frame, with the frame's GPU time (vsyncs; 0 = none finished yet) and the hold and probe state (nvn_fstep.probe) it ran under
 static inline int nvn_fstep_gpu_slowed(nvn_fgpu *g, double gpu, int k, int kmin, int probe) {
     if (!g || kmin < 1 || kmin > FSTEP_MAX || k < 1 || k > FSTEP_MAX) return 0;   // r80: a corrupt k learned cur against a hold that never was
-    if (!isfinite(g->ref_at[kmin]) || g->ref_at[kmin] < 0) g->ref_at[kmin] = 0;   // r32: a NaN reference never compared true again
-    if (!isfinite(g->cur) || g->cur < 0) { g->cur = 0; g->n = 0; }
+    if (!isfinite(g->ref_at[kmin]) || g->ref_at[kmin] < 0 || g->ref_at[kmin] > 3600) g->ref_at[kmin] = 0;   // r32: a NaN reference never compared true again; r166 (03-7): ni una enorme finita
+    if (!isfinite(g->cur) || g->cur < 0 || g->cur > 3600) { g->cur = 0; g->n = 0; }   /* r166 (03-7) */
     if (g->n < 0 || g->n > 1000000) g->n = 0;
     g->ref = g->ref_at[kmin];
     if (!isfinite(gpu) || gpu <= 0) return nvn_fgpu_slow(g);   // r32: NaN gpu was learned into ref/cur and poisoned both means
+    if (gpu > 3600) gpu = 3600;   /* r166 (03-7): un gpu enorme finito (backend) envenenaba ref/cur: la media tardaba ~32x en bajar y el slow no volvia; misma cota que cost en nvn_fstep_next */
     if (k <= kmin) { if (probe != 1) g->ref = g->ref_at[kmin] = g->ref > 0 ? g->ref + (gpu - g->ref) / 32 : gpu; g->n = 0; g->k = k; return 0; }
     if (k != g->k) { g->k = k; g->n = 0; }
     g->cur = g->n ? g->cur + (gpu - g->cur) / 8 : gpu; g->n++;

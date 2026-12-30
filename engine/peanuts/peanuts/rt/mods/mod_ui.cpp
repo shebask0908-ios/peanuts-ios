@@ -30,9 +30,17 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <string_view> // r176 (05-7): FadeBindSignature devuelve vista
 #include <unordered_map>
 #include <vector>
 #include <format>
+#include <cstddef> // r128 (05-8): std::ptrdiff_t below, not via transitive headers
+#include <memory> // r128 (05-8): std::shared_ptr below, not via transitive headers
+#include <ranges> // r128 (05-8): std::ranges below, not via transitive headers
+#include <span> // r128 (05-8): std::span below, not via transitive headers
+#include <utility> // r128 (05-8): std::move/std::pair below, not via transitive headers
+#include <stddef.h> // r131 (05-8): size_t below, not via transitive headers
+#include <ratio> // r131 (05-8): std::milli below, not via transitive headers
 
 #include "common/logging.h"
 #include "core/mods/mod_ui.h"
@@ -42,6 +50,21 @@
 namespace Core::Mods {
 
 namespace {
+// r177 (05-9): texto del paquete/modulo sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 
 // r55: value * mul + add desbordaba s64 con un valor guest extremo y mul/add del manifiesto
 // (UB con signo en cada frame). Se satura en __int128; en el rango normal es idéntico.
@@ -67,7 +90,11 @@ s32 RegionPx(float v) {
 /// actually published), so two swaps can be compared for "did this bind change" without caring
 /// which kind of point it names. Empty when the bind is empty or unresolved -- an unresolved bind
 /// compares equal to itself across swaps (no spurious fade from a point that never landed).
-std::string FadeBindSignature(const StateSnapshot& snapshot, const std::string& bind) {
+// r176 (05-7): el texto del bind (guest, sin cota) se copiaba
+// entero en cada cambio de fuente solo para compararlo con el
+// guardado; vista sobre el snapshot (el numero, en buffer
+// reutilizado), misma firma y misma comparacion.
+std::string_view FadeBindSignature(const StateSnapshot& snapshot, const std::string& bind) {
     if (bind.empty()) {
         return {};
     }
@@ -75,7 +102,9 @@ std::string FadeBindSignature(const StateSnapshot& snapshot, const std::string& 
         return t->second;
     }
     if (const auto n = SnapshotNumber(snapshot, bind)) {
-        return std::format("{}", *n);
+        static thread_local std::string number;
+        number = std::format("{}", *n);
+        return number;
     }
     return {};
 }
@@ -139,9 +168,20 @@ void DrawImage(const WidgetDrawContext& ctx) {
         bool safe = true;
         int convs = 0;
         bool unsigned_conversion = false;
+        // r176 (05-6): el formato entero (sin cota) se escaneaba
+        // por dibujo y snprintf lo reescaneaba, aunque el
+        // resultado solo vale si cabe en sbuf (512): con 512
+        // literales la salida ya no cabe y formatted queda
+        // vacio igual que antes, sin recorrer el resto.
+        size_t literal_out = 0;
         for (size_t i = 0; i < widget.src_format.size(); ++i) {
-            if (widget.src_format[i] != '%')
+            if (widget.src_format[i] != '%') {
+                if (++literal_out >= 512) {
+                    safe = false;
+                    break;
+                }
                 continue;
+            }
             size_t j = i + 1;
             u32 numeric_field = 0;
             while (j < widget.src_format.size() &&
@@ -167,7 +207,11 @@ void DrawImage(const WidgetDrawContext& ctx) {
                 ++convs;
                 unsigned_conversion = c == 'u' || c == 'x' || c == 'X';
             } else if (c == '%' && j == i + 1) {
-                // literal %% is fine
+                // literal %% is fine (cuenta un literal, r176)
+                if (++literal_out >= 512) {
+                    safe = false;
+                    break;
+                }
             } else {
                 safe = false;
                 break;
@@ -249,15 +293,46 @@ void DrawImage(const WidgetDrawContext& ctx) {
         // Stable per-instance key: ExpandWidgets' own "id, else page + index" convention (see the
         // pan_zoom view lookup in RenderPage), plus src_bind so two differently-bound Image
         // widgets that happen to share an id never collide.
-        const std::string fallback_key =
-            (widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id) + "#" +
-            widget.src_bind;
+        // r162 (05-6): la clave se construía con temporales
+        // concatenados (page.id+"#"+número, luego +"#"+bind)
+        // por widget de imagen y frame; una sola cadena con
+        // reserva, mismos bytes.
+        // r176 (05-8): la clave (id/bind sin cota) se asignaba
+        // por widget de imagen y frame; buffer reutilizado y
+        // la entrada solo copia la clave al insertar.
+        static thread_local std::string fallback_key;
+        // r224 (05-2): la clave era id#bind (o pagina#indice
+        // #bind): el mismo id en dos paginas compartia slot
+        // -- la foto de una pagina era el fallback de la
+        // otra -- y un id/bind con '#' colisionaba con otro
+        // par (id «a#b»+bind «c» = id «a»+bind «b#c», y un
+        // id «<pagina>#<indice>» con el widget sin id de ese
+        // indice). Pagina siempre, marca id/indice y largos
+        // delante de cada pieza: ninguna pieza se confunde
+        // con la siguiente. Clave interna, sin formato fuera.
+        fallback_key.assign(std::to_string(page.id.size()));
+        fallback_key += ':';
+        fallback_key += page.id;
+        if (widget.id.empty()) {
+            fallback_key += "#n";
+            fallback_key += std::to_string(widget_index);
+        } else {
+            fallback_key += "#i";
+            fallback_key += std::to_string(widget.id.size());
+            fallback_key += ':';
+            fallback_key += widget.id;
+        }
+        fallback_key += '#';
+        fallback_key += std::to_string(widget.src_bind.size());
+        fallback_key += ':';
+        fallback_key += widget.src_bind;
         std::scoped_lock lock{ctx.image_fallback->mutex};
-        ImageFallbackEntry& slot = ctx.image_fallback->entries[fallback_key];
+        ImageFallbackEntry& slot =
+            ctx.image_fallback->entries.try_emplace(fallback_key).first->second;
         if (image != nullptr && *source != slot.source_key) {
             // A genuinely new source landed for this widget (not the same key simply re-read from
             // cache): decide an instant swap or a cross-fade, then it becomes the slot's target.
-            const std::string fade_value = FadeBindSignature(snapshot, widget.src_fade_bind);
+            const std::string_view fade_value = FadeBindSignature(snapshot, widget.src_fade_bind);
             const bool fade = widget.src_fade_ms > 0 && slot.image != nullptr &&
                               (widget.src_fade_bind.empty() || fade_value != slot.fade_bind_value);
             // The currently-displayed target (if any) becomes the new fade's start -- "start the
@@ -267,7 +342,7 @@ void DrawImage(const WidgetDrawContext& ctx) {
             slot.fade_start = std::chrono::steady_clock::now();
             slot.image = image;
             slot.source_key = *source;
-            slot.fade_bind_value = fade_value;
+            slot.fade_bind_value.assign(fade_value);
         } else if (image != nullptr) {
             slot.image = image; // the same source key landing again: keep the slot current
         }
@@ -295,12 +370,16 @@ void DrawImage(const WidgetDrawContext& ctx) {
         return;
     }
     const bool whole = eff[0] == 0.0f && eff[1] == 0.0f && eff[2] == 1.0f && eff[3] == 1.0f;
-    if (widget.shake != 0.0f) {
+    // r116 (05-1): as WidgetPad (r88) -- shake 1e300 parsed to
+    // inf (1e20 already overflows s32) and lround of it here was
+    // UB in the draw; judge finite and clamp the same way.
+    if (widget.shake != 0.0f && std::isfinite(widget.shake)) {
         // A trembling piece (the version warning's X): a fresh pseudo-random offset within
         // +-shake px every 3 ticks (20 Hz), hashed off the tick so it never settles into
         // a visible loop. The page's 15 Hz signature keeps it redrawn while visible.
         const u32 step = static_cast<u32>((snapshot.tick / 3) * 2654435761u);
-        const s32 span = std::max(1, static_cast<s32>(std::lround(widget.shake)) * 2 + 1);
+        const s32 span = std::max(
+            1, static_cast<s32>(std::lround(std::clamp(widget.shake, -4096.0f, 4096.0f))) * 2 + 1);
         const s32 amp = span / 2;
         x += static_cast<s32>((step >> 8) % static_cast<u32>(span)) - amp;
         y += static_cast<s32>((step >> 20) % static_cast<u32>(span)) - amp;
@@ -500,6 +579,13 @@ void DrawValue(const WidgetDrawContext& ctx) {
     const s64 value = ctx.value;
     const s64 maximum = ctx.maximum;
     char buf[128];
+    // r175 (05-4): text/names/suffix/max_sep/group_sep no tienen
+    // cota individual y snprintf %s escaneaba la cadena entera
+    // aunque solo caben 127 bytes en buf, por render. Precision
+    // acotada a lo que cabe: mismo buf final.
+    const auto capped = [](const std::string& s) {
+        return static_cast<int>(std::min<size_t>(s.size(), 127));
+    };
     // Linear transform on the raw read: max stamina = berries*15 + 150; stamina/fatigue
     // are stored at twice the shown value (div folds that out).
     s64 shown = ApplyWidgetLinear(value, widget); // r55: saturado, ver abajo
@@ -512,31 +598,46 @@ void DrawValue(const WidgetDrawContext& ctx) {
             shown < static_cast<s64>(tbl->second.size())) {
             label = tbl->second[static_cast<size_t>(shown)].c_str();
         }
-        std::snprintf(buf, sizeof(buf), "%s%s", widget.text.c_str(), label);
+        std::snprintf(buf, sizeof(buf), "%.*s%.*s", capped(widget.text), widget.text.c_str(),
+                      static_cast<int>(std::min<size_t>(std::strlen(label), 127)), label);
     } else if (!widget.names.empty() && shown >= 0 &&
                shown < static_cast<s64>(widget.names.size())) {
-        std::snprintf(buf, sizeof(buf), "%s%s", widget.text.c_str(),
-                      widget.names[static_cast<size_t>(shown)].c_str());
+        const std::string& name = widget.names[static_cast<size_t>(shown)];
+        std::snprintf(buf, sizeof(buf), "%.*s%.*s", capped(widget.text), widget.text.c_str(),
+                      capped(name), name.c_str());
     } else if (widget.group) {
         // Runtime 17: thousands separators ("12,345", "-1,234"), same precedence as below: a
         // zero-padded number, else "<value><max_sep><max>", else the value alone.
-        std::string grouped = widget.text;
-        grouped += FormatGroupedNumber(shown, widget.pad, widget.group_sep);
+        // r175 (05-4): grouped copiaba text entero y concatenaba
+        // separadores sin cota antes de truncar a buf; se construye
+        // solo hasta los 127 bytes que buf conserva, mismo buf.
+        std::string grouped;
+        const auto append_capped = [&grouped](const std::string& part) {
+            if (grouped.size() < 127) {
+                grouped.append(part, 0, 127 - grouped.size());
+            }
+        };
+        append_capped(widget.text);
+        append_capped(FormatGroupedNumber(
+            shown, widget.pad, std::string_view(widget.group_sep).substr(0, 127)));
         if (widget.pad <= 0 && !widget.max_sep.empty() && !widget.max_bind.empty()) {
-            grouped += widget.max_sep;
-            grouped += FormatGroupedNumber(maximum, 0, widget.group_sep);
+            append_capped(widget.max_sep);
+            append_capped(FormatGroupedNumber(
+                maximum, 0, std::string_view(widget.group_sep).substr(0, 127)));
         }
         std::snprintf(buf, sizeof(buf), "%s", grouped.c_str());
     } else if (widget.pad > 0) {
-        std::snprintf(buf, sizeof(buf), "%s%0*lld", widget.text.c_str(), widget.pad,
+        std::snprintf(buf, sizeof(buf), "%.*s%0*lld", capped(widget.text),
+                      widget.text.c_str(), widget.pad,
                       static_cast<long long>(shown));
     } else if (!widget.max_sep.empty() && !widget.max_bind.empty()) {
         // "184/199" as one run of text, so the slash hugs the digits whatever their count
-        std::snprintf(buf, sizeof(buf), "%s%lld%s%lld", widget.text.c_str(),
-                      static_cast<long long>(shown), widget.max_sep.c_str(),
+        std::snprintf(buf, sizeof(buf), "%.*s%lld%.*s%lld", capped(widget.text),
+                      widget.text.c_str(), static_cast<long long>(shown),
+                      capped(widget.max_sep), widget.max_sep.c_str(),
                       static_cast<long long>(maximum));
     } else {
-        std::snprintf(buf, sizeof(buf), "%s%lld", widget.text.c_str(),
+        std::snprintf(buf, sizeof(buf), "%.*s%lld", capped(widget.text), widget.text.c_str(),
                       static_cast<long long>(shown));
     }
     // Colour tags as on a label. A value's icon_style applies only with color_markup, as before
@@ -552,8 +653,13 @@ void DrawValue(const WidgetDrawContext& ctx) {
     if (widget.suffix.empty()) {
         canvas.DrawTextAligned(x, ty, buf, widget.text_scale, widget.color, widget.align);
     } else {
-        canvas.DrawTextAligned(x, ty, std::string{buf} + widget.suffix, widget.text_scale,
-                               widget.color, widget.align);
+        // r175 (05-4): buf+suffix asignaba y copiaba el sufijo
+        // entero por render; buffer reutilizado, mismo texto.
+        thread_local std::string with_suffix;
+        with_suffix.assign(buf);
+        with_suffix += widget.suffix;
+        canvas.DrawTextAligned(x, ty, with_suffix, widget.text_scale, widget.color,
+                               widget.align);
     }
     canvas.SetIconSilhouette(false);
     canvas.SetOutlineCopy(false);
@@ -584,13 +690,21 @@ void DrawBar(const WidgetDrawContext& ctx) {
     const bool vertical = widget.fill_dir == BarFillDir::Up || widget.fill_dir == BarFillDir::Down;
     const s32 filled =
         static_cast<s32>(static_cast<s64>(vertical ? rh : rw) * clamped / span);
+    // r191 (05-2): x+rw-filled / y+rh-filled y las sumas
+    // del clip de abajo desbordaban s32 con un rect
+    // extremo del manifiesto (UB antes de recortar); en
+    // s64 saturado lejos de cualquier canvas, mismo
+    // recorte donde el calculo estaba definido.
+    const auto sat = [](s64 v) {
+        return static_cast<s32>(std::clamp<s64>(v, -1000000000LL, 1000000000LL));
+    };
     std::array<s32, 4> part{x, y, filled, rh};
     switch (widget.fill_dir) {
     case BarFillDir::Left:
-        part = {x + rw - filled, y, filled, rh};
+        part = {sat(static_cast<s64>(x) + rw - filled), y, filled, rh};
         break;
     case BarFillDir::Up:
-        part = {x, y + rh - filled, rw, filled};
+        part = {x, sat(static_cast<s64>(y) + rh - filled), rw, filled};
         break;
     case BarFillDir::Down:
         part = {x, y, rw, filled};
@@ -617,8 +731,10 @@ void DrawBar(const WidgetDrawContext& ctx) {
             widget.fill == ImageFill::Slice ? part : std::array<s32, 4>{x, y, rw, rh};
         const auto clip = canvas.Clip(); // {x, y, w, h}
         const s32 cx0 = std::max(clip[0], part[0]), cy0 = std::max(clip[1], part[1]);
-        const s32 cx1 = std::min(clip[0] + clip[2], part[0] + part[2]);
-        const s32 cy1 = std::min(clip[1] + clip[3], part[1] + part[3]);
+        const s32 cx1 = sat(std::min(static_cast<s64>(clip[0]) + clip[2],
+                                     static_cast<s64>(part[0]) + part[2]));
+        const s32 cy1 = sat(std::min(static_cast<s64>(clip[1]) + clip[3],
+                                     static_cast<s64>(part[1]) + part[3]));
         if (cx1 > cx0 && cy1 > cy0) {
             canvas.SetClip(cx0, cy0, cx1 - cx0, cy1 - cy0);
             const u32 tint = WidgetTint(widget, ctx.snapshot, 0xFFFFFFFFu);
@@ -658,9 +774,12 @@ void DrawPips(const WidgetDrawContext& ctx) {
             // drawn one sprite at a time: without a bound, a nonsense maximum on the
             // first frames asks for millions of draws and takes the app down.
             const s64 total = std::clamp<s64>(maximum > 0 ? maximum : value, 0, MaxPips);
-            const s32 step = widget.rect[2] + (widget.gap >= 0 ? widget.gap : 8);
+            // r121 (05-7, sospecha): i * step in s64, saturated
+            // far past any canvas, as WidgetPaintBounds.
+            const s64 step = static_cast<s64>(widget.rect[2]) + (widget.gap >= 0 ? widget.gap : 8);
             for (s64 i = 0; i < total; ++i) {
-                const s32 px = x + static_cast<s32>(i) * step;
+                const s32 px = static_cast<s32>(
+                    std::clamp<s64>(static_cast<s64>(x) + i * step, -(1 << 22), 1 << 22));
                 const u32 tint = i < value ? lit : widget.bg;
                 canvas.DrawImage(px, y, widget.rect[2], widget.rect[3], *pip, tint);
             }
@@ -671,7 +790,10 @@ void DrawPips(const WidgetDrawContext& ctx) {
     const s32 count = static_cast<s32>(std::clamp<s64>(total, 0, MaxPips));
     const s32 pip = std::max(4, rh);
     for (s32 i = 0; i < count; ++i) {
-        const s32 px = x + i * (pip + (widget.gap >= 0 ? widget.gap : pip / 3));
+        const s32 px = static_cast<s32>(std::clamp<s64>(
+            static_cast<s64>(x) +
+                static_cast<s64>(i) * (pip + (widget.gap >= 0 ? widget.gap : pip / 3)),
+            -(1 << 22), 1 << 22)); // r121 (05-7)
         const bool on = i < value;
         canvas.FillRect(px, y, pip, pip, on ? lit : widget.bg);
         canvas.FrameRect(px, y, pip, pip, 1, widget.color);
@@ -726,32 +848,72 @@ void DrawChart(const WidgetDrawContext& ctx) {
         const f64 q = (static_cast<f64>(v) - lo) / (hi - lo);
         return std::isfinite(q) ? std::clamp(q, 0.0, 1.0) : 0.0;
     };
+    // r191 (05-3): x+rw / clip[0]+clip[2] desbordaban s32
+    // con un rect extremo, y slot*rw de abajo s64 con
+    // samples/rw artesanales (slot hasta capacity, rw
+    // s32); sumas en s64 saturadas y productos en
+    // __int128, mismos pixeles donde estaba definido.
+    const auto sat = [](s64 v) {
+        return static_cast<s32>(std::clamp<s64>(v, -1000000000LL, 1000000000LL));
+    };
     const auto clip = canvas.Clip();
     const s32 cx0 = std::max(clip[0], x), cy0 = std::max(clip[1], y);
-    const s32 cx1 = std::min(clip[0] + clip[2], x + rw), cy1 = std::min(clip[1] + clip[3], y + rh);
+    const s32 cx1 = sat(std::min(static_cast<s64>(clip[0]) + clip[2],
+                                 static_cast<s64>(x) + rw));
+    const s32 cy1 = sat(std::min(static_cast<s64>(clip[1]) + clip[3],
+                                 static_cast<s64>(y) + rh));
     if (cx1 <= cx0 || cy1 <= cy0) {
         return;
     }
     canvas.SetClip(cx0, cy0, cx1 - cx0, cy1 - cy0);
     const s64 slot0 = capacity - n; // the oldest shown sample's slot; the newest is capacity - 1
     if (spec.style == ChartSpec::Style::Bar) {
+        // r191 (05-8): dos divisiones s64 por muestra y
+        // render; el borde de barra es lineal en slot y
+        // avanza con resto exacto (mismo floor que
+        // slot*rw/capacity, tambien con rw>0 garantizado
+        // arriba y slot>=0).
+        __int128 borde = static_cast<__int128>(slot0) * rw;
+        s64 bx0_rel = static_cast<s64>(borde / capacity);
+        s64 resto = static_cast<s64>(borde % capacity);
         for (s64 i = 0; i < n; ++i) {
-            const s64 slot = slot0 + i;
-            const s32 bx0 = x + static_cast<s32>(slot * rw / capacity);
-            const s32 bx1 = x + static_cast<s32>((slot + 1) * rw / capacity);
-            const s32 bw = bx1 - bx0 >= 3 ? bx1 - bx0 - 1 : bx1 - bx0; // a 1 px gap when room
+            const s32 bx0 = sat(static_cast<s64>(x) + bx0_rel);
+            resto += rw;
+            const s64 paso = resto / capacity;
+            resto -= paso * capacity;
+            bx0_rel += paso;
+            const s32 bx1 = sat(static_cast<s64>(x) + bx0_rel);
+            const s64 ancho = static_cast<s64>(bx1) - bx0;
+            const s32 bw = static_cast<s32>(ancho >= 3 ? ancho - 1 : ancho);
             const s32 bh = static_cast<s32>(
                 std::lround(level(values[first + static_cast<size_t>(i)]) * static_cast<f64>(rh)));
-            canvas.FillRect(bx0, y + rh - bh, std::max(1, bw), bh, widget.color);
+            canvas.FillRect(bx0, sat(static_cast<s64>(y) + rh - bh), std::max(1, bw), bh,
+                            widget.color);
         }
     } else {
         // 2 px line through the samples' points (Bresenham steps of 2x2 dots).
+        // r191 (05-8): una division s64 por punto y render;
+        // px es lineal en slot y los puntos se piden en
+        // orden, asi que avanza con resto exacto (mismo
+        // floor; rw>=1 y capacity>=2 arriba). py en s64
+        // saturado (r191 05-3: y+rh desbordaba s32).
+        const s64 den = capacity - 1;
+        __int128 borde = static_cast<__int128>(slot0) * (rw - 1);
+        s64 px_rel = static_cast<s64>(borde / den);
+        s64 resto = static_cast<s64>(borde % den);
+        s64 pedido = 0;
         const auto point = [&](s64 i) {
-            const s64 slot = slot0 + i;
-            const s32 px = x + static_cast<s32>(slot * (rw - 1) / (capacity - 1));
-            const s32 py = y + (rh - 1) -
-                           static_cast<s32>(std::lround(
-                               level(values[first + static_cast<size_t>(i)]) * (rh - 1)));
+            while (pedido < i) {
+                resto += rw - 1;
+                const s64 paso = resto / den;
+                resto -= paso * den;
+                px_rel += paso;
+                ++pedido;
+            }
+            const s32 px = sat(static_cast<s64>(x) + px_rel);
+            const s32 py = sat(static_cast<s64>(y) + (rh - 1) -
+                               static_cast<s64>(std::lround(
+                                   level(values[first + static_cast<size_t>(i)]) * (rh - 1))));
             return std::pair{px, py};
         };
         auto [px, py] = point(0);
@@ -892,6 +1054,12 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
     // The expanded widgets live in this thread's reusable slots (copy-assigned each call, so their
     // strings keep their storage): expanding a large page no longer allocates per widget.
     static thread_local std::vector<Widget> expanded_storage;
+    // r174 (05-10): «@sel:»+grupo y «@scroll_on:»+id se
+    // concatenaban (asignación y copia del nombre del
+    // paquete) por widget/región y render; clave
+    // reutilizada de este hilo, como expanded_storage,
+    // misma clave buscada.
+    static thread_local std::string lookup_key;
     size_t expanded_count = 0;
     // A drag in flight appends its ghost -- a scaled copy of the dragged widget pinned under the
     // finger -- so it is drawn last, over everything, by the same code as the widget itself.
@@ -905,10 +1073,19 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
         if (any_repeat) {
             expanded_count = ExpandWidgetsInto(page, snapshot, expanded_storage);
         } else {
+            // r134 (05-5): los huecos nuevos se copian al nacer;
+            // resize construia Widgets por defecto que la copia
+            // sobrescribia enteros. Los viejos se reasignan como
+            // antes (conservan el almacenamiento de sus cadenas).
+            const size_t viejos = std::min(expanded_storage.size(), page.widgets.size());
+            std::copy(page.widgets.begin(), page.widgets.begin() + viejos,
+                      expanded_storage.begin());
             if (expanded_storage.size() < page.widgets.size()) {
-                expanded_storage.resize(page.widgets.size());
+                expanded_storage.reserve(page.widgets.size());
+                for (size_t i = expanded_storage.size(); i < page.widgets.size(); ++i) {
+                    expanded_storage.push_back(page.widgets[i]);
+                }
             }
-            std::copy(page.widgets.begin(), page.widgets.end(), expanded_storage.begin());
             expanded_count = page.widgets.size();
         }
         Widget ghost = *ghost_source;
@@ -939,12 +1116,14 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
     static thread_local std::vector<const Widget*> expanded_refs;
     expanded_refs.clear();
     if (ghost_source != nullptr) {
+        expanded_refs.reserve(expanded_count); // r137 (05-9)
         for (size_t i = 0; i < expanded_count; ++i) {
             expanded_refs.push_back(&expanded_storage[i]);
         }
     } else if (any_repeat) {
         ExpandWidgetRefsInto(page, snapshot, expanded_storage, expanded_refs);
     } else {
+        expanded_refs.reserve(page.widgets.size()); // r137 (05-9)
         for (const Widget& w : page.widgets) {
             expanded_refs.push_back(&w);
         }
@@ -962,6 +1141,12 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
         float alpha;
     };
     std::vector<HighlightAt> highlights;
+    // r151 (05-8): reserving one HighlightAt per expanded
+    // widget (262144, with a string and a clip each) allocated
+    // megabytes per redraw for the handful of highlights a
+    // page actually paints. A small reserve; growth past it
+    // is amortised and the painted set is the same.
+    highlights.reserve(std::min(expanded.size() + 1, size_t{64}));
     // Runtime 17: the controller focus frame ("@nav.*", ModRuntime::UpdateNav), painted like a
     // selection highlight with the manifest's "nav" style.
     if (snapshot.GetInt("@nav.active") != 0 && snapshot.GetInt("@nav.w") > 0 &&
@@ -1009,8 +1194,12 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
         canvas.SetLayerOpacity(1.0f);
         canvas.SetDrawOpacity(1.0f);
         for (const auto& region : page.scrolls) {
-            if ((region.bar_color == 0 && region.bar_src.empty() && region.bar_track_src.empty()) ||
-                snapshot.GetInt("@scroll_on:" + region.id) == 0) {
+            if (region.bar_color == 0 && region.bar_src.empty() && region.bar_track_src.empty()) {
+                continue;
+            }
+            lookup_key.assign("@scroll_on:");
+            lookup_key += region.id;
+            if (snapshot.GetInt(lookup_key) == 0) { // r174 (05-10)
                 continue;
             }
             const ScrollMetrics m = MeasureScroll(page, region, snapshot);
@@ -1100,7 +1289,16 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
     // extras/partial-specific branch is needed; the correctness argument above does not depend on
     // why RenderPage is being called.
     std::vector<std::pair<size_t, std::array<s32, 4>>> static_occluders;
+    // r150 (05-4): expanded x occluders per redraw (both up to the
+    // 262144 element budget, a repeat of Map widgets occluding a
+    // repeat of labels), up to three scans per widget. Examination
+    // budget for the whole page: past it nothing is skipped and
+    // widgets draw as before, so the picture is exact and only the
+    // optimisation is partial. Defensive bound, not verified against
+    // the largest legitimate page.
+    size_t occluder_budget = size_t{1} << 20;
     if (draw_list == nullptr) {
+        static_occluders.reserve(std::min<size_t>(expanded.size(), 1024)); // r180 (05-4): solo Map opacos visibles
         for (size_t oi = 0; oi < expanded.size(); ++oi) {
             const Widget& ow = *expanded[oi];
             if (ow.type != WidgetType::Map || ow.anim || manifest.map_style.opacity < 1.0f ||
@@ -1202,9 +1400,19 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
         // Where this widget is currently looking, if the user has dragged or pinched it.
         ViewTransform view{};
         if (widget.pan_zoom) {
-            const std::string key =
-                widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id;
-            if (const auto found = views.find(key); found != views.end()) {
+            // r176 (05-8): la clave se copiaba (id entero o
+            // page#indice con temporales) por widget y frame;
+            // con id se busca tal cual y sin id en buffer
+            // reutilizado, misma clave.
+            static thread_local std::string pan_key;
+            const std::string* key = &widget.id;
+            if (widget.id.empty()) {
+                pan_key.assign(page.id);
+                pan_key += '#';
+                pan_key += std::to_string(widget_index);
+                key = &pan_key;
+            }
+            if (const auto found = views.find(*key); found != views.end()) {
                 view = found->second;
             }
         }
@@ -1316,6 +1524,10 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
                     if (widget_index >= occ_index) {
                         continue;
                     }
+                    if (occluder_budget == 0) {
+                        return false; // r150 (05-4)
+                    }
+                    --occluder_budget;
                     if (wx0 >= occ_rect[0] && wy0 >= occ_rect[1] &&
                         wx1 <= occ_rect[0] + occ_rect[2] && wy1 <= occ_rect[1] + occ_rect[3]) {
                         return true;
@@ -1380,7 +1592,9 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
             bool lit = snapshot.drag.active && snapshot.drag.hover >= 0 &&
                        static_cast<size_t>(snapshot.drag.hover) == widget_index;
             if (!lit && !widget.select_group.empty()) {
-                const auto sel = snapshot.ints.find("@sel:" + widget.select_group);
+                lookup_key.assign("@sel:");
+                lookup_key += widget.select_group;
+                const auto sel = snapshot.ints.find(lookup_key); // r174 (05-10)
                 if (sel != snapshot.ints.end() && sel->second != -1) {
                     const auto carried = WidgetPayload(widget, snapshot);
                     lit = carried.has_value() && *carried == sel->second;
@@ -1474,6 +1688,16 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
             canvas.SetDrawOpacity(1.0f);
             if (draw_list != nullptr) {
                 const u32 amount = static_cast<u32>(manifest.map_style.opacity * 255.0f + 0.5f);
+                // r170 (05-10): below*(255-amount) es el mismo
+                // en cada quad y se dividía por 255 por canal
+                // y quad; sumandos de fondo una vez y Div255
+                // exacto en [0,65025] (amount<=255 aquí, la
+                // opacidad es <1). Mismos colores.
+                std::array<u32, 4> below_scaled{};
+                for (u32 ch = 0; ch < 4; ++ch) {
+                    below_scaled[ch] = ((draw_list->bg >> (ch * 8)) & 0xFF) * (255 - amount);
+                }
+                const auto div255 = [](u32 v) { return (v + 1 + (v >> 8)) >> 8; };
                 for (size_t i = map_quad_begin; i < draw_list->quads.size(); ++i) {
                     auto& quad = draw_list->quads[i];
                     if (quad.solid) {
@@ -1484,9 +1708,8 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
                         // a translucent map when widgets overlap.
                         u32 mixed = 0;
                         for (u32 shift = 0; shift < 32; shift += 8) {
-                            const u32 below = (draw_list->bg >> shift) & 0xFF;
                             const u32 above = (quad.color >> shift) & 0xFF;
-                            mixed |= ((below * (255 - amount) + above * amount) / 255) << shift;
+                            mixed |= div255(below_scaled[shift / 8] + above * amount) << shift;
                         }
                         quad.color = mixed;
                     } else {
@@ -1497,18 +1720,30 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
         }
         if (profile_widgets) {
             std::scoped_lock plk{profile_mutex};
-            auto& cost = widget_costs[page.id + "#" + std::to_string(widget_index)];
+            // r165 (05-10): la clave se construía con
+            // temporales concatenados por widget al
+            // perfilar; una sola cadena con reserva.
+            std::string cost_key;
+            cost_key.reserve(page.id.size() + 21);
+            cost_key += page.id;
+            cost_key += '#';
+            cost_key += std::to_string(widget_index);
+            auto& cost = widget_costs[cost_key];
             cost.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                  widget_started)
                            .count();
             ++cost.calls;
             if (cost.what.empty()) {
                 const std::string& src = widget.src;
-                cost.what = std::format("type {} id '{}' rect {}x{} src '{}'",
-                                        static_cast<int>(widget.type), widget.id, rw, rh,
-                                        src.substr(src.find_last_of('#') == std::string::npos
-                                                       ? 0
-                                                       : src.find_last_of('#') + 1));
+                // r165 (05-10): find_last_of dos veces
+                // y substr copiaba la cola para el
+                // format; una búsqueda y vista.
+                const size_t hash = src.find_last_of('#');
+                cost.what = std::format(
+                    "type {} id '{}' rect {}x{} src '{}'",
+                    static_cast<int>(widget.type), BoundedForLog(widget.id), rw, rh,
+                    BoundedForLog(std::string_view{src}.substr(
+                        hash == std::string::npos ? 0 : hash + 1))); // r177 (05-9)
             }
         }
     }
@@ -1537,8 +1772,8 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
                      total);
             for (size_t i = 0; i < sorted.size() && i < 14; ++i) {
                 const auto& [k, c] = sorted[i];
-                LOG_INFO(Core, "DSMod widget cost: {} {:.3f} ms/draw x{} ({})", k, c.ms / c.calls,
-                         c.calls, c.what);
+                LOG_INFO(Core, "DSMod widget cost: {} {:.3f} ms/draw x{} ({})",
+                         BoundedForLog(k), c.ms / c.calls, c.calls, BoundedForLog(c.what));
             }
         }
     }
@@ -1560,33 +1795,69 @@ void RenderDebugPage(Canvas& canvas, const Manifest& manifest, const StateSnapsh
     const u32 bad = 0xFF7070EFu;
     const u32 dim = 0xFFA6988Au;
 
-    canvas.DrawText(32, 28, "DSMOD OFFSET DEBUG", 6, head);
+    canvas.DrawText(32, 28, "DSMOD DEPURAR OFFSETS", 6, head); // r132 (05-10)
     char line[192];
-    std::snprintf(line, sizeof(line), "%s   DATA %s", manifest.name.c_str(),
-                  manifest.build_id_file.empty() ? "none" : manifest.build_id_file.c_str());
+    // r179 (05-7): %s escaneaba nombre/build enteros por
+    // frame de depuracion aunque solo caben 191 bytes;
+    // precision acotada, misma linea.
+    const auto capped191 = [](const std::string& s) {
+        return static_cast<int>(std::min<size_t>(s.size(), 191));
+    };
+    std::snprintf(line, sizeof(line), "%.*s   DATOS %.*s", capped191(manifest.name),
+                  manifest.name.c_str(),
+                  manifest.build_id_file.empty() ? 7 : capped191(manifest.build_id_file),
+                  manifest.build_id_file.empty() ? "ninguno" : manifest.build_id_file.c_str());
     canvas.DrawText(32, 82, line, 3, dim);
 
     // Stable order so the list does not jump around between frames.
-    std::vector<std::string> names;
-    names.reserve(manifest.points.size());
-    for (const auto& [name, point] : manifest.points) {
-        names.push_back(name);
+    // r142 (05-10): iterators into the manifest, not a copy of every
+    // point name rebuilt and sorted on each debug frame.
+    // r174 (05-6): se ordenaban todos los puntos en
+    // cada frame de depuración antes del corte por
+    // altura del lienzo (solo se pintan las primeras
+    // filas); selección parcial y orden solo de las
+    // visibles, mismas filas en el mismo orden.
+    // r180 (05-5): el vector de iteradores de todos los
+    // puntos y el nth_element sobre todos por frame;
+    // monton de las visibles mas pequenas (claves unicas
+    // en el mapa), mismas filas ordenadas.
+    const s32 canvas_h = static_cast<s32>(canvas.Height());
+    size_t visible = 1;
+    while (130 + 34 * static_cast<s64>(visible) <= static_cast<s64>(canvas_h) - 34 &&
+           visible < manifest.points.size()) {
+        ++visible;
     }
-    std::ranges::sort(names);
+    const auto by_name = [](const auto& a, const auto& b) { return a->first < b->first; };
+    std::vector<decltype(manifest.points.begin())> names;
+    names.reserve(visible);
+    for (auto it = manifest.points.begin(); it != manifest.points.end(); ++it) {
+        if (names.size() < visible) {
+            names.push_back(it);
+            std::push_heap(names.begin(), names.end(), by_name);
+        } else if (!names.empty() && it->first < names.front()->first) {
+            std::pop_heap(names.begin(), names.end(), by_name);
+            names.back() = it;
+            std::push_heap(names.begin(), names.end(), by_name);
+        }
+    }
+    std::sort(names.begin(), names.end(), by_name);
 
     s32 y = 130;
     const s32 row = 34;
-    for (const auto& name : names) {
+    for (const auto& entry : names) {
+        const std::string& name = entry->first;
         const auto addr_it = snapshot.addresses.find(name);
         const auto val_it = snapshot.ints.find(name);
         const bool resolved = addr_it != snapshot.addresses.end() && addr_it->second != 0;
         const bool readable = val_it != snapshot.ints.end();
         if (readable) {
-            std::snprintf(line, sizeof(line), "%-14s %010llX  %lld", name.c_str(),
+            std::snprintf(line, sizeof(line), "%-14.*s %010llX  %lld", capped191(name),
+                          name.c_str(), // r179 (05-7)
                           static_cast<unsigned long long>(resolved ? addr_it->second : 0),
                           static_cast<long long>(val_it->second));
         } else {
-            std::snprintf(line, sizeof(line), "%-14s %010llX  FAIL", name.c_str(),
+            std::snprintf(line, sizeof(line), "%-14.*s %010llX  FALLO", capped191(name),
+                          name.c_str(), // r179 (05-7)
                           static_cast<unsigned long long>(resolved ? addr_it->second : 0));
         }
         canvas.DrawText(32, y, line, 3, readable ? ok : bad);

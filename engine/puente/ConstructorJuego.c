@@ -1084,6 +1084,12 @@ size_t pn_constructor_estado_json(char *buffer, size_t capacidad) {
                      t->estado == PN_CONSTRUCTOR_ERROR)
                 estado = "error";
             else if (e == (int)t->etapa &&
+                     t->estado == PN_CONSTRUCTOR_CANCELADO)
+                /* r241-08.5: la etapa en curso al
+                 * cancelar salía «pendiente», como
+                 * si aún fuera a hacerse. */
+                estado = "cancelado";
+            else if (e == (int)t->etapa &&
                      (t->estado == PN_CONSTRUCTOR_EN_MARCHA ||
                       t->estado == PN_CONSTRUCTOR_ESPERANDO_PERMISO_KIT))
                 estado = "en_marcha";

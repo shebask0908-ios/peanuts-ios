@@ -131,6 +131,7 @@ static inline int vksx_next(const uint64_t *bits, int n, int i) {   // the first
     while (i < n) {
         uint64_t w = bits[i >> 6] >> (i & 63);
         if (w) { i += __builtin_ctzll(w); return i < n ? i : -1; }
+        if (i > 0x7fffffff - 64) return -1;   /* r219 (03-3): (i|63)+1 desbordaba int en el ultimo bloque */
         i = (i | 63) + 1;
     }
     return -1;

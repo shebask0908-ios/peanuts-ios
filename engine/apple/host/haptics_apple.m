@@ -13,8 +13,10 @@
 #import <IOKit/hid/IOHIDDevice.h>
 #include "pad_jc1.h"
 #endif
+#include <errno.h>   /* r122-14 */
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>   // r108-13: gain/min releidos por partida
 #include <string.h>
 #include <time.h>
 
@@ -48,7 +50,7 @@ static GCController *controllers[DM_PLAYERS];
 #if TARGET_OS_IPHONE
 static BOOL phoneSupported;
 #endif
-static float gain = 1;
+static _Atomic float gain = 1;   // r108-13
 static pthread_mutex_t routeLock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned errors;
 static uint64_t now_ns(void) {
@@ -56,6 +58,74 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * NSEC_PER_SEC + (uint64_t)t.tv_nsec;
 }
 static NSTimeInterval now(void) { return (double)now_ns() / 1e9; }
+/* r119-17: env, vendorName y descripciones de error
+ * viajaban crudos a stderr (un salto/ESC en DM_RUMBLE*
+ * o en el nombre de un mando inyectaba lineas/ANSI,
+ * gemelo de r118-15/16 en DmGamepad, que este archivo
+ * no comparte). Copia saneada acotada; NSString para
+ * poder nombrar varias en un mismo fprintf. */
+static NSString *hap_nombre_log(NSString *s) {
+    const char *c = s.UTF8String ?: "?";
+    char buf[513];
+    size_t i = 0;
+    for (; c[i] && i + 1 < sizeof buf; i++)
+        buf[i] = (unsigned char)c[i] < 0x20
+            || (unsigned char)c[i] == 0x7f ? ' ' : c[i];
+    size_t k = i;
+    while (k > 0 && i - k < 3
+           && ((unsigned char)buf[k - 1] & 0xC0) == 0x80) k--;
+    if (k > 0 && ((unsigned char)buf[k - 1] & 0xC0) == 0xC0) {
+        unsigned char lead = (unsigned char)buf[k - 1];
+        size_t want = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+        if (i - (k - 1) < want) i = k - 1;
+    }
+    buf[i] = 0;
+    return @(buf);
+}
+/* r120-15: hap_nombre_log(@(e)) con un env no UTF-8
+ * daba nil -> «?» y el valor se perdia entero en el
+ * [RED] (gemelo de r119-15). Version C con la misma
+ * validacion: byte invalido a '?'. */
+static NSString *hap_nombre_log_c(const char *s) {
+    if (!s) s = "?";
+    char buf[513];
+    size_t i = 0, o = 0;
+    while (s[i] && o + 1 < sizeof buf) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            buf[o++] = c < 0x20 || c == 0x7f ? ' ' : (char)c;
+            i++;
+            continue;
+        }
+        size_t want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3
+                    : c >= 0xC2 ? 2 : 0;
+        int ok = want && o + want < sizeof buf;
+        for (size_t j = 1; ok && j < want; j++)
+            ok = ((unsigned char)s[i + j] & 0xC0) == 0x80;
+        if (ok && want == 3) {
+            unsigned v = ((c & 0x0F) << 12)
+                | (((unsigned char)s[i + 1] & 0x3F) << 6)
+                | ((unsigned char)s[i + 2] & 0x3F);
+            ok = v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF);
+        }
+        if (ok && want == 4) {
+            unsigned v = ((c & 0x07) << 18)
+                | (((unsigned char)s[i + 1] & 0x3F) << 12)
+                | (((unsigned char)s[i + 2] & 0x3F) << 6)
+                | ((unsigned char)s[i + 3] & 0x3F);
+            ok = v >= 0x10000 && v <= 0x10FFFF;
+        }
+        if (!ok) {
+            if (want && o + want >= sizeof buf
+                    && s[i + 1]) break;
+            buf[o++] = '?'; i++;
+        } else {
+            for (size_t j = 0; j < want; j++) buf[o++] = s[i++];
+        }
+    }
+    buf[o] = 0;
+    return @(buf);
+}
 // A plain player cannot loop, and one stopped in the middle of an event leaves an Xbox controller's motors running at its level after the engine and the
 // process are gone (gamecontrollerd, macOS 27.0.1; only power-cycling the controller stopped them). So plain players play pulses that end on their own:
 // each one PULSE long, the next scheduled where the last ends while the effect lasts; a stop silences them and waits for the last one to end
@@ -76,31 +146,85 @@ static CHHapticPattern *simple_pattern(dm_haptic_level level, NSError **error) {
 // resonant actuator a game's quiet texture is felt as texture; on rotating motors it is rumble that never lets up (Mario Kart 8 Deluxe holds its
 // low band at 0.1-0.4 all race long: 0.45 leaves crashes and drifts). The mapping stays linear by default: the opposite need, low levels that
 // rotating motors do not render at all (Breath of the Wild's charged attack on an Xbox controller), is open (docs/reference/services.md)
-static float rumble_min;
+static _Atomic float rumble_min;   // r108-13/14
 // DM_RUMBLE_GAIN (0 to RUMBLE_GAIN_MAX, default 1) scales the game's amplitudes before each route clamps to [0, 1] (controller_level or
 // dm_haptics_level). A game written for the Switch 2's actuators authors quiet, short effects: Ocarina of Time's hits and swings are 0.02-0.07 over
 // about 60 ms and its charged spin attack 0.23, which a genuine Switch Pro Controller on its rumble report renders 2-3 times too weak at 3 and right
 // at 12 (issue #2148). 16 leaves a third more than that for weaker controllers or quieter games. dm/games/settings.tsv's slider stops at the same value (test_launcher_settings)
 #define RUMBLE_GAIN_MAX 16.0f
-static float rumble_gain(const char *e, float current) {
-    if (!e || !*e) return current;   /* r21: vacío no es ganancia 0 (silencio), es el defecto; coma decimal como DM_RENDER_SCALE */
+/* r108-14/15: parser comun estricto con coma decimal.
+ * Vacio = defecto (r21); basura no apaga en silencio:
+ * defecto y [RED]. DM_RUMBLE_MIN no aceptaba la coma
+ * porque parseaba a secas. */
+static float rumble_float(const char *nombre, const char *e,
+                          float defecto, float maximo) {
+    if (!e || !*e) return defecto;
+    /* r109-16: un valor de 32+ caracteres se truncaba y la
+     * basura tras el corte se aceptaba como numero limpio. */
+    if (strlen(e) >= 32) {
+        fprintf(stderr, "[RED] haptics: %s demasiado largo; queda %g\n",
+                nombre, (double)defecto);
+        return defecto;
+    }
     char buf[32]; snprintf(buf, sizeof buf, "%s", e);
     if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
-    float v = strtof(buf, NULL);
-    return isfinite(v) ? fmaxf(0, fminf(RUMBLE_GAIN_MAX, v)) : current;
+    /* r122-14: strtof aceptaba hex ("0x1p4" = 16), espacio
+     * inicial y underflow ("1e-999" -> 0, rumble apagado
+     * en silencio sin [RED]): forma decimal estricta y
+     * errno mirado, como el resto del parser. */
+    const char *ini = buf[0] == '+' || buf[0] == '-' ? buf + 1 : buf;
+    errno = 0;
+    char *end = NULL; float v = strtof(buf, &end);
+    /* r123-11: r122-14 solo rechazo espacio/tab: strtof
+     * tambien salta \v \f \r \n iniciales y los aceptaba
+     * como numero limpio contra el parser estricto. */
+    if (errno == ERANGE || ini[0] == ' ' || ini[0] == '\t'
+            || ini[0] == '\v' || ini[0] == '\f'
+            || ini[0] == '\r' || ini[0] == '\n'
+            || (ini[0] == '0' && (ini[1] == 'x' || ini[1] == 'X'))
+            || end == buf || !end || *end || !isfinite(v)) {
+        fprintf(stderr, "[RED] haptics: %s=%s no es un numero; queda %g\n",
+                nombre, hap_nombre_log_c(e).UTF8String, (double)defecto);
+        return defecto;
+    }
+    /* r113-17: fuera de rango se clampaba en silencio
+     * (DM_RUMBLE_GAIN=-1 apagaba el rumble, 99 quedaba
+     * en 16) sin decirlo, contra el parser estricto de
+     * r108-14/15: defecto y [RED], como shake. */
+    if (v < 0 || v > maximo) {
+        fprintf(stderr, "[RED] haptics: %s=%s fuera de "
+                "[0,%g]; queda %g\n",
+                nombre, hap_nombre_log_c(e).UTF8String, (double)maximo,
+                (double)defecto);
+        return defecto;
+    }
+    return v;
+}
+static float rumble_gain(const char *e, float current) {
+    return rumble_float("DM_RUMBLE_GAIN", e, current,
+                        RUMBLE_GAIN_MAX);
 }
 static float controller_level(float x) {
+    float minimo = atomic_load(&rumble_min);
     x = isfinite(x) ? fmaxf(0, fminf(1, x)) : 0;
-    return x <= rumble_min ? 0 : (x - rumble_min) / (1 - rumble_min);
+    return x <= minimo ? 0 : (x - minimo) / (1 - minimo);
 }
 static void report(NSError *e, NSString *target, const char *stage) {
     if (++errors <= 8 || errors % 64 == 0) {
-        fprintf(stderr, "[RED] haptics: %s %s: %s (%s %ld)\n", target.UTF8String, stage,
-                e.localizedDescription.UTF8String ?: "engine unavailable", e.domain.UTF8String ?: "no error", (long)e.code);
-        NSError *underlying = e.userInfo[NSUnderlyingErrorKey];
-        if (underlying) fprintf(stderr, "[RED] haptics: underlying %s %ld: %s\n", underlying.domain.UTF8String,
-                                (long)underlying.code, underlying.userInfo[NSDebugDescriptionErrorKey] ?
-                                [underlying.userInfo[NSDebugDescriptionErrorKey] UTF8String] : underlying.localizedDescription.UTF8String);
+        fprintf(stderr, "[RED] haptics: %s %s: %s (%s %ld)\n", hap_nombre_log(target).UTF8String, stage,
+                hap_nombre_log(e.localizedDescription).UTF8String, hap_nombre_log(e.domain).UTF8String, (long)e.code);  /* r119-17 */
+        id underlying = e.userInfo[NSUnderlyingErrorKey];
+        /* r122-15: userInfo es un diccionario ajeno: un
+         * underlying que no es NSError, o un debug
+         * description que no es NSString, reventaba el
+         * propio reporte de error (selector no reconocido
+         * en hap_nombre_log). Solo tipos afirmados. */
+        if ([underlying isKindOfClass:NSError.class]) {
+            NSError *u = underlying;
+            id dbg = u.userInfo[NSDebugDescriptionErrorKey];
+            fprintf(stderr, "[RED] haptics: underlying %s %ld: %s\n", hap_nombre_log(u.domain).UTF8String,
+                    (long)u.code, hap_nombre_log([dbg isKindOfClass:NSString.class] ? dbg : u.localizedDescription).UTF8String);
+        }
     }
 }
 
@@ -121,8 +245,10 @@ static void report(NSError *e, NSString *target, const char *stage) {
 // Nothing plays from an engine that is not running. The next effect makes a new engine after the backoff
 - (void)stoppedEngine:(NSException *)x stage:(const char *)stage {
     if (++errors <= 8 || errors % 64 == 0)
-        fprintf(stderr, "[RED] haptics: %s %s on a stopped engine (%s: %s)\n", self.target.UTF8String, stage,
-                x.name.UTF8String ?: "exception", x.reason.UTF8String ?: "no reason");
+        /* r120-16: target/nombre/razon de la excepcion
+         * crudos a stderr (r119-17 saneo report()). */
+        fprintf(stderr, "[RED] haptics: %s %s on a stopped engine (%s: %s)\n", hap_nombre_log(self.target).UTF8String, stage,
+                hap_nombre_log(x.name).UTF8String, hap_nombre_log(x.reason).UTF8String);
     self.generation++; self.silenceGeneration++;   // its renewals, idle release and callbacks are stale
     self.engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) { (void)reason; }; self.engine.resetHandler = ^{};
     self.engine = nil; self.pattern = nil; self.previous = nil; self.level = (dm_haptic_level){0, 0};
@@ -245,8 +371,8 @@ static void report(NSError *e, NSString *target, const char *stage) {
                 // Game controllers' haptic server (gamecontrollerd, macOS 27) reports no advanced players to CoreHaptics ("adv players: 0" in its log), and
                 // creating one fails over XPC (NSCocoaErrorDomain 4097): the Xbox controllers never vibrated. The refusal also leaves that engine unusable
                 // (a plain player or a restart on it fails with -4810), so plain players play from a new engine
-                fprintf(stderr, "haptics: player %d %s has no advanced players (%s %ld): plain players\n", self.player + 1, self.target.UTF8String,
-                        error.domain.UTF8String ?: "no error", (long)error.code);
+                fprintf(stderr, "haptics: player %d %s has no advanced players (%s %ld): plain players\n", self.player + 1, hap_nombre_log(self.target).UTF8String,
+                        hap_nombre_log(error.domain).UTF8String, (long)error.code);  /* r120-16 */
                 error = nil;
                 [self halt]; self.engine = nil;
                 // Without advanced players, the engines of the left and right handles override each other on an Xbox Wireless Controller instead of
@@ -325,8 +451,8 @@ static void ds4_send(int p) {
 // respectively, linearly. The combined level of the Core Haptics route (dm_haptics_level) would run both motors on either band.
 static void erm_mix_f(const dm_haptic_state *s, float out[2]) {
     const dm_vibration *l = &s->motor[0], *r = &s->motor[1];
-    out[0] = controller_level((0.85f * l->amplitude_low + 0.15f * r->amplitude_low) * gain);
-    out[1] = controller_level((0.15f * l->amplitude_high + 0.85f * r->amplitude_high) * gain);
+    out[0] = controller_level((0.85f * l->amplitude_low + 0.15f * r->amplitude_low) * atomic_load(&gain));
+    out[1] = controller_level((0.15f * l->amplitude_high + 0.85f * r->amplitude_high) * atomic_load(&gain));
 }
 static void erm_mix(const dm_haptic_state *s, uint8_t out[2]) {
     float f[2]; erm_mix_f(s, f);
@@ -430,8 +556,8 @@ static void pro_apply(dm_haptic_state s) {
     dm_vibration m[2];
     for (int i = 0; i < 2; i++) {
         m[i] = s.motor[i];
-        m[i].amplitude_low = controller_level(m[i].amplitude_low * gain);
-        m[i].amplitude_high = controller_level(m[i].amplitude_high * gain);
+        m[i].amplitude_low = controller_level(m[i].amplitude_low * atomic_load(&gain));
+        m[i].amplitude_high = controller_level(m[i].amplitude_high * atomic_load(&gain));
     }
     jc1_rumble_set(&o->hold, m);
     pro_step(s.player);
@@ -753,8 +879,8 @@ static BOOL pro_route(int p, GCController *controller) {
     o->len = o->bluetooth ? JC1_REPORT_LEN : 64;
     memcpy(o->sent, jc1_neutral_rumble, 8);
     for (int m = 0; m < 2; m++) { DmProChannel *c = [DmProChannel new]; c.player = p; c.motor = m; c.target = @"Pro Controller report"; [channels[p] addObject:c]; }
-    fprintf(stderr, "haptics: player %d controller %s, rumble through the Pro Controller rumble report (%s)\n", p + 1, controller.vendorName.UTF8String ?: "unknown",
-            [(__bridge NSString *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey)) UTF8String] ?: "unknown transport");
+    fprintf(stderr, "haptics: player %d controller %s, rumble through the Pro Controller rumble report (%s)\n", p + 1, hap_nombre_log(controller.vendorName).UTF8String,
+            hap_nombre_log((__bridge NSString *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey))).UTF8String);  /* r120-16 */
     return YES;
 }
 // The first free DualShock 4 device, opened for player p
@@ -771,7 +897,7 @@ static BOOL ds4_take(int p) {
 static BOOL ds4_route(int p, GCController *controller) {
     if (![controller.productCategory isEqualToString:GCProductCategoryDualShock4] || !ds4_take(p)) return NO;
     for (int m = 0; m < 2; m++) { DmDs4Channel *c = [DmDs4Channel new]; c.player = p; c.motor = m; c.target = @"DualShock 4 report"; [channels[p] addObject:c]; }
-    fprintf(stderr, "haptics: player %d controller %s, rumble through the DualShock 4 effects report (%s, product 0x%04x)\n", p + 1, controller.vendorName.UTF8String ?: "unknown",
+    fprintf(stderr, "haptics: player %d controller %s, rumble through the DualShock 4 effects report (%s, product 0x%04x)\n", p + 1, hap_nombre_log(controller.vendorName).UTF8String,
             ds4[p].bluetooth ? "Bluetooth" : "USB", [(__bridge NSNumber *)IOHIDDeviceGetProperty(ds4[p].dev, CFSTR(kIOHIDProductIDKey)) intValue]);
     return YES;
 }
@@ -809,15 +935,15 @@ static BOOL erm_hid_route(int p, GCController *controller) {
     o->io = io; o->spec = spec; o->id = id; o->gen++;
     o->bluetooth = tr && [tr rangeOfString:@"Bluetooth" options:NSCaseInsensitiveSearch].location != NSNotFound;
     for (int m = 0; m < 2; m++) { DmErmHidChannel *c = [DmErmHidChannel new]; c.player = p; c.motor = m; c.target = @(spec->target); [channels[p] addObject:c]; }
-    fprintf(stderr, "haptics: player %d controller %s, rumble through the %s (%s)\n", p + 1, controller.vendorName.UTF8String, spec->log,
-            tr ? tr.UTF8String : "unknown transport");
+    fprintf(stderr, "haptics: player %d controller %s, rumble through the %s (%s)\n", p + 1, hap_nombre_log(controller.vendorName).UTF8String, spec->log,
+            hap_nombre_log(tr).UTF8String);  /* r120-16 */
     return YES;
 }
 #endif
 
 static void (*sinks[DM_PLAYERS])(const dm_haptic_state *);   // a player's own output instead of engines (dm_haptics_apple_set_sink)
 static void sink_apply(dm_haptic_state s) {   // on the queue: Rumble strength and cutoff, as the engines get them
-    for (int m = 0; m < 2; m++) { s.motor[m].amplitude_low = controller_level(s.motor[m].amplitude_low * gain); s.motor[m].amplitude_high = controller_level(s.motor[m].amplitude_high * gain); }
+    for (int m = 0; m < 2; m++) { s.motor[m].amplitude_low = controller_level(s.motor[m].amplitude_low * atomic_load(&gain)); s.motor[m].amplitude_high = controller_level(s.motor[m].amplitude_high * atomic_load(&gain)); }
     sinks[s.player](&s);
 }
 static void sink_silence(int p) { dm_haptic_state z = {0}; z.player = p; if (sinks[p]) sinks[p](&z); }
@@ -833,7 +959,7 @@ static void apply_now(dm_haptic_state s) {   // on the queue
     for (NSUInteger i = 0; i < out.count; i++) {
         if (s.epoch != dm_haptics_epoch(s.player)) break;   // a failed channel may replace this route
         int m = out[i].motor;
-        dm_haptic_level level = m >= 0 ? dm_haptics_level(&s.motor[m], 1, gain) : dm_haptics_level(s.motor, 2, gain);
+        dm_haptic_level level = m >= 0 ? dm_haptics_level(&s.motor[m], 1, atomic_load(&gain)) : dm_haptics_level(s.motor, 2, atomic_load(&gain));
         [out[i] apply:level];
     }
 }
@@ -948,12 +1074,12 @@ static void configure(int p, GCController *controller) {
                 add_engine(p, -1, @"controller handles", ^CHHapticEngine *(NSError **e) { (void)e; return [h createEngineWithLocality:both]; });
                 channels[p].lastObject.simple = YES;
                 dm_haptics_route(p, 1);
-                fprintf(stderr, "haptics: player %d plays both motors on one engine (%s)\n", p + 1, both.UTF8String);
+                fprintf(stderr, "haptics: player %d plays both motors on one engine (%s)\n", p + 1, hap_nombre_log(both).UTF8String);  /* r120-16 */
             };
         }
         else if (localities.count) default_controller(p, h, 0);
         fprintf(stderr, "haptics: player %d controller %s, localities %s, %lu channels\n", p + 1,
-                controller.vendorName.UTF8String ?: "unknown", [[localities.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "].UTF8String ?: "none", (unsigned long)channels[p].count);
+                hap_nombre_log(controller.vendorName).UTF8String, hap_nombre_log([[localities.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "]).UTF8String, (unsigned long)channels[p].count);  /* r120-16 */
     }
 #if TARGET_OS_IPHONE
     else if (!p && phoneSupported) {
@@ -1009,18 +1135,33 @@ void dm_haptics_apple_shutdown(void) {
 #endif
 }
 void dm_haptics_apple_init(void) {
+    /* r108-13: gain/min se releen en cada partida (init se
+     * llama al crear la vista del juego), desde el defecto:
+     * quitar el interruptor tambien restaura. */
+    atomic_store(&gain, rumble_gain(getenv("DM_RUMBLE_GAIN"), 1));
+    atomic_store(&rumble_min, rumble_float(
+        "DM_RUMBLE_MIN", getenv("DM_RUMBLE_MIN"), 0, 0.9f));
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         queue = dispatch_queue_create("dm.rumble", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &queue, &queue, NULL);
-        gain = rumble_gain(getenv("DM_RUMBLE_GAIN"), gain);
-        const char *e = getenv("DM_RUMBLE_MIN");
-        if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_min = fmaxf(0, fminf(0.9f, v)); }
-        e = getenv("DM_RUMBLE");
-        dm_haptics_init(apply, !e || !*e || atoi(e) != 0);   /* r21: vacío no apaga la vibración */
+        const char *e = getenv("DM_RUMBLE");
+        /* r108-15: basura no apaga (atoi daba 0 en silencio). */
+        int rumble_on = 1;
+        if (e && *e) {
+            if (!strcmp(e, "0")) rumble_on = 0;
+            else if (strcmp(e, "1"))
+                fprintf(stderr, "[RED] haptics: DM_RUMBLE=%s no es 0/1; la vibracion queda encendida\n", hap_nombre_log_c(e).UTF8String);  /* r119-17 */
+        }
+        dm_haptics_init(apply, rumble_on);   /* r21: vacio no apaga */
 #if !TARGET_OS_IPHONE
         e = getenv("DM_RUMBLE_LOG");
-        rumble_log = e && *e && atoi(e) != 0;   /* r21: vacío/=0 apaga el log */
+        /* r121-15: basura («si», «2») apagaba el log en
+         * silencio, la clase r108-15 que DM_RUMBLE ya
+         * nombra. Solo 0/1; lo demas, apagado y [RED]. */
+        if (e && *e && strcmp(e, "0") && strcmp(e, "1"))
+            fprintf(stderr, "[RED] haptics: DM_RUMBLE_LOG=%s no es 0/1; el log queda apagado\n", hap_nombre_log_c(e).UTF8String);
+        rumble_log = e && !strcmp(e, "1");   /* r21+r108-15 */
 #endif
 #if TARGET_OS_IPHONE
         phoneSupported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;

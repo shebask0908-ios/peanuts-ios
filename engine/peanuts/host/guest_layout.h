@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>   /* r140 (04-4): strlen del recorte */
 
 #define GL_SWITCH_ALIAS_39 UINT64_C(0x1000000000)   // Horizon's alias region in a 39-bit address space: 64 GB
 #define GL_ALIAS_MIN UINT64_C(0x10000000)           // DM_ALIAS_SIZE's floor, 256 MB
@@ -27,16 +28,28 @@ typedef struct { uint64_t alias, reserve; int from; } guest_alias_t;
 static inline guest_alias_t guest_alias(uint64_t reserve, uint64_t profile_alias, unsigned as_bits, int ios, const char *env, uint64_t pg) {
     guest_alias_t r = {profile_alias, reserve, GL_PROFILE};
     if (reserve < profile_alias) return r;   // invalid profile; the caller stops on its own checks before this
-    if (env && *env) {
+    /* r140 (04-4): " 0x10000000 " de un env.txt era GL_BAD_ENV y
+     * el llamante paraba; recortar como los demas lectores de env
+     * (solo-espacios = no puesto). */
+    const char *e = env;
+    if (e) { size_t hn = 0; while (hn <= 4096 && (e[hn] == ' ' || e[hn] == '\t' || e[hn] == '\r' || e[hn] == '\n')) hn++;   /* r196 (04-5): la cabeza escaneaba un env enorme de espacios (la cola ya se acota a 4096, r194) */
+             if (hn > 4096) { r.from = GL_BAD_ENV; return r; } e += hn; }   /* r146 (04-8): CRLF inicial */
+    /* r194 (04-7): strlen+strtoull escaneaban un env enorme entero
+     * (digitos o espacios de cola) por un tamano de <=20 digitos.
+     * Sin medir la cadena: corrida de digitos y cola acotadas. */
+    if (e && *e == '+' && e[1] >= '0' && e[1] <= '9') e++;   /* r229 (04-5): "+268435456" era GL_BAD_ENV y el llamante paraba; el resto de lectores acepta el signo (aniso r191, deadzone r228) */
+    if (e && *e) {
         /* r30: trailing junk was accepted and an overflowing size
          * wrapped reserve to a fraction of the alias it claimed. */
         char *end = NULL; errno = 0;
-        if (*env < '0' || *env > '9' || (env[0] == '0' && env[1] >= '0' && env[1] <= '9') || ((env[1] == 'x' || env[1] == 'X') && env[2] == '0' && env[3]) || !pg || (pg & (pg - 1))) { r.from = GL_BAD_ENV; return r; }
-        uint64_t v = (uint64_t)strtoull(env, &end, env[1] == 'x' || env[1] == 'X' ? 16 : 10);
-        if (errno || !end || *end || v < GL_ALIAS_MIN || (pg && (pg & (pg - 1)) == 0 && (v & (pg - 1))) ||
+        size_t dn = 0; while (dn < 33 && ((e[dn] >= '0' && e[dn] <= '9') || (e[dn] >= 'a' && e[dn] <= 'f') || (e[dn] >= 'A' && e[dn] <= 'F') || e[dn] == 'x' || e[dn] == 'X')) dn++;
+        if (dn > 32 || *e < '0' || *e > '9' || (e[0] == '0' && e[1] >= '0' && e[1] <= '9') || ((e[1] == 'x' || e[1] == 'X') && e[2] == '0' && e[3] && e[3] != ' ' && e[3] != '\t' && e[3] != '\r' && e[3] != '\n') || !pg || (pg & (pg - 1))) { r.from = GL_BAD_ENV; return r; }
+        uint64_t v = (uint64_t)strtoull(e, &end, (e[1] == 'x' || e[1] == 'X') ? 16 : 10);
+        size_t tn = 0; if (end) while (tn < 4096 && (end[tn] == ' ' || end[tn] == '\t' || end[tn] == '\r' || end[tn] == '\n')) tn++;
+        if (errno || !end || end[tn] || v < GL_ALIAS_MIN || (v & (pg - 1)) ||
             v > UINT64_MAX - (reserve - profile_alias)) { r.from = GL_BAD_ENV; return r; }
         r.alias = v; r.from = GL_ENV;
-    } else if (!ios && as_bits == 39 && profile_alias < GL_SWITCH_ALIAS_39) {
+    } else if (!ios && as_bits == 39 && profile_alias < GL_SWITCH_ALIAS_39 && reserve - profile_alias <= UINT64_MAX - GL_SWITCH_ALIAS_39) {   /* r232 (04-2): la rama env ya acotaba reserve-profile+v; la de Switch envolvia reserve a un bloque pequeno reclamando 64 GB de alias */
         r.alias = GL_SWITCH_ALIAS_39; r.from = GL_SWITCH;
     } else if (ios && reserve > GL_IOS_RESERVE_MAX) {
         uint64_t rest = reserve - profile_alias;   // head + stack + heap: kept whole
@@ -58,7 +71,7 @@ static inline guest_alias_t guest_alias(uint64_t reserve, uint64_t profile_alias
 // SDK 0.12.17 constructs the stack allocator at resource manager + 0x40 in nnosInitialize. Its byte range is
 // [0x8000000, 0x80000000) with four guard pages added to the stored end. Only take that initialized layout in writable data.
 static inline uint64_t *guest_legacy_stack(uint8_t *base, size_t data_off, size_t key_page_off, const void *resource) {
-    if (!base || !resource || (uintptr_t)resource < (uintptr_t)base || (uintptr_t)resource % _Alignof(uint64_t)) return NULL;
+    if (!base || !resource || (uintptr_t)base % _Alignof(uint64_t) || (uintptr_t)resource < (uintptr_t)base || (uintptr_t)resource % _Alignof(uint64_t)) return NULL;   /* r192 (04-9): base desalineada dejaba stack[] desalineado aunque resource estuviera alineado */
     size_t off = (uintptr_t)resource - (uintptr_t)base;
     const size_t stack_off = 0x40;
     if (off < data_off || off > key_page_off || key_page_off - off < stack_off + 4 * sizeof(uint64_t)) return NULL;

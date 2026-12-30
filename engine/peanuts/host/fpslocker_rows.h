@@ -3,11 +3,26 @@
 // arbitrary expression evaluation.
 #ifndef DM_FPSLOCKER_ROWS_H
 #define DM_FPSLOCKER_ROWS_H
+/* r191 (04-5): autosuficiente con -std=c11 estricto (strtok_r/
+ * pread/O_CLOEXEC no se declaran sin feature macros; residual
+ * de r190 04-6, que cubrio romfs/nsp/pack pero no esta). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+char *strtok_r(char *str, const char *delim, char **saveptr);   /* r191 (04-5): si string.h entro antes sin feature macros, la macro de arriba llega tarde */
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r197: si string.h entro antes sin feature macros */
+#endif
+#endif
 #define FPW_MAX_ROWS 16
 #define FPW_SPEC_SIZE 4096
 struct fpw_row {
@@ -37,13 +52,16 @@ static inline int fpw_hex(const char *s, uint64_t *v) {
   *v = strtoull(s, &end, 16);
   return !errno && !*end;
 }
-static inline int fpw_factors(char *s, float *a, float *b) {
+/* r191 (04-1): los kinds 18/19 documentan (fps + a) y su chequeo
+ * a <= -15 solo tiene sentido con a negativo, pero fpw_factors
+ * rechazaba todo a < 0: un offset -5 era imposible de escribir. */
+static inline int fpw_factors(char *s, float *a, float *b, int neg_a) {
   if (!s || !a || !b)
     return 0;
   char *end;
   errno = 0;
   *a = strtof(s, &end);
-  if (errno || *end != ':' || !isfinite(*a) || *a < 0)
+  if (errno || *end != ':' || !isfinite(*a) || (*a < 0 && !neg_a))
     return 0;
   *b = strtof(end + 1, &end);
   return !errno && !*end && isfinite(*b) && *b > 0;
@@ -54,14 +72,25 @@ static inline int fpw_parse(const char *spec, const char *build,
   char buf[FPW_SPEC_SIZE];
   if (!out)
     return -1;
-  if (!spec || !*spec) {
+  if (!spec) {
     *out = result;
     return 0;
   }
-  if (strlen(spec) >= sizeof buf || spec[0] == ';' ||
-      spec[strlen(spec) - 1] == ';' || strstr(spec, ";;"))
+  /* r142 (04-1): recorte exterior del spec (env.txt), como en
+   * fpslocker_plan.h; solo-espacios = no puesto. */
+  if (strnlen(spec, FPW_SPEC_SIZE + 257) > FPW_SPEC_SIZE + 256) return -1;   /* r197 (04-10): recorte/strlen escaneaban un spec enorme entero antes del tope de 4096 (los tres parsers) */
+  while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;   /* r154 (04-5): CRLF inicial */
+  size_t sl = strlen(spec);
+  while (sl && (spec[sl - 1] == ' ' || spec[sl - 1] == '\t' ||
+                spec[sl - 1] == '\r' || spec[sl - 1] == '\n')) sl--;
+  if (!sl) {
+    *out = result;
+    return 0;
+  }
+  if (sl >= sizeof buf || spec[0] == ';' || spec[sl - 1] == ';')
     return -1;   // r30: empty rows were silently skipped by strtok_r
-  strcpy(buf, spec);
+  memcpy(buf, spec, sl); buf[sl] = 0;
+  if (strstr(buf, ";;")) return -1;
   char *save = NULL;
   for (char *row = strtok_r(buf, ";", &save); row;
        row = strtok_r(NULL, ";", &save)) {
@@ -145,7 +174,7 @@ static inline int fpw_parse(const char *spec, const char *build,
       r.ticks = (uint32_t)ticks;
       r.ticks_max = (uint32_t)ceiling;
     } else if ((r.kind >= 6 && r.kind <= 10) || (r.kind >= 13 && r.kind != 20 && r.kind != 21 && r.kind != 22)) { // Integer vsync rows take no factors
-      if (!fpw_factors(f[4], &r.a, &r.b) ||
+      if (!fpw_factors(f[4], &r.a, &r.b, r.kind == 18 || r.kind == 19) ||   /* r191 (04-1) */
           (r.kind != 10 && r.kind != 14 && r.kind != 16 && r.a == 0))
         return -1;
       if ((r.kind == 14 || r.kind == 16) &&
@@ -369,8 +398,9 @@ static inline unsigned fpw_apply_context_storage(const struct fpw_rows *rows,
         !read(ptr, cur, r->copies * 4))
       continue;
     uint32_t value = 0;
-    if ((r->kind == 14 && (!(r->a >= 0) || r->a > 4294967295.0f || truncf(r->a) != r->a)) ||
-        (r->kind == 17 && r->ticks < 120)) continue;   // r79
+    if ((r->kind == 14 && (!(r->a >= 0) || r->a >= 4294967296.0f || truncf(r->a) != r->a))   /* r232 (04-4): 4294967295.0f se redondea a 2^32 en float, asi que a=2^32 pasaba la cota y el cast a uint32 era UB */ ||
+        (r->kind == 17 && r->ticks < 120) ||
+        ((r->kind == 18 || r->kind == 19) && (!(r->a > -15) || r->a > 1000 || !(r->b > 0)))) continue;   // r79; r191 (04-1): fila a mano con fps + a <= 0 escribia negativo/Inf parcial
     if (r->kind == 14)
       value = (uint32_t)r->a;
     else if (r->kind == 17) { // integer ticks per frame
@@ -499,14 +529,25 @@ static inline int fpl_parse(const char *spec, const char *build, struct fpl_rows
   char buf[FPW_SPEC_SIZE];
   if (!out)
     return -1;
-  if (!spec || !*spec) {
+  if (!spec) {
     *out = result;
     return 0;
   }
-  if (strlen(spec) >= sizeof buf || spec[0] == ';' ||
-      spec[strlen(spec) - 1] == ';' || strstr(spec, ";;"))
+  /* r142 (04-1): recorte exterior del spec (env.txt), como en
+   * fpslocker_plan.h; solo-espacios = no puesto. */
+  if (strnlen(spec, FPW_SPEC_SIZE + 257) > FPW_SPEC_SIZE + 256) return -1;   /* r197 (04-10): recorte/strlen escaneaban un spec enorme entero antes del tope de 4096 (los tres parsers) */
+  while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;   /* r154 (04-5): CRLF inicial */
+  size_t sl = strlen(spec);
+  while (sl && (spec[sl - 1] == ' ' || spec[sl - 1] == '\t' ||
+                spec[sl - 1] == '\r' || spec[sl - 1] == '\n')) sl--;
+  if (!sl) {
+    *out = result;
+    return 0;
+  }
+  if (sl >= sizeof buf || spec[0] == ';' || spec[sl - 1] == ';')
     return -1;   // r30: empty rows were silently skipped by strtok_r
-  strcpy(buf, spec);
+  memcpy(buf, spec, sl); buf[sl] = 0;
+  if (strstr(buf, ";;")) return -1;
   char *save = NULL;
   for (char *row = strtok_r(buf, ";", &save); row; row = strtok_r(NULL, ";", &save)) {
     char *f[6], *p = row;
@@ -622,14 +663,25 @@ static inline int dfl_parse(const char *spec, const char *build, struct dfl_row 
   unsigned nseen = 0;
   if (!out)
     return -1;
-  if (!spec || !*spec) {
+  if (!spec) {
     *out = found;
     return 0;
   }
-  if (strlen(spec) >= sizeof buf || spec[0] == ';' ||
-      spec[strlen(spec) - 1] == ';' || strstr(spec, ";;"))
+  /* r142 (04-1): recorte exterior del spec (env.txt), como en
+   * fpslocker_plan.h; solo-espacios = no puesto. */
+  if (strnlen(spec, FPW_SPEC_SIZE + 257) > FPW_SPEC_SIZE + 256) return -1;   /* r197 (04-10): recorte/strlen escaneaban un spec enorme entero antes del tope de 4096 (los tres parsers) */
+  while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;   /* r154 (04-5): CRLF inicial */
+  size_t sl = strlen(spec);
+  while (sl && (spec[sl - 1] == ' ' || spec[sl - 1] == '\t' ||
+                spec[sl - 1] == '\r' || spec[sl - 1] == '\n')) sl--;
+  if (!sl) {
+    *out = found;
+    return 0;
+  }
+  if (sl >= sizeof buf || spec[0] == ';' || spec[sl - 1] == ';')
     return -1;   // r30: empty rows were silently skipped by strtok_r
-  strcpy(buf, spec);
+  memcpy(buf, spec, sl); buf[sl] = 0;
+  if (strstr(buf, ";;")) return -1;
   char *save = NULL;
   for (char *row = strtok_r(buf, ";", &save); row; row = strtok_r(NULL, ";", &save)) {
     char *f[5], *p = row;

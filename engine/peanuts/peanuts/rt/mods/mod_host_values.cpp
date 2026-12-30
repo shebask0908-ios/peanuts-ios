@@ -11,6 +11,12 @@
 #include <chrono>
 #include <cmath>
 #include <string>
+#include <vector>
+#include <optional> // r127 (06-6): direct, not via transitive headers
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <stddef.h> // r215 (05-1): size_t sin calificar abajo, no de rebote por cabeceras locales
 
 #include <nlohmann/json.hpp>
 
@@ -98,6 +104,14 @@ void HostValues::SetSource(HostValueSource source_) {
     last_update_ns.reset();
     last_power_ns.reset();
     baseline.reset();
+    // r112 (05-7): values from the previous source stayed
+    // published when the new one has no perf/screen/power yet.
+    have_power = have_perf = have_frametime = have_screen = false;
+    power = PowerReading{};
+    fps = speed_pct = frametime_ms = 0;
+    screen_w = screen_h = 0;
+    orientation_text.clear();
+    mode_text.clear();
 }
 
 void HostValues::Rebaseline(s64 now) {
@@ -124,11 +138,37 @@ void HostValues::Update() {
         // Runtime 25: plain atomic reads already done elsewhere every tick (panel_w/panel_h in
         // PublishUi) -- no interval to throttle, unlike the battery/perf reads above.
         const ScreenPane pane = source.screen();
-        screen_w = pane.width;
-        screen_h = pane.height;
-        orientation_text = pane.width >= pane.height ? "landscape" : "portrait";
-        mode_text = pane.simulated ? "simulated" : "physical";
-        have_screen = true;
+        // r117 (05-7): before the pane is laid out its size is
+        // 0x0, and 0 >= 0 published "landscape" with pane_w/h 0
+        // as if measured. No size yet is no screen values, as
+        // a lost perf sample unpublishes its own (r115, 05-4).
+        if (pane.width == 0 || pane.height == 0) {
+            have_screen = false;
+            screen_w = screen_h = 0;
+            // r192 (05-7): clear/asignacion de los textos
+            // en cada tick aunque no cambiaran; solo al
+            // cambiar, mismos valores publicados.
+            if (!orientation_text.empty()) {
+                orientation_text.clear();
+            }
+            if (!mode_text.empty()) {
+                mode_text.clear();
+            }
+        } else {
+            screen_w = pane.width;
+            screen_h = pane.height;
+            const std::string_view orientation =
+                pane.width >= pane.height ? "landscape" : "portrait";
+            if (orientation_text != orientation) {
+                orientation_text = orientation;
+            }
+            const std::string_view mode =
+                pane.simulated ? "simulated" : "physical";
+            if (mode_text != mode) {
+                mode_text = mode;
+            }
+            have_screen = true;
+        }
     }
     if (!source.perf) {
         last_update_ns = now;
@@ -139,6 +179,10 @@ void HostValues::Update() {
     const bool gap = last_update_ns && (now - *last_update_ns > PerfGapNs || now < *last_update_ns);
     last_update_ns = now;
     if (!baseline || gap) {
+        // r115 (05-4): a gap (pause/hidden) or a lost baseline
+        // left the last fps/speed/frametime published with no
+        // expiry, as r112 (05-7) fixed for a new source.
+        have_perf = have_frametime = false;
         Rebaseline(now);
         return;
     }
@@ -149,13 +193,15 @@ void HostValues::Update() {
     const auto sample = source.perf();
     if (!sample) {
         baseline.reset();
+        have_perf = have_frametime = false; // r115 (05-4): the sample is gone, so are its values
         return;
     }
     const PerfSample& base = baseline->sample;
     if (wall_ns > PerfGapNs || sample->game_frames < base.game_frames ||
         sample->system_frames < base.system_frames || sample->frametime_ns < base.frametime_ns ||
         sample->emulated_us < base.emulated_us) {
-        baseline = Baseline{now, *sample}; // a new PerfStats, or a stall: keep the last values
+        baseline = Baseline{now, *sample}; // a new PerfStats, or a stall
+        have_perf = have_frametime = false; // r115 (05-4): not the last values past the jump
         return;
     }
     const f64 wall_s = static_cast<f64>(wall_ns) / 1e9;
@@ -165,6 +211,10 @@ void HostValues::Update() {
         frametime_ms = static_cast<f64>(sample->frametime_ns - base.frametime_ns) /
                        static_cast<f64>(frames) / 1e6;
         have_frametime = true;
+    } else {
+        // r115 (05-4): this interval measured no system frame;
+        // the old frametime must not ride beside the new fps.
+        have_frametime = false;
     }
     have_perf = true;
     baseline = Baseline{now, *sample};
@@ -267,31 +317,79 @@ std::optional<f64> HostValues::GetF64(std::string_view name) const {
 }
 
 bool IsHostValueKey(std::string_view name) {
-    return name.starts_with("@device.") || name.starts_with("@perf.") ||
-           name.starts_with("@screen.");
+    // r162 (05-2): los tres prefijos se probaban en orden
+    // por nombre; la segunda letra decide cuál puede casar
+    // (d/p/s), mismo veredicto.
+    if (name.size() < 2 || name[0] != '@') {
+        return false;
+    }
+    switch (name[1]) {
+    case 'd':
+        return name.starts_with("@device.");
+    case 'p':
+        return name.starts_with("@perf.");
+    case 's':
+        return name.starts_with("@screen.");
+    default:
+        return false;
+    }
 }
 
 bool JsonReferencesHostKeys(const nlohmann::json& json) {
     const auto names_host = [](std::string_view text) {
-        return text.find("@device.") != std::string_view::npos ||
-               text.find("@perf.") != std::string_view::npos ||
-               text.find("@screen.") != std::string_view::npos;
-    };
-    if (json.is_string()) {
-        return names_host(json.get_ref<const std::string&>());
-    }
-    if (json.is_object()) {
-        for (const auto& [key, value] : json.items()) {
-            if (names_host(key) || JsonReferencesHostKeys(value)) {
-                return true;
+        // r162 (05-1): tres find recorrían cada cadena del
+        // manifiesto entera; una pasada de @ en @ juzga el
+        // único prefijo que la segunda letra permite.
+        for (size_t at = text.find('@'); at != std::string_view::npos;
+             at = text.find('@', at + 1)) {
+            if (at + 1 >= text.size()) {
+                break;
+            }
+            const std::string_view rest = text.substr(at);
+            switch (text[at + 1]) {
+            case 'd':
+                if (rest.starts_with("@device.")) {
+                    return true;
+                }
+                break;
+            case 'p':
+                if (rest.starts_with("@perf.")) {
+                    return true;
+                }
+                break;
+            case 's':
+                if (rest.starts_with("@screen.")) {
+                    return true;
+                }
+                break;
+            default:
+                break;
             }
         }
         return false;
-    }
-    if (json.is_array()) {
-        for (const auto& value : json) {
-            if (JsonReferencesHostKeys(value)) {
+    };
+    // r112 (05-10): as JsonReferencesClockKeys, heap stack.
+    std::vector<const nlohmann::json*> stack{&json};
+    while (!stack.empty()) {
+        const nlohmann::json& at = *stack.back();
+        stack.pop_back();
+        if (at.is_string()) {
+            if (names_host(at.get_ref<const std::string&>())) {
                 return true;
+            }
+        } else if (at.is_object()) {
+            // r139 (05-1): un hijo por entrada, sin duplicar la pila.
+            stack.reserve(stack.size() + at.size());
+            for (const auto& [key, value] : at.items()) {
+                if (names_host(key)) {
+                    return true;
+                }
+                stack.push_back(&value);
+            }
+        } else if (at.is_array()) {
+            stack.reserve(stack.size() + at.size()); // r139 (05-1)
+            for (const auto& value : at) {
+                stack.push_back(&value);
             }
         }
     }

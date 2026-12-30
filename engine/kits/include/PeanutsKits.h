@@ -10,7 +10,8 @@ extern "C" {
 /// Kits `.pnk` de Peanuts Native para iOS: la C ABI que sustituye al JNI de
 /// Android (`PnkNative`), implementada en Rust (`engine/kits/ios-pack-ffi`,
 /// fork sin JNI de `crates/android-pack-jni` de 0.2.3-1 sobre los crates
-/// `pnk` GPL-3.0). Mismas operaciones y mismos JSON que el original.
+/// `pnk` GPL-3.0). Mismas operaciones que el original y sus JSON salvo
+/// las desviaciones declaradas en `engine/kits/README.md`.
 ///
 /// Reglas del original, intactas:
 /// - Un kit es solo datos, nunca código: un `.py` dentro = kit rechazado,
@@ -81,6 +82,34 @@ char *pnk_verificar_feed(const char *feed_json,
                          const char *firma_hex,
                          const char *clave_publica_hex,
                          const char *instalados_json);
+
+/// Verifica el feed contra una confianza candidata sin
+/// activarla: los documentos se juzgan contra los suelos y
+/// lo ya aceptado, pero la confianza vigente no se toca;
+/// solo si el feed pasa, el llamador la activa con
+/// `pnk_fijar_confianza`. Documentos rechazados salen con
+/// `code: "confianza_rechazada"`. No descarga nada.
+char *pnk_verificar_feed_con_confianza(
+    const char *feed_json,
+    const char *firma_hex,
+    const char *instalados_json,
+    const unsigned char *claves_raiz,
+    size_t claves_raiz_len,
+    const unsigned char *delegaciones,
+    size_t delegaciones_len,
+    const unsigned char *revocaciones,
+    size_t revocaciones_len,
+    long long min_serial_delegaciones,
+    long long min_serial_revocaciones);
+
+/// Cerrojo de la transacción de confianza: quien
+/// aplica/juzga/guardar en secuencia lo toma en escritura
+/// y ningún juicio suelto (verificar/instalar/diferencia/
+/// feed, también por ctypes desde el packer) entra a
+/// mitad. Recursivo por hilo; cada tomar pide su soltar
+/// en el mismo hilo.
+void pnk_tomar_cerrojo_confianza(void);
+void pnk_soltar_cerrojo_confianza(void);
 
 /// La GPU Apple y Metal bajo los nombres de los informes de prueba.
 char *pnk_gpu_metal(const char *nombre_gpu);

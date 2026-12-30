@@ -3,7 +3,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <span> // r126 (05-4): std::span below
+#include <string> // r126 (05-4): std::to_string below
+#include <string_view> // r126 (05-4): std::string_view below
+#include <unordered_map> // r126 (05-4): std::unordered_map below
 #include <unordered_set> // PNRT: Parse's label names
+#include <utility> // r126 (05-4): std::move/pair below
+#include <vector> // r126 (05-4): std::vector below
+#include <stddef.h> // r130 (05-8): size_t below, not via transitive headers
 
 #include "core/mods/mod_msbt.h"
 #include "core/mods/mod_types.h"
@@ -29,15 +36,20 @@ struct Reader {
     }
 };
 
-void Remember(std::vector<u32>& list, u32 value) {
-    if (std::find(list.begin(), list.end(), value) == list.end()) {
+// r125 (05-3): a linear find per tag made parsing quadratic
+// in distinct stripped tags (a crafted MSBT with tens of
+// thousands of them). The set judges, the list keeps the
+// first-seen order it always published.
+void Remember(std::vector<u32>& list, std::unordered_set<u32>& seen, u32 value) {
+    if (seen.insert(value).second) {
         list.push_back(value);
     }
 }
 
 /// Decodes one TXT2 entry [begin, end) into `out`.
 void DecodeMessage(const Reader& r, u64 begin, u64 end, u8 encoding, const Options& options,
-                   File& file, std::string& out) {
+                   File& file, std::unordered_set<u32>& stripped_seen,
+                   std::unordered_set<u32>& unmapped_seen, std::string& out) {
     const u64 unit = encoding == 0 ? 1 : encoding == 1 ? 2 : 4;
     const auto read_unit = [&](u64 at) -> u32 {
         return unit == 1 ? r.d[at] : unit == 2 ? r.U16(at) : r.U32(at);
@@ -59,7 +71,7 @@ void DecodeMessage(const Reader& r, u64 begin, u64 end, u8 encoding, const Optio
             const u16 type = r.U16(head + 2);
             if (c == 0x0F) {
                 at = head + 4;
-                Remember(file.stripped, 0x80000000u | (u32{group} << 16) | type);
+                Remember(file.stripped, stripped_seen, 0x80000000u | (u32{group} << 16) | type);
                 continue;
             }
             if (head + 6 > end) {
@@ -80,14 +92,14 @@ void DecodeMessage(const Reader& r, u64 begin, u64 end, u8 encoding, const Optio
                     glyph->second <= TextIconLast - TextIconBase) {
                     AppendUtf8(out, TextIconBase + glyph->second);
                 } else {
-                    Remember(file.unmapped_icons, index);
+                    Remember(file.unmapped_icons, unmapped_seen, index);
                 }
                 continue;
             }
             if (group == 0 && type == 0) {
                 continue; // ruby: the reading is dropped, the base text follows as plain text
             }
-            Remember(file.stripped, (u32{group} << 16) | type);
+            Remember(file.stripped, stripped_seen, (u32{group} << 16) | type);
             continue;
         }
         if (unit == 1) {
@@ -96,8 +108,20 @@ void DecodeMessage(const Reader& r, u64 begin, u64 end, u8 encoding, const Optio
                 ++at;
                 continue;
             }
-            out.push_back(static_cast<char>(c));
-            ++at;
+            if (c == '\n') {
+                out.push_back('\n');
+                ++at;
+                continue;
+            }
+            // r171 (05-8): la tirada imprimible entera de una vez,
+            // no push_back por byte (0x0E/0x0F y NUL son < 0x20).
+            u64 run_end = at + 1;
+            while (run_end < end && r.d[run_end] >= 0x20) {
+                ++run_end;
+            }
+            out.append(reinterpret_cast<const char*>(r.d.data() + at),
+                       static_cast<size_t>(run_end - at));
+            at = run_end;
             continue;
         }
         at += unit;
@@ -192,35 +216,109 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
     }
     const u16 sections = r.U16(14);
     std::vector<std::pair<u32, std::string>> labels;
-    std::unordered_set<std::string> label_names; // PNRT: see LBL1 below
+    // r171 (05-7): vistas sobre los bytes (viven todo el Parse);
+    // el conjunto copiaba cada etiqueta además de la lista.
+    std::unordered_set<std::string_view> label_names; // PNRT: see LBL1 below
     u64 txt_at = 0, txt_size = 0;
+    bool seen_lbl1 = false, seen_txt2 = false;
     u64 at = 0x20;
-    for (u16 s = 0; s < sections && r.Has(at, 16); ++s) {
+    // r143 (05-9): the loop also stopped when the declared
+    // sections ran past the end of the file, so a truncated
+    // MSBT whose LBL1/TXT2 happened to come first parsed as
+    // whole. Declared sections that are not there are a
+    // damaged file, not a shorter one.
+    for (u16 s = 0; s < sections; ++s) {
+        if (!r.Has(at, 16)) {
+            error = "section runs past the end";
+            return false;
+        }
         const u32 size = r.U32(at + 4);
         const u64 body = at + 16;
         if (!r.Has(body, size)) {
             error = "section runs past the end";
             return false;
         }
-        if (std::memcmp(bytes.data() + at, "LBL1", 4) == 0 && size >= 4) {
+        // r143 (05-10): a second LBL1 accumulated its labels
+        // into the first one's and a second TXT2 silently
+        // replaced the first, so a crafted file's texts came
+        // from whichever section the author planted last; a
+        // short LBL1/TXT2 was skipped as if absent. One of
+        // each, at least a count long, as the format lays out.
+        const bool is_lbl1 = std::memcmp(bytes.data() + at, "LBL1", 4) == 0;
+        const bool is_txt2 = std::memcmp(bytes.data() + at, "TXT2", 4) == 0;
+        if ((is_lbl1 && seen_lbl1) || (is_txt2 && seen_txt2)) {
+            error = "duplicate LBL1/TXT2 section";
+            return false;
+        }
+        seen_lbl1 = seen_lbl1 || is_lbl1;
+        seen_txt2 = seen_txt2 || is_txt2;
+        if ((is_lbl1 || is_txt2) && size < 4) {
+            error = "short LBL1/TXT2 section";
+            return false;
+        }
+        if (is_lbl1) {
             const u32 buckets = r.U32(body);
-            for (u32 b = 0; b < buckets && r.Has(body + 4 + u64{b} * 8, 8); ++b) {
+            // r112 (05-8): bucket table and label entries were
+            // bounded by the whole file, so a crafted LBL1 read
+            // its labels out of the TXT2 (or another section).
+            const u64 section_end = body + size;
+            // r149 (05-1): buckets pointing at the same entry
+            // block re-examined (and re-hashed) every entry per
+            // bucket -- buckets x entries of work from a section
+            // that stores each entry once. Total examined entries
+            // bounded by what the section can store (each stored
+            // entry takes at least 5 bytes); past that it is a
+            // damaged/crafted LBL1, not a bigger one. Defensive
+            // bound, not verified against the largest legitimate
+            // MSBT: a file storing the same label in many buckets
+            // on purpose would be refused here.
+            // r229 (05-1): la tabla de buckets declarada podia
+            // no caber en la seccion y el bucle paraba en el
+            // borde aceptando un LBL1 truncado como entero
+            // (etiquetas de los buckets que si cupieron).
+            if (4 + u64{buckets} * 8 > size) {
+                error = "LBL1 bucket table runs past the section";
+                return false;
+            }
+            const u64 examined_budget = size / 5 + 1;
+            u64 examined = 0;
+            // One bounded reserve up front (r149, 05-1): the
+            // per-bucket reserve below grew capacity by the
+            // bucket's room each time, reallocating and moving
+            // every label per bucket on a many-bucket file.
+            {
+                // r182 (05-8): reserva inicial acotada a 8192,
+                // no 65536 antes de validar un bucket.
+                const size_t room = static_cast<size_t>(
+                    std::min<u64>(examined_budget, 8192));
+                labels.reserve(labels.size() + room);
+                label_names.reserve(label_names.size() + room);
+            }
+            for (u32 b = 0; b < buckets && body + 4 + u64{b} * 8 + 8 <= section_end; ++b) {
                 const u32 count = r.U32(body + 4 + u64{b} * 8);
+                // r138 (05-2) reserved per bucket here; r149
+                // (05-1) moved it above the loop (see there).
                 u64 p = body + r.U32(body + 8 + u64{b} * 8);
-                for (u32 k = 0; k < count && r.Has(p, 1); ++k) {
+                for (u32 k = 0; k < count && p < section_end; ++k) {
+                    if (++examined > examined_budget) {
+                        error = "too many LBL1 label entries";
+                        return false;
+                    }
                     const u8 len = bytes[p];
-                    if (!r.Has(p + 1, u64{len} + 4)) {
+                    if (p + 1 + u64{len} + 4 > section_end) {
                         break;
                     }
                     // PNRT: a label name seen before is dropped here (the first one won anyway): buckets pointing at the same
                     // entries made a list, and a decode per entry, as long as the file allowed
-                    if (std::string name(reinterpret_cast<const char*>(bytes.data() + p + 1), len); label_names.insert(name).second) {
-                        labels.emplace_back(r.U32(p + 1 + len), std::move(name));
+                    const std::string_view name(
+                        reinterpret_cast<const char*>(bytes.data() + p + 1), len);
+                    if (label_names.insert(name).second) { // r171 (05-7)
+                        labels.emplace_back(r.U32(p + 1 + len), std::string{name});
                     }
                     p += 1 + u64{len} + 4;
                 }
             }
-        } else if (std::memcmp(bytes.data() + at, "TXT2", 4) == 0 && size >= 4) {
+        } else if (is_txt2) {
             txt_at = body;
             txt_size = size;
         }
@@ -235,12 +333,26 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
         error = "bad TXT2 table";
         return false;
     }
-    out.texts.reserve(labels.size());
+    out.texts.reserve(std::min<size_t>(labels.size(), 8192)); // r182 (05-8)
     // PNRT: each TXT2 entry is decoded once (a label sharing it takes a copy), and the texts together stay within a few times
     // the TXT2 section: many labels on one long message made output of the file's size squared
     std::unordered_map<u32, const std::string*> decoded;
+    decoded.reserve(std::min<size_t>(labels.size(), 8192)); // r137 (05-5), r182 (05-8)
+    std::unordered_set<u32> stripped_seen, unmapped_seen; // r125 (05-3)
     const u64 budget = 4 * txt_size + 4096;
     u64 total = 0;
+    // r149 (05-2): the budget above charges decoded output,
+    // but DecodeMessage ran before the charge: distinct
+    // indices with overlapping ranges over a long run of
+    // dropped controls (close tags and friends) decoded the
+    // same zone per label producing little or no output, so
+    // the work was labels x TXT2 with the budget never
+    // tripping. Charge the input span too, same order of
+    // bound. Defensive, not verified against the largest
+    // legitimate MSBT: normal ranges are disjoint, so a real
+    // file stays near 1x; heavy deliberate overlap past 4x
+    // would be refused here.
+    u64 work = 0;
     for (const auto& [index, name] : labels) {
         if (index >= count) {
             continue;
@@ -261,8 +373,16 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
         if (begin < txt_at + 4 + u64{count} * 4 || begin > end || end > txt_at + txt_size) {
             continue;
         }
+        if ((work += end - begin) > budget) {
+            error = "decoded text work over " + std::to_string(budget) + " bytes";
+            out = {};
+            return false;
+        }
         std::string text;
-        DecodeMessage(r, begin, end, out.encoding, options, out, text);
+        // r171 (05-8): sin reserva, un mensaje largo reasignaba
+        // y copiaba la salida en cada duplicación.
+        text.reserve(static_cast<size_t>(std::min<u64>(end - begin, 8192)));
+        DecodeMessage(r, begin, end, out.encoding, options, out, stripped_seen, unmapped_seen, text);
         // r84: el presupuesto solo se miraba en el acierto de cache; indices distintos
         // con rangos solapados (offsets no monotonos) decodificaban el mismo texto
         // largo una vez por etiqueta y la salida era cuadratica en el tamano del TXT2
@@ -272,6 +392,15 @@ bool Parse(std::span<const u8> bytes, const Options& options, File& out, std::st
             return false;
         }
         decoded.emplace(index, &out.texts.emplace(name, std::move(text)).first->second);
+    }
+    // r233 (05-2): TXT2 con count 0 (o toda etiqueta
+    // fuera de rango/con offset imposible) salia
+    // como exito sin textos, no como danado; una
+    // etiqueta con mensaje vacio si deja su texto.
+    if (out.texts.empty()) {
+        error = "no LBL1/TXT2";
+        out = {};
+        return false;
     }
     return true;
 }

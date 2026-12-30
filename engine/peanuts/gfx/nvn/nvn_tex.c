@@ -8,6 +8,11 @@
 #include "nvn_tex.h"
 #include <stdlib.h>   // getenv (sparse3d_std_on)
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r197 (03-8) */
+#endif
+#include <stdatomic.h>   /* r120 (03-6) */
+#include <stdio.h>   /* r136 (03-4): el rojo de DM_SPARSE3D_STD; esta TU no trae LOG */
 
 typedef struct { uint8_t bpb, bw, bh; } fmt_t;   // Bytes per block, block width, block height (for uncompressed formats block width and height = 1)
 
@@ -35,7 +40,15 @@ static fmt_t fmt_of(int f) {
 int nvn_fmt_bpb(int f, int *bw, int *bh) { fmt_t t = fmt_of(f); if (bw) *bw = t.bw; if (bh) *bh = t.bh; return t.bpb; }
 
 static uint32_t mip(uint32_t s, unsigned l) { if (l >= 32) return 1; s >>= l; return s ? s : 1; }   // r29: shift UB, as the Apple copy
-static uint32_t blk(uint32_t s, uint32_t b) { return (s + b - 1) / b; }
+/* r115 (03-3): dimensiones saturadas a ~4 GiB (negativas en el setter)
+ * envolvian en las multiplicaciones de 32 bits (w * sx, blk * bpb) y
+ * el layout salia pequeno en vez de imposible. La aritmetica del
+ * layout va en 64 bits saturando; los niveles efectivos se acotan a
+ * 32 (level_walk ya no itera miles de millones de veces). */
+static uint64_t mip64(uint64_t s, unsigned l) { if (l >= 64) return 1; s >>= l; return s ? s : 1; }
+static uint64_t blk64(uint64_t s, uint64_t b) { return (s + b - 1) / b; }
+static uint64_t sat_mul(uint64_t a, uint64_t b) { uint64_t r; return __builtin_mul_overflow(a, b, &r) ? UINT64_MAX : r; }
+static unsigned levels_of(const nvn_texdesc *d) { unsigned n = d->levels ? d->levels : 1; return n > 32 ? 32 : n; }
 static unsigned pick_tile(uint32_t gobs) { return gobs >= 16 ? 4 : gobs >= 8 ? 3 : gobs >= 4 ? 2 : gobs >= 2 ? 1 : 0; }
 // The automatic block height (no packaged layout): NVN truncates height in blocks × 1.5 / 8 before picking the power of two (found by MacNativeGames; Touchable checked
 //   16 such textures of Rhythm Heaven Groove). Rounding it up, as this file did until then, gave one step more at 6–10, 17–21, 38–42 and 81–85 block rows: Rhythm Heaven
@@ -84,7 +97,12 @@ static int sparse_of(const nvn_texdesc *d) { return (d->flags & 0x20) && !(d->fl
 // one. Only the levels' layout follows it; the storage alignment and the sparse tile queries stay the SPARSE flag's. A SPARSE texture with a packaged layout follows byte 1 too:
 // Village in the Shade flags all its packaged ASTC 6x5 textures SPARSE, and those with byte 1 = 0 are packed (a 256x1024 light shaft, 16-GOB blocks: read 16 GOBs wide instead
 // of 11, its second row of GOB blocks came out shifted by 20 block columns, hard-edged boxes on screen); its byte 1 = 4 ones are tiled
-static unsigned pkg_tile_w(const nvn_texdesc *d) { unsigned b = ((unsigned)d->pkg_block_h >> 16) & 0xff; return d->pkg_block_h && b <= 7 && !(d->flags & 0x50) && d->target != 10 ? b : 0; }
+/* r190 (03-1): el setter guarda byte0 | nibble(byte1)<<8, +1, en los
+ * 16 bits bajos y gob_order en el bit 16 (nvn_texture.c); leer byte1
+ * de >>16 lo confundia con gob_order y una textura Ounce sin layout
+ * (pkg_block_h=0x10000) parecia empaquetada. Solo la mitad baja. */
+static unsigned pkg_layout(const nvn_texdesc *d) { return (unsigned)d->pkg_block_h & 0xffffu; }
+static unsigned pkg_tile_w(const nvn_texdesc *d) { unsigned pkg = pkg_layout(d), b = pkg ? ((pkg - 1) >> 8) & 0xf : 0; return pkg && b <= 7 && !(d->flags & 0x50) && d->target != 10 ? b : 0; }
 
 // A sparse 2D texture without a packaged layout whose level 0 is at least one tile wide and high takes the block height of its 64 KB tile instead of the automatic one: the tile's shape in blocks is the standard one,
 // 256×256 / 256×128 / 128×128 / 128×64 / 64×64 blocks for 1 / 2 / 4 / 8 / 16 bytes per block, so its rows make a block height of 32 / 16 / 16 / 8 / 8 GOBs
@@ -99,7 +117,28 @@ static int sparse_tile_h(unsigned bpb) { return bpb == 1 ? 5 : bpb == 2 || bpb =
 // (log2 5 / 5 / 4 / 4 / 4). Laid out with the automatic 1-GOB block height instead (128x32x16-texel tiles of BC6H), Metroid Prime Remastered's 512x256x368 BC6H / DXT1 light
 // volumes, whose tiles the game maps from pages it filled in the standard shape, were deswizzled scattered over the volume: the volumetric fog and the arm came out unlit.
 // Sizes are unchanged for whole tiles (t_tex S3). DM_SPARSE3D_STD=0 keeps the automatic layout (the comparison switch)
-static int sparse3d_std_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_SPARSE3D_STD"); on = !e || atoi(e) != 0; } return on; }   // DM_SPARSE3D_STD=0: the old layout
+/* r120 (03-6): atoi enorme UB, "0junk"/"false" encendian el layout
+ * nuevo y el static pelado tenia carrera entre hilos de textura.
+ * Solo "0" exacto apaga, como DM_NVN_LOG. */
+/* r136 (03-4): "false"/basura dejaban el layout nuevo en silencio
+ * (solo "0" exacto apagaba, r120). Bool exacto con rojo; el defecto
+ * sigue siendo encendido y "0" sigue apagando. */
+static int sparse3d_std_on(void) {   // DM_SPARSE3D_STD=0: the old layout
+    static _Atomic int on = -1; int v = atomic_load_explicit(&on, memory_order_acquire);
+    if (v < 0) {
+        const char *e = getenv("DM_SPARSE3D_STD");
+        /* r146 (03-9): " 0\r\n" de env.txt no apagaba (strcmp crudo)
+         * y solo-espacios salia [RED]; recorte como el resto. */
+        if (e && strnlen(e, 257) > 256) e = "largo";   /* r197 (03-8): recorte/strlen escaneaban un env enorme entero por un 0/1; pasado eso, invalido en rojo como la basura */
+        if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+        size_t n = e ? strlen(e) : 0;
+        while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+        v = !n || (n == 1 && e[0] == '1') ? 1 : n == 1 && e[0] == '0' ? 0 : -1;
+        if (v < 0) { fprintf(stderr, "[dm] [RED] DM_SPARSE3D_STD: want 0 or 1; keeping the default (on)\n"); v = 1; }
+        atomic_store_explicit(&on, v, memory_order_release);
+    }
+    return v;
+}
 static int sparse3d_tile(unsigned bpb, unsigned *th, unsigned *td) {
     if (bpb == 1 || bpb == 2) { *th = 2; *td = 5; return 1; }
     if (bpb == 4) { *th = 2; *td = 4; return 1; }
@@ -109,7 +148,7 @@ static int sparse3d_tile(unsigned bpb, unsigned *th, unsigned *td) {
 
 // The block height that shapes a sparse texture's 64 KB tiles: the standard one for its block size, or its own when it has a packaged layout or another block size
 static unsigned tile_shape_h(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsigned tileH) {
-    return dpl == 2 && !d->pkg_block_h && sparse_tile_h(t.bpb) >= 0 ? (unsigned)sparse_tile_h(t.bpb) : tileH;
+    return dpl == 2 && !pkg_layout(d) && sparse_tile_h(t.bpb) >= 0 ? (unsigned)sparse_tile_h(t.bpb) : tileH;
 }
 // Offset of level `level` from the start of its layer, and the GOB columns it is laid out with (*gobs, may be NULL)
 static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
@@ -117,21 +156,26 @@ static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, u
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     unsigned sh = tile_shape_h(d, dpl, t, tileH);
     uint32_t tw = 128u >> (sh + tileD); if (!tw) tw = 1;   // GOB columns of a 64 KB tile
-    int tiled = sparse_of(d) && !d->pkg_block_h;   // still in a sparse texture's tiled levels (a packaged one: byte 1, below)
+    int tiled = sparse_of(d) && !pkg_layout(d);   // still in a sparse texture's tiled levels (a packaged one: byte 1, below)
     if (pkg_tile_w(d)) { tw = 1u << pkg_tile_w(d); tiled = 1; }   // packaged in tiles (pkg_tile_w)
+    if (level > 32) level = 32;   /* r115 (03-3) */
     uint64_t off = 0;
     for (unsigned i = 0;; i++) {
-        uint32_t lw = blk(mip(w * sx, i), t.bw);
-        uint32_t lh = dpl >= 2 ? blk(mip(h * sy, i), t.bh) : 1;
-        uint32_t ld = dpl >= 3 ? mip(z, i) : 1;
-        uint32_t lwb = lw * t.bpb;
-        unsigned th = adj_tile(tileH, 8, lh), td = adj_tile(tileD, 1, ld);
-        uint32_t wg = (lwb + 63) / 64, hg = (lh + 7) / 8;
-        tiled = tiled && lwb >= tw * 64 && lh >= 8u << sh && ld >= 1u << tileD;
+        uint64_t lw = blk64(mip64((uint64_t)w * sx, i), t.bw);
+        uint64_t lh = dpl >= 2 ? blk64(mip64((uint64_t)h * sy, i), t.bh) : 1;
+        uint64_t ld = dpl >= 3 ? mip(z, i) : 1;
+        uint64_t lwb = lw * t.bpb;
+        unsigned th = adj_tile(tileH, 8, lh > 0xffffffffull ? 0xffffffffu : (uint32_t)lh);
+        unsigned td = adj_tile(tileD, 1, (uint32_t)ld);
+        uint64_t wg = (lwb + 63) / 64, hg = (lh + 7) / 8;
+        tiled = tiled && lwb >= (uint64_t)tw * 64 && lh >= 8ull << sh && ld >= 1ull << tileD;
         if (tiled) wg = (wg + tw - 1) / tw * tw;
-        if (i == level) { if (gobs) *gobs = wg; return off; }
-        uint32_t ht = (hg + (1u << th) - 1) >> th, dt = (ld + (1u << td) - 1) >> td;
-        off += (uint64_t)wg * ht * dt << (9 + th + td);
+        if (i == level) { if (gobs) *gobs = wg > 0xffffffffull ? 0xffffffffu : (uint32_t)wg; return off; }
+        uint64_t ht = (hg + (1ull << th) - 1) >> th, dt = (ld + (1ull << td) - 1) >> td;
+        uint64_t term = sat_mul(sat_mul(wg, ht), dt);
+        unsigned shift = 9 + th + td;
+        if (term > UINT64_MAX >> shift || off > UINT64_MAX - (term << shift)) off = UINT64_MAX;
+        else off += term << shift;
     }
 }
 static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
@@ -139,19 +183,24 @@ static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl,
 }
 // Bytes of one layer (all levels): a sparse texture's whole 64 KB tiles, a layered texture's layer aligned to its block
 static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
-    uint64_t ls = level_offset(d, d->levels ? d->levels : 1, dpl, w, h, z, tileH, tileD, t);
-    if (sparse_of(d)) ls = (ls + SPARSE_TILE - 1) & ~(uint64_t)(SPARSE_TILE - 1);
+    uint64_t ls = level_offset(d, levels_of(d), dpl, w, h, z, tileH, tileD, t);   /* r115 (03-3) */
+    if (sparse_of(d)) ls = ls > UINT64_MAX - (SPARSE_TILE - 1) ? UINT64_MAX : (ls + SPARSE_TILE - 1) & ~(uint64_t)(SPARSE_TILE - 1);   /* r115 (03-3): saturar, no envolver */
     if (layered) {
-        uint32_t hh = blk(h, t.bh); unsigned th = tileH, td = tileD;
-        while (th && hh <= (8u << (th - 1))) th--;
+        uint64_t hh = blk64(h, t.bh); unsigned th = tileH, td = tileD;
+        while (th && hh <= (8ull << (th - 1))) th--;
         while (td && z <= (1u << (td - 1))) td--;
         unsigned sh = th + td + 9; uint64_t g = ls >> sh;
-        if (ls != g << sh) ls = (g + 1) << sh;
+        if (ls != g << sh) ls = g >= UINT64_MAX >> sh ? UINT64_MAX : (g + 1) << sh;
     }
     return ls;
 }
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
+    /* r171 (03-4): layout/level_offset/level_gobs/parent_off
+     * desreferenciaban d (parent_off via level_run) sin la guarda
+     * que r156 puso en las demas entradas de este archivo. */
+    if (!o) return;
+    if (!d) { memset(o, 0, sizeof *o); o->align = 512; return; }
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -167,37 +216,44 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     // returned 1024 instead of 2048 bytes and tripped its surface-memory assertion.
     if (d->flags & 0x50) {                                            // LINEAR or LINEAR_RENDER_TARGET
         o->align = (d->flags & 0x40) ? 128 : 32;
-        uint32_t stride = d->stride ? d->stride : (t.bpb * blk(w, t.bw) + o->align - 1) & ~(o->align - 1);
-        o->layer_size = o->size = (uint64_t)stride * h;               // the driver counts pixel rows, also for block-compressed formats
+        uint64_t raw = sat_mul(t.bpb, blk64(w, t.bw));   /* r167 (03-5): sat_mul saturado a UINT64_MAX + align-1 envolvia y el stride salia 0/pequeno (tamano imposible como si cupiera); alinear saturando, como layer_bytes r115 */
+        uint64_t stride = d->stride ? d->stride : raw > UINT64_MAX - (o->align - 1) ? UINT64_MAX : (raw + o->align - 1) & ~(uint64_t)(o->align - 1);   /* r115 (03-3) */
+        o->layer_size = sat_mul(stride, h);               // the driver counts pixel rows, also for block-compressed formats
+        /* r190 (03-2): size era una sola capa/slice (array/cubo/3D
+         * lineal): el guest reservaba eso y la capa 1+ escribia fuera
+         * del pool, como la copia Apple desde r74. */
+        o->size = sat_mul(o->layer_size, layered || dpl == 3 ? z : 1);
+        if (dpl == 3) o->layer_size = o->size;
         return;
     }
     unsigned tileH = 0, tileD = 0;
-    if (d->pkg_block_h) {                                             // packaged byte 0: low nibble block height, high nibble block depth
-        unsigned pl = (unsigned)(d->pkg_block_h - 1) & 0xff;
+    if (pkg_layout(d)) {                                             // packaged byte 0: low nibble block height, high nibble block depth
+        unsigned pl = (pkg_layout(d) - 1) & 0xff;
         if (dpl >= 2) tileH = pl & 0xf;
         if (dpl == 3) tileD = pl >> 4;
-    } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk(w * sx, t.bw) * t.bpb >= (128u >> sparse_tile_h(t.bpb)) * 64
-               && blk(h * sy, t.bh) >= 8u << sparse_tile_h(t.bpb)) tileH = (unsigned)sparse_tile_h(t.bpb);
-    else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile(ah * 3 / 16); }
-    else if (dpl == 3 && sparse_of(d) && sparse3d_std_on() && sparse3d_tile(t.bpb, &tileH, &tileD) && blk(w, t.bw) * t.bpb >= (128u >> (tileH + tileD)) * 64
-             && blk(h, t.bh) >= 8u << tileH && z >= 1u << tileD) {}   // the standard 3D tile shape (sparse3d_tile)
-    else if (dpl == 3) { tileH = 0; tileD = pick_tile(z + z / 2); }   // tileH reset (sparse3d_tile may have set it)
+    } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk64((uint64_t)w * sx, t.bw) * t.bpb >= (uint64_t)(128u >> sparse_tile_h(t.bpb)) * 64
+               && blk64((uint64_t)h * sy, t.bh) >= 8ull << sparse_tile_h(t.bpb)) tileH = (unsigned)sparse_tile_h(t.bpb);   /* r115 (03-3) */
+    else if (dpl == 2) { uint64_t ah = blk64((uint64_t)h * sy, t.bh); tileH = pick_tile(ah > 0x55555555ull ? 0xffffffffu : (uint32_t)(ah * 3 / 16)); }
+    else if (dpl == 3 && sparse_of(d) && sparse3d_std_on() && sparse3d_tile(t.bpb, &tileH, &tileD) && blk64(w, t.bw) * t.bpb >= (uint64_t)(128u >> (tileH + tileD)) * 64
+             && blk64(h, t.bh) >= 8ull << tileH && z >= 1u << tileD) {}   // the standard 3D tile shape (sparse3d_tile)
+    else if (dpl == 3) { tileH = 0; tileD = pick_tile(z > 0xaaaaaaaau ? 0xffffffffu : z + z / 2); }   /* r167 (03-6): z+z/2 envolvia uint32 con profundidad enorme y elegia tileD pequeno; pick_tile solo mira umbrales, saturar el argumento no cambia ningun resultado representable */   // tileH reset (sparse3d_tile may have set it)
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
     // MINIMAL_LAYOUT (0x200): the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
     // else it takes 1-GOB blocks (digitalhivehub's driver sweep, nxnative PR #11: no difference left outside SPARSE). A packaged layout and a sparse texture's tiles keep their own.
     // Tears of the Kingdom's Depths: two 320×320 RGB5A1 / RGB565 textures sit right before mesh data in one resource and take 204,800 bytes each; laid out with the automatic 16 GOBs
     // (245,760 bytes), WriteTexels overwrote the mesh behind them and the terrain came out as huge stretched walls (GitHub issue #183)
-    if ((d->flags & 0x200) && !d->pkg_block_h && !sparse_of(d) && (tileH || tileD)) {
+    if ((d->flags & 0x200) && !pkg_layout(d) && !sparse_of(d) && (tileH || tileD)) {
         uint64_t one = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
         if (one != ls) { tileH = tileD = 0; ls = one; }
     }
     o->tileH = tileH; o->tileD = tileD;
     o->layer_size = ls;
-    o->size = layered ? ls * z : ls;
+    o->size = layered ? sat_mul(ls, z) : ls;   /* r115 (03-3) */
     o->align = sparse_of(d) ? SPARSE_TILE : 512;
 }
 
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
+    if (!d) return 0;   /* r171 (03-4) */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -210,13 +266,13 @@ uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
 static int level_run(const nvn_texdesc *d) { return d->target == 1 && !(d->flags & 0x70) && d->samples <= 1 && fmt_of(d->format).bpb; }
 static uint32_t dim_at(uint32_t v, unsigned lv) { return v >> lv ? v >> lv : 1; }
 static uint64_t level_end(const nvn_texdesc *d, unsigned lv) {   // where level lv's bytes end in a layer
-    unsigned n = d->levels ? d->levels : 1;
+    unsigned n = levels_of(d);   /* r115 (03-3) */
     if (lv + 1 < n) return nvn_tex_level_offset(d, lv + 1);
     nvn_texlayout L; nvn_tex_layout(d, &L); return L.layer_size;
 }
 int nvn_tex_level_of(const nvn_texdesc *p, const nvn_texdesc *c, uint64_t off, unsigned *k) {
-    if (!off || !level_run(p) || !level_run(c) || p->format != c->format) return 0;
-    unsigned pn = p->levels ? p->levels : 1, cn = c->levels ? c->levels : 1, kk = 1;
+    if (!off || !p || !c || !k || !level_run(p) || !level_run(c) || p->format != c->format) return 0;   /* r156 (03-4): outs/desc nulos desreferenciados */
+    unsigned pn = levels_of(p), cn = levels_of(c), kk = 1;   /* r115 (03-3) */
     while (kk < pn && nvn_tex_level_offset(p, kk) < off) kk++;
     if (kk >= pn || nvn_tex_level_offset(p, kk) != off || kk + cn > pn) return 0;
     for (unsigned j = 0; j < cn; j++) {
@@ -230,12 +286,13 @@ int nvn_tex_level_of(const nvn_texdesc *p, const nvn_texdesc *c, uint64_t off, u
     *k = kk; return 1;
 }
 uint64_t nvn_tex_parent_off(const nvn_texdesc *c, unsigned k) {
-    if (!k || k > 15 || !level_run(c) || (uint64_t)c->width << k > 65536 || (uint64_t)c->height << k > 65536) return 0;
+    if (!k || k > 15 || !c || !level_run(c)   /* r171 (03-4) */ || (uint64_t)c->width << k > 65536 || (uint64_t)c->height << k > 65536) return 0;
     nvn_texdesc g = *c; g.width = c->width << k; g.height = c->height << k; g.levels = (c->levels ? c->levels : 1) + k;
     return nvn_tex_level_offset(&g, k);
 }
 
 uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
+    if (!d) return 0;   /* r171 (03-4) */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z, g = 0;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -246,6 +303,7 @@ uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
 }
 
 int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint32_t *td) {
+    if (!d || !tw || !th || !td) return 0;   /* r156 (03-4) */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -256,34 +314,44 @@ int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint3
     unsigned sh = tile_shape_h(d, dpl, t, L.tileH);
     uint32_t gw = 128u >> (sh + L.tileD); if (!gw) gw = 1;   // GOB columns of a tile, as level_walk
     *tw = gw * 64 / t.bpb * t.bw / sx; *th = dpl >= 2 ? (8u << sh) * t.bh / sy : 1; *td = dpl >= 3 ? 1u << L.tileD : 1;
-    unsigned levels = d->levels ? d->levels : 1, n = 0;
+    unsigned levels = levels_of(d), n = 0;   /* r115 (03-3) */
     for (; n < levels; n++) {   // the same test as level_walk's: a level at least one tile wide, high and deep
-        uint32_t lwb = blk(mip(w * sx, n), t.bw) * t.bpb, lh = dpl >= 2 ? blk(mip(h * sy, n), t.bh) : 1, ld = dpl >= 3 ? mip(z, n) : 1;
-        if (lwb < gw * 64 || lh < 8u << sh || ld < 1u << L.tileD) break;
+        uint64_t lwb = blk64(mip64((uint64_t)w * sx, n), t.bw) * t.bpb, lh = dpl >= 2 ? blk64(mip64((uint64_t)h * sy, n), t.bh) : 1, ld = dpl >= 3 ? mip(z, n) : 1;
+        if (lwb < (uint64_t)gw * 64 || lh < 8ull << sh || ld < 1ull << L.tileD) break;
     }
     return (int)n;
 }
 
 void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, unsigned *tileD) {
+    if (!d || !tileH || !tileD) return;   /* r156 (03-4) */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     nvn_texlayout L; nvn_tex_layout(d, &L);
-    uint32_t lh = dpl >= 2 ? blk(mip(h * sy, level), t.bh) : 1;
+    uint64_t lh64 = dpl >= 2 ? blk64(mip64((uint64_t)h * sy, level), t.bh) : 1;   /* r115 (03-3) */
+    uint32_t lh = lh64 > 0xffffffffull ? 0xffffffffu : (uint32_t)lh64;
     uint32_t ld = dpl >= 3 ? mip(z, level) : 1;
     *tileH = adj_tile(L.tileH, 8, lh);
     *tileD = adj_tile(L.tileD, 1, ld);
 }
 
 int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_t *h, uint32_t *row) {
-    if (!n || !bpb) return 0;
+    /* r156 (03-3): outs nulos, y *h/*row truncaban a uint32_t un n o
+     * un align enormes: filas que no cubren n como si cupieran. */
+    if (!n || !bpb || !w || !h || !row) return 0;
     if (!align) align = 1;
-    *w = n < NVN_TBUF_ROW ? (uint32_t)n : NVN_TBUF_ROW;
-    *h = (uint32_t)((n + NVN_TBUF_ROW - 1) / NVN_TBUF_ROW);
-    uint64_t r = (uint64_t)*w * bpb; r = (r + align - 1) / align * align;
-    *row = (uint32_t)r;
-    return *h == 1 || r == (uint64_t)NVN_TBUF_ROW * bpb;   // several rows must lie back to back, as the wrapped address assumes
+    uint64_t hh = n / NVN_TBUF_ROW + (n % NVN_TBUF_ROW != 0);   /* r167 (03-4): n cerca de UINT64_MAX envolvia la suma del redondeo y hh salia pequeno, pasando la guarda de truncamiento de r156 (la gemela Apple lo corrigio en r99) */
+    if (hh > 0xffffffffull) return 0;
+    /* r171 (03-5): *w/*h se escribian antes de validar la fila y el
+     * retorno final: un 0 dejaba outs a medias que un llamante
+     * podia usar como si cupieran (outs solo tras validar, r129). */
+    uint32_t ww = n < NVN_TBUF_ROW ? (uint32_t)n : NVN_TBUF_ROW;
+    uint64_t r = (uint64_t)ww * bpb; r = (r + align - 1) / align * align;
+    if (r > 0xffffffffull) return 0;
+    if (hh != 1 && r != (uint64_t)NVN_TBUF_ROW * bpb) return 0;   // several rows must lie back to back, as the wrapped address assumes
+    *w = ww; *h = (uint32_t)hh; *row = (uint32_t)r;
+    return 1;
 }
 
 size_t nvn_tex_linear_stride(const nvn_texdesc *d, const nvn_texlayout *l, size_t fallback) {
@@ -309,8 +377,7 @@ int nvn_tex_write_linear(const nvn_texdesc *d, const nvn_texlayout *l, unsigned 
     size_t stride = nvn_tex_linear_stride(d, l, 0);
     size_t bytes = (size_t)width * (size_t)bpb, x = (size_t)xoffset * (size_t)bpb;
     size_t src_stride = row_stride ? row_stride : bytes;
-    if (out_stride) *out_stride = stride;
-    if (out_src_stride) *out_src_stride = src_stride;
+    /* r129 (03-7): outs solo tras validar (ver copia Apple). */
     /* r28: mirror of the Apple copy's bounds, missing here: a huge
      * guest stride/offset wrapped dst_off, span and the source
      * extent to small values that passed the size test. */
@@ -321,6 +388,8 @@ int nvn_tex_write_linear(const nvn_texdesc *d, const nvn_texlayout *l, unsigned 
         __builtin_mul_overflow((size_t)(height - 1), stride, &span) || __builtin_add_overflow(span, bytes, &span))
         return -2;
     if (span > l->size || dst_off > l->size - span) return -2;
+    if (out_stride) *out_stride = stride;   /* r129 (03-7) */
+    if (out_src_stride) *out_src_stride = src_stride;
     uint8_t *dst = dst_base + dst_off;
     if (prepare) prepare(dst, span);
     for (int y = 0; y < height; y++) memcpy(dst + (size_t)y * stride, src + (size_t)y * src_stride, bytes);

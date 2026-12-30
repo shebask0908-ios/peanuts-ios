@@ -21,7 +21,7 @@
     <NativeLib Condition="'$(NativeLib)' == ''">Static</NativeLib>
     <InvariantGlobalization>true</InvariantGlobalization>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
-    <!-- Mismo GC que el gemelo Android (no concurrente, gen0 y LOH de 16 MB): allí era porque el teléfono no reporta el tamaño de caché y el GC recolectaba sin parar. En iOS hay que medirlo; se parte de la misma configuración para que la salida sea byte a byte la misma y el tiempo comparable. -->
+    <!-- GC no concurrente, gen0 y LOH de 1000000 (~1 MB, los IlcArg de abajo; r107-16: el comentario decia 16 MB y no casaba con el valor ni con la puerta de CI que afirma 1000000). Si el gemelo Android lleva 16 MB de verdad, el valor perdio un factor 16 al copiarse: abierto a casar con el gemelo real y medir en iPhone antes de cambiarlo, porque la salida debe seguir byte a byte la misma. -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <!-- Igual que Android: un aviso de trim/AOT es error. Una llamada que necesita reflexión funciona en el JIT de Mac y falla solo en el teléfono (pasó con JsonArray.Add(int), IL3050). -->
     <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050;IL3002</WarningsAsErrors>

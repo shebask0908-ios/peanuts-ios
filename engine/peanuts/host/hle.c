@@ -1,6 +1,7 @@
 // Import resolution (implemented ones go to the host, the rest go to named stubs) and host gate dispatch.
 #include "hle.h"
 #include <dlfcn.h>
+#include <stdatomic.h>   /* r119 (04-5) */
 #include <time.h>
 #include "../gfx/vk_android/vk_android.h"   // direct guest Vulkan imports
 
@@ -17,10 +18,13 @@ __attribute__((weak)) int eos_standin_on(void) { return 0; }
 __attribute__((weak)) uint64_t eos_standin_call(const char *name, const uint64_t *regs, int first) { (void)name; (void)regs; (void)first; return 0; }
 
 uint64_t unimpl_c(unsigned idx, uint64_t *regs) {
-    if (g_stub_eos[idx] && eos_standin_on()) { int first = !g_stub_seen[idx]; g_stub_seen[idx] = 1; return eos_standin_call(g_stub_name[idx], regs, first); }
-    if (!g_stub_seen[idx]) {   // once per stub (a counter in the byte wrapped every 256 calls: Ace Attorney Investigations Collection calls nnProfilerRecordHeartbeat every frame)
+    /* r119 (04-5): idx/regs/nombre sin validar tumbaban el host. */
+    if (idx >= MAX_STUB || !regs) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] unimpl stub %u with %s: refused", idx, regs ? "an index past the table" : "no register frame"); return 0; }
+    const char *nm = g_stub_name[idx] ? g_stub_name[idx] : "?";
+    if (g_stub_eos[idx] && eos_standin_on()) { int first = !g_stub_seen[idx]; g_stub_seen[idx] = 1; return eos_standin_call(nm, regs, first); }
+    if (!g_stub_seen[idx]) {
         g_stub_seen[idx] = 1;
-        LOG("UNIMPL %s (x0=%#llx x1=%#llx x2=%#llx)", g_stub_name[idx], regs[0], regs[1], regs[2]);
+        LOG("UNIMPL %s (x0=%#llx x1=%#llx x2=%#llx)", nm, regs[0], regs[1], regs[2]);
     }
     return 0;
 }
@@ -33,34 +37,50 @@ uint64_t unimpl_c(unsigned idx, uint64_t *regs) {
 // whose module symbol tables module_sym's hash already fixed (loader.c build_symhash, whose comment measured
 // that phase at 77-86 ms of the ① load before it)
 static uint32_t name_h(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
-static unsigned *g_hle_idx, g_hle_mask; static const hle_ent *g_hle_sec;
+static unsigned *g_hle_idx, g_hle_mask, g_hle_n; static const hle_ent *g_hle_sec; static int g_hle_tried;
 static const hle_ent *hle_find(const char *name) {
-    if (!g_hle_mask) {
+    if (!name || !*name) return NULL;   /* r119 (04-5) */
+    if (!g_hle_tried) {
+        g_hle_tried = 1;
         unsigned long secsz;
         g_hle_sec = (const hle_ent *)plat_table("swhle", &secsz);
         unsigned n = g_hle_sec ? (unsigned)(secsz / sizeof *g_hle_sec) : 0;
+        g_hle_n = n;
         uint64_t cap64 = 16; while (cap64 < (uint64_t)n * 2) cap64 <<= 1;
-        if (cap64 > 0xffffffffULL) die("too many HLE entries to hash");
+        /* r149 (04-4): sin memoria para el hash (o una seccion host
+         * imposible) era die() en el primer lookup guest; se busca
+         * linealmente en la seccion, como antes del hash. */
+        if (cap64 > 0xffffffffULL) { LOG("[RED] HLE table: too many entries to hash; linear lookup"); return hle_find(name); }
         unsigned cap = (unsigned)cap64;
-        g_hle_idx = calloc(cap, sizeof *g_hle_idx); if (!g_hle_idx) die("HLE name hash allocation"); g_hle_mask = cap - 1;
-        for (unsigned i = 0; i < n; i++)   // the first entry of a duplicated name wins, as the linear scan did
+        g_hle_idx = calloc(cap, sizeof *g_hle_idx);
+        if (!g_hle_idx) { LOG("[RED] HLE table: no host memory for the name hash; linear lookup"); return hle_find(name); }
+        g_hle_mask = cap - 1;
+        for (unsigned i = 0; i < n; i++) {   // the first entry of a duplicated name wins, as the linear scan did
+            if (!g_hle_sec[i].name || !*g_hle_sec[i].name || !g_hle_sec[i].fn) { LOG("[RED] HLE table entry %u has no name or function: skipped", i); continue; }   /* r119 (04-5) */
             for (unsigned j = name_h(g_hle_sec[i].name) & g_hle_mask;; j = (j + 1) & g_hle_mask) {
                 if (!g_hle_idx[j]) { g_hle_idx[j] = i + 1; break; }
-                if (!strcmp(g_hle_sec[g_hle_idx[j] - 1].name, g_hle_sec[i].name)) break;
+                if (!strcmp(g_hle_sec[g_hle_idx[j] - 1].name, g_hle_sec[i].name)) { LOG("[RED] HLE table entry %u duplicates %s: the first entry wins, this one is dead", i, g_hle_sec[i].name); break; }   /* r205 (04-4): duplicado mudo, el orden del enlazador decidia (NVN/force mueren ante duplicado) */
             }
+        }
     }
     if (!g_hle_sec) return NULL;
+    if (!g_hle_idx) {   /* r149 (04-4): camino lineal sin hash */
+        for (unsigned i = 0; i < g_hle_n; i++)
+            if (g_hle_sec[i].name && *g_hle_sec[i].name && g_hle_sec[i].fn && !strcmp(g_hle_sec[i].name, name)) return &g_hle_sec[i];
+        return NULL;
+    }
     for (unsigned j = name_h(name) & g_hle_mask; g_hle_idx[j]; j = (j + 1) & g_hle_mask)
         if (!strcmp(g_hle_sec[g_hle_idx[j] - 1].name, name)) return &g_hle_sec[g_hle_idx[j] - 1];
     return NULL;
 }
 
 uint64_t resolve_import(module_t *m, const char *name) {
+    if (!name || !*name) { LOG("[RED] import with no name: refused"); return 0; }   /* r119 (04-5) */
     void *vk = vka_guest_import(name);   // the verified profile selects a separate guest Vulkan dispatch table
     if (vk) return (uint64_t)vk;
     const hle_ent *e = hle_find(name);
     if (e) {
-        if (g_flag.imports) { Dl_info di; dladdr(e->fn, &di); LOG("import %s -> %s", name, di.dli_sname); }
+        if (g_flag.imports) { Dl_info di = {0}; int ok = dladdr(e->fn, &di); LOG("import %s -> %s", name, ok && di.dli_sname ? di.dli_sname : "?"); }
         void *hlecount_wrap(const char *, const char *, void *); return (uint64_t)hlecount_wrap("HLE", name, e->fn);   // With DM_HLECOUNT it is a counting stub (including the libc passthrough table)
     }
     // Reuse the stub if one was already allocated for the same name (its own hash: the reuse scan over every stub was quadratic in the stub count)
@@ -69,16 +89,29 @@ uint64_t resolve_import(module_t *m, const char *name) {
     if (stub_idx)
         for (unsigned j = name_h(name) & stub_mask; stub_idx[j]; j = (j + 1) & stub_mask)
             if (!strcmp(g_stub_name[stub_idx[j] - 1], name)) return (uint64_t)hlecount_wrap("STUB", name, (void *)&unimpl_stubs[stub_idx[j] - 1]);
-    if (g_nstub >= MAX_STUB) die("stub overflow");
-    unsigned k = g_nstub++;
+    else   /* r149 (04-4): sin indice (OOM al crearlo) la reutilizacion escanea */
+        for (unsigned i = 0; i < g_nstub; i++)
+            if (!strcmp(g_stub_name[i], name)) return (uint64_t)hlecount_wrap("STUB", name, (void *)&unimpl_stubs[i]);
+    /* r149 (04-4): lookups guest de nombres distintos sin fin (nn::ro/
+     * EOS) agotaban los 4096 stubs y die() tumbaba el host. Sin stub
+     * se devuelve 0 (no resuelto), como un import sin nombre. */
+    if (g_nstub >= MAX_STUB) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8 /* r164 (04-1): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] stub table full (%u); import %s unresolved", MAX_STUB, name); return 0; }
     // An import's name is in its module's string table, mapped for the whole run. An nn::ro lookup's (nro_import_stub, no module) is the game's own buffer, which it may reuse for the
     // next name: the stub keeps a copy, so its hash and the EOS stand-in never read another name through it
-    g_stub_name[k] = m ? name : strdup(name);
-    if (!g_stub_name[k]) die("stub name: out of memory");
+    const char *keep = m ? name : strdup(name);
+    if (!keep) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8 /* r164 (04-1): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] stub name: out of memory; import %s unresolved", name); return 0; }   /* r149 (04-4) */
+    unsigned k = g_nstub++;
+    g_stub_name[k] = keep;
     g_stub_eos[k] = !strncmp(name, "EOS_", 4);   // whether the stand-in answers is asked at the call: the modules that decide it are mapped after main's imports bind
     if (!stub_idx || (unsigned)g_nstub * 2 > stub_mask + 1) {   // the first stub, or past half full: (re)build at twice the size
         unsigned cap = stub_idx ? (stub_mask + 1) * 2 : 512;
-        unsigned *grown = calloc(cap, sizeof *grown); if (!grown) die("stub name hash allocation");
+        unsigned *grown = calloc(cap, sizeof *grown);
+        if (!grown) {   /* r149 (04-4): se conserva el indice viejo si lo hay (aun tiene huecos: se reconstruye a mitad) y si no, la reutilizacion escanea */
+            static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8 /* r164 (04-1): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] stub name hash: out of memory; reuse %s", stub_idx ? "keeps the old index" : "scans");
+            if (stub_idx) for (unsigned j = name_h(name) & stub_mask;; j = (j + 1) & stub_mask)
+                if (!stub_idx[j]) { stub_idx[j] = k + 1; break; }
+            return (uint64_t)hlecount_wrap("STUB", name, (void *)&unimpl_stubs[k]);
+        }
         free(stub_idx); stub_idx = grown; stub_mask = cap - 1;
         for (unsigned i = 0; i < (unsigned)g_nstub; i++)
             for (unsigned j = name_h(g_stub_name[i]) & stub_mask;; j = (j + 1) & stub_mask) {
@@ -94,6 +127,7 @@ uint64_t resolve_import(module_t *m, const char *name) {
 
 // The host implements this import (the swhle table), without allocating a stub for it
 int hle_implements(const char *name) {
+    if (!name || !*name) return 0;
     if (vka_guest_import(name)) return 1;   // weak imports use the same dispatch as strong ones
     return hle_find(name) != NULL;
 }
@@ -112,8 +146,8 @@ int gate_obs_attached(int id) { return id > 0 && id < OBS_MAX && g_obs_fn[id]; }
 uint64_t dm_guest_x18(void) { return (uint64_t)(uintptr_t)dm_slot_get(18); }   // the guest's x18 at a gate, for a mod library (dm_mod.h)
 int gate_obs_max(void) { return OBS_MAX; }   // for hle_mod.c, which has no dm.h
 const char *dm_main_build_id(void) { return dm_main_build(); }   // dm.h's inline, for a mod library (dm_mod.h main_build)
-uint8_t *dm_module_base(const char *name, uint64_t *size) {   // a loaded module's base and size, for a mod library (dm_mod.h)
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, name)) { if (size) *size = g_mod[i].size; return g_mod[i].base; }
+uint8_t *dm_module_base(const char *name, uint64_t *size) {
+    if (name) for (int i = 0; i < g_nmod; i++) if (g_mod[i].name && !strcmp(g_mod[i].name, name)) { if (size) *size = g_mod[i].size; return g_mod[i].base; }   /* r119 (04-5) */
     if (size) *size = 0;
     return NULL;
 }
@@ -152,7 +186,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr);   // hle_svc
 __attribute__((weak)) void dm_guest_suspend_wait(void) {}
 
 uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
-    if (!ret_addr) die("unknown gate at 0");   /* r95: el hueco vacío casaba */
+    /* r155 (04-8): era die() alcanzable por el guest: dm_gate es una
+     * direccion que el codigo reescrito conoce, y saltar a ella con un
+     * LR forjado (ret sin registrar, o 0) tumbaba el host. Se degrada
+     * a no hacer nada, con linea roja acotada; el registro de gates
+     * (tablas del host al arrancar) sigue siendo die(). */
+    if (!regs || !ret_addr) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-1): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] gate dispatch with %s: ignored", regs ? "return address 0" : "no register frame"); return 0; }   /* r119 (04-5); r95: el hueco vacio casaba */
     for (unsigned i = gate_h(ret_addr);; i = (i + 1) & ((1u << GATE_BITS) - 1)) {
         const gate_t *g = &g_gate[i];
         if (g->ret == ret_addr) switch (g->kind) {
@@ -170,6 +209,6 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
                 void thr_svc_enter(uint64_t *, uint64_t), thr_svc_leave(void);
                 thr_svc_enter(regs, g->orig); dm_guest_suspend_wait(); uint64_t r = svc_dispatch(g->arg, regs, g->orig); thr_svc_leave(); return r; }   // a suspended app stops here (hle_os.c dm_guest_suspend)
         }
-        if (!g->ret) die("unknown gate at %#llx", ret_addr);
+        if (!g->ret) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-1): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] unknown gate at %#llx: ignored", (unsigned long long)ret_addr); return 0; }   /* r155 (04-8) */
     }
 }

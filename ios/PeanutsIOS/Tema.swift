@@ -1,4 +1,6 @@
+import CoreGraphics // r134 (06-4): CGFloat abajo, no via SwiftUI/UIKit
 import CryptoKit
+import Foundation // r134 (06-4): Data abajo
 import SwiftUI
 import UIKit
 
@@ -149,12 +151,19 @@ struct TemaPeanuts: Identifiable {
     /// Nombres en el orden que muestra la página de temas:
     /// Invierno primero si está desbloqueado, luego `todos` y
     /// Personalizado al final (Themes.shown + ALL).
+    // Las dos listas una vez (r153-07.10): la
+    // página de temas las reconstruía con map
+    // en cada render. Devolver el array
+    // estático comparte almacenamiento; quien
+    // lo mute copia antes (CoW).
+    private static let nombresSinInvierno: [String] =
+        todos.map { $0.nombre } + ["Personalizado"]
+    private static let nombresConInvierno: [String] =
+        [invierno.nombre] + nombresSinInvierno
+
     static func nombresEnOrden(inviernoDesbloqueado: Bool) -> [String] {
-        var nombres: [String] = inviernoDesbloqueado
-            ? [invierno.nombre] : []
-        nombres += todos.map { $0.nombre }
-        nombres.append("Personalizado")
-        return nombres
+        inviernoDesbloqueado
+            ? nombresConInvierno : nombresSinInvierno
     }
 
     /// Una línea sobre qué es el tema (`Themes.line`, en español).
@@ -188,9 +197,39 @@ struct TemaPeanuts: Identifiable {
         }
     }
 
+    // Por nombre en diccionario
+    // (r173-07.8): buscar() recorria los
+    // temas comparando nombres en cada
+    // nombreVisible (buscador por tecla y
+    // pagina de temas por render) y el
+    // color personalizado se buscaba
+    // lineal entre los doce en cada
+    // personalizado()/atenuacionMinima().
+    // El primero gana, como first.
+    private static let porNombre: [String: TemaPeanuts] = {
+        var salida: [String: TemaPeanuts] = [:]
+        for tema in todos where salida[tema.nombre] == nil {
+            salida[tema.nombre] = tema
+        }
+        return salida
+    }()
+
+    // Nombre enorme = desconocido (r175-07.7):
+    // un tema/fondo/acento/color restaurado de
+    // megas no se cacheaba (r174-07.3) pero se
+    // hasheaba en porNombre/colorPorNombre y se
+    // comparaba en los switch de suelo/acento en
+    // cada acceso a `tema` de cada vista. Ningún
+    // nombre real pasa de 64 bytes: más largo ya
+    // caía al defecto, como ahora sin tocarlo.
+    private static func corto(_ nombre: String) -> String {
+        nombre.utf8.prefix(65).count <= 64 ? nombre : ""
+    }
+
     static func buscar(_ nombre: String) -> TemaPeanuts {
+        let nombre = corto(nombre)
         if nombre == invierno.nombre { return invierno }
-        return todos.first { $0.nombre == nombre } ?? clasico
+        return porNombre[nombre] ?? clasico
     }
 
     /// Tema personalizado del original: un fondo (página, tarjetas, texto,
@@ -212,6 +251,23 @@ struct TemaPeanuts: Identifiable {
         ("Salvia", 0xD5E8D4), ("Rosa", 0xF0D3DC),
     ]
 
+    /// Nombres de los colores, una vez
+    /// (r191-07.8): el map se remontaba
+    /// al decodificar los ajustes.
+    /// Mismos nombres y orden.
+    static let nombresColoresPersonalizados:
+        [String] = coloresPersonalizados.map {
+            $0.nombre
+        }
+    private static let colorPorNombre: [String: UInt32] = {
+        var salida: [String: UInt32] = [:]
+        for color in coloresPersonalizados
+        where salida[color.nombre] == nil {
+            salida[color.nombre] = color.valor
+        }
+        return salida
+    }()
+
     static func personalizado(fondo: String, acento: String) -> TemaPeanuts {
         personalizado(fondo: fondo, acento: acento,
                       color: nil, atenuacion: 0)
@@ -229,7 +285,8 @@ struct TemaPeanuts: Identifiable {
     static func personalizado(fondo: String, acento: String,
                               color: String?,
                               atenuacion: Double) -> TemaPeanuts {
-        let g = suelo(fondo)
+        let g = suelo(corto(fondo))
+        let acento = corto(acento)
         // Acento en versión para fondos oscuros o para Claro, como el original.
         let claro = g.8 == 1
         let a: (UInt32, UInt32)
@@ -257,12 +314,22 @@ struct TemaPeanuts: Identifiable {
         }
         var fondoPagina: UInt32 = g.0
         if let color,
-           let elegido = coloresPersonalizados.first(
-            where: { $0.nombre == color }) {
+           let elegido = colorPorNombre[corto(color)] {
             let minima: Double = atenuacionMinima(
-                color: elegido.valor, fondo: g.0, textoTranquilo: g.5)
-            let parte: Double = min(0.95, max(minima, atenuacion))
-            fondoPagina = mezclado(elegido.valor, hacia: g.0,
+                color: elegido, fondo: g.0, textoTranquilo: g.5)
+            // NaN guardado (r136-07.1): max/min lo
+            // dejaban pasar y mezclado lo leía como
+            // parte 0, fondo sin atenuar y texto
+            // tranquilo ilegible; manda la mínima,
+            // como valorAtenuacion en el deslizador.
+            // Al paso de 1 % (r228-07.1), como
+            // valorAtenuacion: el % enseñado es el
+            // que mezcla, sin fracción escondida.
+            let parte: Double = atenuacion.isFinite
+                ? min(0.95, max(minima,
+                    (atenuacion * 100).rounded() / 100))
+                : minima
+            fondoPagina = mezclado(elegido, hacia: g.0,
                                    parte: parte)
         }
         return TemaPeanuts(nombre: "Personalizado",
@@ -288,36 +355,154 @@ struct TemaPeanuts: Identifiable {
     static func atenuacionMinima(fondo: String,
                                  color: String?) -> Double {
         guard let color,
-              let elegido = coloresPersonalizados.first(
-                where: { $0.nombre == color }) else { return 0 }
-        let g = suelo(fondo)
-        return atenuacionMinima(color: elegido.valor,
+              let elegido = colorPorNombre[corto(color)]
+        else { return 0 }
+        let g = suelo(corto(fondo))
+        return atenuacionMinima(color: elegido,
                                 fondo: g.0, textoTranquilo: g.5)
     }
 
     /// Tema efectivo según ajustes (incluye Personalizado).
     /// Invierno sin desbloquear lee como Clásico, como
     /// `Themes.current` con una elección restaurada.
+    // Último tema efectivo, cacheado
+    // (r153-07.1): cada vista pide `tema` por
+    // acceso (una tarjeta de biblioteca, 4-6
+    // veces entre carátula y textos; cada
+    // Form, otras tantas vía TemaFormulario)
+    // y con Personalizado cada acceso montaba
+    // el tema entero: suelo, acento, búsqueda
+    // del color, atenuación mínima con su
+    // cerrojo y diccionario, mezcla y once
+    // Color. Función pura de estos seis
+    // campos; una entrada con cerrojo, como
+    // la caché de atenuación. La atenuación
+    // se normaliza en la clave: no finita
+    // manda la mínima en personalizado() y
+    // fuera de 0...0,95 se recorta igual, así
+    // que esos valores comparten entrada sin
+    // cambiar el tema. Sin cachear si algún
+    // nombre es enorme (ajuste restaurado):
+    // comparar la clave costaría lo que
+    // buscar() ya paga.
+    private static let cerrojoEfectivo = NSLock()
+    nonisolated(unsafe) private static var
+        cacheEfectivo: (tema: String, fondo: String,
+                        acento: String, color: String,
+                        invierno: Bool,
+                        atenuacion: Double,
+                        efectivo: TemaPeanuts)?
+
     static func efectivo(_ ajustes: AjustesApp) -> TemaPeanuts {
-        if ajustes.tema == "Personalizado" {
-            return personalizado(
+        let atenuacion = ajustes
+            .temaAtenuacionPersonalizado
+        // Sin array clave (r155-07.6): cada
+        // acceso a `tema` de cada vista y
+        // tarjeta asignaba el array de
+        // cuatro cadenas y lo recorría con
+        // allSatisfy antes del cerrojo.
+        // Mismos campos, misma comparación.
+        let atenuacionClave = atenuacion.isFinite
+            ? min(0.95, max(0, atenuacion)) : -1
+        // Tope por prefijo (r174-07.3): un
+        // nombre restaurado de megas se
+        // contaba entero (cuatro veces) en
+        // cada acceso a `tema` de cada
+        // vista/tarjeta solo para no
+        // cachearlo. Mismo cacheable.
+        // Campos del personalizado solo
+        // con ese tema (r193-07.2): con un
+        // tema normal (lo común) fondo,
+        // acento y color no entran en el
+        // efectivo, pero se contaban por
+        // prefijo y se comparaban contra
+        // la caché en cada acceso a `tema`
+        // de cada vista/tarjeta. Sin ellos
+        // el tema y su caché son los
+        // mismos; con Personalizado se
+        // juzgan y comparan como antes.
+        let esPersonalizado =
+            ajustes.tema == "Personalizado"
+        let cacheable = ajustes.tema.utf8
+                .prefix(65).count <= 64
+            && (!esPersonalizado
+                || (ajustes.temaFondoPersonalizado.utf8
+                        .prefix(65).count <= 64
+                    && ajustes
+                        .temaAcentoPersonalizado.utf8
+                        .prefix(65).count <= 64
+                    && ajustes
+                        .temaColorPersonalizado.utf8
+                        .prefix(65).count <= 64))
+        if cacheable {
+            cerrojoEfectivo.lock()
+            let guardado = cacheEfectivo
+            cerrojoEfectivo.unlock()
+            if let guardado,
+               guardado.tema == ajustes.tema,
+               !esPersonalizado
+                   || (guardado.fondo
+                           == ajustes
+                               .temaFondoPersonalizado
+                       && guardado.acento
+                           == ajustes
+                               .temaAcentoPersonalizado
+                       && guardado.color
+                           == ajustes
+                               .temaColorPersonalizado
+                       && guardado.atenuacion
+                           == atenuacionClave),
+               guardado.invierno
+                   == ajustes.temaInviernoDesbloqueado {
+                return guardado.efectivo
+            }
+        }
+        let tema: TemaPeanuts
+        if esPersonalizado {
+            tema = personalizado(
                 fondo: ajustes.temaFondoPersonalizado,
                 acento: ajustes.temaAcentoPersonalizado,
                 color: ajustes.temaColorPersonalizado,
-                atenuacion: ajustes.temaAtenuacionPersonalizado)
+                atenuacion: atenuacion)
+        } else if ajustes.tema == invierno.nombre,
+                  !ajustes.temaInviernoDesbloqueado {
+            tema = clasico
+        } else {
+            tema = buscar(ajustes.tema)
         }
-        if ajustes.tema == invierno.nombre,
-           !ajustes.temaInviernoDesbloqueado {
-            return clasico
+        if cacheable {
+            cerrojoEfectivo.lock()
+            cacheEfectivo = (ajustes.tema,
+                             ajustes.temaFondoPersonalizado,
+                             ajustes.temaAcentoPersonalizado,
+                             ajustes.temaColorPersonalizado,
+                             ajustes.temaInviernoDesbloqueado,
+                             atenuacionClave, tema)
+            cerrojoEfectivo.unlock()
         }
-        return buscar(ajustes.tema)
+        return tema
     }
 
     /// Nombre que se enseña como elegido: el del tema efectivo
     /// (Invierno sin desbloquear y un nombre desconocido leen
     /// como Clásico, `Themes.current`).
     static func nombreVisible(_ ajustes: AjustesApp) -> String {
-        efectivo(ajustes).nombre
+        // Sin construir el tema (r152-07.3):
+        // con Personalizado, efectivo()
+        // montaba el tema entero (atenuación
+        // y colores) solo para leer su
+        // nombre, y se pide en el buscador
+        // por tecla y dos veces por render
+        // de la página de temas. Mismos
+        // nombres que efectivo().
+        if ajustes.tema == "Personalizado" {
+            return "Personalizado"
+        }
+        if ajustes.tema == invierno.nombre,
+           !ajustes.temaInviernoDesbloqueado {
+            return clasico.nombre
+        }
+        return buscar(ajustes.tema).nombre
     }
 
     // MARK: - Atenuación (Shade)
@@ -342,22 +527,64 @@ struct TemaPeanuts: Identifiable {
     /// La menor atenuación (0...0,95) con la que el texto
     /// tranquilo da 4,6:1 sobre el color atenuado
     /// (Shade.least de un color).
+    // Cacheada (r148-07.6): efectivo() se pide
+    // por render y cada vez recorría hasta 96
+    // pasos con tres pow() por luminancia,
+    // para 12 colores x 4 fondos reales.
+    // Función pura de la terna; tope y cerrojo.
+    private static let cerrojoAtenuacion = NSLock()
+    // Clave sin array (r174-07.4): el
+    // literal [color, fondo, texto]
+    // asignaba y hasheaba un array en
+    // cada llamada (slider y buscador
+    // por tecla/render).
+    private struct ClaveAtenuacion: Hashable {
+        let color: UInt32
+        let fondo: UInt32
+        let textoTranquilo: UInt32
+    }
+    nonisolated(unsafe) private static var
+        cacheAtenuacion: [ClaveAtenuacion: Double] = [:]
+
     static func atenuacionMinima(color: UInt32, fondo: UInt32,
                                  textoTranquilo: UInt32) -> Double {
+        let clave = ClaveAtenuacion(
+            color: color, fondo: fondo,
+            textoTranquilo: textoTranquilo)
+        cerrojoAtenuacion.lock()
+        let cacheada = cacheAtenuacion[clave]
+        cerrojoAtenuacion.unlock()
+        if let cacheada { return cacheada }
+        var minima = 0.95
+        // Luminancia del texto una vez
+        // (r174-07.4): contraste la
+        // recalculaba (tres pow) en cada
+        // uno de los 96 pasos, y el texto
+        // no cambia entre pasos. Mismo
+        // contraste y misma mínima.
+        let luminanciaTexto = luminancia(textoTranquilo)
         for paso in 0...95 {
             let parte: Double = Double(paso) / 100
-            if contraste(mezclado(color, hacia: fondo, parte: parte),
-                         textoTranquilo) >= 4.6 {
-                return parte
+            let luminanciaMezcla = luminancia(
+                mezclado(color, hacia: fondo, parte: parte))
+            if contraste(luminanciaA: luminanciaMezcla,
+                         luminanciaB: luminanciaTexto) >= 4.6 {
+                minima = parte
+                break
             }
         }
-        return 0.95
+        cerrojoAtenuacion.lock()
+        if cacheAtenuacion.count < 256 {
+            cacheAtenuacion[clave] = minima
+        }
+        cerrojoAtenuacion.unlock()
+        return minima
     }
 
-    private static func contraste(_ a: UInt32, _ b: UInt32) -> Double {
-        let la: Double = luminancia(a)
-        let lb: Double = luminancia(b)
-        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    private static func contraste(luminanciaA: Double,
+                                  luminanciaB: Double) -> Double {
+        (max(luminanciaA, luminanciaB) + 0.05)
+            / (min(luminanciaA, luminanciaB) + 0.05)
     }
 
     private static func luminancia(_ color: UInt32) -> Double {
@@ -378,6 +605,33 @@ struct TemaPeanuts: Identifiable {
     private static let huellaInvierno: String =
         "8c5a3cff8e66aa65609fb9296ffce665137c5bda075cd6cdb6fe51013b7fcbdc"
 
+    /// ¿El nombre de entrada es el de desbloqueo,
+    /// por bytes (r149-07.8)? Se construía un
+    /// String UTF-8 por entrada (cientos de
+    /// miles mínimas en 16 MiB, dos pasadas del
+    /// central y el escaneo local) solo para
+    /// compararlo con el literal. Mismo
+    /// veredicto: el literal es ASCII y un
+    /// nombre que no sea esos 18 bytes no casa,
+    /// sea UTF-8 válido o no.
+    private static let nombreDesbloqueoBytes: [UInt8] =
+        Array("peanuts-unlock.txt".utf8)
+
+    private static func esNombreDesbloqueo(
+        _ bytes: [UInt8], _ inicio: Int,
+        _ largo: Int) -> Bool {
+        let buscado = nombreDesbloqueoBytes
+        guard largo == buscado.count,
+              inicio >= 0,
+              inicio + largo <= bytes.count
+        else { return false }
+        for k in 0..<largo
+        where bytes[inicio + k] != buscado[k] {
+            return false
+        }
+        return true
+    }
+
     /// El tema que desbloquea este archivo, o nil: un zip con
     /// una entrada `peanuts-unlock.txt` de líneas
     /// `theme=<clave>` y `code=<código>`, como el original.
@@ -391,19 +645,58 @@ struct TemaPeanuts: Identifiable {
         // U+2028/CR suelto y .whitespaces recortaba el
         // NBSP: un archivo que allí no desbloquea
         // desbloqueaba aquí (r54).
-        for linea in texto.split(separator: "\n",
-                                 omittingEmptySubsequences: false) {
-            guard let corte = linea.firstIndex(of: "=") else { continue }
-            let clave = ModKits.recortarJava(
-                String(linea[..<corte]))
-            let valor = ModKits.recortarJava(
-                String(linea[linea.index(after: corte)...]))
-            if clave == "theme" { tema = valor }
-            if clave == "code" { codigo = valor }
+        // Sin split (r204-07.10): split
+        // materializaba el array de
+        // trozos de todas las líneas
+        // (hasta 4 KB) antes de mirar
+        // la primera. Se recorre por
+        // índices con las vacías
+        // incluidas, como split con
+        // omittingEmptySubsequences en
+        // false (la vacía no trae «=» y
+        // se salta igual). Mismas
+        // líneas y mismo veredicto.
+        var inicioLinea = texto.startIndex
+        while true {
+            // Por grafema, como split:
+            // un CRLF es un solo
+            // Character y no parte.
+            var finLinea = inicioLinea
+            while finLinea < texto.endIndex,
+                  texto[finLinea] != "\n" {
+                finLinea = texto.index(
+                    after: finLinea)
+            }
+            let linea = texto[
+                inicioLinea..<finLinea]
+            let esUltima = finLinea
+                == texto.endIndex
+            if !esUltima {
+                inicioLinea = texto.index(
+                    after: finLinea)
+            }
+            if let corte = linea.firstIndex(of: "=") {
+            // Clave por trozo y valor solo si manda
+            // (r177-07.9): clave y valor se copiaban
+            // y recortaban por línea (hasta 4 KB)
+            // aunque la clave no fuera theme/code.
+            let clave = ModKits.recortarJavaTrozo(
+                linea[..<corte])
+            if clave == "theme" || clave == "code" {
+                let valor = String(ModKits
+                    .recortarJavaTrozo(
+                        linea[linea.index(after: corte)...]))
+                if clave == "theme" { tema = valor }
+                if clave == "code" { codigo = valor }
+            }
+            }
+            if esUltima { break }
         }
         guard tema == "winter", let codigo else { return nil }
-        let huella: String = SHA256.hash(data: Data(codigo.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        // Huella con la tabla de siempre
+        // (r177-07.9): String(format:) por byte y
+        // joined asignaban 33 cadenas.
+        let huella = ModKits.sha256Hex(Data(codigo.utf8))
         return huella == huellaInvierno ? invierno.nombre : nil
     }
 
@@ -419,9 +712,14 @@ struct TemaPeanuts: Identifiable {
         // aunque el ZipInputStream del original lo lee sin
         // problema (r35). Sin directorio central legible se
         // cae al escaneo local de siempre.
-        let central = entradaDesbloqueoCentral([UInt8](datos))
+        // Una sola copia a bytes (r146-07.5): el
+        // central y el escaneo local copiaban cada
+        // uno el archivo entero (hasta 16 MiB del
+        // llamador) a [UInt8].
+        let bytes = [UInt8](datos)
+        let central = entradaDesbloqueoCentral(bytes)
         if central.encontrada { return central.texto }
-        return entradaDesbloqueoLocal(datos)
+        return entradaDesbloqueoLocal(bytes)
     }
 
     /// La entrada según el directorio central (EOCD +
@@ -517,7 +815,8 @@ struct TemaPeanuts: Identifiable {
         // (r55). Se elige la de menor desplazamiento
         // local antes de procesar ninguna.
         var posElegida: Int?
-        var offsetElegido = Int.max
+        var posPrimera: Int?
+        var offsetElegido = UInt64.max
         var pre = cdInicio
         for _ in 0..<entradas {
             guard pre + 46 <= cdInicio + cdTam,
@@ -526,22 +825,76 @@ struct TemaPeanuts: Identifiable {
                   let nLargo = u16(pre + 28),
                   let eLargo = u16(pre + 30),
                   let cLargo = u16(pre + 32),
-                  let off = u32(pre + 42),
+                  let comprimido32 = u32(pre + 20),
+                  let sinComprimir32 = u32(pre + 24),
+                  let off32 = u32(pre + 42),
                   pre + 46 + nLargo + eLargo + cLargo
                       <= cdInicio + cdTam
             else { return (false, nil) }
-            if String(bytes: bytes[(pre + 46)
-                                   ..<(pre + 46 + nLargo)],
-                      encoding: .utf8)
-                == "peanuts-unlock.txt",
-               off < offsetElegido {
-                offsetElegido = off
-                posElegida = pre
+            if esNombreDesbloqueo(bytes, pre + 46,
+                                  nLargo) {
+                if posPrimera == nil { posPrimera = pre }
+                // Desplazamiento ZIP64 también al elegir
+                // (r124-07.1): con el clásico saturado, una
+                // duplicada posterior con offset clásico
+                // menor ganaba a la primera real del flujo.
+                var off: UInt64? = UInt64(off32)
+                if off32 == 0xFFFF_FFFF {
+                    off = nil
+                    let extraInicio = pre + 46 + nLargo
+                    var campo = extraInicio
+                    while campo + 4 <= extraInicio + eLargo {
+                        guard let id = u16(campo),
+                              let tam = u16(campo + 2),
+                              campo + 4 + tam
+                                <= extraInicio + eLargo
+                        else { break }
+                        if id == 0x0001 {
+                            let finCampo = campo + 4 + tam
+                            var cursor = campo + 4
+                            if sinComprimir32 == 0xFFFF_FFFF {
+                                cursor += 8
+                            }
+                            if comprimido32 == 0xFFFF_FFFF {
+                                cursor += 8
+                            }
+                            if cursor + 8 <= finCampo {
+                                off = u64(cursor)
+                            }
+                            break
+                        }
+                        campo += 4 + tam
+                    }
+                }
+                if let off, off < offsetElegido {
+                    offsetElegido = off
+                    posElegida = pre
+                }
             }
             pre += 46 + nLargo + eLargo + cLargo
         }
-        var pos = cdInicio
-        for _ in 0..<entradas {
+        // Sin desplazamiento resoluble, la primera
+        // encontrada sigue siendo la que la segunda
+        // pasada rechaza como inválida (r124-07.1).
+        posElegida = posElegida ?? posPrimera
+        // Sin segunda pasada (r190-07.1):
+        // la primera ya validó la
+        // estructura de todas las entradas
+        // (firma, largos y cotas) y eligió
+        // la del desbloqueo; recorrer el
+        // central otra vez desde el
+        // principio revalidaba hasta
+        // cientos de miles de entradas
+        // mínimas de un zip artesanal para
+        // llegar a la misma. Sin elegida
+        // no hay entrada, como al agotar
+        // la segunda pasada. Mismo
+        // veredicto.
+        guard let posElegida else {
+            return (false, nil)
+        }
+        var pos = posElegida
+        for _ in 0..<1 {
             guard pos + 46 <= cdInicio + cdTam,
                   bytes[pos] == 0x50, bytes[pos + 1] == 0x4B,
                   bytes[pos + 2] == 0x01, bytes[pos + 3] == 0x02,
@@ -561,10 +914,8 @@ struct TemaPeanuts: Identifiable {
             guard siguiente <= cdInicio + cdTam else {
                 return (false, nil)
             }
-            let nombre = String(
-                bytes: bytes[nombreInicio..<extraInicio],
-                encoding: .utf8)
-            if nombre == "peanuts-unlock.txt",
+            if esNombreDesbloqueo(bytes, nombreInicio,
+                                  nombreLargo),
                pos == posElegida {
                 var comprimido = UInt64(comprimido32)
                 var sinComprimir = UInt64(sinComprimir32)
@@ -652,12 +1003,9 @@ struct TemaPeanuts: Identifiable {
                 let nombreLocalInicio = local + 30
                 guard nombreLocalInicio + nombreLocal
                         <= bytes.count,
-                      String(
-                          bytes: bytes[nombreLocalInicio
-                              ..<(nombreLocalInicio
-                                  + nombreLocal)],
-                          encoding: .utf8)
-                          == "peanuts-unlock.txt"
+                      esNombreDesbloqueo(
+                          bytes, nombreLocalInicio,
+                          nombreLocal)
                 else { return (true, nil) }
                 let datosInicio = local + 30 + nombreLocal + extraLocal
                 let datosFin = datosInicio + Int(comprimido)
@@ -692,8 +1040,8 @@ struct TemaPeanuts: Identifiable {
         return (false, nil)
     }
 
-    private static func entradaDesbloqueoLocal(_ datos: Data) -> String? {
-        let bytes: [UInt8] = [UInt8](datos)
+    private static func entradaDesbloqueoLocal(
+        _ bytes: [UInt8]) -> String? {
         func u16(_ i: Int) -> Int? {
             guard i + 1 < bytes.count else { return nil }
             return Int(bytes[i]) | Int(bytes[i + 1]) << 8
@@ -703,7 +1051,42 @@ struct TemaPeanuts: Identifiable {
             return Int(bytes[i]) | Int(bytes[i + 1]) << 8
                 | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24
         }
+        func u64(_ i: Int) -> UInt64? {
+            guard i >= 0, i + 7 < bytes.count else { return nil }
+            var v: UInt64 = 0
+            for k in 0..<8 {
+                v |= UInt64(bytes[i + k]) << UInt64(8 * k)
+            }
+            return v
+        }
+        // Cabecera que puede seguir a una entrada:
+        // local, central o fin del directorio.
+        func esCabeceraConocida(_ i: Int) -> Bool {
+            i + 4 <= bytes.count && bytes[i] == 0x50
+                && bytes[i + 1] == 0x4B
+                && ((bytes[i + 2] == 0x03 && bytes[i + 3] == 0x04)
+                    || (bytes[i + 2] == 0x01 && bytes[i + 3] == 0x02)
+                    || (bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06)
+                    || (bytes[i + 2] == 0x06 && bytes[i + 3] == 0x06)
+                    || (bytes[i + 2] == 0x06 && bytes[i + 3] == 0x07))
+        }
         var i: Int = 0
+        // Presupuesto total del escaneo de
+        // descriptores (r145-07.1): cada entrada con
+        // bit 3 y un tamaño a cero escaneaba hasta el
+        // fin del archivo buscando su descriptor, y
+        // si no casaba se seguía por el tamaño no
+        // nulo y la siguiente volvía a escanear hasta
+        // el fin: con entradas mínimas de 32 bytes en
+        // un archivo de 16 MiB eran ~4×10¹² vueltas y
+        // la importación del tema no volvía. En un
+        // zip en flujo legítimo los escaneos suman
+        // como mucho el archivo (cada uno acaba en
+        // el descriptor de su entrada); el doble más
+        // un margen cubre también un descriptor que
+        // no casa antes del desbloqueo.
+        var presupuestoDescriptor =
+            bytes.count * 2 + 65_536
         // Cabeceras locales PK\x03\x04, una tras otra.
         while i + 30 <= bytes.count, bytes[i] == 0x50,
               bytes[i + 1] == 0x4B, bytes[i + 2] == 0x03,
@@ -711,27 +1094,182 @@ struct TemaPeanuts: Identifiable {
             guard let banderas = u16(i + 6),
                   let metodo = u16(i + 8),
                   let crcLocal = u32(i + 14),
-                  let comprimido = u32(i + 18),
-                  let sinComprimir = u32(i + 22),
+                  let comprimido32 = u32(i + 18),
+                  let sinComprimir32 = u32(i + 22),
                   let nombreLargo = u16(i + 26),
                   let extraLargo = u16(i + 28) else { return nil }
+            // Tamaños ZIP64 en la cabecera local
+            // (r125-07.2), gemelo de la vía central:
+            // saturados a 0xFFFFFFFF, el escaneo
+            // local rechazaba el archivo entero y el
+            // lector en flujo del original lo lee.
+            // Extra 0x0001: sin comprimir y
+            // comprimido, solo los saturados.
+            var comprimido = comprimido32
+            var sinComprimir = sinComprimir32
+            if comprimido32 == 0xFFFF_FFFF
+                || sinComprimir32 == 0xFFFF_FFFF {
+                func u64local(_ j: Int) -> UInt64? {
+                    guard j >= 0, j + 7 < bytes.count
+                    else { return nil }
+                    var v: UInt64 = 0
+                    for k in 0..<8 {
+                        v |= UInt64(bytes[j + k])
+                            << UInt64(8 * k)
+                    }
+                    return v
+                }
+                let extraInicio = i + 30 + nombreLargo
+                var campo = extraInicio
+                var resuelto = false
+                while campo + 4 <= extraInicio + extraLargo,
+                      campo + 4 <= bytes.count {
+                    guard let id = u16(campo),
+                          let tam = u16(campo + 2),
+                          campo + 4 + tam
+                              <= extraInicio + extraLargo
+                    else { break }
+                    if id == 0x0001 {
+                        let finCampo = campo + 4 + tam
+                        var cursor = campo + 4
+                        if sinComprimir32 == 0xFFFF_FFFF {
+                            guard cursor + 8 <= finCampo,
+                                  let v = u64local(cursor),
+                                  v <= UInt64(Int.max)
+                            else { return nil }
+                            sinComprimir = Int(v)
+                            cursor += 8
+                        }
+                        if comprimido32 == 0xFFFF_FFFF {
+                            guard cursor + 8 <= finCampo,
+                                  let v = u64local(cursor),
+                                  v <= UInt64(Int.max)
+                            else { return nil }
+                            comprimido = Int(v)
+                        }
+                        resuelto = true
+                        break
+                    }
+                    campo += 4 + tam
+                }
+                guard resuelto else { return nil }
+            }
             let nombreInicio: Int = i + 30
             let datosInicio: Int = nombreInicio + nombreLargo + extraLargo
-            guard datosInicio + comprimido <= bytes.count,
+            guard datosInicio <= bytes.count,
                   nombreInicio + nombreLargo <= bytes.count
             else { return nil }
-            let nombre = String(
-                bytes: bytes[nombreInicio..<(nombreInicio + nombreLargo)],
-                encoding: .utf8)
-            if nombre == "peanuts-unlock.txt" {
+            let esDesbloqueo = esNombreDesbloqueo(
+                bytes, nombreInicio, nombreLargo)
+            // Bit 3 con tamaños a cero (r127-07.8,
+            // r127-07.9), el zip en flujo típico: CRC
+            // y tamaños van solo en el descriptor tras
+            // los datos. Con los ceros de la cabecera
+            // el escaneo paraba en la primera entrada
+            // y el propio desbloqueo salía vacío, y el
+            // lector en flujo del original lo lee. Se
+            // busca el descriptor que cuadra: tras él
+            // viene una cabecera conocida o el fin del
+            // archivo, y su tamaño comprimido es
+            // exactamente la distancia a los datos.
+            var comprimidoReal = comprimido
+            var sinComprimirReal = sinComprimir
+            var crcReal = crcLocal
+            var crcConocido = banderas & 8 == 0
+            var finEntrada: Int?
+            if banderas & 8 != 0,
+               comprimido == 0 || sinComprimir == 0 {
+                var candidato = datosInicio
+                while candidato <= bytes.count,
+                      finEntrada == nil {
+                    guard presupuestoDescriptor > 0
+                    else { return nil }
+                    presupuestoDescriptor -= 1
+                    if candidato == bytes.count
+                        || esCabeceraConocida(candidato) {
+                        for salto in [12, 16, 20, 24] {
+                            let finDatos = candidato - salto
+                            guard finDatos >= datosInicio
+                            else { continue }
+                            var base = finDatos
+                            if base + 4 <= bytes.count,
+                               bytes[base] == 0x50,
+                               bytes[base + 1] == 0x4B,
+                               bytes[base + 2] == 0x07,
+                               bytes[base + 3] == 0x08 {
+                                base += 4
+                            }
+                            let resto = candidato - base
+                            guard resto == 12 || resto == 20,
+                                  let crc = u32(base)
+                            else { continue }
+                            let compLeido: UInt64?
+                            let sinLeido: UInt64?
+                            if resto == 12 {
+                                compLeido = u32(base + 4)
+                                    .map(UInt64.init)
+                                sinLeido = u32(base + 8)
+                                    .map(UInt64.init)
+                            } else {
+                                compLeido = u64(base + 4)
+                                sinLeido = u64(base + 12)
+                            }
+                            guard let compLeido, let sinLeido,
+                                  compLeido
+                                      == UInt64(finDatos
+                                                  - datosInicio),
+                                  sinLeido <= UInt64(Int.max)
+                            else { continue }
+                            comprimidoReal = Int(compLeido)
+                            sinComprimirReal = Int(sinLeido)
+                            crcReal = crc
+                            crcConocido = true
+                            finEntrada = candidato
+                            break
+                        }
+                    }
+                    candidato += 1
+                }
+                // Sin descriptor que cuadre y sin
+                // tamaño en la cabecera no hay forma de
+                // saber dónde acaban los datos.
+                guard finEntrada != nil || comprimido != 0
+                else { return nil }
+            }
+            // Sin sumar (r141-07.2): el zip64 local
+            // admite comprimidoReal hasta Int.max y
+            // datosInicio + eso desbordaba y cerraba
+            // la app al importar un tema artesanal,
+            // antes de poder rechazarlo por tamaño.
+            guard comprimidoReal
+                    <= bytes.count - datosInicio
+            else { return nil }
+            if esDesbloqueo {
                 // Cifrada o con más de 4 KB declarados no
                 // vale, como en la vía central: sin esto
                 // una guardada de MiB se copiaba entera
                 // para tirarla por el tope.
-                guard banderas & 1 == 0, sinComprimir <= 4096,
-                      metodo != 0 || comprimido <= 4096
+                // Bit 3 con un solo tamaño a cero
+                // y sin descriptor que cuadre
+                // (r128-07.9), gemelo de
+                // r127-07.9: la guarda de arriba
+                // dejaba pasar por el tamaño no
+                // nulo y tamaño/CRC se saltaban
+                // (finEntrada == nil,
+                // crcConocido == false), así que
+                // un desbloqueo corrupto con el
+                // código legible desbloqueaba
+                // aquí y en el lector en flujo
+                // del original no. Sin descriptor
+                // verificado no vale.
+                guard banderas & 1 == 0, sinComprimirReal <= 4096,
+                      metodo != 0 || comprimidoReal <= 4096,
+                      finEntrada != nil
+                          || !(banderas & 8 != 0
+                               && (comprimido == 0
+                                   || sinComprimir == 0))
                 else { return nil }
-                let crudo = Data(bytes[datosInicio..<(datosInicio + comprimido)])
+                let crudo = Data(bytes[datosInicio..<(datosInicio + comprimidoReal)])
                 let claro: Data?
                 switch metodo {
                 case 0: claro = crudo
@@ -741,17 +1279,49 @@ struct TemaPeanuts: Identifiable {
                     crudo, maximo: 4096)
                 default: claro = nil
                 }
-                // CRC de la cabecera local, como la vía
-                // central (con descriptor va a cero aquí y
-                // manda el central; esta vía es el respaldo).
+                // CRC de la cabecera local o del
+                // descriptor (r127-07.9), como la vía
+                // central; sin descriptor ni cabecera
+                // con CRC no se puede contrastar y
+                // manda el resto de guardas.
                 guard let claro, claro.count <= 4096,
-                      banderas & 8 != 0
+                      claro.count == sinComprimirReal
+                          || finEntrada == nil,
+                      !crcConocido
                           || ZipPnc.crc32(claro)
-                              == UInt32(crcLocal)
+                              == UInt32(crcReal)
                 else { return nil }
                 return String(decoding: claro, as: UTF8.self)
             }
-            i = datosInicio + comprimido
+            var siguiente = finEntrada
+                ?? datosInicio + comprimidoReal
+            // Descriptor de datos tras la entrada
+            // (r126-07.10): con el bit 3 y tamaños en
+            // la cabecera local, el descriptor
+            // (firma opcional PK\x07\x08 + CRC y
+            // tamaños de 4 u 8 bytes) quedaba entre
+            // esta entrada y la siguiente y el escaneo
+            // paraba ahí sin ver el desbloqueo; el
+            // lector en flujo del original lo salta.
+            // Se prueba cada tamaño de descriptor y
+            // gana el que deja una cabecera conocida
+            // o el fin del archivo.
+            if banderas & 8 != 0, finEntrada == nil {
+                for salto in [12, 16, 20, 24, 28] {
+                    let candidato = siguiente + salto
+                    // También registro/localizador
+                    // zip64 tras el descriptor
+                    // (r128-07.8), como ya conoce
+                    // esCabeceraConocida para el
+                    // caso en flujo de r127-07.8.
+                    if candidato == bytes.count
+                        || esCabeceraConocida(candidato) {
+                        siguiente = candidato
+                        break
+                    }
+                }
+            }
+            i = siguiente
         }
         return nil
     }

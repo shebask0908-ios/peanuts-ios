@@ -33,21 +33,33 @@ static inline double nvn_rt_need(const double *win, int n, double period_ms) {
     double v[RT_WIN]; memcpy(v, win, (size_t)n * sizeof *v);
     for (int i = 0; i < n; i++) if (!isfinite(v[i]) || v[i] < 0) v[i] = 0;
     qsort(v, (size_t)n, sizeof *v, nvn_rt_dcmp);
-    double p90 = v[(n * 9) / 10 < n ? (n * 9) / 10 : n - 1], c = p90 * 1.25 > v[n - 1] * 1.1 ? p90 * 1.25 : v[n - 1] * 1.1;
-    if (isfinite(period_ms) && period_ms > 0) { double cap = period_ms * 0.9; if (c > cap) c = cap; }
+    int p90_i = (n * 9) / 10;   /* r188 (02-3): el indice p90, p90*1.25, el pico*1.1 y period_ms*0.9 recalculados, por ventana */
+    double p90_need = v[p90_i < n ? p90_i : n - 1] * 1.25, peak_need = v[n - 1] * 1.1;
+    double c = p90_need > peak_need ? p90_need : peak_need;
+    int period_ok = isfinite(period_ms) && period_ms > 0; double cap = period_ok ? period_ms * 0.9 : 0;   /* r188 (02-3) */
+    if (period_ok && c > cap) c = cap;
+    /* r110: el suelo de 1 ms pisaba el cap de un periodo menor que
+     * ~1.1 ms y declaraba mas computacion que el propio periodo. */
+    if (period_ok && cap < 1) return isfinite(c) && c > 0 ? c : cap;
     return !isfinite(c) || c < 1 ? 1 : c;
 }
 // One sample on the thread itself: `frame` is the count of presented frames, `cpu_ns` the thread's CPU time. The CPU since the last sample counts for the frames presented since,
 // as one value (their mean): a thread idle through a loading screen adds one small sample, not a window of them. Returns the computation to declare now (ms), 0 for no change
 static inline double nvn_rt_sample(nvn_rt *r, uint64_t frame, uint64_t cpu_ns, double period_ms) {
     if (!r) return 0;
-    if (r->n < 0 || r->n >= RT_WIN) r->n = 0;   // r31: a corrupt count wrote past the window
-    if (!isfinite(r->comp_ms) || r->comp_ms < 0) r->comp_ms = 0;   // r31: a NaN declaration never moved again
-    if (!r->frame || frame < r->frame || cpu_ns < r->cpu) { r->frame = frame; r->cpu = cpu_ns; return 0; }   // r31: cpu going back underflowed into an enormous sample
-    if (frame == r->frame) return 0;
-    r->win[r->n++] = (double)(cpu_ns - r->cpu) / 1e6 / (double)(frame - r->frame); r->frame = frame; r->cpu = cpu_ns;
-    if (r->n < RT_WIN) return 0;
+    int rn = r->n;   /* r188 (02-4): r->n/frame/cpu/comp_ms releidos en guardas, muestra y umbrales, por frame */
+    if (rn < 0 || rn >= RT_WIN) rn = r->n = 0;   // r31: a corrupt count wrote past the window
+    double comp = r->comp_ms;
+    /* r193 (02-9): un comp finito enorme (1e308) desbordaba
+     * comp*1.15 a inf y la declaracion no se movia nunca, como
+     * el NaN de r31; ningun periodo real pasa de segundos. */
+    if (!isfinite(comp) || comp < 0 || comp > 1e6) comp = r->comp_ms = 0;   // r31: a NaN declaration never moved again
+    uint64_t r_frame = r->frame, r_cpu = r->cpu;   /* r188 (02-4) */
+    if (!r_frame || frame < r_frame || cpu_ns < r_cpu) { if (r_frame && (frame < r_frame || cpu_ns < r_cpu)) r->n = 0; r->frame = frame; r->cpu = cpu_ns; return 0; }   /* r31: cpu going back underflowed; r231 (03-6): frame/cpu hacia atras (sesion/hilo nuevo) conservaba la ventana vieja y mezclaba muestras de antes y despues en un p90 */
+    if (frame == r_frame) return 0;
+    r->win[rn] = (double)(cpu_ns - r_cpu) / 1e6 / (double)(frame - r_frame); r->n = rn + 1; r->frame = frame; r->cpu = cpu_ns;
+    if (rn + 1 < RT_WIN) return 0;
     r->n = 0;
     double c = nvn_rt_need(r->win, RT_WIN, period_ms);
-    return !r->comp_ms || c > r->comp_ms * 1.15 || c < r->comp_ms * 0.85 ? c : 0;
+    return !comp || c > comp * 1.15 || c < comp * 0.85 ? c : 0;
 }

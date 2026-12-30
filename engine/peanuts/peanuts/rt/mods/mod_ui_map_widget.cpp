@@ -32,15 +32,23 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint> // r212 (05-9): uintptr_t abajo, no via cabeceras locales
+#include <stdint.h> // r216 (05-1): uintptr_t sin calificar abajo; <cstdint> solo garantiza std::uintptr_t
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <string_view> // r209 (05-5): std::string_view below, not via transitive headers
 #include <utility>
 #include <vector>
 #include <format>
+#include <ranges> // r129 (05-2): direct, not via transitive headers
+#include <stddef.h> // r129 (05-2): direct, not via transitive headers
+#include <cstddef> // r190 (05-2): std::ptrdiff_t en la tinta de etiquetas
 
 #include "common/logging.h"
 #include "core/mods/mod_map_view_rect.h"
@@ -55,6 +63,29 @@ namespace {
 /// lround/casts to s32 (UB) and inf/inf UVs in the blits below. A rect
 /// that is not finite and bounded is not drawn; legitimate rects partly
 /// off-screen are far inside the bound.
+/// r121 (05-2): a finite huge marker_size/marker_anchor (1e38,
+/// past r117's inf judgement) overflowed float in qx and reached
+/// lround(inf/NaN) and s32 casts. Marker geometry in double,
+/// rounded saturated; a NaN rounds to 0 and the clip tests
+/// around it drop the draw.
+s32 SatRound(double v) {
+    if (!std::isfinite(v)) {
+        return v > 0 ? std::numeric_limits<s32>::max()
+               : v < 0 ? std::numeric_limits<s32>::min()
+                       : 0;
+    }
+    return static_cast<s32>(std::llround(std::clamp(
+        v, static_cast<double>(std::numeric_limits<s32>::min()),
+        static_cast<double>(std::numeric_limits<s32>::max()))));
+}
+/// r189 (05-1): Valid() solo dice w/h y algun pixel; blit_masked
+/// indexaba img/mask por w/h y una imagen truncada leia fuera
+/// del vector. Entera = el buffer guarda w*h, como WholeImage
+/// de mod_ui_image.cpp.
+bool ImagenEntera(const Image& image) {
+    return image.Valid() && image.w <= 0x7FFFFFFFu && image.h <= 0x7FFFFFFFu &&
+           static_cast<u64>(image.pixels.size()) >= static_cast<u64>(image.w) * image.h;
+}
 bool RectFiniteBounded(float qx, float qy, float qw, float qh) {
     constexpr float kBound = 1.0e9f;
     return std::isfinite(qx) && std::isfinite(qy) && std::isfinite(qw) && std::isfinite(qh) &&
@@ -76,6 +107,43 @@ struct LabelBitmap {
 // free the entry the first thread is still using. Same hazard as image_cache and the msbt text
 // pointer, handled the same way: a mutex-guarded map of shared_ptr, so a caller's returned handle
 // survives whatever the cache does meanwhile.
+/// r129 (05-10): content fingerprint of the font metrics a label
+/// is rendered with (glyph table, out-of-run glyphs, the metrics
+/// that scale them), as FontContentHash in mod_ui_text.cpp. The
+/// cache key held only the FontMetrics/atlas addresses and
+/// line_height: a font freed and another allocated at the same
+/// address, or a glyph table replaced in place, returned the old
+/// font's label bitmap until the 512-entry clear.
+u64 MapLabelFontFingerprint(const FontMetrics* fm) {
+    if (fm == nullptr) {
+        return 0;
+    }
+    u64 h = 1469598103934665603ull;
+    const auto mix = [&h](u64 v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    const auto* bytes = reinterpret_cast<const unsigned char*>(fm->glyphs.data());
+    for (size_t i = 0; i < fm->glyphs.size() * sizeof(FontGlyph); ++i) {
+        mix(bytes[i]);
+    }
+    mix(fm->line_height);
+    mix(fm->first_codepoint);
+    mix(fm->ascent);
+    mix(fm->page_h);
+    u64 extra = 0; // order-free, as FontContentHash
+    for (const auto& [c, g] : fm->extra) {
+        u64 e = c * 1099511628211ull;
+        e ^= (u64{g.x} << 48) | (u64{g.y} << 32) | (u64{g.w} << 16) | g.h;
+        e *= 1099511628211ull;
+        e ^= (u64{static_cast<u16>(g.bearing_x)} << 32) |
+             (u64{static_cast<u16>(g.bearing_y)} << 16) | g.advance;
+        extra += e;
+    }
+    mix(extra);
+    return h;
+}
+
 std::mutex& MapLabelBitmapMutex() {
     static std::mutex mutex;
     return mutex;
@@ -83,36 +151,82 @@ std::mutex& MapLabelBitmapMutex() {
 
 std::shared_ptr<const LabelBitmap> MapLabelBitmap(const Canvas& target, const std::string& text,
                                                   s32 scale, u32 color, u32 outline_color,
-                                                  s32 outline) {
+                                                  s32 outline,
+                                                  std::optional<u64>& fingerprint) {
     static std::unordered_map<std::string, std::shared_ptr<const LabelBitmap>> cache;
     std::scoped_lock lock{MapLabelBitmapMutex()};
     const FontMetrics* const fm = target.HasFont() ? target.font_metrics : nullptr;
+    Canvas tmp;
+    bool tmp_ready = false;
+    const auto setup_tmp = [&] {
+        if (!tmp_ready && target.HasFont()) {
+            tmp.SetFont(target.font_atlas, target.font_metrics);
+            tmp.SetFontPages(target.font_pages); // runtime 17 paged font
+        }
+        tmp_ready = true;
+    };
+    const s32 o = std::clamp(outline, 0, 16);
+    const s32 margin = std::max(2, scale);
+    const s32 above = scale * 2; // accents over the capitals
+    const s32 below = scale * 3; // descenders
+    std::optional<s32> measured;
+    const auto over_cap = [&](s32 text_w) {
+        const s32 w = std::max(1, text_w + 2 * (o + margin));
+        const s32 h = std::max(1, scale * 5 + above + below + 2 * o);
+        return w > 16384 || h > 16384 || static_cast<s64>(w) * h > (s64{1} << 24);
+    };
+    // r175 (05-6): la clave se construia con std::format copiando
+    // el texto entero y se hasheaba antes de medir y de la cota
+    // de canvas de abajo; un text_src msbt enorme que no cabe
+    // pagaba copia+hash por redraw. Texto grande: medir y juzgar
+    // la cota antes de la clave, mismo bitmap vacio y text_w.
+    if (text.size() > 4096) {
+        setup_tmp();
+        measured = tmp.MeasureText(text, scale);
+        if (over_cap(*measured)) {
+            LabelBitmap empty;
+            empty.text_w = *measured;
+            return std::make_shared<const LabelBitmap>(std::move(empty));
+        }
+    }
     // A paged font (runtime 17) has no atlas image: its page cache stands for it in the key.
     const void* const atlas_id =
         !target.HasFont() ? nullptr
         : target.font_atlas != nullptr ? static_cast<const void*>(target.font_atlas)
                                        : static_cast<const void*>(target.font_pages);
+    // r175 (05-5): la huella recorria toda la tabla de glifos por
+    // etiqueta y redraw (etiquetas x bytes de fuente); una vez
+    // por pasada de draw_labels, perezosa en el primer uso real.
+    // Sin cachear por puntero: una fuente mutada/reallocada en la
+    // misma direccion seguiria dando la huella de esta pasada.
+    if (!fingerprint) {
+        fingerprint = MapLabelFontFingerprint(fm);
+    }
     const std::string key = std::format(
         "{}\x1f{}\x1f{:08X}\x1f{:08X}\x1f{}\x1f{}\x1f{}\x1f{}", text, scale, color, outline_color,
-        outline, atlas_id, static_cast<const void*>(fm), fm != nullptr ? fm->line_height : 0);
+        outline, atlas_id, *fingerprint,
+        fm != nullptr ? fm->line_height : 0); // r129 (05-10)
     if (const auto it = cache.find(key); it != cache.end()) {
         return it->second;
     }
     if (cache.size() >= 512) {
         cache.clear();
     }
-    Canvas tmp;
-    if (target.HasFont()) {
-        tmp.SetFont(target.font_atlas, target.font_metrics);
-        tmp.SetFontPages(target.font_pages); // runtime 17 paged font
-    }
-    const s32 o = std::clamp(outline, 0, 16);
-    const s32 text_w = tmp.MeasureText(text, scale);
-    const s32 margin = std::max(2, scale);
-    const s32 above = scale * 2; // accents over the capitals
-    const s32 below = scale * 3; // descenders
+    setup_tmp();
+    const s32 text_w = measured ? *measured : tmp.MeasureText(text, scale);
     const s32 w = std::max(1, text_w + 2 * (o + margin));
     const s32 h = std::max(1, scale * 5 + above + below + 2 * o);
+    // r147 (05-2): una etiqueta larga o a escala grande
+    // pasaba el tope de Canvas::Resize (lado o producto),
+    // el canvas quedaba vacío y el escaneo de tinta de
+    // abajo leía px[yy*w+xx] fuera de rango. Etiqueta que
+    // no cabe en un canvas: sin bitmap (no se dibuja), sin
+    // cachear la clave enorme.
+    if (over_cap(text_w)) {
+        LabelBitmap empty;
+        empty.text_w = text_w;
+        return std::make_shared<const LabelBitmap>(std::move(empty));
+    }
     tmp.Resize(static_cast<u32>(w), static_cast<u32>(h));
     tmp.Clear(0);
     const s32 ox = o + margin;
@@ -154,10 +268,12 @@ std::shared_ptr<const LabelBitmap> MapLabelBitmap(const Canvas& target, const st
     }
     bmp.image.w = static_cast<u32>(x1 - x0 + 1);
     bmp.image.h = static_cast<u32>(y1 - y0 + 1);
-    bmp.image.pixels.resize(u64{bmp.image.w} * bmp.image.h);
+    // r133 (05-5): filas insertadas sobre reserva; resize ponía
+    // a cero lo que memcpy sobrescribía entero.
+    bmp.image.pixels.reserve(u64{bmp.image.w} * bmp.image.h);
     for (s32 yy = y0; yy <= y1; ++yy) {
-        std::memcpy(bmp.image.pixels.data() + static_cast<size_t>(yy - y0) * bmp.image.w,
-                    px.data() + static_cast<size_t>(yy) * w + x0, bmp.image.w * sizeof(u32));
+        const u32* const row = px.data() + static_cast<size_t>(yy) * w + x0;
+        bmp.image.pixels.insert(bmp.image.pixels.end(), row, row + bmp.image.w);
     }
     bmp.ox = ox - x0;
     bmp.oy = oy - y0;
@@ -214,7 +330,14 @@ public:
           is_visited{ctx.is_visited}, map_records{ctx.map_records},
           follow_state_mutex{ctx.follow_state_mutex},
           manifest_markers_mutex{ctx.manifest_markers_mutex}, settling{ctx.settling},
-          widget{ctx.widget}, widget_index{ctx.widget_index}, view{ctx.view}, x{ctx.x}, y{ctx.y},
+          widget{ctx.widget}, widget_index{ctx.widget_index},
+          // r166 (05-2): la clave se construía en FrameView (dos
+          // veces), ProbeView, BeginRecord y DrawOverlays por
+          // dibujo/sondeo; una vez aquí, mismas claves.
+          vkey{ctx.widget.id.empty()
+                   ? ctx.page.id + "#" + std::to_string(ctx.widget_index)
+                   : ctx.widget.id},
+          view{ctx.view}, x{ctx.x}, y{ctx.y},
           rw{ctx.rw}, rh{ctx.rh}, image_fallback{ctx.image_fallback}, area{area_}, geo{geo_} {}
 
     void Draw();
@@ -288,6 +411,7 @@ private:
     bool& settling;
     const Widget& widget;
     const size_t widget_index;
+    const std::string vkey; // r166 (05-2)
     const ViewTransform& view;
     s32& x;
     s32& y;
@@ -392,7 +516,7 @@ bool GeometryMapDraw::ProbeView(MapDrawRecord& out) {
     out.max_x = max_x;
     out.max_y = max_y;
     out.rotation = turn;
-    out.view_key = widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id;
+    out.view_key = vkey; // r166 (05-2)
     return true;
 }
 
@@ -440,7 +564,12 @@ bool GeometryMapDraw::FrameView() {
     max_y = geo->second.max_y;
     span_x = max_x - min_x;
     span_y = max_y - min_y;
-    if (span_x <= 0.0f || span_y <= 0.0f) {
+    // r117 (05-5): an area bound of 1e300 parses to inf (the
+    // min/max get<float> in ParseMapAreasInto): span inf passes
+    // the <= 0 test, ppw = rw/inf is 0, the centre is inf and
+    // every marker lands at NaN. MarkVisitedAt already judges
+    // its span finite (r115, 05-1); the draw did not.
+    if (!std::isfinite(span_x) || !std::isfinite(span_y) || span_x <= 0.0f || span_y <= 0.0f) {
         return false;
     }
     if (!widget.marker_x_bind.empty() && !widget.marker_y_bind.empty()) {
@@ -458,9 +587,28 @@ bool GeometryMapDraw::FrameView() {
     // Before the first valid sample (including after an area change), draw only the
     // widget background; another area's cached centre must never leak across.
     const bool follow = widget.follow_window > 0.0f;
-    const std::string vkey =
-        widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id;
-    const std::string fkey = vkey + "@" + area;
+    const std::string fkey = vkey + "@" + area; // r166 (05-2): vkey del miembro
+    // r176 (05-10): cada clave con sufijo ("#rect_c", "#pan",
+    // "#zmin"...) se construia como temporal (copia de fkey/vkey
+    // sin cota) por dibujo para find/operator[]; buffer
+    // reutilizado y asignacion en el sitio si ya existe,
+    // mismas claves y valores.
+    static thread_local std::string state_key;
+    const auto follow_find = [this](const std::string& base, const char* suffix) {
+        state_key.assign(base);
+        state_key += suffix;
+        return follow_state->find(state_key);
+    };
+    const auto follow_put = [this](const std::string& base, const char* suffix,
+                                   std::array<float, 2> value) {
+        state_key.assign(base);
+        state_key += suffix;
+        if (const auto slot = follow_state->find(state_key); slot != follow_state->end()) {
+            slot->second = value;
+        } else {
+            follow_state->emplace(state_key, value);
+        }
+    };
     zoom_min = widget.min_zoom;
     // Bound default view (runtime 14, map "view_rect_*_bind"): when the four values resolve, the
     // base view (zoom 1, pan 0) is that rect fitted into the widget, and a new rect glides the
@@ -484,8 +632,8 @@ bool GeometryMapDraw::FrameView() {
             rect_lk = std::unique_lock<std::mutex>{*follow_state_mutex};
         }
         if (follow_state != nullptr) {
-            const auto c = follow_state->find(fkey + "#rect_c");
-            const auto z = follow_state->find(fkey + "#rect_z");
+            const auto c = follow_find(fkey, "#rect_c");
+            const auto z = follow_find(fkey, "#rect_z");
             if (c != follow_state->end() && z != follow_state->end()) {
                 shown = MapBaseView{c->second[0], c->second[1], z->second[0]};
             }
@@ -493,7 +641,7 @@ bool GeometryMapDraw::FrameView() {
             // lets a canvas_alt switch (ApplyCanvasVariant swapping widget.rect under this same,
             // still-open page) be told apart from an ordinary tick where only the bound rect
             // itself moved (a new room: StepBaseGlide's ease is correct there).
-            if (const auto d = follow_state->find(fkey + "#rect_dim"); d != follow_state->end()) {
+            if (const auto d = follow_find(fkey, "#rect_dim"); d != follow_state->end()) {
                 last_dim = d->second;
             }
         }
@@ -519,7 +667,7 @@ bool GeometryMapDraw::FrameView() {
                     const auto reanchor = ReanchorBasePan(
                         *shown, static_cast<s32>((*last_dim)[0]), static_cast<s32>((*last_dim)[1]),
                         view.pan_x, view.pan_y, view.zoom, target, rw, rh);
-                    (*follow_state)[vkey + "#pan"] = {reanchor.pan_x, reanchor.pan_y};
+                    follow_put(vkey, "#pan", {reanchor.pan_x, reanchor.pan_y});
                 }
                 shown = target;
             } else if (StepBaseGlide(*shown, target, user_view)) {
@@ -536,12 +684,12 @@ bool GeometryMapDraw::FrameView() {
         }
         if (follow_state != nullptr) {
             if (shown.has_value()) {
-                (*follow_state)[fkey + "#rect_c"] = {shown->cx, shown->cy};
-                (*follow_state)[fkey + "#rect_z"] = {shown->ppw, 0.0f};
-                (*follow_state)[fkey + "#rect_dim"] = {static_cast<float>(rw),
-                                                       static_cast<float>(rh)};
+                follow_put(fkey, "#rect_c", {shown->cx, shown->cy});
+                follow_put(fkey, "#rect_z", {shown->ppw, 0.0f});
+                follow_put(fkey, "#rect_dim",
+                           {static_cast<float>(rw), static_cast<float>(rh)});
             }
-            (*follow_state)[vkey + "#zmin"] = {zoom_min, 0.0f};
+            follow_put(vkey, "#zmin", {zoom_min, 0.0f});
         }
     }
     // Locked whenever follow_state_mutex is given (see RenderPage's declaration in mod_ui.h).
@@ -685,16 +833,15 @@ bool GeometryMapDraw::FrameView() {
                                      std::fabs(view.pan_x) > 0.5f || std::fabs(view.pan_y) > 0.5f;
             if (follow_state != nullptr && custom_view && !view.gliding &&
                 (std::fabs(ccx - cx) * ppw > 0.5f || std::fabs(ccy - cy) * ppw > 0.5f)) {
-                const std::string vkey =
-                    widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id;
+                // r166 (05-2): vkey del miembro, no reconstruida.
                 // The pan-correction write: ApplyViewCorrections (mod_input.cpp) consumes it
                 // under the same lock.
                 std::unique_lock<std::mutex> pan_lk;
                 if (follow_state_mutex != nullptr) {
                     pan_lk = std::unique_lock<std::mutex>{*follow_state_mutex};
                 }
-                (*follow_state)[vkey + "#pan"] = {view.pan_x + (ccx - cx) * ppw,
-                                                  view.pan_y - (ccy - cy) * ppw};
+                follow_put(vkey, "#pan",
+                           {view.pan_x + (ccx - cx) * ppw, view.pan_y - (ccy - cy) * ppw});
             }
             cx = ccx;
             cy = ccy;
@@ -742,7 +889,11 @@ std::array<float, 2> GeometryMapDraw::pt(float wx, float wy) const {
 
 void GeometryMapDraw::blit_turned(const Image& img, float qx, float qy, float qw, float qh, s32 sx,
                                   s32 sy, s32 sw, s32 sh, u32 tint) {
-    if (!img.Valid() || !RectFiniteBounded(qx, qy, qw, qh) || sw <= 0 || sh <= 0 || (tint >> 24) == 0) {
+    // r190 (05-2): como blit_masked (r189): una imagen
+    // truncada solo se rechazaba abajo, tras el escaneo
+    // de transparencia y la geometria de cada render.
+    if (!ImagenEntera(img) || !RectFiniteBounded(qx, qy, qw, qh) || sw <= 0 || sh <= 0 ||
+        (tint >> 24) == 0) {
         return;
     }
     // A small fully transparent picture (a placeholder base such as a 1x1 clear PNG) would only
@@ -777,7 +928,11 @@ bool GeometryMapDraw::visible(float px, float py) const {
 
 void GeometryMapDraw::blit_clipped(const Image& img, float qx, float qy, float qw, float qh,
                                    u32 tint) {
-    if (!img.Valid() || !RectFiniteBounded(qx, qy, qw, qh)) {
+    // r190 (05-2): con w/h artesanales pasados de s32 y el
+    // buffer truncado, u0*fw llegaba a 2^31 y el cast a
+    // s32 de abajo era UB antes de que DrawImageRegion
+    // rechazara la imagen por no entera.
+    if (!ImagenEntera(img) || !RectFiniteBounded(qx, qy, qw, qh)) {
         return;
     }
     const float l = std::max(qx, static_cast<float>(x));
@@ -804,7 +959,8 @@ void GeometryMapDraw::blit_clipped(const Image& img, float qx, float qy, float q
 
 void GeometryMapDraw::blit_masked(const Image& img, const Image& mask, float qx, float qy,
                                   float qw, float qh, u32 alpha) {
-    if (!img.Valid() || !mask.Valid() || !RectFiniteBounded(qx, qy, qw, qh) || alpha == 0) {
+    if (!ImagenEntera(img) || !ImagenEntera(mask) || // r189 (05-1)
+        !RectFiniteBounded(qx, qy, qw, qh) || alpha == 0) {
         return;
     }
     const auto clip = canvas.Clip();
@@ -823,11 +979,31 @@ void GeometryMapDraw::blit_masked(const Image& img, const Image& mask, float qx,
     // Composed at screen resolution for the visible part only: memory stays bounded by the
     // widget whatever the picture and mask sizes are.
     Image out;
-    out.w = static_cast<u32>(dw);
-    out.h = static_cast<u32>(dh);
-    out.pixels.resize(size_t{out.w} * out.h);
+    // r133 (05-5): reserva + push_back y w/h al final; resize
+    // ponía a cero cada píxel compuesto sobrescrito entero.
+    out.pixels.reserve(size_t{static_cast<u32>(dw)} * static_cast<u32>(dh));
     const float mw = static_cast<float>(mask.w), mh = static_cast<float>(mask.h);
     const s32 mx_max = static_cast<s32>(mask.w) - 1, my_max = static_cast<s32>(mask.h) - 1;
+    // r189 (05-2): u, sx y la interpolacion horizontal de la
+    // mascara son de la columna y se dividian/clampaban por
+    // pixel (dw*dh, todo el widget en cada render); tabla por
+    // columna con las mismas formulas float, mismos pixeles.
+    struct ColumnaMascara {
+        u32 sx;
+        s32 mx0;
+        s32 mx1;
+        float fx;
+    };
+    static thread_local std::vector<ColumnaMascara> columnas;
+    columnas.clear();
+    columnas.reserve(static_cast<size_t>(dw));
+    for (s32 i = 0; i < dw; ++i) {
+        const float u = (static_cast<float>(dl + i) + 0.5f - qx) / qw;
+        const u32 sx = std::min(img.w - 1, static_cast<u32>(std::max(0.0f, u * img.w)));
+        const float mx = std::clamp(u * mw - 0.5f, 0.0f, static_cast<float>(mx_max));
+        const s32 mx0 = static_cast<s32>(mx);
+        columnas.push_back({sx, mx0, std::min(mx0 + 1, mx_max), mx - static_cast<float>(mx0)});
+    }
     for (s32 j = 0; j < dh; ++j) {
         const float v = (static_cast<float>(dt + j) + 0.5f - qy) / qh;
         const u32 sy = std::min(img.h - 1, static_cast<u32>(std::max(0.0f, v * img.h)));
@@ -838,14 +1014,12 @@ void GeometryMapDraw::blit_masked(const Image& img, const Image& mask, float qx,
         const u32* const row = img.pixels.data() + size_t{sy} * img.w;
         const u32* const m0 = mask.pixels.data() + size_t(my0) * mask.w;
         const u32* const m1 = mask.pixels.data() + size_t(my1) * mask.w;
-        u32* const dst = out.pixels.data() + size_t(j) * out.w;
         for (s32 i = 0; i < dw; ++i) {
-            const float u = (static_cast<float>(dl + i) + 0.5f - qx) / qw;
-            const u32 sx = std::min(img.w - 1, static_cast<u32>(std::max(0.0f, u * img.w)));
-            const float mx = std::clamp(u * mw - 0.5f, 0.0f, static_cast<float>(mx_max));
-            const s32 mx0 = static_cast<s32>(mx);
-            const s32 mx1 = std::min(mx0 + 1, mx_max);
-            const float fx = mx - static_cast<float>(mx0);
+            const ColumnaMascara& columna = columnas[static_cast<size_t>(i)]; // r189 (05-2)
+            const u32 sx = columna.sx;
+            const s32 mx0 = columna.mx0;
+            const s32 mx1 = columna.mx1;
+            const float fx = columna.fx;
             const float top = static_cast<float>(m0[mx0] >> 24) * (1.0f - fx) +
                               static_cast<float>(m0[mx1] >> 24) * fx;
             const float bottom = static_cast<float>(m1[mx0] >> 24) * (1.0f - fx) +
@@ -855,9 +1029,11 @@ void GeometryMapDraw::blit_masked(const Image& img, const Image& mask, float qx,
             const u32 a = static_cast<u32>(
                 std::lround(static_cast<float>(p >> 24) * m * static_cast<float>(alpha) /
                             (255.0f * 255.0f)));
-            dst[i] = (std::min<u32>(a, 255) << 24) | (p & 0x00FFFFFFu);
+            out.pixels.push_back((std::min<u32>(a, 255) << 24) | (p & 0x00FFFFFFu));
         }
     }
+    out.w = static_cast<u32>(dw);
+    out.h = static_cast<u32>(dh);
     canvas.DrawImageRegion(dl, dt, dw, dh, out, 0, 0, dw, dh, 0xFFFFFFFFu);
 }
 
@@ -901,8 +1077,8 @@ void GeometryMapDraw::DrawOverlays() {
     // fallback key): overlay index is appended below, since map_extras->overlays never reorders
     // at runtime, so (widget_key, overlay index, "src"/"mask") stays a stable slot identity
     // across frames for exactly as long as this Map widget instance keeps drawing that overlay.
-    const std::string widget_key =
-        widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id;
+    const std::string& widget_key = vkey; // r166 (05-2)
+    std::string ov_prefix; // r166 (05-8)
     for (size_t ov_index = 0; ov_index < map_extras->overlays.size(); ++ov_index) {
         const auto& ov = map_extras->overlays[ov_index];
         if (!ov.show.Empty() && !GateOpen(ov.show, snapshot)) {
@@ -957,8 +1133,11 @@ void GeometryMapDraw::DrawOverlays() {
             // very first load has nothing held yet (slot.image is null), so it stays off below,
             // exactly as before this fallback existed.
             std::scoped_lock lock{image_fallback->mutex};
-            ImageFallbackEntry& slot =
-                image_fallback->entries[widget_key + "#ov" + std::to_string(ov_index) + "#src"];
+            // r166 (05-8): «#ov»+índice se construía otra vez
+            // para la ranura mask del mismo overlay; prefijo una
+            // vez por overlay que lo pide, mismas claves.
+            ov_prefix = widget_key + "#ov" + std::to_string(ov_index);
+            ImageFallbackEntry& slot = image_fallback->entries[ov_prefix + "#src"];
             if (pic != nullptr && pic->Valid()) {
                 slot.image = pic;
             } else {
@@ -982,8 +1161,7 @@ void GeometryMapDraw::DrawOverlays() {
                 if (image_fallback != nullptr && ov.src_hold) {
                     std::scoped_lock lock{image_fallback->mutex};
                     ImageFallbackEntry& slot =
-                        image_fallback
-                            ->entries[widget_key + "#ov" + std::to_string(ov_index) + "#mask"];
+                        image_fallback->entries[ov_prefix + "#mask"]; // r166 (05-8)
                     if (mask != nullptr && mask->Valid()) {
                         slot.image = mask;
                     } else {
@@ -1298,8 +1476,7 @@ void GeometryMapDraw::BeginRecord() {
         r.max_x = max_x;
         r.max_y = max_y;
         r.rotation = turn;
-        r.view_key =
-            widget.id.empty() ? page.id + "#" + std::to_string(widget_index) : widget.id;
+        r.view_key = vkey; // r166 (05-2)
         r.render_serial = CurrentRenderSerial();
         record = &r;
     }
@@ -1314,31 +1491,29 @@ void GeometryMapDraw::draw_labels() {
     }
     const MapWidgetExtras::LabelStyle style =
         map_extras != nullptr ? map_extras->label_style : MapWidgetExtras::LabelStyle{};
-    std::vector<const MapLabel*> labels;
-    labels.reserve(geo->second.labels.size());
-    for (const auto& label : geo->second.labels) {
-        labels.push_back(&label);
-    }
-    if (style.avoid_overlap && map_extras != nullptr) {
-        const auto priority = [&](const MapLabel* label) {
-            const auto group = map_extras->groups.find(label->group);
-            return group != map_extras->groups.end() ? group->second.min_zoom : 0.0f;
-        };
-        // Stable ties retain manifest order; fine-grained names win over broad region names.
-        std::stable_sort(labels.begin(), labels.end(), [&](const auto* a, const auto* b) {
-            return priority(a) > priority(b);
-        });
-    }
-    std::vector<std::array<s32, 4>> occupied;
-    for (const auto* candidate : labels) {
-        const auto& label = *candidate;
+    // r181 (05-6): primero las que pueden pintarse
+    // (mismos juicios, en el orden original) y ordenar/
+    // reservar solo sobre esas; antes labels/ranked/
+    // occupied se dimensionaban por todas y se ordenaban
+    // tambien las que caian por gate, grupo, alfa, texto
+    // vacio, fuera de clip o sin tinta visible.
+    struct Paintable {
+        std::shared_ptr<const LabelBitmap> bmp;
+        float alpha = 0.0f;
+        float priority = 0.0f;
+        s32 qx = 0, qy = 0, l = 0, t = 0, r = 0, b = 0;
+    };
+    std::optional<u64> label_fingerprint; // r175 (05-5)
+    const auto judge = [&](const MapLabel& label, Paintable& out) {
         if ((!label.show.Empty() && !GateOpen(label.show, snapshot)) ||
             (!label.hide.Empty() && GateOpen(label.hide, snapshot))) {
-            continue;
+            return false;
         }
         float alpha = label.opacity * style.opacity;
-        if (!group_visible(label.group, alpha) || alpha <= 0.0f) {
-            continue;
+        // r190 (05-2): un alfa NaN pasaba el <= 0 y el
+        // lround(clamp(NaN)) de la tinta/dibujo era UB.
+        if (!group_visible(label.group, alpha) || !(alpha > 0.0f)) {
+            return false;
         }
         const std::string* text = &label.text;
         // texts() returns a shared_ptr (see TextProvider, mod_ui.h); text_owner keeps the
@@ -1349,52 +1524,182 @@ void GeometryMapDraw::draw_labels() {
             text = text_owner.get();
         }
         if (text == nullptr || text->empty()) {
-            continue;
+            return false;
         }
         const s32 scale = label.text_scale > 0 ? label.text_scale : style.text_scale;
         const std::shared_ptr<const LabelBitmap> bmp =
             MapLabelBitmap(canvas, *text, scale, label.color.value_or(style.color),
                            label.outline_color.value_or(style.outline_color),
-                           label.outline >= 0 ? label.outline : style.outline);
-        if (bmp == nullptr || !bmp->image.Valid()) {
-            continue;
+                           label.outline >= 0 ? label.outline : style.outline,
+                           label_fingerprint);
+        // r190 (05-2): la etiqueta truncada se indexaba por
+        // w/h en la tinta visible (fuera del vector), el
+        // cast de w/h y qx+bw/scale*5 desbordaban s32 y un
+        // at enorme hacia UB el cast de lround. Entera y
+        // geometria en s64 saturada, mismos pixeles donde
+        // el calculo anterior estaba definido.
+        if (bmp == nullptr || !ImagenEntera(bmp->image)) {
+            return false;
         }
         const auto at = pt(label.x, label.y); // runtime 22: placed through the turn, upright
-        const s32 qx = static_cast<s32>(std::lround(at[0])) - bmp->ox - bmp->text_w / 2;
-        const s32 qy = static_cast<s32>(std::lround(at[1])) - bmp->oy - (scale * 5) / 2;
-        const s32 bw = static_cast<s32>(bmp->image.w);
-        const s32 bh = static_cast<s32>(bmp->image.h);
-        const s32 l = std::max(qx, x), t = std::max(qy, y);
-        const s32 r = std::min(qx + bw, x + rw), b = std::min(qy + bh, y + rh);
-        if (r <= l || b <= t) {
-            continue;
+        const s64 qx64 = static_cast<s64>(SatRound(at[0])) - bmp->ox - bmp->text_w / 2;
+        const s64 qy64 =
+            static_cast<s64>(SatRound(at[1])) - bmp->oy - (static_cast<s64>(scale) * 5) / 2;
+        const s64 bw = bmp->image.w;
+        const s64 bh = bmp->image.h;
+        const s64 l64 = std::max(qx64, static_cast<s64>(x));
+        const s64 t64 = std::max(qy64, static_cast<s64>(y));
+        const s64 r64 = std::min(qx64 + bw, static_cast<s64>(x) + rw);
+        const s64 b64 = std::min(qy64 + bh, static_cast<s64>(y) + rh);
+        if (r64 <= l64 || b64 <= t64) {
+            return false;
         }
-        const u32 a = static_cast<u32>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
+        const auto a_s32 = [](s64 v) {
+            return static_cast<s32>(std::clamp<s64>(
+                v, std::numeric_limits<s32>::min(), std::numeric_limits<s32>::max()));
+        };
+        const s32 qx = a_s32(qx64), qy = a_s32(qy64);
+        const s32 l = a_s32(l64), t = a_s32(t64), r = a_s32(r64), b = a_s32(b64);
         if (style.avoid_overlap) {
+            const u32 a = static_cast<u32>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f));
             bool visible_ink = false;
             if (a != 0) {
-                for (s32 row = t - qy; row < b - qy && !visible_ink; ++row) {
-                    const auto first = bmp->image.pixels.begin() + row * bw + l - qx;
-                    visible_ink = std::any_of(first, first + r - l,
-                                              [](u32 pixel) { return (pixel >> 24) != 0; });
+                for (s64 row = t64 - qy64; row < b64 - qy64 && !visible_ink; ++row) {
+                    const auto first = bmp->image.pixels.begin() +
+                                       static_cast<std::ptrdiff_t>(row * bw + (l64 - qx64));
+                    visible_ink = std::any_of(
+                        first, first + static_cast<std::ptrdiff_t>(r64 - l64),
+                        [](u32 pixel) { return (pixel >> 24) != 0; });
                 }
             }
             if (!visible_ink) {
-                continue;
+                return false;
             }
-            // Reserve only the visible clipped bitmap. Hidden, empty and offscreen labels
-            // never reach this point, so they cannot suppress a visible neighbour.
-            constexpr s32 gap = 4;
-            if (std::any_of(occupied.begin(), occupied.end(), [&](const auto& box) {
-                    return l < box[2] + gap && r + gap > box[0] &&
-                           t < box[3] + gap && b + gap > box[1];
-                })) {
-                continue;
-            }
-            occupied.push_back({l, t, r, b});
         }
-        canvas.DrawImageRegion(l, t, r - l, b - t, bmp->image, l - qx, t - qy, r - l, b - t,
-                               (a << 24) | 0x00FFFFFFu);
+        float priority = 0.0f;
+        if (style.avoid_overlap && map_extras != nullptr) {
+            const auto group = map_extras->groups.find(label.group);
+            priority = group != map_extras->groups.end() ? group->second.min_zoom : 0.0f;
+        }
+        out = Paintable{bmp, alpha, priority, qx, qy, l, t, r, b};
+        return true;
+    };
+    const auto draw_one = [&](const Paintable& p) {
+        const u32 a = static_cast<u32>(std::lround(std::clamp(p.alpha, 0.0f, 1.0f) * 255.0f));
+        canvas.DrawImageRegion(p.l, p.t, p.r - p.l, p.b - p.t, p.bmp->image, p.l - p.qx,
+                               p.t - p.qy, p.r - p.l, p.b - p.t, (a << 24) | 0x00FFFFFFu);
+    };
+    if (!style.avoid_overlap) {
+        for (const auto& label : geo->second.labels) {
+            Paintable p;
+            if (judge(label, p)) {
+                draw_one(p);
+            }
+        }
+        return;
+    }
+    std::vector<Paintable> paintable;
+    paintable.reserve(std::min<size_t>(geo->second.labels.size(), 1024)); // r181 (05-6)
+    for (const auto& label : geo->second.labels) {
+        Paintable p;
+        if (judge(label, p)) {
+            paintable.push_back(std::move(p));
+        }
+    }
+    if (map_extras != nullptr) {
+        // r147 (05-8): prioridad una vez por etiqueta,
+        // mismo orden estable; r181: solo pintables.
+        std::stable_sort(paintable.begin(), paintable.end(),
+                         [](const Paintable& a, const Paintable& b) {
+                             return a.priority > b.priority;
+                         });
+    }
+    std::vector<std::array<s32, 4>> occupied;
+    // r147 (05-8): el any_of sobre todas las cajas ocupadas
+    // era cuadratico con miles de etiquetas por redraw.
+    // Rejilla uniforme de 64 px para las cajas corrientes y
+    // lista corta para las enormes (que por area no pueden
+    // ser muchas sin solaparse); el veredicto de solape con
+    // gap es el mismo.
+    std::unordered_map<s64, std::vector<size_t>> occupied_cells;
+    std::vector<size_t> occupied_big;
+    std::vector<u32> occupied_seen;
+    u32 occupied_query = 0;
+    occupied.reserve(std::min<size_t>(paintable.size(), 1024)); // r181 (05-6)
+    occupied_seen.reserve(std::min<size_t>(paintable.size(), 1024));
+    occupied_cells.reserve(std::min<size_t>(paintable.size(), 1024)); // r181 (05-6)
+    // r186 (05-7): cell_of dividía en double con
+    // floor por llamada y las cotas de los bucles
+    // lo reevaluaban por celda y etiqueta; división
+    // entera con suelo (misma celda, también con
+    // negativos) y cotas una vez por etiqueta.
+    const auto cell_of = [](s32 v) {
+        return v >= 0 ? v / 64
+                      : -static_cast<s32>((-(s64{v}) + 63) / 64);
+    };
+    const auto cell_key = [](s32 cx, s32 cy) {
+        return (static_cast<s64>(cx) << 32) ^ (static_cast<u32>(cy));
+    };
+    for (const Paintable& p : paintable) {
+        const s32 l = p.l, t = p.t, r = p.r, b = p.b;
+        // Reserve only the visible clipped bitmap. Hidden, empty and offscreen labels
+        // never reach this point, so they cannot suppress a visible neighbour.
+        constexpr s32 gap = 4;
+        const auto overlaps = [&](const std::array<s32, 4>& box) {
+            return l < box[2] + gap && r + gap > box[0] &&
+                   t < box[3] + gap && b + gap > box[1];
+        };
+        bool clash = std::ranges::any_of(
+            occupied_big, [&](size_t i) { return overlaps(occupied[i]); });
+        if (!clash) {
+            ++occupied_query;
+            const s32 cy1 = cell_of(b + gap - 1);
+            const s32 cx0 = cell_of(l - gap);
+            const s32 cx1 = cell_of(r + gap - 1);
+            for (s32 cy = cell_of(t - gap); cy <= cy1 && !clash; ++cy) {
+                for (s32 cx = cx0; cx <= cx1; ++cx) {
+                    const auto cell = occupied_cells.find(cell_key(cx, cy));
+                    if (cell == occupied_cells.end()) {
+                        continue;
+                    }
+                    for (const size_t i : cell->second) {
+                        if (occupied_seen[i] == occupied_query) {
+                            continue;
+                        }
+                        occupied_seen[i] = occupied_query;
+                        if (overlaps(occupied[i])) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if (clash) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (clash) {
+            continue;
+        }
+        const size_t index = occupied.size();
+        occupied.push_back({l, t, r, b});
+        occupied_seen.push_back(0);
+        const s32 cell_l = cell_of(l);
+        const s32 cell_t = cell_of(t);
+        const s32 cell_r = cell_of(r - 1);
+        const s32 cell_b = cell_of(b - 1);
+        const s64 cells_w = static_cast<s64>(cell_r) - cell_l + 1;
+        const s64 cells_h = static_cast<s64>(cell_b) - cell_t + 1;
+        if (cells_w * cells_h > 256) {
+            occupied_big.push_back(index);
+        } else {
+            for (s32 cy = cell_t; cy <= cell_b; ++cy) {
+                for (s32 cx = cell_l; cx <= cell_r; ++cx) {
+                    occupied_cells[cell_key(cx, cy)].push_back(index);
+                }
+            }
+        }
+        draw_one(p);
     }
 }
 
@@ -1487,8 +1792,69 @@ void GeometryMapDraw::cell_uv(const std::pair<s32, s32>& cell, float& ux, float&
 }
 
 void GeometryMapDraw::DrawAreaMarkers() {
+    // r147 (05-5): find lineal en hidden_icons por marcador
+    // y any_of de prefijos estructurales por marcador eran
+    // producto marcadores x lista del manifiesto. Conjunto
+    // y trie construidos una vez por dibujo cuando la lista
+    // es grande; mismo veredicto.
+    const bool hidden_indexed =
+        widget.hidden_icons.size() > 64 && geo->second.markers.size() > 16;
+    std::unordered_set<std::string_view> hidden_set;
+    if (hidden_indexed) {
+        hidden_set.reserve(widget.hidden_icons.size());
+        for (const auto& name : widget.hidden_icons) {
+            hidden_set.insert(name);
+        }
+    }
+    struct PrefixNode {
+        std::unordered_map<char, size_t> next;
+        bool terminal = false;
+    };
+    const auto& prefixes = manifest.map_style.structural_prefixes;
+    const bool prefixes_indexed = prefixes.size() > 64 && geo->second.markers.size() > 16;
+    std::vector<PrefixNode> prefix_trie;
+    if (prefixes_indexed) {
+        prefix_trie.emplace_back();
+        for (const auto& prefix : prefixes) {
+            if (prefix.empty()) {
+                continue;
+            }
+            size_t node = 0;
+            for (const char c : prefix) {
+                const auto [it, inserted] =
+                    prefix_trie[node].next.try_emplace(c, prefix_trie.size());
+                const size_t child = it->second;
+                if (inserted) {
+                    prefix_trie.emplace_back();
+                }
+                node = child;
+            }
+            prefix_trie[node].terminal = true;
+        }
+    }
+    const auto structural_by_prefix = [&](const std::string& icon) {
+        if (!prefixes_indexed) {
+            return std::ranges::any_of(prefixes, [&](const std::string& p) {
+                return !p.empty() && icon.starts_with(p);
+            });
+        }
+        size_t node = 0;
+        for (const char c : icon) {
+            const auto it = prefix_trie[node].next.find(c);
+            if (it == prefix_trie[node].next.end()) {
+                return false;
+            }
+            node = it->second;
+            if (prefix_trie[node].terminal) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (const auto& marker : geo->second.markers) {
-        if (std::ranges::find(widget.hidden_icons, marker.icon) != widget.hidden_icons.end()) {
+        if (hidden_indexed ? hidden_set.contains(marker.icon)
+                           : std::ranges::find(widget.hidden_icons, marker.icon) !=
+                                 widget.hidden_icons.end()) {
             continue; // retained in area data, omitted by this map presentation
         }
         if (marker.hidden) {
@@ -1561,10 +1927,8 @@ void GeometryMapDraw::DrawAreaMarkers() {
         const auto at = pt(marker.x, marker.y);
         const float mx = at[0];
         const float my = at[1];
-        const bool structural = marker.structural.value_or(
-            is_door || std::ranges::any_of(style.structural_prefixes, [&](const std::string& p) {
-                return !p.empty() && marker.icon.starts_with(p);
-            }));
+        const bool structural =
+            marker.structural.value_or(is_door || structural_by_prefix(marker.icon));
         const s32 sz = structural ? DoorIconSize : marker.size > 0 ? marker.size : ItemIconSize;
         if (!marker.has_box && !visible(mx, my)) {
             continue;
@@ -1657,7 +2021,19 @@ void GeometryMapDraw::emit_pin(float ux, float uy, float uw, float uh, float qx,
 void GeometryMapDraw::DrawDynamicMarkers() {
     // The animated markers' clock: the tick runs at 60 Hz.
     const u64 clock_ms = snapshot.tick * 1000 / 60;
+    // r147 (05-9): definiciones x slots sin presupuesto
+    // total (cada count <=4096, las definiciones no): el
+    // mismo presupuesto que la firma de redraw cobra, en
+    // el mismo orden y cobrando también las definiciones
+    // tapadas, para que lo dibujado, lo firmado y lo
+    // tocable sean el mismo conjunto. Cota defensiva.
+    s64 slots_left = 262144;
     for (const auto& dm : geo->second.dynamic_markers) {
+        if (slots_left <= 0) {
+            return;
+        }
+        const s64 slots_take = std::min<s64>({dm.count, 4096, slots_left});
+        slots_left -= std::min<s64>(dm.count, 4096);
         if ((!dm.show.Empty() && !GateOpen(dm.show, snapshot)) ||
             (!dm.hide.Empty() && GateOpen(dm.hide, snapshot))) {
             continue;
@@ -1780,7 +2156,7 @@ void GeometryMapDraw::DrawDynamicMarkers() {
             }
             return SnapshotNumber(snapshot, key);
         };
-        for (s64 i = 0; i < dm.count && i < 4096; ++i) {
+        for (s64 i = 0; i < slots_take; ++i) { // r147 (05-9)
             const auto vx = position(slot_key(dm.x, i));
             const auto vy = position(slot_key(dm.y, i));
             if (!vx || !vy || !std::isfinite(*vx) || !std::isfinite(*vy)) {
@@ -1996,21 +2372,30 @@ void GeometryMapDraw::DrawMarkerPicture() {
         add_content(mk.get());
         const bool slot_free = manifest.icon_atlas.empty() || manifest.icon_cell <= 0;
         if (mk != nullptr && mk->Valid()) {
-            const float mw =
-                widget.marker_size[0] > 0.0f ? widget.marker_size[0] : static_cast<float>(mk->w);
-            const float mh =
-                widget.marker_size[1] > 0.0f ? widget.marker_size[1] : static_cast<float>(mk->h);
+            // r117 (05-1): an inf marker_size (1e300 in the
+            // manifest, before the parse judged it) made
+            // u0 = (l-qx)/mw inf/inf and the NaN cast to s32
+            // below. Finite or the picture's own size.
+            const double mw = widget.marker_size[0] > 0.0f && std::isfinite(widget.marker_size[0])
+                                  ? widget.marker_size[0]
+                                  : static_cast<double>(mk->w);
+            const double mh = widget.marker_size[1] > 0.0f && std::isfinite(widget.marker_size[1])
+                                  ? widget.marker_size[1]
+                                  : static_cast<double>(mk->h);
             const auto at = pt(wx_player, wy_player);
-            const float qx = at[0] - widget.marker_anchor[0] * mw;
-            const float qy = at[1] - widget.marker_anchor[1] * mh;
+            const double qx = at[0] - static_cast<double>(widget.marker_anchor[0]) * mw;
+            const double qy = at[1] - static_cast<double>(widget.marker_anchor[1]) * mh;
             const float degrees = MarkerDegrees(widget, snapshot);
             const u32 tint = map_extras ? map_extras->marker_tint : 0xFFFFFFFFu;
             if (degrees != 0.0f) {
-                const s32 ix = static_cast<s32>(std::lround(qx)),
-                          iy = static_cast<s32>(std::lround(qy));
-                const s32 iw = std::max(1, static_cast<s32>(std::lround(mw)));
-                const s32 ih = std::max(1, static_cast<s32>(std::lround(mh)));
-                const float px = widget.marker_anchor[0] * mw, py = widget.marker_anchor[1] * mh;
+                const s32 ix = SatRound(qx), iy = SatRound(qy);
+                // Capped: DrawImageTransformed tables a column
+                // per rect pixel, so an uncapped huge marker
+                // allocated gigabytes before clipping.
+                const s32 iw = std::clamp(SatRound(mw), 1, 1 << 21);
+                const s32 ih = std::clamp(SatRound(mh), 1, 1 << 21);
+                const float px = static_cast<float>(static_cast<double>(widget.marker_anchor[0]) * mw);
+                const float py = static_cast<float>(static_cast<double>(widget.marker_anchor[1]) * mh);
                 const auto bounds = TransformedImageBounds(ix, iy, iw, ih, degrees, 1.0f, px, py);
                 const auto clip = canvas.Clip();
                 const s32 left = std::max({x, clip[0], bounds[0]});
@@ -2026,30 +2411,30 @@ void GeometryMapDraw::DrawMarkerPicture() {
                 }
                 return;
             }
-            const float l = std::max(qx, static_cast<float>(x));
-            const float t = std::max(qy, static_cast<float>(y));
-            const float r = std::min(qx + mw, static_cast<float>(x + rw));
-            const float b = std::min(qy + mh, static_cast<float>(y + rh));
+            const double l = std::max(qx, static_cast<double>(x));
+            const double t = std::max(qy, static_cast<double>(y));
+            const double r = std::min(qx + mw, static_cast<double>(x) + rw);
+            const double b = std::min(qy + mh, static_cast<double>(y) + rh);
             if (r > l && b > t) {
-                const float u0 = (l - qx) / mw, v0 = (t - qy) / mh;
-                const float u1 = (r - qx) / mw, v1 = (b - qy) / mh;
+                const float u0 = static_cast<float>(std::clamp((l - qx) / mw, 0.0, 1.0));
+                const float v0 = static_cast<float>(std::clamp((t - qy) / mh, 0.0, 1.0));
+                const float u1 = static_cast<float>(std::clamp((r - qx) / mw, 0.0, 1.0));
+                const float v1 = static_cast<float>(std::clamp((b - qy) / mh, 0.0, 1.0));
                 if (draw_list != nullptr && slot_free && tint == 0xFFFFFFFFu && turn == 0.0f) {
                     draw_list->atlas_key = widget.marker_src;
-                    draw_list->quads.push_back({1u, u0, v0, u1, v1, l, t, r - l, b - t, 1.0f});
+                    draw_list->quads.push_back({1u, u0, v0, u1, v1, static_cast<float>(l),
+                                                static_cast<float>(t), static_cast<float>(r - l),
+                                                static_cast<float>(b - t), 1.0f});
                 } else {
                     const float fw = static_cast<float>(mk->w);
                     const float fh = static_cast<float>(mk->h);
-                    add_marker_px(
-                        static_cast<s32>(std::lround(l)), static_cast<s32>(std::lround(t)),
-                        static_cast<s32>(std::lround(r)) - static_cast<s32>(std::lround(l)),
-                        static_cast<s32>(std::lround(b)) - static_cast<s32>(std::lround(t)));
+                    add_marker_px(SatRound(l), SatRound(t), SatRound(r) - SatRound(l),
+                                  SatRound(b) - SatRound(t));
                     canvas.DrawImageRegion(
-                        static_cast<s32>(std::lround(l)), static_cast<s32>(std::lround(t)),
-                        static_cast<s32>(std::lround(r)) - static_cast<s32>(std::lround(l)),
-                        static_cast<s32>(std::lround(b)) - static_cast<s32>(std::lround(t)), *mk,
-                        static_cast<s32>(u0 * fw), static_cast<s32>(v0 * fh),
-                        std::max(1, static_cast<s32>(std::lround((u1 - u0) * fw))),
-                        std::max(1, static_cast<s32>(std::lround((v1 - v0) * fh))), tint);
+                        SatRound(l), SatRound(t), SatRound(r) - SatRound(l),
+                        SatRound(b) - SatRound(t), *mk, SatRound(u0 * fw), SatRound(v0 * fh),
+                        std::max(1, SatRound((u1 - u0) * fw)),
+                        std::max(1, SatRound((v1 - v0) * fh)), tint);
                 }
             }
         }
@@ -2286,11 +2671,18 @@ std::array<s32, 4> PredictMapMarkerBox(const Manifest& manifest, const Widget& w
     }
     constexpr s32 Pad = 2;
     std::array<s32, 4> box{};
-    const auto add = [&box](float l, float t, float r, float b) {
-        const s32 bx0 = static_cast<s32>(std::floor(l)) - Pad;
-        const s32 by0 = static_cast<s32>(std::floor(t)) - Pad;
-        const s32 bx1 = static_cast<s32>(std::ceil(r)) + Pad;
-        const s32 by1 = static_cast<s32>(std::ceil(b)) + Pad;
+    const auto add = [&box](double l, double t, double r, double b) {
+        // r121 (05-2): mx/my and the marker geometry can be
+        // finite-huge or inf here; floor/ceil cast to s32 was UB.
+        const auto sat = [](double v) {
+            return std::isfinite(v)
+                       ? static_cast<s32>(std::clamp(v, -65536.0, 65536.0))
+                       : (v > 0 ? 65536 : v < 0 ? -65536 : 0);
+        };
+        const s32 bx0 = sat(std::floor(l)) - Pad;
+        const s32 by0 = sat(std::floor(t)) - Pad;
+        const s32 bx1 = sat(std::ceil(r)) + Pad;
+        const s32 by1 = sat(std::ceil(b)) + Pad;
         if (bx1 <= bx0 || by1 <= by0) {
             return;
         }
@@ -2303,11 +2695,11 @@ std::array<s32, 4> PredictMapMarkerBox(const Manifest& manifest, const Widget& w
         box = {x0, y0, x1 - x0, y1 - y0};
     };
     // A glyph or picture is clipped to the widget before it is drawn.
-    const auto add_clipped = [&](float qx, float qy, float qw, float qh) {
-        const float l = std::max(qx, static_cast<float>(x));
-        const float t = std::max(qy, static_cast<float>(y));
-        const float r = std::min(qx + qw, static_cast<float>(x + rw));
-        const float b = std::min(qy + qh, static_cast<float>(y + rh));
+    const auto add_clipped = [&](double qx, double qy, double qw, double qh) {
+        const double l = std::max(qx, static_cast<double>(x));
+        const double t = std::max(qy, static_cast<double>(y));
+        const double r = std::min(qx + qw, static_cast<double>(x) + rw);
+        const double b = std::min(qy + qh, static_cast<double>(y) + rh);
         if (r > l && b > t) {
             add(l, t, r, b);
         }
@@ -2325,21 +2717,27 @@ std::array<s32, 4> PredictMapMarkerBox(const Manifest& manifest, const Widget& w
     } else if (images) {
         const std::shared_ptr<const Image> mk = images(widget.marker_src);
         if (mk != nullptr && mk->Valid()) {
-            const float mw =
-                widget.marker_size[0] > 0.0f ? widget.marker_size[0] : static_cast<float>(mk->w);
-            const float mh =
-                widget.marker_size[1] > 0.0f ? widget.marker_size[1] : static_cast<float>(mk->h);
-            const float qx = mx - widget.marker_anchor[0] * mw;
-            const float qy = my - widget.marker_anchor[1] * mh;
+            // r117 (05-1): an inf marker_size (1e300 in the
+            // manifest, before the parse judged it) made
+            // u0 = (l-qx)/mw inf/inf and the NaN cast to s32
+            // below. Finite or the picture's own size.
+            const double mw = widget.marker_size[0] > 0.0f && std::isfinite(widget.marker_size[0])
+                                  ? widget.marker_size[0]
+                                  : static_cast<double>(mk->w);
+            const double mh = widget.marker_size[1] > 0.0f && std::isfinite(widget.marker_size[1])
+                                  ? widget.marker_size[1]
+                                  : static_cast<double>(mk->h);
+            const double qx = mx - static_cast<double>(widget.marker_anchor[0]) * mw;
+            const double qy = my - static_cast<double>(widget.marker_anchor[1]) * mh;
             const float degrees = MarkerDegrees(widget, snapshot);
             if (degrees == 0.0f) {
                 add_clipped(qx, qy, mw, mh);
             } else {
                 const auto b = TransformedImageBounds(
-                    static_cast<s32>(std::lround(qx)), static_cast<s32>(std::lround(qy)),
-                    std::max(1, static_cast<s32>(std::lround(mw))),
-                    std::max(1, static_cast<s32>(std::lround(mh))), degrees, 1.0f,
-                    widget.marker_anchor[0] * mw, widget.marker_anchor[1] * mh);
+                    SatRound(qx), SatRound(qy), std::clamp(SatRound(mw), 1, 1 << 21),
+                    std::clamp(SatRound(mh), 1, 1 << 21), degrees, 1.0f,
+                    static_cast<float>(static_cast<double>(widget.marker_anchor[0]) * mw),
+                    static_cast<float>(static_cast<double>(widget.marker_anchor[1]) * mh));
                 add_clipped(b[0], b[1], b[2] - b[0], b[3] - b[1]);
             }
         }
@@ -2379,7 +2777,7 @@ void DrawMap(const WidgetDrawContext& ctx) {
         return;
     }
     if (area.empty()) {
-        canvas.DrawText(x + 12, y + 12, "MAP: UNKNOWN AREA", widget.text_scale, widget.color);
+        canvas.DrawText(x + 12, y + 12, "MAPA: SIN ZONA", widget.text_scale, widget.color); // r132 (05-10)
         return;
     }
 

@@ -18,8 +18,15 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <exception> // r128 (05-2): std::exception below, not via transitive headers
+#include <set> // r128 (05-2): std::set below, not via transitive headers
+#include <vector> // r128 (05-2): std::vector below, not via transitive headers
 
 #include <nlohmann/json.hpp>
+#include <stddef.h> // r131 (05-4): size_t below, not via transitive headers
+#include <tuple> // r131 (05-4): std::tuple_size_v below, not via transitive headers
+#include <ratio> // r132 (05-1): std::micro below, not via transitive headers
+#include <thread> // r132 (05-1): std::this_thread below, not via transitive headers
 
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
@@ -92,6 +99,24 @@ void RecordModuleProfile(bool tick, std::chrono::steady_clock::duration elapsed)
     counters = Counters{.report_at = now};
 }
 
+// r121 (05-9): the module's log message (up to MaxText, 1 MiB)
+// and its publish names/diag texts went to the log whole, with
+// controls -- a module could flood or spoof log lines every
+// tick, as package strings could before BoundedTextForLog.
+// Bounded, controls out; the published values are untouched.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 512;
+    std::string out;
+    // r140 (05-2): cota exacta del recorte más el sufijo de bytes.
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 bool ValidString(const char* string, size_t limit) {
     if (!string) {
         return false;
@@ -281,18 +306,19 @@ void ModRuntime::InitializeGameModule() {
         if (!ValidString(message, MaxText)) {
             return;
         }
+        const std::string bounded = BoundedForLog(message); // r121 (05-9)
         switch (level) {
         case EDEN_DSMOD_LOG_DEBUG:
-            LOG_DEBUG(Core, "{}", message);
+            LOG_DEBUG(Core, "{}", bounded);
             break;
         case EDEN_DSMOD_LOG_WARNING:
-            LOG_WARNING(Core, "{}", message);
+            LOG_WARNING(Core, "{}", bounded);
             break;
         case EDEN_DSMOD_LOG_ERROR:
-            LOG_ERROR(Core, "{}", message);
+            LOG_ERROR(Core, "{}", bounded);
             break;
         default:
-            LOG_INFO(Core, "{}", message);
+            LOG_INFO(Core, "{}", bounded);
             break;
         }
     };
@@ -324,7 +350,7 @@ void ModRuntime::InitializeGameModule() {
                     } else {
                         it->second = value;
                     }
-                    LOG_INFO(Core, "DSMod module value {} = {}", name, value);
+                    LOG_INFO(Core, "DSMod module value {} = {}", BoundedForLog(name), value);
                 }
             }
         }
@@ -362,7 +388,8 @@ void ModRuntime::InitializeGameModule() {
                 } else {
                     it->second = text;
                 }
-                LOG_INFO(Core, "DSMod module text {} = '{}'", name, text);
+                LOG_INFO(Core, "DSMod module text {} = '{}'", BoundedForLog(name),
+                         BoundedForLog(text));
             }
         }
         if (std::strcmp(name, "__map_state") == 0) {
@@ -498,7 +525,7 @@ void ModRuntime::InitializeGameModule() {
             if (!warned.exchange(true)) {
                 LOG_WARNING(Core, "DSMod module: read_romfs('{}'): '{}:' is not a file source "
                                   "this runtime knows",
-                            source, prefix);
+                            BoundedForLog(source), BoundedForLog(prefix));
             }
             return 0;
         }
@@ -554,6 +581,12 @@ void ModRuntime::InitializeGameModule() {
         ShutdownGameModule();
         return;
     }
+    // r217 (05-1): create() could succeed and a configure callback or a
+    // worker start then throw; the instance stayed alive half-configured
+    // (error shown, tick still running) because the cleanup below only
+    // ran when there was no instance. Only a fully initialized module
+    // stays; anything else is shut down whole, error kept.
+    bool initialized = false;
     try {
         auto parsed = ReadPackageJson(manifest.asset_dir->GetFile("manifest.json"));
         if (!parsed || !parsed->is_object()) {
@@ -571,18 +604,19 @@ void ModRuntime::InitializeGameModule() {
             InitializeModuleTextureExtensions();
             StartModuleAssetWorker();
             StartModuleAreas();
+            initialized = true;
         }
     } catch (const std::exception& error) {
         module_error = error.what();
     } catch (...) {
         module_error = "The dual-screen module threw during initialization.";
     }
-    if (!game_module_instance) {
+    if (!initialized) { // r217 (05-1)
         if (module_error.empty()) {
             module_error = "The dual-screen module could not initialize.";
         }
         ShutdownGameModule();
-        LOG_ERROR(Core, "DSMod module: {}", module_error);
+        LOG_ERROR(Core, "DSMod module: {}", BoundedForLog(module_error)); // r177 (05-3)
     }
 }
 
@@ -638,7 +672,7 @@ void ModRuntime::RunGameModule(StateSnapshot& snapshot, bool tick) {
             RecordModuleProfile(tick, std::chrono::steady_clock::now() - profile_start);
         }
         module_error = "The dual-screen module threw during execution.";
-        LOG_ERROR(Core, "DSMod module: {}", module_error);
+        LOG_ERROR(Core, "DSMod module: {}", BoundedForLog(module_error)); // r177 (05-3)
         ShutdownGameModule();
         snapshot.ints["module_ready"] = 0;
         snapshot.ints["module_error"] = 1;
@@ -761,6 +795,12 @@ void ModRuntime::AcceptModuleMap(const EdenDsmodMapFrame& frame) {
     if ((frame.flags & EDEN_DSMOD_MAP_UPDATE_POINTS) != 0 && frame.point_count <= MaxMapObjects &&
         (frame.points || frame.point_count == 0)) {
         module_snapshot->custom_markers.clear();
+        // r135 (05-8): reserva al conteo del frame; sin ella
+        // el vector duplicaba y copiaba marcadores por tick.
+        // r181 (05-5): acotada; solo entran los CUSTOM
+        // finitos y la reserva retenia el maximo visto.
+        module_snapshot->custom_markers.reserve(
+            std::min<size_t>(frame.point_count, 1024));
         for (size_t i = 0; i < frame.point_count; ++i) {
             const auto& point = frame.points[i];
             if ((point.flags & EDEN_DSMOD_POINT_CUSTOM) != 0 && std::isfinite(point.x) &&
@@ -805,7 +845,7 @@ void ModRuntime::AcceptModuleMapState(const char* json) {
         update.area = area;
         update.tick = tick_count;
     } catch (const nlohmann::json::exception& error) {
-        LOG_ERROR(Core, "DSMod module: invalid map state: {}", error.what());
+        LOG_ERROR(Core, "DSMod module: invalid map state: {}", BoundedForLog(error.what())); // r177 (05-3)
         return;
     }
     // Applied like AcceptModuleMap's publications, in the same queue (arrival order).
@@ -845,8 +885,11 @@ void ModRuntime::ApplyMapUpdateLocked(const PendingMapUpdate& update) {
     if (update.is_state) {
         bool changed = false;
         const auto apply = [&](auto& values, size_t index) {
-            if (values[area] != update.state_sets[index]) {
-                values[area] = update.state_sets[index];
+            // r185 (05-3): values[area] dos veces por conjunto
+            // (hash+busqueda x6); una referencia, mismo juicio.
+            auto& slot = values[area];
+            if (slot != update.state_sets[index]) {
+                slot = update.state_sets[index];
                 changed = true;
             }
         };
@@ -888,9 +931,12 @@ void ModRuntime::ApplyMapUpdateLocked(const PendingMapUpdate& update) {
         water_boxes = update.water;
         ++water_gen;
     }
-    if (update.has_walls && map_walls[area] != update.walls) {
-        map_walls[area] = update.walls;
-        ++wall_gen;
+    if (update.has_walls) { // r185 (05-3): map_walls[area] dos veces
+        auto& walls = map_walls[area];
+        if (walls != update.walls) {
+            walls = update.walls;
+            ++wall_gen;
+        }
     }
     if (update.has_zone) {
         if (update.unlocked != map_unlocked || update.inactive != map_zone_inactive) {

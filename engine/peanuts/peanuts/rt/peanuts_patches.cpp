@@ -24,6 +24,12 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <functional> // r128 (06-2): std::function below, not via transitive headers
+#include <span> // r128 (06-2): std::span below, not via transitive headers
+#include <string> // r128 (06-2): std::string below, not via transitive headers
+#include <vector> // r128 (06-2): std::vector below, not via transitive headers
+#include <stddef.h> // r129 (06-3): direct, not via transitive headers
+#include <stdint.h> // r129 (06-3): direct, not via transitive headers
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -123,8 +129,11 @@ void Configure(const PnRtConfig& config, const std::vector<Core::Mods::GuestPatc
         if (prot < 0 || (prot & PROT_READ) == 0) {
             continue;
         }
-        g_host.held[i].resize(patches[i].words.size());
-        std::memcpy(g_host.held[i].data(), reinterpret_cast<const void*>(g_host.base + static_cast<u64>(patches[i].at)), n);
+        // r133 (06-9): assign desde el rango; resize ponía a
+        // cero las palabras que memcpy sobrescribía enteras.
+        const u32* const site =
+            reinterpret_cast<const u32*>(g_host.base + static_cast<u64>(patches[i].at));
+        g_host.held[i].assign(site, site + patches[i].words.size());
     }
 }
 
@@ -178,6 +187,7 @@ Outcome Write(const Target& target, s64 at, std::span<const u32> words, std::spa
     if (!holds_new) {
         // 0 written, 1 a thread stands inside, else the errno of the page protection
         int result = 0;
+        bool wrote = false, rolled_back = false, prot_left = false; // r219 (05-1)
         const auto store = [&] {
             if (words.size() > 1 && target.stopped_in && target.stopped_in(address + 4, address + n) > 0) {
                 result = 1;
@@ -190,13 +200,33 @@ Outcome Write(const Target& target, s64 at, std::span<const u32> words, std::spa
             for (size_t i = 0; i < words.size(); ++i) {
                 __atomic_store_n(site + i, words[i], __ATOMIC_RELEASE);
             }
+            wrote = true;
             // r88: a failed restore left the code pages writable+executable
             // for good and nobody knew. Retry once, then surface the errno:
             // the patch is reported refused (the expected-words check stops a
             // later patch over it) instead of silently leaving W+X pages.
+            // r219 (05-1): but the words were already written and
+            // g_written never recorded them, so "refused" was false
+            // and a later patch was judged against a site this
+            // process had in fact changed. While the pages are
+            // still writable (and the guest still stopped, when it
+            // was), put the expected words back and retry the
+            // restore: refused then means refused. With no
+            // expected words to roll back to, the write stands
+            // and is recorded as written below.
             if (mprotect(reinterpret_cast<void*>(page), len, prot) != 0 &&
                 mprotect(reinterpret_cast<void*>(page), len, prot) != 0) {
                 result = errno > 1 ? errno : EACCES;
+                prot_left = true;
+                if (expected.size() == words.size()) {
+                    for (size_t i = 0; i < words.size(); ++i) {
+                        __atomic_store_n(site + i, expected[i], __ATOMIC_RELEASE);
+                    }
+                    rolled_back = true;
+                    if (mprotect(reinterpret_cast<void*>(page), len, prot) == 0) {
+                        prot_left = false;
+                    }
+                }
             }
             __builtin___clear_cache(reinterpret_cast<char*>(address), reinterpret_cast<char*>(address + n));
         };
@@ -211,8 +241,23 @@ Outcome Write(const Target& target, s64 at, std::span<const u32> words, std::spa
         if (result == 1) {
             return {Verdict::Retry, "a game thread stood inside the patched instructions"};
         }
+        if (result != 0 && wrote && !rolled_back) { // r219 (05-1): written, only the protection restore failed
+            LOG_WARNING(Core, "DSMod: patch at main+{:X} written, but its code pages could not be made read-only again ({})",
+                        at, std::strerror(result));
+            for (size_t i = 0; i < words.size(); ++i) {
+                g_written[address + i * sizeof(u32)] = words[i];
+            }
+            return {Verdict::Written, ""};
+        }
         if (result != 0) {
-            return {Verdict::Refused, std::string{"the code's pages cannot be made writable ("} + std::strerror(result) + ")"};
+            if (prot_left) { // r219 (05-1)
+                LOG_WARNING(Core, "DSMod: patch at main+{:X} rolled back, but its code pages are left writable ({})",
+                            at, std::strerror(result));
+            }
+            return {Verdict::Refused,
+                    std::string{wrote ? "the code's pages could not be made read-only again; the patch was rolled back ("
+                                      : "the code's pages cannot be made writable ("} +
+                        std::strerror(result) + ")"};
         }
     }
     for (size_t i = 0; i < words.size(); ++i) {

@@ -74,7 +74,41 @@ def evaluar(nodo):
 
 
 def leer_tablas(fuente):
-    arbol = ast.parse(fuente.read_text(encoding='utf-8'), filename=str(fuente))
+    # r111-5: la fuente se leia entera sin tope y un
+    # archivo no UTF-8 o con sintaxis rota moria con
+    # traceback en vez del mensaje de esta herramienta
+    # (la clase de r110-3 en la salida).
+    try:
+        with open(fuente, 'rb') as _f:
+            datos = _f.read((16 << 20) + 1)
+    except OSError as e:
+        raise SystemExit(f'regenerar_schema_stamp: no se '
+                         f'pudo leer la fuente {fuente}: '
+                         f'{e.strerror or e}')
+    if len(datos) > 16 << 20:
+        raise SystemExit(f'regenerar_schema_stamp: la fuente '
+                         f'{fuente} pasa de 16 MiB; no es '
+                         f'gen_runtime_profile.py')
+    try:
+        texto = datos.decode('utf-8')
+    except UnicodeDecodeError as e:
+        raise SystemExit(f'regenerar_schema_stamp: la fuente '
+                         f'{fuente} no es UTF-8 valido: {e}')
+    try:
+        arbol = ast.parse(texto, filename=str(fuente))
+    except (SyntaxError, ValueError, RecursionError,
+            MemoryError) as e:
+        raise SystemExit(f'regenerar_schema_stamp: la fuente '
+                         f'{fuente} no parsea: {e}')
+    # r118-5: los pases de alias caminan el AST entero
+    # por iteracion (while cambio): una fuente de
+    # 16 MiB con cadenas de alias era cuadratica y
+    # colgaba la puerta. La real tiene miles de nodos;
+    # tope holgado nombrado.
+    if sum(1 for _ in ast.walk(arbol)) > 200000:
+        raise SystemExit(f'regenerar_schema_stamp: la fuente '
+                         f'{fuente} pasa de 200000 nodos AST; '
+                         'no es gen_runtime_profile.py')
     tablas = {}
     for nodo in arbol.body:
         # Una tabla anotada o mutada (LAYOUT += [...], LAYOUT: x = ...)
@@ -93,7 +127,16 @@ def leer_tablas(fuente):
         if isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name):
             nombre = nodo.targets[0].id
             if nombre in ('SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT'):
-                tablas[nombre] = evaluar(nodo.value)
+                # r112-5: un set/dict con clave lista lanzaba
+                # TypeError (traceback) en vez del mensaje de
+                # esta herramienta, como la fuente rota r111-5.
+                try:
+                    tablas[nombre] = evaluar(nodo.value)
+                except (TypeError, ValueError, RecursionError,
+                        MemoryError) as e:
+                    raise SystemExit(
+                        'regenerar_schema_stamp: tabla '
+                        f'{nombre} no evaluable en {fuente}: {e}')
     # Una mutación dentro de un if/for/función también cambia la
     # tabla al importar el original y el stamp salía caducado sin
     # decir nada: cualquier AugAssign/AnnAssign sobre una tabla, y
@@ -521,29 +564,44 @@ def tamano_alineacion(tipo):
     u32, u64, char[N], char[A][B], u64[N], row[N]:comp+comp+... donde cada
     comp es char[N], u32, u64, u64[N] o u64xK. Otro tipo = error, no un 0."""
     tipo = tipo.strip()
+    # r118-5: tipo puede ser una cadena de MB en
+    # LAYOUT y los errores lo volcaban entero con !r;
+    # acotado a 80 en todos esos sitios.
     m = re.fullmatch(r'row\[(\d+)\]:(.+)', tipo)
     if m:
+        # r112-5: una dimension de 5000 digitos reventaba
+        # int() con ValueError (limite de conversion).
+        if len(m[1]) > 9:
+            raise SystemExit(f'regenerar_schema_stamp: row '
+                             f'enorme en LAYOUT: {tipo[:40]!r}')
         if int(m[1]) == 0:
             raise SystemExit(f'regenerar_schema_stamp: row[0] en '
-                             f'LAYOUT: {tipo!r}')
+                             f'LAYOUT: {tipo[:80]!r}')
         fila_tam, fila_ali = tamano_alineacion_struct(m[2].split('+'))
         return alinear(fila_tam, fila_ali) * int(m[1]), fila_ali
     m = re.fullmatch(r'(u32|u64|char)((?:\[\d+\])*)', tipo)
     if m:
         base_tam, base_ali = {'u32': (4, 4), 'u64': (8, 8), 'char': (1, 1)}[m[1]]
         if m[1] == 'char' and not m[2]:
-            raise SystemExit(f'regenerar_schema_stamp: char sin longitud en LAYOUT: {tipo!r}')
+            raise SystemExit(f'regenerar_schema_stamp: char sin longitud en LAYOUT: {tipo[:80]!r}')
         cantidad = 1
         for dim in re.findall(r'\[(\d+)\]', m[2]):
+            if len(dim) > 9:  # r112-5, como row[] arriba
+                raise SystemExit(
+                    'regenerar_schema_stamp: dimension '
+                    f'enorme en LAYOUT: {tipo[:40]!r}')
             if int(dim) == 0:
                 raise SystemExit(f'regenerar_schema_stamp: dimensión '
-                                 f'cero en LAYOUT: {tipo!r}')
+                                 f'cero en LAYOUT: {tipo[:80]!r}')
             cantidad *= int(dim)
         return base_tam * cantidad, base_ali
     m = re.fullmatch(r'u64x(\d+)', tipo)
+    if m and len(m[1]) > 9:  # r112-5
+        raise SystemExit(f'regenerar_schema_stamp: u64x '
+                         f'enorme en LAYOUT: {tipo[:40]!r}')
     if m and int(m[1]) > 0:
         return 8 * int(m[1]), 8
-    raise SystemExit(f'regenerar_schema_stamp: tipo de LAYOUT no soportado: {tipo!r} '
+    raise SystemExit(f'regenerar_schema_stamp: tipo de LAYOUT no soportado: {tipo[:80]!r} '
                      '(amplía tamano_alineacion() siguiendo el Packer del original)')
 
 
@@ -557,7 +615,18 @@ def tamano_alineacion_struct(tipos):
 
 
 def layout_size(tablas):
-    return tamano_alineacion_struct([t for _, t in tablas['LAYOUT']])[0]
+    total = tamano_alineacion_struct(
+        [t for _, t in tablas['LAYOUT']])[0]
+    # r117-6: sin tope, una dimension de 999999999 (o el
+    # producto de varias) daba un DM_PROFILE_LAYOUT_SIZE
+    # astronomico que viajaba a la cabecera y solo
+    # moria en el _Static_assert de C, sin nombrar la
+    # fila. El real son 8872 B; tope holgado 1 MiB.
+    if total > (1 << 20):
+        raise SystemExit(
+            f'regenerar_schema_stamp: LAYOUT de {total} B '
+            'pasa de 1 MiB; no es el perfil conocido')
+    return total
 
 
 def texto_header(tablas):
@@ -565,6 +634,25 @@ def texto_header(tablas):
     return (f'// generated by engine/peanuts/profile/gen_runtime_profile.py schema-stamp. One per generic host build, not per title. Do not edit.\n'
             f'#pragma once\n#define DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u\n'
             f'#define DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)}\n')
+
+
+def _leer_salida(ruta):
+    # r110-3: la salida es una cabecera de ~200 B; leerla
+    # entera sin tope y con UTF-8 estricto reventaba con
+    # traceback (UnicodeDecodeError) en --check en vez de
+    # decir «caducado», y un archivo enorme se cargaba
+    # entero en memoria. None = no casa, a regenerar.
+    try:
+        with open(ruta, 'rb') as f:
+            datos = f.read(65537)
+    except OSError:
+        return None
+    if len(datos) > 65536:
+        return None
+    try:
+        return datos.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
 
 
 def main():
@@ -594,7 +682,18 @@ def main():
     texto = texto_header(tablas)
 
     if args.check:
-        actual = args.salida.read_text(encoding='utf-8') if args.salida.is_file() else None
+        # r117-5: --check seguia el symlink de la salida
+        # y daba «al dia» con el enlace en engine/,
+        # mientras el modo escritura lo rechaza
+        # (r113-6): el estado final dependia del modo.
+        if args.salida.is_symlink() or (
+                args.salida.exists()
+                and not args.salida.is_file()):
+            print(f'schema_stamp.h no es un archivo '
+                  f'regular: {args.salida}',
+                  file=sys.stderr)
+            return 1
+        actual = _leer_salida(args.salida) if args.salida.is_file() else None
         if actual != texto:
             print(f'schema_stamp.h caducado o ausente: {args.salida}\n'
                   f'  esperado: DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u, '
@@ -613,19 +712,37 @@ def main():
     from ci_reunir_motor import _bloquear
     _bloquear()
     import os
-    if os.path.lexists(args.salida) and not args.salida.is_file() \
-            and not args.salida.is_symlink():
+    # r113-6: una salida symlink con el contenido ya
+    # correcto salia «sin cambios» y el enlace quedaba en
+    # engine/ (los demas generadores lo rechazan); con
+    # contenido distinto el replace lo quitaba, o sea el
+    # estado final dependia del contenido.
+    if args.salida.is_symlink() or (
+            os.path.lexists(args.salida)
+            and not args.salida.is_file()):
         raise SystemExit(f'regenerar_schema_stamp: la salida no es '
                          f'un archivo regular: {args.salida}')
-    args.salida.parent.mkdir(parents=True, exist_ok=True)
-    if args.salida.is_file() and args.salida.read_text(encoding='utf-8') == texto:
+    try:  # r113-7: mkdir/mkstemp/replace sin red
+        args.salida.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise SystemExit(
+            f'regenerar_schema_stamp: no se pudo crear '
+            f'{args.salida.parent}: {e.strerror or e}')
+    if args.salida.is_file() and _leer_salida(args.salida) == texto:
         print(f'schema_stamp.h sin cambios: DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u, '
               f'DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)} ({args.salida})')
     else:
         import tempfile
-        fd, parcial = tempfile.mkstemp(
-            dir=args.salida.parent,
-            prefix=args.salida.name + '.', suffix='.parcial')
+        try:
+            fd, parcial = tempfile.mkstemp(
+                dir=args.salida.parent,
+                prefix=args.salida.name + '.',
+                suffix='.parcial')
+        except OSError as e:  # r113-7
+            raise SystemExit(
+                f'regenerar_schema_stamp: no se pudo '
+                f'escribir {args.salida}: '
+                f'{e.strerror or e}')
         try:
             os.chmod(parcial, 0o644)
             with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
@@ -633,6 +750,17 @@ def main():
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(parcial, args.salida)
+            _fd_dir = os.open(args.salida.parent,  # r112-6
+                              os.O_RDONLY)
+            try:
+                os.fsync(_fd_dir)
+            finally:
+                os.close(_fd_dir)
+        except OSError as e:  # r113-7: disco/permiso
+            raise SystemExit(
+                f'regenerar_schema_stamp: no se pudo '
+                f'escribir {args.salida}: '
+                f'{e.strerror or e}')
         finally:
             if os.path.lexists(parcial):
                 os.unlink(parcial)

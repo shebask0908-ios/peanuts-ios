@@ -12,7 +12,7 @@ struct Params {
 
 kernel void pack_d24s8(constant Params &p [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {
     if (gid.x >= p.width || gid.y >= p.height) return;
-    uint line = gid.z * p.height + gid.y;
+    ulong line = ulong(gid.z) * p.height + gid.y;   /* r109: line*pitch en uint envolvia con slices/height grandes y leia otra fila */
     float z = saturate(p.depth[line * p.depth_pitch + gid.x]);
     // Convert the exact binary32 input to UNORM24, rounding ties to even.
     uint bits = as_type<uint>(z);
@@ -52,7 +52,7 @@ kernel void unpack_d24s8(constant UParams &p [[buffer(0)]], uint3 gid [[thread_p
     if (gid.x >= p.width || gid.y >= p.height) return;
     device const uchar *in = p.src + ulong(gid.z) * p.src_slice + ulong(gid.y) * p.src_row + gid.x * 4u;
     uint packed = uint(in[0]) | (uint(in[1]) << 8) | (uint(in[2]) << 16) | (uint(in[3]) << 24);
-    uint line = gid.z * p.height + gid.y;
+    ulong line = ulong(gid.z) * p.height + gid.y;   /* r109: idem pack */
     p.depth[line * p.depth_pitch + gid.x] = float(packed >> 8) / 16777215.0f;
     if (p.stencil) p.stencil[line * p.stencil_pitch + gid.x] = uchar(packed);
 }

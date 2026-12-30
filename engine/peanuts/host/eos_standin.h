@@ -3,7 +3,7 @@
 // DM_EOS_STANDIN=0). On such a console the SDK is all there: EOS_Platform_Create gives a platform, every EOS_Platform_Get*Interface gives an interface, and the calls fail through
 // the interface's own paths. So here:
 //   - EOS_Initialize succeeds once (then EOS_AlreadyConfigured); EOS_Platform_Create gives a platform handle after it; EOS_Platform_Release frees it and
-//     drops its queued completions; EOS_Shutdown drops them all.
+//     drops its queued completions; EOS_Shutdown drops them all and leaves the state as at startup, so EOS_Initialize succeeds again after it (r104).
 //   - Get*Interface gives a handle of its own per interface and platform (null for a handle that is not a live platform).
 //   - An async call (Handle, Options, ClientData, CompletionDelegate) queues its completion and returns; the next EOS_Platform_Tick of the platform the handle belongs to calls the
 //     delegate once, as the SDK only calls back from Tick, with an info whose ResultCode is EOS_NoConnection (EOS_Success for a DeleteCache, which is local; EOS_InvalidParameters for a null handle or options, as the
@@ -48,7 +48,13 @@ typedef struct {
     _Alignas(16) uint8_t ifs[EOS_MAX_PLATFORM][EOS_NSLOT][16];
     _Alignas(16) uint8_t obj[EOS_MAX_OBJ][16];
 } eos_state;
-typedef struct { uint64_t value; const char *what; eos_op *run; unsigned nrun; } eos_answer;   // run: the completions a Tick took, for eos_standin_deliver (outside the lock)
+/* r126 (04-1): EK_RESULT/EK_CREATE escribian en sitio sobre el out
+ * guest (memset y asignacion): uno sin mapear, de solo lectura o apuntando a
+ * memoria host tumbaba/corrompia el host. La respuesta lleva la
+ * escritura pendiente (wr_*) y hle_eos.c la hace acotada con
+ * plat_mem_write; si no aterriza, InvalidParameters y el objeto
+ * creado (wr_obj) se libera. La cabecera sigue sin depender del host. */
+typedef struct { uint64_t value; const char *what; eos_op *run; unsigned nrun; uint64_t wr_addr, wr_val, wr_obj; unsigned wr_len; } eos_answer;   // run: the completions a Tick took, for eos_standin_deliver (outside the lock)
 
 static inline int eos_is_name(const char *name) { return name && !strncmp(name, "EOS_", 4); }
 
@@ -107,16 +113,24 @@ static inline int eos_platform_owning(const eos_state *st, uint64_t h) {
     int p = eos_platform_of(st, h);
     if (p >= 0) return p;
     uint64_t lo = (uint64_t)(uintptr_t)st->ifs[0];
-    if (h >= lo && h < lo + sizeof st->ifs) return (int)((h - lo) / sizeof st->ifs[0]);
+    if (h >= lo && h < lo + sizeof st->ifs && !((h - lo) % sizeof st->ifs[0][0])) return (int)((h - lo) / sizeof st->ifs[0]);   /* r193 (04-6): un puntero interior a una interfaz contaba como su plataforma */
     lo = (uint64_t)(uintptr_t)st->obj[0];
-    if (h >= lo && h < lo + sizeof st->obj) { unsigned i = (unsigned)((h - lo) / sizeof st->obj[0]); return st->used[i] ? st->obj_plat[i] - 1 : -1; }
+    if (h >= lo && h < lo + sizeof st->obj && !((h - lo) % sizeof st->obj[0])) { unsigned i = (unsigned)((h - lo) / sizeof st->obj[0]); return st->used[i] ? st->obj_plat[i] - 1 : -1; }   /* r193 (04-6) */
     return -1;
+}
+/* r166 (04-9): una interfaz/objeto de una plataforma ya liberada
+ * seguia creando objetos y encolando completions que el Tick nunca
+ * entregaba (eos_queue las descarta): Create/Async/Notify sobre
+ * plataforma muerta deben fallar como sobre handle invalido. */
+static inline int eos_platform_live_owning(const eos_state *st, uint64_t h) {
+    int p = eos_platform_owning(st, h);
+    return p >= 0 && st->live[p] ? p : -1;
 }
 static inline uint64_t eos_obj_new(eos_state *st, int plat) {   // 0 when all EOS_MAX_OBJ are in use (counted in exhausted)
     if (!st) return 0;   // r33
     if (plat < -1 || plat >= EOS_MAX_PLATFORM) plat = -1;   // plat + 1 wrapped in the uint8_t and named another platform
     for (int i = 0; i < EOS_MAX_OBJ; i++) if (!st->used[i]) { st->used[i] = 1; st->obj_plat[i] = (uint8_t)(plat + 1); return (uint64_t)(uintptr_t)st->obj[i]; }
-    st->exhausted++;
+    if (st->exhausted < UINT32_MAX) st->exhausted++;   /* r173 (04-10): envolvia a 0 y hle_eos volvia a anunciar el primer agotamiento */
     return 0;
 }
 static inline int eos_obj_free(eos_state *st, uint64_t h) {   // 0 for a handle that is not a live object of the stand-in (null, freed already, or the SDK's own struct)
@@ -130,7 +144,13 @@ static inline int eos_obj_free(eos_state *st, uint64_t h) {   // 0 for a handle 
 static inline int eos_queue(eos_state *st, uint64_t fn, uint64_t cd, int32_t res, uint8_t cdoff, int plat, const char *name) {
     if (!st) return 0;   // r33
     if (plat < -1 || plat >= EOS_MAX_PLATFORM) plat = -1;   // live[plat] read outside the state
-    if (plat >= 0 && !st->live[plat]) { st->dropped++; return 1; }   // an interface of a released platform: the SDK calls nothing for it
+    if (plat >= 0 && !st->live[plat]) { if (st->dropped < UINT32_MAX) st->dropped++; return 1; }   // an interface of a released platform: the SDK calls nothing for it   /* r173 (04-10) */
+    /* r189 (04-4): la cola crecia sin cota: un guest que encola
+     * async sin Tick (o con handle invalido, "any platform") la
+     * llevaba a OOM, mientras plataformas/objetos/interfaces si
+     * tienen cota. Cota amplia del host (no paridad del SDK):
+     * pasado ella la completion se descarta y se cuenta. */
+    if (st->nq >= 65536) { if (st->dropped < UINT32_MAX) st->dropped++; return 0; }
     if (st->nq > st->cap) return 0;
     if (st->nq == st->cap) {
         if (st->cap > UINT32_MAX / 2) return 0;   // doubling wrapped to a small queue
@@ -138,15 +158,16 @@ static inline int eos_queue(eos_state *st, uint64_t fn, uint64_t cd, int32_t res
         if (!q) return 0;
         st->q = q; st->cap = cap;
     }
-    st->q[st->nq++] = (eos_op){fn, cd, res, cdoff, (int8_t)plat, name}; st->queued++;
+    st->q[st->nq++] = (eos_op){fn, cd, res, cdoff, (int8_t)plat, name}; if (st->queued < UINT32_MAX) st->queued++;   /* r173 (04-10) */
     return 1;
 }
 // Drop the queued completions of platform p (p < 0: all of them), none called
 static inline void eos_drop(eos_state *st, int p) {
     if (!st || !st->q) { if (st) st->nq = 0; return; }   // r33
+    if (st->nq > st->cap) st->nq = st->cap;   /* r196 (04-10): nq corrupto >cap leia la cola fuera de la asignacion (queue/tick ya lo guardan) */
     unsigned keep = 0;
     for (unsigned i = 0; i < st->nq; i++) if (p >= 0 && st->q[i].plat != p) st->q[keep++] = st->q[i];
-    st->dropped += st->nq - keep; st->nq = keep;
+    st->dropped = st->nq - keep > UINT32_MAX - st->dropped ? UINT32_MAX : st->dropped + (st->nq - keep); st->nq = keep;   /* r173 (04-10) */
 }
 
 // The answer to one call of `name` with the guest's argument registers x0-x7 (args). An output pointer the caller gives is written (cleared, or a new handle)
@@ -162,7 +183,15 @@ static inline eos_answer eos_standin_answer(const char *name, const uint64_t *ar
         }
         if (!strcmp(name, "EOS_Shutdown")) {
             if (!st->initialized || st->shutdown) return (eos_answer){EOS_R_NotConfigured, "EOS_NotConfigured (not initialized)", NULL, 0};
-            st->shutdown = 1; eos_drop(st, -1);   // nothing is called back after the SDK shut down
+            eos_drop(st, -1);   // nothing is called back after the SDK shut down
+            // r104: back to the just-started state (platforms, local objects and
+            // notification IDs of the old session are gone), so a later
+            // EOS_Initialize succeeds and EOS_Platform_Create gives a handle
+            // again, as in the real SDK; the completion counters stay cumulative
+            st->initialized = 0; st->shutdown = 0; st->next_notify = 0;
+            memset(st->live, 0, sizeof st->live);
+            memset(st->used, 0, sizeof st->used);
+            memset(st->obj_plat, 0, sizeof st->obj_plat);
             return (eos_answer){EOS_R_Success, "EOS_Success", NULL, 0};
         }
         if (!strcmp(name, "EOS_Platform_Create")) {   // the SDK gives no platform before EOS_Initialize, after EOS_Shutdown or without options
@@ -186,7 +215,7 @@ static inline eos_answer eos_standin_answer(const char *name, const uint64_t *ar
             if (!run) return (eos_answer){0, "the completions could not be taken (no memory): left for the next Tick", NULL, 0};
             unsigned nrun = 0, keep = 0;
             for (unsigned i = 0; i < st->nq; i++) if (st->q[i].plat == p || st->q[i].plat < 0) run[nrun++] = st->q[i]; else st->q[keep++] = st->q[i];
-            st->nq = keep; st->delivered += nrun;
+            st->nq = keep; st->delivered = nrun > UINT32_MAX - st->delivered ? UINT32_MAX : st->delivered + nrun;   /* r173 (04-10) */
             if (!nrun) { free(run); return (eos_answer){0, "nothing to complete", NULL, 0}; }
             return (eos_answer){0, "completions called", run, nrun};
         }
@@ -214,27 +243,45 @@ static inline eos_answer eos_standin_answer(const char *name, const uint64_t *ar
     }
     case EK_ZERO: return (eos_answer){0, "0 (none offline: no count, no handle, not logged in)", NULL, 0};
     case EK_RELEASE: return (eos_answer){0, eos_obj_free(st, args[0]) ? "freed" : "nothing of the stand-in's to free", NULL, 0};
-    case EK_RESULT:
-        if (row->res != EOS_R_Success && row->out < 8 && args[row->out]) {
-            if (row->flags & EF_O4) memset((void *)(uintptr_t)args[row->out], 0, 4); else memset((void *)(uintptr_t)args[row->out], 0, 8);
-        }
-        return (eos_answer){row->res, eos_result_name(row->res), NULL, 0};
+    case EK_RESULT: {
+        eos_answer a = {row->res, eos_result_name(row->res), NULL, 0, 0, 0, 0, 0};
+        if (row->res != EOS_R_Success && row->out < 8 && args[row->out]) { a.wr_addr = args[row->out]; a.wr_len = row->flags & EF_O4 ? 4 : 8; }   /* r126 (04-1): limpiar el out, acotado en hle_eos.c */
+        return a;
+    }
     case EK_CREATE: {   // a local object: a search or a modification the game fills, then hands to an async call that completes offline
-        uint64_t *out = row->out < 8 ? (uint64_t *)(uintptr_t)args[row->out] : NULL;
-        if (!out) return (eos_answer){EOS_R_InvalidParameters, "EOS_InvalidParameters (no output)", NULL, 0};
-        if (!(*out = eos_obj_new(st, eos_platform_owning(st, args[0])))) return (eos_answer){EOS_R_LimitExceeded, "EOS_LimitExceeded (no object free)", NULL, 0};
-        return (eos_answer){EOS_R_Success, "EOS_Success (a local object)", NULL, 0};
+        if (row->out >= 8 || !args[row->out]) return (eos_answer){EOS_R_InvalidParameters, "EOS_InvalidParameters (no output)", NULL, 0};
+        int plat = eos_platform_live_owning(st, args[0]);   /* r166 (04-9) */
+        if (plat < 0) return (eos_answer){EOS_R_InvalidParameters, "EOS_InvalidParameters (no live platform)", NULL, 0};
+        uint64_t obj = eos_obj_new(st, plat);
+        if (!obj) return (eos_answer){EOS_R_LimitExceeded, "EOS_LimitExceeded (no object free)", NULL, 0};
+        /* r126 (04-1): el handle se entrega acotado (wr_*); si no
+         * aterriza, hle_eos.c libera el objeto y responde
+         * InvalidParameters en vez de Success con el out intacto. */
+        return (eos_answer){EOS_R_Success, "EOS_Success (a local object)", NULL, 0, args[row->out], obj, obj, 8};
     }
     case EK_ASYNC: {
-        uint64_t fn = args[3]; int plat = eos_platform_owning(st, args[0]);
-        int32_t res = !args[0] || !args[1] ? EOS_R_InvalidParameters : row->res;
+        uint64_t fn = args[3]; int plat = eos_platform_live_owning(st, args[0]);   /* r166 (04-9) */
+        int32_t res = !args[0] || !args[1] || plat < 0 ? EOS_R_InvalidParameters : row->res;
         uint64_t ret = row->flags & EF_RETOBJ ? (res == EOS_R_InvalidParameters ? 0 : eos_obj_new(st, plat)) : row->flags & EF_RETOK ? (uint64_t)res : 0;
+        /* r166 (04-2): sin objeto libre, EF_RETOBJ devolvia handle 0
+         * pero la completion llegaba con el resultado normal
+         * (Success/NoConnection): el guest creia la transferencia
+         * viva sin handle que liberar/consultar. Como EK_CREATE:
+         * LimitExceeded en la completion. */
+        if ((row->flags & EF_RETOBJ) && res != EOS_R_InvalidParameters && !ret) res = EOS_R_LimitExceeded;
         if (!fn) return (eos_answer){ret, "no completion delegate: nothing queued", NULL, 0};
-        if (!eos_queue(st, fn, args[2], res, row->flags & EF_CD16 ? 16 : 8, plat, row->name)) return (eos_answer){ret, "the queue could not grow", NULL, 0};
-        return (eos_answer){ret, res == EOS_R_NoConnection ? "queued: EOS_NoConnection on the next Tick" : res == EOS_R_Success ? "queued: EOS_Success on the next Tick" : "queued: EOS_InvalidParameters on the next Tick", NULL, 0};
+        if (!eos_queue(st, fn, args[2], res, row->flags & EF_CD16 ? 16 : 8, plat, row->name)) {
+            /* r139 (04-8): el objeto de EF_RETOBJ quedaba vivo sin
+             * completion que lo entregara; cada fallo de cola
+             * consumia uno de los EOS_MAX_OBJ para siempre. */
+            if ((row->flags & EF_RETOBJ) && ret) eos_obj_free(st, ret);
+            return (eos_answer){0, "the queue could not grow", NULL, 0};
+        }
+        return (eos_answer){ret, res == EOS_R_NoConnection ? "queued: EOS_NoConnection on the next Tick" : res == EOS_R_Success ? "queued: EOS_Success on the next Tick" : res == EOS_R_LimitExceeded ? "queued: EOS_LimitExceeded on the next Tick" : "queued: EOS_InvalidParameters on the next Tick", NULL, 0};   /* r166 (04-2) */
     }
     case EK_NOTIFY:
-        if (!args[0] || !args[3]) return (eos_answer){0, "EOS_INVALID_NOTIFICATIONID (no handle or no function)", NULL, 0};
+        if (!args[0] || !args[3] || eos_platform_live_owning(st, args[0]) < 0) return (eos_answer){0, "EOS_INVALID_NOTIFICATIONID (no handle, no function or no live platform)", NULL, 0};   /* r166 (04-9) */
+        if (st->next_notify == UINT64_MAX) return (eos_answer){0, "EOS_INVALID_NOTIFICATIONID (IDs exhausted)", NULL, 0};   /* r134 (04-6): envolvia a 0 (el ID invalido) y luego reusaba el 1 */
         return (eos_answer){++st->next_notify, "a notification ID (nothing notifies offline)", NULL, 0};
     default: return (eos_answer){0, "0, as the unimplemented stub (no public declaration)", NULL, 0};
     }

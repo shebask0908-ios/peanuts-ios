@@ -9,17 +9,26 @@
 #define _GNU_SOURCE
 #endif
 #include "nximport.h"
+/* r208 (06-1): buscados por ctypes/dlsym sobre el binario (pack_ios.py) y raices -exported_symbol; sin visibilidad por defecto quedaban private-extern con -fvisibility=hidden y ctypes no los encontraba. */
+/* r209 (06-1): si nximport.h ya lo define (otra expansion), redefinirlo sin guarda era aviso de macro redefinida en cada TU. */
+#ifndef NXIMPORT_API
+#define NXIMPORT_API __attribute__((visibility("default")))
+#endif
 #include "nx_internal.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdatomic.h>
+#include <stddef.h> /* r213 (06-2): size_t/NULL abajo, no de rebote por nx_internal.h */
+#include <stdint.h> /* r213 (06-2): uint8_t/uint64_t/uintptr_t/UINT64_MAX abajo */
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h> /* r213 (06-2): strcasecmp abajo, no de rebote por nx_internal.h */
 #include <sys/stat.h>
+#include <sys/types.h> /* r213 (06-2): off_t/ssize_t abajo */
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/uio.h>
@@ -34,7 +43,7 @@ void nx_err(const char *fmt, ...) {
     if (dbg) fprintf(stderr, "nximport: %s\n", nx_errbuf);   // NX_DEBUG=1: every error as it is set, even ones a caller goes on from
     errno = saved;
 }
-const char *nximport_last_error(void) { return nx_errbuf; }
+NXIMPORT_API const char *nximport_last_error(void) { return nx_errbuf; }
 
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -124,7 +133,7 @@ static void derive_keys(NxKeys *nk, uint8_t mk[32][16], const uint8_t has_mk[32]
 
 /* r95: el sufijo de generación no se validaba: "_zz" daba strtol 0 y pisaba las claves de la generación 0. */
 static int gen_of(const char *s) { return isxdigit((unsigned char)s[0]) && isxdigit((unsigned char)s[1]) ? (int)strtol(s, NULL, 16) : -1; }
-int nximport_keys(const char *prod_keys_path) {
+NXIMPORT_API int nximport_keys(const char *prod_keys_path) {
     FILE *f = fopen(prod_keys_path, "r");
     if (!f) { nx_err("cannot open %s: %s", prod_keys_path, strerror(errno)); return -1; }
     NxKeys nk; memset(&nk, 0, sizeof nk);

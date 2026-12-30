@@ -11,12 +11,22 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <array> // r128 (05-9): std::array below, not via transitive headers
+#include <cstddef> // r128 (05-9): std::ptrdiff_t below, not via transitive headers
+#include <functional> // r128 (05-9): std::function below, not via transitive headers
+#include <memory> // r128 (05-9): std::shared_ptr/std::make_shared below, not via transitive headers
+#include <optional> // r128 (05-9): std::optional below, not via transitive headers
+#include <ranges> // r128 (05-9): std::ranges below, not via transitive headers
+#include <unordered_map> // r128 (05-9): std::unordered_map below, not via transitive headers
+#include <utility> // r128 (05-9): std::move/std::pair below, not via transitive headers
+#include <stddef.h> // r131 (05-8): size_t below, not via transitive headers
 
 #include "core/mods/mod_ui.h"
 
@@ -36,16 +46,115 @@ s32 ResolveBindOffset(s32 base, const std::string& bind, float scale,
 /// same answer, so the expansion lives here rather than inside the renderer.
 
 namespace {
+// r150 (05-1/05-2/05-3): copy work charged per page expansion, not
+// per template. r149 charged list entries inside one template only:
+// text_map (4096 entries, values up to 4096 bytes, copied and scanned
+// by substitute into every indexed clone) was not charged at all,
+// scalar string fields (unbounded at parse, a 4 MiB manifest field
+// copied and find-scanned per clone) were not charged, many templates
+// each got a fresh list budget, and non-repeat widgets copied their
+// lists outside any budget (8192 widgets x 4096 entries per redraw).
+// Entries keep r149's 1<<20; bytes get a defensive 64 MiB. Neither is
+// verified against the largest legitimate package: past the budget
+// the tail elements/widgets are dropped instead of hanging the page
+// build (partial, as r149 declared for lists). ExpandRepeatTemplateInto
+// (one template, slot-reused by redraw/nav) keeps its own budget.
+struct ExpansionBudget {
+    size_t entries = size_t{1} << 20;
+    size_t bytes = size_t{64} << 20;
+    bool Charge(size_t e, size_t b) {
+        if (e > entries || b > bytes) {
+            return false;
+        }
+        entries -= e;
+        bytes -= b;
+        return true;
+    }
+};
+
+/// Entries and string bytes one Widget copy carries (lists, text_map
+/// and the scalar fields substitute scans per clone).
+/// r151 (05-6): the scan itself was uncapped -- past the budget
+/// every remaining widget (8192 x 4096 list entries) was still
+/// measured whole per redraw only for Charge to refuse it. Stop
+/// once past what the budget could still pay: Charge only ever
+/// judges cost against the remaining budget, so a capped cost
+/// over the cap refuses exactly as the whole cost did.
+std::pair<size_t, size_t> WidgetCopyCost(const Widget& w, size_t max_entries,
+                                         size_t max_bytes) {
+    size_t entries = w.src_names.size() + w.names.size() + w.hidden_icons.size() +
+                     w.src_thresholds.size() +
+                     (w.text_map != nullptr ? w.text_map->size() : size_t{0});
+    if (entries > max_entries) {
+        return {entries, max_bytes + 1};
+    }
+    size_t bytes = 0;
+    const auto add_list = [&bytes, max_bytes](const auto& list) {
+        for (const auto& v : list) {
+            bytes += v.size();
+            if (bytes > max_bytes) {
+                return;
+            }
+        }
+    };
+    add_list(w.src_names);
+    if (bytes <= max_bytes) {
+        add_list(w.names);
+    }
+    if (bytes <= max_bytes) {
+        add_list(w.hidden_icons);
+    }
+    if (bytes <= max_bytes) {
+        for (const auto& t : w.src_thresholds) {
+            bytes += t.second.size();
+            if (bytes > max_bytes) {
+                break;
+            }
+        }
+    }
+    if (bytes <= max_bytes && w.text_map != nullptr) {
+        for (const auto& [value, text] : *w.text_map) {
+            bytes += text.size();
+            if (bytes > max_bytes) {
+                break;
+            }
+        }
+    }
+    for (const std::string* f :
+         {&w.text, &w.x_bind, &w.y_bind, &w.bind, &w.max_bind, &w.bind_text, &w.src, &w.src_bind,
+          &w.src_fade_bind, &w.fill_bind, &w.on_tap, &w.on_hold, &w.on_swipe_left, &w.on_swipe_right,
+          &w.on_swipe_up, &w.on_swipe_down, &w.on_pan, &w.on_pinch, &w.id, &w.hide_bind,
+          &w.need_bind, &w.payload, &w.select_group, &w.accept_group, &w.drop_action,
+          &w.highlight_src, &w.drag_under_src, &w.text_src, &w.text_bind, &w.rotate_bind,
+          &w.scale_bind, &w.tint_bind, &w.fill_image, &w.empty_src, &w.suffix, &w.max_sep,
+          &w.table, &w.src_format, &w.group_sep, &w.area_bind, &w.room_bind, &w.area,
+          &w.marker_x_bind, &w.marker_y_bind, &w.marker_icon, &w.marker_src, &w.actor_x_bind,
+          &w.actor_y_bind, &w.actor_icon, &w.scroll}) {
+        bytes += f->size();
+        if (bytes > max_bytes) {
+            break;
+        }
+    }
+    return {entries, bytes};
+}
+
 /// Builds the elements of one repeat template into `out` from slot `count` on, reusing the Widget
 /// objects already there (a copy-assignment keeps their strings' storage: no allocation once the
 /// slots are warm); returns the new count. Elements past the returned count are stale leftovers.
 size_t ExpandTemplateInto(const Page& page, const Widget& source, const StateSnapshot& snapshot,
                           std::vector<Widget>& out, size_t count, ScrollMemo* memo,
-                          std::vector<s64>* slot_index = nullptr) {
-    const auto position = [&snapshot](Widget& widget) {
-        widget.rect[0] = ResolveBindOffset(widget.rect[0], widget.x_bind, widget.x_scale, snapshot);
-        widget.rect[1] = ResolveBindOffset(widget.rect[1], widget.y_bind, widget.y_scale, snapshot);
-    };
+                          std::vector<s64>* slot_index = nullptr,
+                          size_t limit = std::numeric_limits<size_t>::max(),
+                          ExpansionBudget* budget = nullptr) {
+    // r151 (05-5): the "{i}" scans below walked every list entry
+    // (4096 x 4096 bytes) per template per expansion even when
+    // repeat_bind resolved to zero elements or the page limit
+    // was already reached -- no clone was built and no budget
+    // charged the scan. No elements, no scan: same result.
+    const s64 rows = RepeatElementCount(source, snapshot);
+    if (rows <= 0 || count >= limit) {
+        return count;
+    }
     // List fields hold "{i}" rarely: look once per template, not per element.
     const auto has_index = [](const std::string& s) { return s.find("{i") != std::string::npos; };
     const bool names_indexed = std::ranges::any_of(source.src_names, has_index);
@@ -61,8 +170,36 @@ size_t ExpandTemplateInto(const Page& page, const Widget& source, const StateSna
         source.view_default != nullptr &&
         (has_index(source.view_default->zoom_bind) || has_index(source.view_default->cx_bind) ||
          has_index(source.view_default->cy_bind) || has_index(source.view_default->reset_bind));
+    // r174 (05-8): position buscaba x_bind/y_bind en el
+    // snapshot (hash del nombre entero) por clon aunque
+    // el bind no llevara «{i» y el resultado fuera el
+    // mismo para todos (rect base y bind del template);
+    // eje sin índice, una vez. Misma colocación.
+    const bool x_indexed = has_index(source.x_bind);
+    const bool y_indexed = has_index(source.y_bind);
+    const s32 pos_x = x_indexed ? 0
+                                : ResolveBindOffset(source.rect[0], source.x_bind,
+                                                    source.x_scale, snapshot);
+    const s32 pos_y = y_indexed ? 0
+                                : ResolveBindOffset(source.rect[1], source.y_bind,
+                                                    source.y_scale, snapshot);
+    const auto position = [&](Widget& widget) {
+        widget.rect[0] = x_indexed ? ResolveBindOffset(widget.rect[0], widget.x_bind,
+                                                       widget.x_scale, snapshot)
+                                   : pos_x;
+        widget.rect[1] = y_indexed ? ResolveBindOffset(widget.rect[1], widget.y_bind,
+                                                       widget.y_scale, snapshot)
+                                   : pos_y;
+    };
+    // r174 (05-7): con pack, hide_bind se copiaba entero
+    // y se buscaba en el snapshot por elemento aunque
+    // no llevara «{i» y la puerta fuera la misma para
+    // todos; sin índice, una vez. Mismo descarte.
+    const bool hide_indexed = has_index(source.hide_bind);
+    const s64 hide_value = source.pack && !source.hide_bind.empty() && !hide_indexed
+                               ? snapshot.GetInt(source.hide_bind)
+                               : 0;
     {
-        const s64 rows = RepeatElementCount(source, snapshot);
         // Scrolled list: only the cells whose rows show through the region's rect are built, at
         // the region's offset. A template naming an unknown region expands as before.
         const ScrollRegion* const region =
@@ -114,12 +251,27 @@ size_t ExpandTemplateInto(const Page& page, const Widget& source, const StateSna
         // calcula en s64 y se satura al mismo +-(1 << 29) que RepeatTemplateUnionRect
         // (mod_redraw.cpp); con el ancho capado a 1<<20, los rect[0] + rect[2] de después
         // quedan bajo 2^30.
-        const auto place_repeat = [&source, region, scroll_offset_x, scroll_offset](
-                                      Widget& clone, s64 cell) {
+        // r170 (05-6): cell%cols y cell/cols por clon; las
+        // celdas construidas crecen, así que columna/fila
+        // avanzan de una en una y solo un salto (pack/scroll)
+        // recalcula el divmod. Misma colocación.
+        s64 last_cell = -2, cell_col = 0, cell_row = 0; // -2: la celda 0 recalcula
+        const auto place_repeat = [&source, region, scroll_offset_x, scroll_offset, &last_cell,
+                                   &cell_col, &cell_row](Widget& clone, s64 cell) {
             s64 dx = 0, dy = 0;
             if (source.repeat_cols > 0) {
-                dx = cell % source.repeat_cols * source.repeat_dx;
-                dy = cell / source.repeat_cols * source.repeat_row_dy;
+                if (cell == last_cell + 1) {
+                    if (++cell_col == source.repeat_cols) {
+                        cell_col = 0;
+                        ++cell_row;
+                    }
+                } else {
+                    cell_col = cell % source.repeat_cols;
+                    cell_row = cell / source.repeat_cols;
+                }
+                last_cell = cell;
+                dx = cell_col * source.repeat_dx;
+                dy = cell_row * source.repeat_row_dy;
             } else {
                 dx = cell * source.repeat_dx;
                 dy = cell * source.repeat_dy;
@@ -135,50 +287,122 @@ size_t ExpandTemplateInto(const Page& page, const Widget& source, const StateSna
                 static_cast<s32>(std::clamp<s64>(clone.rect[1] + dy, -kLimit, kLimit));
         };
         s64 placed = 0; // grid position after packing out the skipped elements
+        // r149 (05-3) + r150 (05-1/05-2/05-3): see ExpansionBudget.
+        ExpansionBudget own_budget;
+        ExpansionBudget& copy_budget = budget != nullptr ? *budget : own_budget;
+        const auto [copy_entries, copy_bytes] =
+            WidgetCopyCost(source, copy_budget.entries, copy_budget.bytes);
         // Without packing, element i sits in cell i: jump straight to the first visible one.
         const s64 start = region != nullptr && !source.pack ? cell_first : 0;
         for (s64 i = start; i < rows; ++i) {
+            // r146 (05-1): presupuesto total de elementos de
+            // la página (el parseo ya acota la suma de
+            // repeat; esto cubre un manifiesto construido
+            // por otra vía).
+            if (count >= limit) {
+                break;
+            }
             if (region != nullptr && !source.pack && i >= cell_end) {
                 break;
             }
             std::string index; // std::to_string(i), made on first use
+            // r174 (05-9): «{i+N}» repetido en un campo (o
+            // en los 51 de un clon) pagaba to_string por
+            // ocurrencia; el último desplazamiento, una
+            // vez por elemento. Mismo texto sustituido.
+            char offset_sign = 0;
+            s64 offset_k = 0;
+            std::string offset_text;
             // "{i}" is the element index; "{i+N}" / "{i-N}" the index offset by a constant (a
             // payload that encodes a tab as well: "{i+1000}").
-            const auto substitute = [&index, i](std::string& field) {
-                for (size_t at = field.find("{i"); at != std::string::npos;
-                     at = field.find("{i", at)) {
+            // r147 (05-3): replace en bucle desplazaba la
+            // cola por ocurrencia (y el find('}') de una
+            // expresión inválida reescaneaba el resto):
+            // campo artesanal de «{i}{i}...» era cuadrático
+            // en su longitud ya en un clon. Una pasada que
+            // construye la salida, con la misma semántica:
+            // {i} y {i+N}/{i-N} de 1 a 15 dígitos se
+            // sustituyen, lo inválido queda intacto y la
+            // búsqueda sigue tras «{i», lo insertado no se
+            // reescanea.
+            const auto substitute = [&](std::string& field) {
+                // r170 (05-5): el find de guarda y el primero
+                // del bucle escaneaban el mismo prefijo dos
+                // veces por campo y clon (51 campos); una vez.
+                size_t at = field.find("{i");
+                if (at == std::string::npos) {
+                    return;
+                }
+                std::string out;
+                out.reserve(field.size());
+                size_t pos = 0;
+                while (true) {
+                    if (at == std::string::npos) {
+                        out.append(field, pos, std::string::npos);
+                        break;
+                    }
+                    out.append(field, pos, at - pos);
                     if (at + 2 < field.size() && field[at + 2] == '}') {
                         if (index.empty()) {
                             index = std::to_string(i);
                         }
-                        field.replace(at, 3, index);
-                        at += index.size();
+                        out += index;
+                        pos = at + 3;
+                        at = field.find("{i", pos);
+                        if (at == std::string::npos) {
+                            out.append(field, pos, std::string::npos);
+                            break;
+                        }
                         continue;
                     }
-                    const size_t close = field.find('}', at + 2);
                     const char sign = at + 2 < field.size() ? field[at + 2] : '\0';
-                    if (close == std::string::npos || (sign != '+' && sign != '-') ||
-                        close == at + 3 ||
-                        !std::all_of(field.begin() + static_cast<std::ptrdiff_t>(at + 3),
-                                     field.begin() + static_cast<std::ptrdiff_t>(close),
-                                     [](char c) { return c >= '0' && c <= '9'; }) ||
-                        close - at - 3 > 15) {
-                        at += 2; // not an index expression: leave it alone
+                    size_t digits = 0;
+                    s64 k = 0;
+                    if (sign == '+' || sign == '-') {
+                        while (at + 3 + digits < field.size() &&
+                               field[at + 3 + digits] >= '0' &&
+                               field[at + 3 + digits] <= '9' && digits < 16) {
+                            k = k * 10 + (field[at + 3 + digits] - '0');
+                            ++digits;
+                        }
+                    }
+                    if ((sign != '+' && sign != '-') || digits == 0 || digits > 15 ||
+                        at + 3 + digits >= field.size() ||
+                        field[at + 3 + digits] != '}') {
+                        out.append(field, at, 2); // no es expresión: intacto
+                        pos = at + 2;
+                        at = field.find("{i", pos);
+                        if (at == std::string::npos) {
+                            out.append(field, pos, std::string::npos);
+                            break;
+                        }
                         continue;
                     }
-                    const s64 k = std::stoll(field.substr(at + 3, close - at - 3));
-                    const std::string value = std::to_string(sign == '+' ? i + k : i - k);
-                    field.replace(at, close - at + 1, value);
-                    at += value.size();
+                    if (sign != offset_sign || k != offset_k) {
+                        offset_sign = sign;
+                        offset_k = k;
+                        offset_text = std::to_string(sign == '+' ? i + k : i - k);
+                    }
+                    out += offset_text; // r174 (05-9)
+                    pos = at + 3 + digits + 1;
+                    at = field.find("{i", pos);
+                    if (at == std::string::npos) {
+                        out.append(field, pos, std::string::npos);
+                        break;
+                    }
                 }
+                field = std::move(out);
             };
             // Packing: drop elements whose gate fails so the grid closes up. The gate is read on
             // the per-element hide_bind (with {i} substituted), using the same keep-range rules as
             // draw.
             if (source.pack && !source.hide_bind.empty()) {
-                std::string hb = source.hide_bind;
-                substitute(hb);
-                const s64 gv = snapshot.GetInt(hb);
+                s64 gv = hide_value; // r174 (05-7)
+                if (hide_indexed) {
+                    std::string hb = source.hide_bind;
+                    substitute(hb);
+                    gv = snapshot.GetInt(hb);
+                }
                 const s64 kmin = source.keep_min_i ? i + source.keep_min : source.keep_min;
                 const s64 kmax = source.keep_max_i ? i + source.keep_max : source.keep_max;
                 if (gv < kmin || gv > kmax || (source.hide_eq_on && gv == source.hide_eq)) {
@@ -213,6 +437,9 @@ size_t ExpandTemplateInto(const Page& page, const Widget& source, const StateSna
                     continue;
                 }
                 (*slot_index)[count] = i;
+            }
+            if (!copy_budget.Charge(copy_entries, copy_bytes)) {
+                break;
             }
             ++count;
             clone = source;
@@ -457,13 +684,22 @@ size_t ExpandRepeatTemplateInto(const Page& page, const Widget& source,
 
 size_t ExpandWidgetsInto(const Page& page, const StateSnapshot& snapshot,
                          std::vector<Widget>& slots) {
+    constexpr size_t kMaxExpandedPerPage = 262144; // r146 (05-1)
     // Expand repeating widgets first: one definition per row, drawn once per element. Doing it
     // here rather than in the draw switch keeps every widget type repeatable for free.
     ScrollMemo memo;
     memo.Reset(page.scrolls.size());
+    ExpansionBudget budget; // r150 (05-2): one budget for the page
     size_t count = 0;
     for (const auto& source : page.widgets) {
+        if (count >= kMaxExpandedPerPage) {
+            break;
+        }
         if (source.repeat <= 0) {
+            const auto [e, b] = WidgetCopyCost(source, budget.entries, budget.bytes);
+            if (!budget.Charge(e, b)) {
+                continue; // r150 (05-2): partial, see ExpansionBudget
+            }
             Widget& w = count < slots.size() ? slots[count] : slots.emplace_back();
             ++count;
             w = source;
@@ -472,26 +708,37 @@ size_t ExpandWidgetsInto(const Page& page, const StateSnapshot& snapshot,
             ApplyAutoWidth(w, snapshot);
             continue;
         }
-        count = ExpandTemplateInto(page, source, snapshot, slots, count, &memo);
+        count = ExpandTemplateInto(page, source, snapshot, slots, count, &memo, nullptr,
+                                   kMaxExpandedPerPage, &budget);
     }
     return count;
 }
 
 void ExpandWidgetRefsInto(const Page& page, const StateSnapshot& snapshot,
                           std::vector<Widget>& slots, std::vector<const Widget*>& refs) {
+    constexpr size_t kMaxExpandedPerPage = 262144; // r146 (05-1)
     // ExpandWidgetsInto, except that a widget the expansion would copy unchanged (no repeat, no
     // x_bind/y_bind: ResolveBindOffset returns the base for an empty bind) is referenced in place.
     // Slots are filled first and referenced after, as the vector may grow while filling.
     ScrollMemo memo;
     memo.Reset(page.scrolls.size());
+    ExpansionBudget budget; // r150 (05-2): one budget for the page
     static thread_local std::vector<std::pair<const Widget*, size_t>> plan;
     plan.clear();
+    plan.reserve(std::min<size_t>(page.widgets.size(), 1024)); // r180 (05-3): solo entran los que el presupuesto deja
     size_t count = 0;
     for (const auto& source : page.widgets) {
+        if (count >= kMaxExpandedPerPage) {
+            break;
+        }
         if (source.repeat <= 0) {
             if (source.x_bind.empty() && source.y_bind.empty() && !source.auto_w) {
                 plan.emplace_back(&source, 0);
                 continue;
+            }
+            const auto [e, b] = WidgetCopyCost(source, budget.entries, budget.bytes);
+            if (!budget.Charge(e, b)) {
+                continue; // r150 (05-2): partial, see ExpansionBudget
             }
             Widget& w = count < slots.size() ? slots[count] : slots.emplace_back();
             w = source;
@@ -502,7 +749,8 @@ void ExpandWidgetRefsInto(const Page& page, const StateSnapshot& snapshot,
             continue;
         }
         const size_t before = count;
-        count = ExpandTemplateInto(page, source, snapshot, slots, count, &memo);
+        count = ExpandTemplateInto(page, source, snapshot, slots, count, &memo, nullptr,
+                                   kMaxExpandedPerPage, &budget);
         for (size_t k = before; k < count; ++k) {
             plan.emplace_back(nullptr, k);
         }
@@ -516,7 +764,9 @@ void ExpandWidgetRefsInto(const Page& page, const StateSnapshot& snapshot,
 
 std::vector<Widget> ExpandWidgets(const Page& page, const StateSnapshot& snapshot) {
     std::vector<Widget> expanded;
-    expanded.reserve(page.widgets.size());
+    // r180 (05-3): reservaba un Widget por widget de la
+    // pagina aunque la expansion deje un subconjunto.
+    expanded.reserve(std::min<size_t>(page.widgets.size(), 1024));
     expanded.resize(ExpandWidgetsInto(page, snapshot, expanded));
     return expanded;
 }
@@ -535,16 +785,22 @@ bool InScrollClip(const Widget& w, s32 x, s32 y) {
 std::string HitTest(const Page& page, const StateSnapshot& snapshot, s32 x, s32 y) {
     // Later widgets are drawn on top, so search back to front. A widget the page currently hides
     // is not tappable either.
-    const std::vector<Widget> expanded = ExpandWidgets(page, snapshot);
-    for (auto it = expanded.rbegin(); it != expanded.rend(); ++it) {
-        if (it->on_tap.empty() || WidgetHidden(*it, snapshot) || !InScrollClip(*it, x, y)) {
+    // r170 (05-7): ExpandWidgets asignaba el vector y copiaba
+    // cada Widget (con sus strings) en cada toque; slots
+    // reutilizados como en el redibujo (sin reentrada:
+    // WidgetHidden no llama a HitTest). Misma expansión.
+    static thread_local std::vector<Widget> slots;
+    const size_t count = ExpandWidgetsInto(page, snapshot, slots);
+    for (size_t idx = count; idx-- > 0;) {
+        const Widget& w = slots[idx];
+        if (w.on_tap.empty() || WidgetHidden(w, snapshot) || !InScrollClip(w, x, y)) {
             continue;
         }
-        const s32 wx = it->rect[0];
-        const s32 wy = it->rect[1];
-        if (x >= wx && s64{x} < s64{wx} + it->rect[2] && y >= wy &&
-            s64{y} < s64{wy} + it->rect[3]) { // r89: s64 edges, as InScrollClip
-            return it->on_tap;
+        const s32 wx = w.rect[0];
+        const s32 wy = w.rect[1];
+        if (x >= wx && s64{x} < s64{wx} + w.rect[2] && y >= wy &&
+            s64{y} < s64{wy} + w.rect[3]) { // r89: s64 edges, as InScrollClip
+            return w.on_tap;
         }
     }
     return {};
@@ -610,7 +866,10 @@ std::optional<s64> WidgetPayload(const Widget& widget, const StateSnapshot& snap
         return std::nullopt;
     }
     if (text.front() == '$') {
-        const std::string key{text.substr(1)};
+        // r176 (05-9): la clave se copiaba entera por llamada
+        // (render/input); buffer reutilizado, misma clave.
+        static thread_local std::string key;
+        key.assign(text.substr(1));
         if (const auto it = snapshot.ints.find(key); it != snapshot.ints.end()) {
             return it->second;
         }
@@ -623,15 +882,51 @@ std::optional<s64> WidgetPayload(const Widget& widget, const StateSnapshot& snap
         }
         return std::nullopt;
     }
-    const std::string owned{text};
-    const size_t sign = owned.front() == '-' || owned.front() == '+' ? 1 : 0;
-    const bool hex = owned.compare(sign, 2, "0x") == 0 || owned.compare(sign, 2, "0X") == 0;
-    char* end = nullptr;
-    const long long value = std::strtoll(owned.c_str(), &end, hex ? 16 : 10);
-    if (end == owned.c_str() || *end != '\0') {
+    // r176 (05-9): el numero se copiaba entero a un string solo
+    // para strtoll; parseo sobre la vista con la misma
+    // semantica (texto ya recortado): signo, 0x hex o decimal,
+    // todo consumido y desbordamiento = nullopt como el
+    // ERANGE de r120.
+    size_t pos = 0;
+    bool negative = false;
+    if (text[pos] == '+' || text[pos] == '-') {
+        negative = text[pos] == '-';
+        ++pos;
+    }
+    unsigned base = 10;
+    if (pos + 2 <= text.size() && text[pos] == '0' &&
+        (text[pos + 1] == 'x' || text[pos + 1] == 'X')) {
+        base = 16;
+        pos += 2;
+    }
+    if (pos >= text.size()) {
         return std::nullopt;
     }
-    return static_cast<s64>(value);
+    const unsigned long long limit =
+        negative ? static_cast<unsigned long long>(std::numeric_limits<s64>::max()) + 1ULL
+                 : static_cast<unsigned long long>(std::numeric_limits<s64>::max());
+    unsigned long long magnitude = 0;
+    for (; pos < text.size(); ++pos) {
+        const char c = text[pos];
+        unsigned digit;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<unsigned>(c - '0');
+        } else if (base == 16 && c >= 'a' && c <= 'f') {
+            digit = static_cast<unsigned>(c - 'a') + 10;
+        } else if (base == 16 && c >= 'A' && c <= 'F') {
+            digit = static_cast<unsigned>(c - 'A') + 10;
+        } else {
+            return std::nullopt;
+        }
+        if (digit >= base || magnitude > (limit - digit) / base) {
+            return std::nullopt;
+        }
+        magnitude = magnitude * base + digit;
+    }
+    if (!negative) {
+        return static_cast<s64>(magnitude);
+    }
+    return magnitude == limit ? std::numeric_limits<s64>::min() : -static_cast<s64>(magnitude);
 }
 
 } // namespace Core::Mods

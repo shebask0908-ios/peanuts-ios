@@ -115,6 +115,7 @@ typedef struct {
 static int md_input_count(const mdec_t *d) {
     return d->type == MD_TYPE_AVC && d->mode == MD_MODE_CPU ? MD_NIN_AVC : MD_NIN;
 }
+static int md_out_put(const void *dst, const void *src, size_t n) { return dst && !plat_mem_write((uint64_t)(uintptr_t)dst, src, n); }   /* r131 (04-5): outs guest en sitio (el gemelo peanuts lo cerro en r119) */
 static int md_out_limit(const mdec_t *d) { return d->nout_cli ? d->nout_cli : d->nout; }
 static int md_out_can_signal(const mdec_t *d) { return d->noutq && (!d->nout_cli || d->ncli < d->nout_cli); }
 static int md_out_slot_locked(const mdec_t *d, int i, int allow_last) {
@@ -402,25 +403,35 @@ static void md32_set(uint32_t tok, mdec_t *d) {
     if (i < MD32_MAX) g_md32[i] = d;
     pthread_mutex_unlock(&g_md32_mu);
 }
+/* r124 (04-5): self es guest y se leia/escribia en sitio (self[1],
+ * memcpy de la primera palabra): un self al borde de pagina o sin
+ * mapear tumbaba el host en vez de devolver el fallo del SDK, y la
+ * tabla g_md32 se leia sin su mutex frente a md32_set/clear. */
+static int md_self_read(void *self, uint64_t words[2]) {
+    return self && !plat_mem_read((uint64_t)(uintptr_t)self, words, g_is_arm32 ? sizeof(uint64_t) : 2 * sizeof(uint64_t));
+}
+static int md_self_write(void *self, const uint64_t words[2]) {
+    return self && !plat_mem_write((uint64_t)(uintptr_t)self, words, g_is_arm32 ? sizeof(uint64_t) : 2 * sizeof(uint64_t));
+}
 static mdec_t *md_of(void *self) {
-    if (!self) return NULL;
-    if (!g_is_arm32) return (mdec_t *)((void **)self)[1];
-    uint64_t w0 = 0;
-    memcpy(&w0, self, sizeof w0);
-    uint32_t tok = (uint32_t)(w0 >> 32);
+    uint64_t words[2] = {0, 0};
+    if (!md_self_read(self, words)) return NULL;
+    if (!g_is_arm32) return (mdec_t *)(uintptr_t)words[1];
+    uint32_t tok = (uint32_t)(words[0] >> 32);
     if ((tok & 0xFF000000u) != MD32_TAG) return NULL;
     uint32_t i = (tok & 0x00FFFFFFu) - 1u;
+    pthread_mutex_lock(&g_md32_mu);
     mdec_t *d = i < MD32_MAX ? g_md32[i] : NULL;
+    pthread_mutex_unlock(&g_md32_mu);
     return d == MD32_RESERVED ? NULL : d;
 }
 static void md_clear_self(void *self) {
-    if (!self) return;
-    if (!g_is_arm32) { ((void **)self)[1] = NULL; return; }
-    uint64_t w0 = 0;
-    memcpy(&w0, self, sizeof w0);
-    uint32_t tok = (uint32_t)(w0 >> 32);
-    w0 &= 0xFFFFFFFFull;
-    memcpy(self, &w0, sizeof w0);
+    uint64_t words[2] = {0, 0};
+    if (!md_self_read(self, words)) return;
+    if (!g_is_arm32) { words[1] = 0; (void)md_self_write(self, words); return; }
+    uint32_t tok = (uint32_t)(words[0] >> 32);
+    words[0] &= 0xFFFFFFFFull;
+    (void)md_self_write(self, words);
     if ((tok & 0xFF000000u) == MD32_TAG) {
         uint32_t i = (tok & 0x00FFFFFFu) - 1u;
         if (i < MD32_MAX) { pthread_mutex_lock(&g_md32_mu); g_md32[i] = NULL; pthread_mutex_unlock(&g_md32_mu); }
@@ -510,7 +521,7 @@ static struct { void *d; int ev; uint64_t due; } g_dfq[64]; static int g_ndfq, g
 static void md_defer_body(void *arg);
 static void md_defer_at(void *d, int ev, uint64_t due) {
     dm_host_lock(&g_dfmu);
-    if (!g_dfthr) { g_dfthr = 1; dm_guest_thread_spawn(md_defer_body, NULL, 16, 64 << 10); }
+    if (!g_dfthr) g_dfthr = dm_guest_thread_spawn(md_defer_body, NULL, 16, 64 << 10) != NULL;   /* r145 (04-8): si el spawn falla se reintenta al siguiente diferido, no queda marcado sin hilo */
     for (int i = 0; i < g_ndfq; i++) if (g_dfq[i].d == d && g_dfq[i].ev == ev && g_dfq[i].due <= due) { pthread_mutex_unlock(&g_dfmu); return; }   // already due by then
     if (g_ndfq < 64) g_dfq[g_ndfq++] = (__typeof__(g_dfq[0])){d, ev, due};
     else LOG("[RED] movie: deferred event queue full, dropping one");
@@ -545,7 +556,30 @@ static void md_defer_body(void *arg) {
     }
 }
 // log the first 12 calls one by one, then every 2^k-th (DM_MOVIE_TRACE=1: every call, with the calling thread and the decoder: Unity drives a movie's audio and video decoders from one thread)
-static int md_trace_all(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_MOVIE_TRACE"); on = e && *e && strcmp(e, "0"); } return on; }   /* r21: =0 apaga */
+/* r141 (04-4): "false"/basura encendian el trace de cada llamada,
+ * " 1" de env.txt tambien por presencia, y el static pelado era una
+ * carrera entre decodificadores. Bool exacto con recorte, atomico;
+ * basura en rojo una vez y apagado (el defecto). */
+static int md_env_bool(const char *name, int dflt, _Atomic int *cache) {
+    int v = atomic_load_explicit(cache, memory_order_acquire);
+    if (v >= 0) return v;
+    const char *e = getenv(name);
+    if (e) { while (*e == ' ' || *e == '\t') e++; }
+    size_t n = e ? strlen(e) : 0;
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    int nv = dflt;
+    if (n == 1 && e[0] == '1') nv = 1;
+    else if (n == 4 && !strncmp(e, "true", 4)) nv = 1;
+    else if (n == 2 && !strncmp(e, "on", 2)) nv = 1;
+    else if (n == 1 && e[0] == '0') nv = 0;
+    else if (n == 5 && !strncmp(e, "false", 5)) nv = 0;
+    else if (n == 3 && !strncmp(e, "off", 3)) nv = 0;
+    else if (n) LOG("[RED] %s: not a boolean (want 1/true/on or 0/false/off); using %s", name, dflt ? "on" : "off");
+    int exp = -1;
+    if (atomic_compare_exchange_strong_explicit(cache, &exp, nv, memory_order_acq_rel, memory_order_acquire)) return nv;
+    return exp;
+}
+static int md_trace_all(void) { static _Atomic int on = -1; return md_env_bool("DM_MOVIE_TRACE", 0, &on); }
 #define MD_TRACE(d, slot, fmt, ...) do { unsigned long n_ = ++(d)->ncall[slot]; if (md_trace_all()) LOG("[movie] [%p] [%p] " fmt, (void *)pthread_self(), (void *)(d), ##__VA_ARGS__); \
                                          else if (n_ <= 12 || !(n_ & (n_ - 1))) LOG("[movie] " fmt, ##__VA_ARGS__); } while (0)
 
@@ -834,11 +868,11 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
 static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
-void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
+void dm_host_helper_qos(plat_qos_t q);   /* r207 (04-4): idem hle_audio.c */   // hle_thread.c
 static void *md_worker(void *arg) {
     mdec_t *d = arg;
     pthread_setname_np("dm movie decoder");
-    dm_host_helper_qos(QOS_CLASS_USER_INITIATED);   // under DM_QOS_MAP: decodes ahead of playback, not on the frame's critical path
+    dm_host_helper_qos(PLAT_QOS_USER_INITIATED);   // under DM_QOS_MAP: decodes ahead of playback, not on the frame's critical path
     dm_host_mutex_lock(&d->wmu);
     for (;;) {
         while (d->job == MDJ_NONE) pthread_cond_wait(&d->wcv, &d->wmu);
@@ -971,14 +1005,17 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
      * impl anterior (hilos y buffers) y en 32-bit consumía un slot
      * por vez. Solo si la vtable es la nuestra: memoria fresca del
      * guest no se interpreta como decoder. */
-    if ((g_is_arm32 ? ((uint32_t *)self)[0] == arm32_addr(vt) : ((void **)self)[0] == vt) && md_of(self)) md_free(self);
-    if (g_is_arm32) { ((uint32_t *)self)[0] = arm32_addr(vt); ((uint32_t *)self)[1] = 0; }
-    else { ((void **)self)[0] = vt; ((void **)self)[1] = NULL; }
+    uint64_t self_words[2] = {0, 0};
+    if (!md_self_read(self, self_words)) { LOG("[RED] movie: decoder self %p is not readable whole; every method returns failure", self); return; }   /* r124 (04-5) */
+    if ((g_is_arm32 ? (uint32_t)self_words[0] == arm32_addr(vt) : (void *)(uintptr_t)self_words[0] == vt) && md_of(self)) md_free(self);
+    self_words[0] = g_is_arm32 ? arm32_addr(vt) : (uint64_t)(uintptr_t)vt;
+    self_words[1] = 0;
+    if (!md_self_write(self, self_words)) { LOG("[RED] movie: decoder self %p is not writable whole; every method returns failure", self); return; }   /* r124 (04-5) */
     // Only video (AVC / VP8 / VP9 = 1..3): NV12 output (Engage's Unity, CPU buffers), or RGBA output into the client's NVN texture (mode 2: Metroid Dread's VP9, Monster Hunter Rise's AVC);
     // anything else (audio) keeps a null impl and every method returns the SDK's failure code. VP8 / VP9 use libvpx, AVC uses VideoToolbox (hle_movie_avc.c)
     // Audio: Vorbis to PCM16 (Link's Awakening's movies carry a Vorbis track; without a decoder the SDK's player plays them silent), AAC to PCM16 with AudioToolbox (Monster Hunter Rise)
-    int audio = (type == MD_TYPE_VORBIS || type == MD_TYPE_AAC) && fmt == MD_FMT_PCM16;
-    if (!audio && (type < 1 || type > 3 || (fmt != MD_FMT_NV12 && !(fmt == MD_FMT_ABGR && mode == MD_MODE_TEX)))) { LOG("[RED] movie: decoder type %d output %d mode %d not supported by the host, every method returns failure", type, fmt, mode); return; }
+    int audio = (type == MD_TYPE_VORBIS || type == MD_TYPE_AAC) && fmt == MD_FMT_PCM16 && mode == 1;   /* r206 (04-2): audio solo en modo CPU (1); un modo inventado se aceptaba y salia como CPU */
+    if (!audio && (type < 1 || type > 3 || (mode != 1 && mode != MD_MODE_TEX) || (fmt != MD_FMT_NV12 && !(fmt == MD_FMT_ABGR && mode == MD_MODE_TEX))))   /* r206 (04-2): modos 1 CPU / 2 textura; otro valor caia a CPU en silencio */ { LOG("[RED] movie: decoder type %d output %d mode %d not supported by the host, every method returns failure", type, fmt, mode); return; }
     if (atomic_fetch_add_explicit(&g_md_n, 1, memory_order_acq_rel) >= MD_MAX) {
         atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
         LOG("[RED] movie: too many concurrent decoders (%d), this one returns failure", MD_MAX); return;
@@ -1047,8 +1084,8 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
         atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
         return;
     }
-    if (g_is_arm32) { ((uint32_t *)self)[1] = md32_tok; md32_set(md32_tok, d); }
-    else ((void **)self)[1] = d;
+    if (g_is_arm32) { self_words[0] = (uint64_t)arm32_addr(vt) | (uint64_t)md32_tok << 32; if (!md_self_write(self, self_words)) { LOG("[RED] movie: decoder self %p stopped being writable; every method returns failure", self); md32_set(md32_tok, NULL); return; } md32_set(md32_tok, d); }   /* r124 (04-5) */
+    else { self_words[1] = (uint64_t)(uintptr_t)d; if (!md_self_write(self, self_words)) { LOG("[RED] movie: decoder self %p stopped being writable; every method returns failure", self); return; } }
     LOG("[movie] decoder %p: type %d output %d mode %d priority %d", (void *)self, type, fmt, mode, prio);
 }
 // SDK 4's constructor has no priority argument (Dark Souls Remastered, NintendoSDK_movie 4.5.0). Without this take-over the SDK built its own decoder and the host's Configure read it as a host one (a call through a null pointer)
@@ -1218,8 +1255,10 @@ HLE_FORCE("_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_", "movie decoder: ac
     if (!idx || !left) return 0x100b;
     // No input indices after Stop (as with MediaCodec): Metroid Dread's "input available" handler (main+0x222f14) posts the decoder wrapper object to the player manager's message queue once it gets an index;
     // after Stop returned every input index, a late input event could still get one, the wrapper was destroyed afterwards, and the worker thread (main+0x223bd4) read the freed object and crashed
+    int hidx = -1, hleft = 0;   /* r131 (04-5): outs probados antes de consumir el indice */
+    if (!md_out_put(idx, &hidx, sizeof hidx) || !md_out_put(left, &hleft, sizeof hleft)) return 0x100b;
     dm_host_mutex_lock(&d->mu);
-    int r = MD_NO_INPUT; *idx = -1; *left = 0;
+    int r = MD_NO_INPUT;
     // An input the client held across a flush (md_reset) is not handed out again for MD_STALE_NS unless the client sends it first: handing it out while the client still meant to send
     // it gave the client one buffer twice (a packet dropped as sent twice, VideoToolbox -12909). A client that abandons it gets it back after that time instead of losing a buffer
     // No input after an end-of-stream packet until Flush / Stop either, as with MediaCodec, which movie::Decoder wraps (ACodec keeps the input buffers once the input port saw EOS).
@@ -1229,14 +1268,15 @@ HLE_FORCE("_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_", "movie decoder: ac
     for (int j = 0; j < d->ninfree && k < 0; j++) { int x = d->infree[j]; if (!d->instale[x] || now - d->instale[x] >= MD_STALE_NS) k = j; }
     if (d->in_eos) k = -1;
     if (k >= 0 && d->started) {
-        *idx = d->infree[k]; memmove(d->infree + k, d->infree + k + 1, (size_t)(--d->ninfree - k) * sizeof *d->infree); *left = d->ninfree; r = 0;
-        d->inown[*idx] = 1; d->instale[*idx] = 0;
+        hidx = d->infree[k]; memmove(d->infree + k, d->infree + k + 1, (size_t)(--d->ninfree - k) * sizeof *d->infree); hleft = d->ninfree; r = 0;
+        d->inown[hidx] = 1; d->instale[hidx] = 0;
     } else if (d->ninfree && d->started && !d->in_eos) {   // only withheld inputs are free: announce input when the first of them comes back
         wake = UINT64_MAX; for (int j = 0; j < d->ninfree; j++) { uint64_t t = d->instale[d->infree[j]] + MD_STALE_NS; if (t < wake) wake = t; }
     }
     pthread_mutex_unlock(&d->mu);
     if (wake) md_defer_at(d, 0, wake);   // after mu: Stop takes the deferred queue's lock before mu
-    MD_TRACE(d, 6, "AcquireInputBufferIndex → %#x index %d left %d", r, *idx, *left);
+    if (!md_out_put(idx, &hidx, sizeof hidx) || !md_out_put(left, &hleft, sizeof hleft)) return 0x100b;   /* r131 (04-5) */
+    MD_TRACE(d, 6, "AcquireInputBufferIndex → %#x index %d left %d", r, hidx, hleft);
     return r;
 }
 HLE_FORCE("_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE", "movie decoder: hand out an input buffer", int, h_movie_GetIn, void *self, int i, void *buf) {
@@ -1301,8 +1341,10 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
           void *self, int *idx, int64_t *pts, uint32_t *flags, int *left) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (!idx || !pts || !flags || !left) return 0x100b;
+    int hidx = -1, hleft = 0; int64_t hpts = 0; uint32_t hflags = 0;   /* r131 (04-5) */
+    if (!md_out_put(idx, &hidx, sizeof hidx) || !md_out_put(left, &hleft, sizeof hleft) || !md_out_put(pts, &hpts, sizeof hpts) || !md_out_put(flags, &hflags, sizeof hflags)) return 0x100b;
     dm_host_mutex_lock(&d->mu);
-    int r = MD_NO_OUTPUT, queued_out = 0; *idx = -1; *left = 0;
+    int r = MD_NO_OUTPUT, queued_out = 0;
     if (d->started && md_out_can_signal(d)) {
         int out_idx = -1;
         if (d->nout_cli) {
@@ -1316,19 +1358,21 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
                 out_idx = s;
             }
             int avail = d->nout_cli ? d->nout_cli - d->ncli : d->noutq;
-            *idx = out_idx; *pts = d->out[s].pts; *flags = d->out[s].flags;
+            hidx = out_idx; hpts = d->out[s].pts; hflags = d->out[s].flags;
             queued_out = d->noutq;
-            *left = d->noutq < avail ? d->noutq : avail;
+            hleft = d->noutq < avail ? d->noutq : avail;
             d->out[s].cli = 1; r = 0;
         }
     }
     pthread_mutex_unlock(&d->mu);
+    if (!md_out_put(idx, &hidx, sizeof hidx) || !md_out_put(left, &hleft, sizeof hleft) ||
+        (!r && (!md_out_put(pts, &hpts, sizeof hpts) || !md_out_put(flags, &hflags, sizeof hflags)))) return 0x100b;   /* r131 (04-5) */
     if (!r && !MD_AUDIO(d)) {
-        dm_movie_picture(d, "nn::movie", *pts * 1000, 30, queued_out ? 0 : atomic_load_explicit(&d->dec_last, memory_order_relaxed));   // its times are in µs
+        dm_movie_picture(d, "nn::movie", hpts * 1000, 30, queued_out ? 0 : atomic_load_explicit(&d->dec_last, memory_order_relaxed));   // its times are in µs
         // Deferred notifications coalesce. A client taking one output per event still needs a wake for the rest of the batch.
-        if (*left) md_pump_ev(d, 1);
+        if (hleft) md_pump_ev(d, 1);
     }
-    if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
+    if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", hidx, (long long)hpts, hflags, hleft);
     return r;
 }
 // The rate of the PCM handed out: AAC's decoded rate (the SBR rate for HE-AAC, which may be known from the configuration before the decoder opens), else the stream's
@@ -1400,15 +1444,17 @@ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output
         // Halley's movie player allocates half that capacity for one LC frame. Keep the
         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
         // entire allocation to AudioOut, irrespective of the decoded byte count.
-        *size = MD_PCM_CAP;
+        int hsize = MD_PCM_CAP;   /* r131 (04-5) */
         if (d->type == MD_TYPE_AAC && d->ch > 0)
-            *size = (d->aac_sdk_capacity || sbr ? 4096 : 2048) * d->ch;
-        *mode = d->out_align ? d->out_align : d->mode;
-        MD_TRACE(d, 11, "GetOutputBufferSize → %d (PCM)", *size); return 0;
+            hsize = (d->aac_sdk_capacity || sbr ? 4096 : 2048) * d->ch;
+        int hmode = d->out_align ? d->out_align : d->mode;
+        if (!md_out_put(size, &hsize, sizeof hsize) || !md_out_put(mode, &hmode, sizeof hmode)) return 0x100b;
+        MD_TRACE(d, 11, "GetOutputBufferSize → %d (PCM)", hsize); return 0;
     }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
-    *size = stride * slice * 3 / 2; *mode = d->out_align ? d->out_align : d->mode;   // the SDK fills the second output with the decoder mode (SDK 3: an alignment)
-    MD_TRACE(d, 11, "GetOutputBufferSize → %d (%d×%d)", *size, w, h);
+    int hsize = stride * slice * 3 / 2, hmode = d->out_align ? d->out_align : d->mode;   // the SDK fills the second output with the decoder mode (SDK 3: an alignment)
+    if (!md_out_put(size, &hsize, sizeof hsize) || !md_out_put(mode, &hmode, sizeof hmode)) return 0x100b;   /* r131 (04-5) */
+    MD_TRACE(d, 11, "GetOutputBufferSize → %d (%d×%d)", hsize, w, h);
     return 0;
 }
 // Write one frame into the client buffer: the decoded picture, or a black frame (video range Y 16, UV 128) when there is none (an end-of-stream packet); a client texture keeps its last frame then

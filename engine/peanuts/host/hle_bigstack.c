@@ -23,21 +23,36 @@ static pthread_key_t g_bs_key;
 static pthread_once_t g_bs_once = PTHREAD_ONCE_INIT;
 static _Atomic int g_bs_ready;   // set once g_bs_key is created
 static void bs_free(void *top) { if (top) munmap((uint8_t *)top - BS_SIZE - BS_GUARD, BS_SIZE + BS_GUARD); }
-static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) die("big stack pthread_key_create"); atomic_store(&g_bs_ready, 1); }
+static _Atomic int g_bs_failed;   /* r156 (04-10) */
+static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) { atomic_store(&g_bs_failed, 1); LOG("[RED] big stack pthread_key_create failed: staying on the guest stack"); return; } atomic_store(&g_bs_ready, 1); }   /* r156 (04-10): die() en la primera llamada big-stack guest */
+
+/* r106: una implementacion que llama de vuelta a codigo guest y este
+ * entra en otra funcion big-stack volvia aqui con sp en el bloque
+ * guest y recibia el mismo top: el frame guardado del nivel exterior
+ * (sp/retorno/x19-x28 en el top) se sobrescribia y el retorno exterior
+ * saltaba al frame interior. Solo el nivel exterior cambia de pila;
+ * el interior corre en la pila guest, como sin big-stack. La salida
+ * (dm_bigstack_leave, desde el asm) libera el nivel. */
+static __thread int g_bs_depth;
+void dm_bigstack_leave(void) { g_bs_depth = 0; }
 
 // sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch)
 uintptr_t dm_bigstack_top(uintptr_t sp);
 uintptr_t dm_bigstack_top(uintptr_t sp) {
     if (!dm_guest_as_contains(sp)) return 0;
+    if (g_bs_depth) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] big stack re-entered through a guest callback: the inner call stays on the guest stack"); return 0; }
     pthread_once(&g_bs_once, bs_init);
+    if (atomic_load(&g_bs_failed)) return 0;   /* r156 (04-10): sin llave, getspecific no es valido */
     uint8_t *top = pthread_getspecific(g_bs_key);
     if (!top) {
         uint8_t *m = mmap(NULL, BS_SIZE + BS_GUARD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (m == MAP_FAILED) { LOG("[RED] big stack mapping failed, staying on the guest stack this time"); return 0; }
-        if (mprotect(m, BS_GUARD, PROT_NONE)) { munmap(m, BS_SIZE + BS_GUARD); LOG("[RED] big stack guard page failed, staying on the guest stack this time"); return 0; }   // guard page: running off the host stack itself crashes here instead of quietly corrupting another mapping
+        /* r156 (04-10): logs por llamada si el mapeo sigue fallando */
+        if (m == MAP_FAILED) { static _Atomic int said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-2): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] big stack mapping failed, staying on the guest stack this time"); return 0; }
+        if (mprotect(m, BS_GUARD, PROT_NONE)) { munmap(m, BS_SIZE + BS_GUARD); static _Atomic int said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-2): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] big stack guard page failed, staying on the guest stack this time"); return 0; }   // guard page: running off the host stack itself crashes here instead of quietly corrupting another mapping
         top = m + BS_GUARD + BS_SIZE;
-        if (pthread_setspecific(g_bs_key, top)) { munmap(m, BS_SIZE + BS_GUARD); LOG("[RED] big stack thread key failed, staying on the guest stack this time"); return 0; }   // unstored, every call would map another stack and leak it
+        if (pthread_setspecific(g_bs_key, top)) { munmap(m, BS_SIZE + BS_GUARD); static _Atomic int said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-2): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] big stack thread key failed, staying on the guest stack this time"); return 0; }   // unstored, every call would map another stack and leak it
     }
+    g_bs_depth = 1;   /* r106 */
     return (uintptr_t)top;
 }
 
@@ -90,6 +105,26 @@ __asm__(
     ".globl " PLAT_ASM_SYM(dm_bigstack_ret) "\n"
     PLAT_ASM_HIDDEN " " PLAT_ASM_SYM(dm_bigstack_ret) "\n"
     PLAT_ASM_SYM(dm_bigstack_ret) ":\n"
+    // r106: release the switch level (dm_bigstack_leave), preserving the return registers
+    "    sub sp, sp, #0x80\n"
+    "    stp x0, x1, [sp, #0x00]\n"
+    "    stp x2, x3, [sp, #0x10]\n"
+    "    stp x4, x5, [sp, #0x20]\n"
+    "    stp x6, x7, [sp, #0x30]\n"
+    "    stp d0, d1, [sp, #0x40]\n"
+    "    stp d2, d3, [sp, #0x50]\n"
+    "    stp d4, d5, [sp, #0x60]\n"
+    "    stp d6, d7, [sp, #0x70]\n"
+    "    bl " PLAT_ASM_SYM(dm_bigstack_leave) "\n"
+    "    ldp x0, x1, [sp, #0x00]\n"
+    "    ldp x2, x3, [sp, #0x10]\n"
+    "    ldp x4, x5, [sp, #0x20]\n"
+    "    ldp x6, x7, [sp, #0x30]\n"
+    "    ldp d0, d1, [sp, #0x40]\n"
+    "    ldp d2, d3, [sp, #0x50]\n"
+    "    ldp d4, d5, [sp, #0x60]\n"
+    "    ldp d6, d7, [sp, #0x70]\n"
+    "    add sp, sp, #0x80\n"
     "    ldr x9, [sp, #96]\n"   // the saved guest frame, above the 2 copied arg slots and saved x19..x28
     "    mov sp, x9\n"
     "    ldp x29, x30, [sp, #0x90]\n"
@@ -105,12 +140,13 @@ __asm__(
 void *dm_bigstack_caller(void *ra) {
     extern const char dm_bigstack_ret[];
     /* r90: sin la llave creada, pthread_getspecific(0) no es valido. */
-    void **top = ra == (void *)dm_bigstack_ret && atomic_load(&g_bs_ready) ? pthread_getspecific(g_bs_key) : NULL;   // set: a switch happened on this thread
+    void **top = ra == (void *)dm_bigstack_ret && atomic_load(&g_bs_ready) && g_bs_depth ? pthread_getspecific(g_bs_key) : NULL;   /* r119 (04-6): sin switch activo, top[-1] es rancio */
     return top ? top[-1] : ra;
 }
 
 // if cur_sp lies on this thread's switched host big stack, recover the guest sp, fp, lr and x19..x28 captured at entry (for GetThreadContext3 during a native wait)
 int dm_bigstack_guest_ctx(uintptr_t cur_sp, uint64_t *sp_out, uint64_t *fp_out, uint64_t *lr_out, uint64_t x19_28[10]) {
+    if (!g_bs_depth) return 0;   /* r119 (04-6): tras volver del switch, el frame guardado es del llamante anterior */
     if (!sp_out || !fp_out || !lr_out || !x19_28) return 0;
     if (!atomic_load(&g_bs_ready)) return 0;
     const uint64_t *top = pthread_getspecific(g_bs_key);
@@ -120,8 +156,15 @@ int dm_bigstack_guest_ctx(uintptr_t cur_sp, uint64_t *sp_out, uint64_t *fp_out, 
     uint64_t frame = top[-2];
     /* r90: frame+0x98 envolvia y la segunda comprobacion miraba abajo. */
     if (frame > UINT64_MAX - 0x98 || !dm_guest_as_contains((uintptr_t)frame) || !dm_guest_as_contains((uintptr_t)frame + 0x98)) return 0;   // the saved guest frame: a host stack the guest overwrote must not send the reader anywhere
+    /* r169 (04-1): estar dentro del bloque guest no garantiza
+     * pagina mapeada: el fp se leia en sitio y una pagina sin
+     * mapear (o desmapeada entre la comprobacion y la lectura)
+     * tumbaba el host. Copia acotada; si no aterriza, no hay
+     * contexto que recuperar. */
+    uint64_t fp;
+    if (plat_mem_read(frame + 0x90, &fp, sizeof fp)) return 0;
     *sp_out = frame + 0xa0;
-    *fp_out = *(const uint64_t *)(uintptr_t)(frame + 0x90);
+    *fp_out = fp;
     *lr_out = top[-1];
     x19_28[0] = top[-4]; x19_28[1] = top[-3];
     x19_28[2] = top[-6]; x19_28[3] = top[-5];

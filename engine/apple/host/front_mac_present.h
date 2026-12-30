@@ -9,10 +9,13 @@
 #include <math.h>   // r33: isfinite
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r196 (04-3): -std=c11 estricto no la declara sin feature macros */
+#endif
 
 // r33: atoi on a huge env value is UB (overflow); this keeps atoi's prefix reading (spaces, sign, digits, then anything) without it
 static inline int front_mac_atoi_nonzero(const char *env) {
-    if (!env) return 0;
+    if (!env || strnlen(env, 257) > 256) return 0;   /* r196 (04-3): espacios/digitos de un env enorme se escaneaban enteros por un bool (como aniso r145) */
     while (*env == ' ' || *env == '\t' || *env == '\n' || *env == '\v' || *env == '\f' || *env == '\r') env++;
     if (*env == '+' || *env == '-') env++;
     int nonzero = 0;
@@ -37,10 +40,20 @@ enum {
     FRONT_MAC_COMP_ON = 1,
 };
 
+/* r192 (04-6): los modos exactos no recortaban espacios/CRLF de
+ * env.txt: "0\r\n" no apagaba y DM_FULLSCREEN="0\r\n" encendia
+ * el fullscreen. Comparacion recortada, como el resto de lectores. */
+static inline int front_mac_env_eq(const char *env, const char *word) {
+    if (!env || !word || strnlen(env, 257) > 256) return 0;   /* r196 (04-3): idem, recorte y strlen sobre el env entero */
+    while (*env == ' ' || *env == '\t' || *env == '\r' || *env == '\n') env++;
+    size_t n = strlen(env);
+    while (n && (env[n - 1] == ' ' || env[n - 1] == '\t' || env[n - 1] == '\r' || env[n - 1] == '\n')) n--;
+    return n == strlen(word) && !strncmp(env, word, n);
+}
 static inline int front_mac_composited_mode(const char *env) {
-    if (!env || !*env || !strcmp(env, "auto")) return FRONT_MAC_COMP_AUTO;
-    if (!strcmp(env, "0")) return FRONT_MAC_COMP_OFF;
-    if (!strcmp(env, "1") || front_mac_atoi_nonzero(env)) return FRONT_MAC_COMP_ON;
+    if (!env || front_mac_env_eq(env, "") || front_mac_env_eq(env, "auto")) return FRONT_MAC_COMP_AUTO;
+    if (front_mac_env_eq(env, "0")) return FRONT_MAC_COMP_OFF;
+    if (front_mac_env_eq(env, "1") || front_mac_atoi_nonzero(env)) return FRONT_MAC_COMP_ON;
     return FRONT_MAC_COMP_AUTO;
 }
 
@@ -68,8 +81,8 @@ enum {
 };
 
 static inline int front_mac_screen_match_mode(const char *env) {
-    if (env && !strcmp(env, "0")) return FRONT_MAC_MATCH_OFF;
-    if (env && !strcmp(env, "1")) return FRONT_MAC_MATCH_FIXED;
+    if (front_mac_env_eq(env, "0")) return FRONT_MAC_MATCH_OFF;   /* r192 (04-6) */
+    if (front_mac_env_eq(env, "1")) return FRONT_MAC_MATCH_FIXED;
     return FRONT_MAC_MATCH_AUTO;
 }
 
@@ -89,13 +102,13 @@ static inline int front_mac_keep_vrr(int mode, int vrr, int want, int pick_hz, i
 enum { FRONT_MAC_TOP_OFF = 0, FRONT_MAC_TOP_FLOAT = 1, FRONT_MAC_TOP_SPACES = 2 };
 
 static inline int front_mac_window_top(const char *env) {
-    if (!env || !*env) return FRONT_MAC_TOP_OFF;
-    if (!strcmp(env, "spaces")) return FRONT_MAC_TOP_SPACES;
+    if (!env || front_mac_env_eq(env, "")) return FRONT_MAC_TOP_OFF;   /* r192 (04-6) */
+    if (front_mac_env_eq(env, "spaces")) return FRONT_MAC_TOP_SPACES;
     return front_mac_atoi_nonzero(env) ? FRONT_MAC_TOP_FLOAT : FRONT_MAC_TOP_OFF;
 }
 
 static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
-    return window_top != FRONT_MAC_TOP_SPACES && fs_env && *fs_env && strcmp(fs_env, "0") != 0;   // r33: an empty DM_FULLSCREEN turned fullscreen on
+    return window_top != FRONT_MAC_TOP_SPACES && fs_env && !front_mac_env_eq(fs_env, "") && !front_mac_env_eq(fs_env, "0");   // r33: an empty DM_FULLSCREEN turned fullscreen on; r192 (04-6): "0\r\n" tambien
 }
 
 // Dedicated Metal 4 present queue policy (nvn_mtl.m DM_PRESENT_QUEUE, GitHub issue #2362):
@@ -114,11 +127,11 @@ enum {
 };
 
 static inline int front_mac_present_queue_mode(const char *env, int is_osx) {
-    if (!env || !*env) return is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF;
-    if (!strcmp(env, "auto")) return FRONT_MAC_PQ_AUTO;
-    if (!strcmp(env, "ab")) return FRONT_MAC_PQ_AB;   // r33: "abjunk" took the A/B path
-    if (!strcmp(env, "0")) return FRONT_MAC_PQ_OFF;
-    if (!strcmp(env, "1") || front_mac_atoi_nonzero(env)) return FRONT_MAC_PQ_ON;
+    if (!env || front_mac_env_eq(env, "")) return is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF;   /* r192 (04-6) */
+    if (front_mac_env_eq(env, "auto")) return FRONT_MAC_PQ_AUTO;
+    if (front_mac_env_eq(env, "ab")) return FRONT_MAC_PQ_AB;   // r33: "abjunk" took the A/B path
+    if (front_mac_env_eq(env, "0")) return FRONT_MAC_PQ_OFF;
+    if (front_mac_env_eq(env, "1") || front_mac_atoi_nonzero(env)) return FRONT_MAC_PQ_ON;
     return is_osx ? FRONT_MAC_PQ_AUTO : FRONT_MAC_PQ_OFF;
 }
 

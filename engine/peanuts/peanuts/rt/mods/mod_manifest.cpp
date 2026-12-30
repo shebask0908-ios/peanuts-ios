@@ -27,9 +27,21 @@
 #include <cctype>
 #include <cmath>
 #include <format>
+#include <exception> // r126 (05-6): std::exception below
 #include <limits>
+#include <memory> // r126 (05-6): std::shared_ptr/make_shared below
+#include <mutex> // r126 (05-6): std::scoped_lock below
+#include <optional> // r126 (05-6): std::optional/nullopt below
+#include <ranges> // r126 (05-6): std::ranges below
+#include <string> // r126 (05-6): std::stoll/stoul/to_string below
+#include <utility> // r126 (05-6): std::move/pair below
+#include <vector> // r126 (05-6): std::vector below
 #include <sstream>
+#include <string_view> // r125 (05-6)
 #include <tuple>
+#include <unordered_map> // r124 (05-7): ParseDerived name index
+#include <unordered_set>
+#include <stddef.h> // r130 (05-7): size_t below, not via transitive headers
 
 #include <nlohmann/json.hpp>
 
@@ -51,6 +63,47 @@ namespace Core::Mods {
 
 namespace {
 
+// r109 (05-1): the title_id as the app and rt_scan_root read it -- Java blanks,
+// an optional 0x/0X and 1-16 hex digits as a number. Discover compared the raw
+// string upper-cased against the formatted title, so a package the app
+// installed and showed (and rt_scan_root found) with "0x0100..." or blanks
+// around it was skipped here and never loaded.
+bool TitleIdMatches(std::string_view text, u64 title_id) {
+    const auto blank = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' ||
+               (c >= 0x1c && c <= 0x1f);
+    };
+    while (!text.empty() && blank(text.front())) text.remove_prefix(1);
+    while (!text.empty() && blank(text.back())) text.remove_suffix(1);
+    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text.remove_prefix(2);
+    }
+    if (text.empty() || text.size() > 16) return false;
+    u64 value = 0;
+    for (const char c : text) {
+        const int digit = (c >= '0' && c <= '9')   ? c - '0'
+                          : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                          : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                                   : -1;
+        if (digit < 0) return false;
+        value = value * 16 + static_cast<u64>(digit);
+    }
+    return value == title_id;
+}
+
+// r110 (05-2): the manifest format as the app judges it (r109, 05-2) --
+// absent, or the integer 1. json.value("format", 1u) cast 1.9 and
+// 4294967297 to 1u, so a package the app refused to install loaded
+// here when it was placed in the root by hand.
+bool ManifestFormatIsOne(const nlohmann::json& json) {
+    const auto it = json.find("format");
+    if (it == json.end()) {
+        return true;
+    }
+    return (it->is_number_unsigned() && it->get<u64>() == 1) ||
+           (it->is_number_integer() && it->get<s64>() == 1);
+}
+
 /// Manifests use human-readable #AARRGGBB, and the canvas now stores pixels as that same ARGB u32
 /// (the aux UI is uploaded as B8G8R8A8_UNORM, whose little-endian bytes B,G,R,A ARE 0xAARRGGBB).
 /// So this is the identity: no channel swap. It used to swap R and B, back when the upload was
@@ -60,27 +113,47 @@ constexpr u32 ToPixelOrder(u32 argb) {
     return argb;
 }
 
-u32 ParseColor(const nlohmann::json& j, const char* key, u32 fallback) {
-    if (!j.contains(key)) {
-        return fallback;
-    }
-    const auto& value = j.at(key);
+// r142 (05-5): the value itself, so ParseColorMap need not wrap each
+// entry in a fresh object (copying it) for ParseColor to look up again.
+u32 ParseColorValue(const nlohmann::json& value, u32 fallback) {
     if (value.is_number_unsigned()) {
-        return ToPixelOrder(value.get<u32>());
+        // r118 (05-10): get<u32> wrapped a wider colour onto
+        // another one (0x1FF000000 read as opaque black).
+        const u64 raw = value.get<u64>();
+        return raw <= 0xFFFFFFFFu ? ToPixelOrder(static_cast<u32>(raw)) : fallback;
     }
     if (value.is_string()) {
-        auto text = value.get<std::string>();
+        // r125 (05-6): judged in place -- the whole string was
+        // copied (and its head erased) before the 8-digit check,
+        // per widget/layer, as color_map's twin was before r124.
+        std::string_view text = value.get_ref<const std::string&>();
         if (!text.empty() && text.front() == '#') {
-            text.erase(text.begin());
+            text.remove_prefix(1);
         }
-        try {
-            const u32 raw = static_cast<u32>(std::stoul(text, nullptr, 16));
-            return ToPixelOrder(text.size() <= 6 ? (0xFF000000u | raw) : raw);
-        } catch (const std::exception&) {
+        // r118 (05-10): stoul accepted a prefix ("12zz" as
+        // 0x12) and a ninth digit wrapped in the cast.
+        if (text.empty() || text.size() > 8 ||
+            !std::ranges::all_of(text, [](unsigned char c) { return std::isxdigit(c); })) {
             return fallback;
         }
+        // r142 (05-5): digits already judged hex above; stoul also
+        // copied the view into a string just to parse it.
+        u32 raw = 0;
+        for (const char c : text) {
+            const u32 digit = c >= '0' && c <= '9'   ? static_cast<u32>(c - '0')
+                              : c >= 'a' && c <= 'f' ? static_cast<u32>(c - 'a' + 10)
+                                                     : static_cast<u32>(c - 'A' + 10);
+            raw = raw * 16 + digit;
+        }
+        return ToPixelOrder(text.size() <= 6 ? (0xFF000000u | raw) : raw);
     }
     return fallback;
+}
+
+u32 ParseColor(const nlohmann::json& j, const char* key, u32 fallback) {
+    // r142 (05-5): one lookup, not contains + at.
+    const auto it = j.find(key);
+    return it == j.end() ? fallback : ParseColorValue(*it, fallback);
 }
 
 /// "value -> colour" table for a color_bind field, same shape/parsing convention as Widget's
@@ -89,21 +162,51 @@ u32 ParseColor(const nlohmann::json& j, const char* key, u32 fallback) {
 /// malformed entry is skipped with a warning, exactly like text_map's own malformed-entry handling.
 std::shared_ptr<const std::unordered_map<s64, u32>> ParseColorMap(const nlohmann::json& j,
                                                                   const char* key) {
-    if (!j.contains(key) || !j.at(key).is_object()) {
+    const auto table = j.find(key); // r142 (05-5): was contains + at + at
+    if (table == j.end() || !table->is_object()) {
         return nullptr;
     }
     auto map = std::make_shared<std::unordered_map<s64, u32>>();
-    for (const auto& [text_key, value] : j.at(key).items()) {
+    // r124 (05-9): no entry cap stood here or on text_map --
+    // a 4 MiB manifest of minimal entries retained hundreds
+    // of thousands of map entries per widget/layer. Same
+    // order of bound as persist_flags (4096); past it the
+    // rest are not read, as settings/preload already do.
+    constexpr size_t kMaxColorMapEntries = 4096;
+    // r144 (05-5): the cap counts retained entries, so bad
+    // keys never reach it and each logged -- hundreds of
+    // thousands of warnings from one crafted map (text_map
+    // and persist_flags below are its twins). Same verdict;
+    // only the first bad keys are spelled out.
+    size_t bad_keys = 0;
+    for (const auto& [text_key, value] : table->items()) {
+        if (map->size() >= kMaxColorMapEntries) {
+            LOG_WARNING(Core, "DSMod: {} passes {} entries, the rest ignored", key,
+                        kMaxColorMapEntries);
+            break;
+        }
         const bool hex = text_key.starts_with("0x") || text_key.starts_with("-0x");
         char* end = nullptr;
         const long long ikey = std::strtoll(text_key.c_str(), &end, hex ? 16 : 10);
         if (end == text_key.c_str() || *end != '\0') {
-            LOG_WARNING(Core, "DSMod: {} entry '{}' ignored (bad key)", key, text_key);
+            if (bad_keys < 20) { // r144 (05-5)
+                LOG_WARNING(Core, "DSMod: {} entry '{}' ignored (bad key)", key,
+                            BoundedTextForLog(text_key)); // r119 (05-9)
+            }
+            ++bad_keys;
             continue;
         }
-        nlohmann::json wrap;
-        wrap["c"] = value;
-        map->emplace(static_cast<s64>(ikey), ParseColor(wrap, "c", 0u));
+        // r124 (05-9): a colour string past "#AARRGGBB" is
+        // ParseColor's fallback; judged in place instead of
+        // copying it into the wrap (and again in ParseColor).
+        if (value.is_string() && value.get_ref<const std::string&>().size() > 9) {
+            map->emplace(static_cast<s64>(ikey), 0u);
+            continue;
+        }
+        map->emplace(static_cast<s64>(ikey), ParseColorValue(value, 0u));
+    }
+    if (bad_keys > 20) { // r144 (05-5)
+        LOG_WARNING(Core, "DSMod: {} had {} more bad keys, not spelled out", key, bad_keys - 20);
     }
     return map;
 }
@@ -117,12 +220,44 @@ std::string StringOr(const nlohmann::json& j, const char* key, std::string fallb
     return fallback;
 }
 
+// r159 (05-2/05-8/05-10): StringOr copiaba entero el valor
+// (artesanal, de megas) solo para juzgarlo contra literales
+// o su tamaño; vista sobre el JSON, copia solo si se retiene.
+std::string_view StringViewOr(const nlohmann::json& j, const char* key) {
+    if (const auto it = j.find(key); it != j.end() && it->is_string()) {
+        return it->get_ref<const std::string&>();
+    }
+    return {};
+}
+
+// r118 (05-6/05-7/05-8): the same for booleans -- value<bool> on a
+// mistyped key threw and discarded the whole package.
+bool BoolOr(const nlohmann::json& j, const char* key, bool fallback = false) {
+    if (const auto it = j.find(key); it != j.end() && it->is_boolean()) {
+        return it->get<bool>();
+    }
+    return fallback;
+}
+
 s64 ParseNumber(const nlohmann::json& value, s64 fallback = 0) {
+    if (value.is_number_unsigned()) {
+        // r118 (05-3): is_number_integer is also true for
+        // unsigned past INT64_MAX and get<s64> wrapped it
+        // negative -- a huge count/offset read as -1, as
+        // r84 fixed in mod_settings/mod_persist but not here,
+        // where every point/action/widget number passes.
+        const u64 u = value.get<u64>();
+        return u > static_cast<u64>(std::numeric_limits<s64>::max())
+                   ? std::numeric_limits<s64>::max()
+                   : static_cast<s64>(u);
+    }
     if (value.is_number_integer()) {
         return value.get<s64>();
     }
     if (value.is_string()) {
-        auto text = value.get<std::string>();
+        // r125 (05-6): as ParseColor -- copied whole before
+        // stoll judged it, on every number in the manifest.
+        const std::string& text = value.get_ref<const std::string&>();
         try {
             // "-0x2C" is a real offset -- Cheat Engine signatures routinely sit after the
             // value they identify. Testing for the prefix at position zero misses the sign and
@@ -130,10 +265,39 @@ s64 ParseNumber(const nlohmann::json& value, s64 fallback = 0) {
             const size_t digits = (!text.empty() && (text[0] == '-' || text[0] == '+')) ? 1 : 0;
             const bool hex =
                 text.compare(digits, 2, "0x") == 0 || text.compare(digits, 2, "0X") == 0;
-            return static_cast<s64>(std::stoll(text, nullptr, hex ? 16 : 10));
+            // r119 (05-1): stoll accepted a prefix -- "12zz"
+            // read as 12, an offset the package never wrote
+            // (r118 05-10's colour/pattern twin, in the number
+            // every point/action passes through). Whole text,
+            // blanks around it aside, or the fallback.
+            size_t used = 0;
+            const s64 parsed = static_cast<s64>(std::stoll(text, &used, hex ? 16 : 10));
+            while (used < text.size() &&
+                   (text[used] == ' ' || text[used] == '\t' || text[used] == '\r' ||
+                    text[used] == '\n')) {
+                ++used;
+            }
+            return used == text.size() ? parsed : fallback;
         } catch (const std::exception&) {
             return fallback;
         }
+    }
+    return fallback;
+}
+
+// r118 (05-1/05-2): a JSON number as s64 without the cast
+// that was UB past the range (1e300) or the throw on a
+// non-number: floats clamp in double first, as r55/r84 do.
+s64 NumberToS64Clamped(const nlohmann::json& value, s64 fallback = 0) {
+    if (value.is_number_float()) {
+        const double d = value.get<double>();
+        if (!std::isfinite(d)) {
+            return fallback;
+        }
+        return static_cast<s64>(std::clamp(d, -9.0e18, 9.0e18));
+    }
+    if (value.is_number()) {
+        return ParseNumber(value, fallback);
     }
     return fallback;
 }
@@ -178,11 +342,73 @@ s32 ParseBoundedValue(const nlohmann::json& value, s32 fallback, s32 lo, s32 hi)
 }
 s32 ParseBoundedField(const nlohmann::json& object, const char* key, s32 fallback, s32 lo,
                       s32 hi) {
-    return object.contains(key) ? ParseBoundedValue(object.at(key), fallback, lo, hi) : fallback;
+    // r142 (05-6): one lookup per field, not contains + at; this pair
+    // of helpers reads nearly every number in the manifest.
+    const auto it = object.find(key);
+    return it == object.end() ? fallback : ParseBoundedValue(*it, fallback, lo, hi);
+}
+// r117 (05-6): widget float fields read with value<float> took
+// 1e300 as inf (spin/follow_window/min_zoom/max_zoom/x_scale):
+// fmod(inf) is NaN in the draw, ppw = rw/inf is 0 and the pan
+// divides by it, and a zoom clamp against inf never lands. A
+// non-number or a value not finite as float leaves the default,
+// as ParseBoundedField does for integers.
+float ParseFiniteFloatField(const nlohmann::json& object, const char* key, float fallback) {
+    const auto it = object.is_object() ? object.find(key) : object.end();
+    if (it == object.end() || !it->is_number()) {
+        return fallback;
+    }
+    const float value = static_cast<float>(it->get<double>());
+    return std::isfinite(value) ? value : fallback;
+}
+// r117 (05-4): a haptic/persist_flags entry logged with dump()
+// wrote the whole entry -- megabytes of package data to the log,
+// and dump() throws on invalid UTF-8 (a lone surrogate), which
+// discarded the whole package instead of warning and going on
+// (the r115 05-7 / r116 05-5 twin). Bounded, replace, no throw.
+std::string BoundedJsonForLog(const nlohmann::json& value) {
+    try {
+        std::string text =
+            value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        constexpr size_t kMax = 80;
+        if (text.size() > kMax) {
+            // r185 (05-10): substr+concat copiaba el prefijo y
+            // creaba dos temporales; recorte en el sitio y
+            // sufijo por piezas, mismo texto (total el original).
+            const size_t total = text.size();
+            text.resize(kMax);
+            text += "... (";
+            text += std::to_string(total);
+            text += " bytes)";
+        }
+        return text;
+    } catch (const std::exception&) {
+        return "<unprintable>";
+    }
+}
+// r119 (05-9): package strings logged whole (easing/fill/
+// anim/transition/chord/expr/ids) -- controls spoofed log
+// lines and a megabyte name flooded them, as BoundedJsonForLog
+// already prevents for JSON values. Bounded, controls out.
+std::string BoundedTextForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    // r140 (05-2): cota exacta del recorte más el sufijo de bytes.
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
 }
 constexpr s32 PnrtMaxField = 1 << 20; // r55: tope de campos de geometría, como PnrtMaxCoordinate
 
-ValueType ParseValueType(const std::string& text) {
+// r163 (05-1): StringOr copiaba el «type» entero
+// (artesanal, de megas) por point para juzgarlo contra
+// literales; vista sobre el JSON, mismo veredicto.
+ValueType ParseValueType(std::string_view text) {
     if (text == "u8")
         return ValueType::U8;
     if (text == "s8")
@@ -210,7 +436,9 @@ ValueType ParseValueType(const std::string& text) {
     return ValueType::S32;
 }
 
-WidgetType ParseWidgetType(const std::string& text) {
+// r163 (05-2): idem por widget; ausente/no cadena es
+// vacío y cae a Label, como el «label» de reserva.
+WidgetType ParseWidgetType(std::string_view text) {
     if (text == "rect")
         return WidgetType::Rect;
     if (text == "value")
@@ -233,160 +461,289 @@ WidgetType ParseWidgetType(const std::string& text) {
 /// "48 8B ?? ?? 89" -> bytes plus a mask. Anything that is not two hex digits is a wildcard.
 PatternFind ParsePattern(const nlohmann::json& def) {
     PatternFind find;
-    const auto text = def.value("pattern", std::string{});
-    std::istringstream stream{text};
-    std::string token;
-    while (stream >> token) {
+    if (!def.is_object()) {
+        return find;
+    }
+    // r154 (05-3): StringOr copiaba el patrón entero (hasta
+    // el manifiesto, 4 MiB) para escanearlo por vistas, y
+    // «region» se copiaba para compararla con «heap». Vista
+    // por referencia; ausente o no cadena es vacío, como
+    // StringOr. El offset, con un find, no contains + at.
+    const auto pattern_it = def.find("pattern");
+    const std::string_view text =
+        pattern_it != def.end() && pattern_it->is_string()
+            ? std::string_view{pattern_it->get_ref<const std::string&>()}
+            : std::string_view{};
+    // r153 (05-5): istringstream copiaba cada token a un
+    // std::string (un patrón inválido de megas copiaba su
+    // primer token entero para rechazarlo por largo) y
+    // std::stoul re-parseaba cada byte. Escaneo por
+    // vistas con los mismos veredictos: blancos como el
+    // stream, cualquier token con «?» es comodín, y el
+    // resto ha de ser exactamente dos hex.
+    find.bytes.reserve(std::min<size_t>(4096, text.size() / 3 + 1));
+    find.mask.reserve(std::min<size_t>(4096, text.size() / 3 + 1));
+    const std::string_view whole = text;
+    size_t at = 0;
+    while (true) {
+        while (at < whole.size() &&
+               std::isspace(static_cast<unsigned char>(whole[at])) != 0) {
+            ++at;
+        }
+        if (at >= whole.size()) {
+            break;
+        }
+        const size_t begin = at;
+        while (at < whole.size() &&
+               std::isspace(static_cast<unsigned char>(whole[at])) == 0) {
+            ++at;
+        }
+        const std::string_view token = whole.substr(begin, at - begin);
+        // r146 (05-4): el escaneo ya rechazaba agujas de más
+        // de 4096 bytes, pero el parseo retenía el patrón
+        // entero (hasta ~1,3M bytes de un manifiesto de
+        // 4 MiB) por point/símbolo. Mismo veredicto, sin
+        // retenerlo.
+        if (find.bytes.size() >= 4096) {
+            return {};
+        }
         if (token.find('?') != std::string::npos) {
             find.bytes.push_back(0);
             find.mask.push_back(0);
             continue;
         }
-        try {
-            find.bytes.push_back(static_cast<u8>(std::stoul(token, nullptr, 16)));
-            find.mask.push_back(1);
-        } catch (const std::exception&) {
+        // r118 (05-10): a token is one byte -- "1FF" wrapped
+        // to 0xFF and "1G" parsed as 0x01, so the scan looked
+        // for bytes the package never wrote.
+        const auto hex = [](char c) -> int {
+            return c >= '0' && c <= '9'   ? c - '0'
+                   : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                   : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                          : -1;
+        };
+        if (token.size() != 2 || hex(token[0]) < 0 || hex(token[1]) < 0) {
             return {};
         }
+        find.bytes.push_back(static_cast<u8>(hex(token[0]) * 16 + hex(token[1])));
+        find.mask.push_back(1);
     }
-    if (def.contains("offset")) {
-        find.offset = ParseNumber(def.at("offset"));
+    if (const auto offset_it = def.find("offset"); offset_it != def.end()) {
+        find.offset = ParseNumber(*offset_it);
     }
-    find.index = def.value("index", 0u);
-    find.heap = def.value("region", std::string{}) == "heap";
+    find.index = static_cast<u32>(ParseBoundedField( // r117 (05-3)
+        def, "index", 0, 0, std::numeric_limits<s32>::max()));
+    const auto region_it = def.find("region");
+    find.heap = region_it != def.end() && region_it->is_string() &&
+                region_it->get_ref<const std::string&>() == "heap";
     return find;
 }
 
 /// One token of a point's address chain: "main+0x1234" / "0x8000000" / "+0x10" (the first token
 /// may also start with "abs"), or "static_fields" / "statics" (StaticFieldsToken).
-void ParseAddressToken(const std::string& token, DataPoint& point, bool first) {
+// r154 (05-4): el token llegaba copiado (get<std::string> por
+// hop, hasta 256 por point, y en «addr») y «mask» copiaba su
+// cadena entera para strtoull. Vista/referencia, mismos bytes.
+void ParseAddressToken(std::string_view token, DataPoint& point, bool first) {
     if (token == "static_fields" || token == "statics") {
         point.chain.push_back(StaticFieldsToken);
         return;
     }
-    std::string rest = token;
-    if (rest.rfind("main", 0) == 0) {
+    // r153 (05-6): rest copiaba el token entero y cada
+    // erase(0, n) desplazaba el resto; vista hasta el
+    // número, que es lo único que stoll necesita como
+    // cadena. Mismos prefijos y mismo recorte de un
+    // «+»/blanco inicial.
+    std::string_view rest = token;
+    if (rest.starts_with("main")) {
         point.base = BaseRegion::Main;
-        rest.erase(0, 4);
-    } else if (first && rest.rfind("abs", 0) == 0) {
+        rest.remove_prefix(4);
+    } else if (first && rest.starts_with("abs")) {
         point.base = BaseRegion::Absolute;
-        rest.erase(0, 3);
+        rest.remove_prefix(3);
     }
     if (!rest.empty() && (rest.front() == '+' || rest.front() == ' ')) {
-        rest.erase(rest.begin());
+        rest.remove_prefix(1);
     }
     if (rest.empty()) {
         point.chain.push_back(0);
         return;
     }
     try {
-        const bool hex = rest.rfind("0x", 0) == 0 || rest.rfind("0X", 0) == 0;
-        point.chain.push_back(static_cast<s64>(std::stoll(rest, nullptr, hex ? 16 : 10)));
+        const bool hex = rest.starts_with("0x") || rest.starts_with("0X");
+        const std::string number{rest};
+        // r125 (05-10): stoll accepted a prefix -- "main+0x10junk"
+        // resolved as main+0x10, an address the package never
+        // wrote (ParseNumber's r119 twin). Whole token, blanks
+        // aside, or 0 as a token that does not parse.
+        size_t used = 0;
+        const s64 parsed = static_cast<s64>(std::stoll(number, &used, hex ? 16 : 10));
+        while (used < rest.size() &&
+               (rest[used] == ' ' || rest[used] == '\t' || rest[used] == '\r' ||
+                rest[used] == '\n')) {
+            ++used;
+        }
+        point.chain.push_back(used == rest.size() ? parsed : 0);
     } catch (const std::exception&) {
         point.chain.push_back(0);
     }
 }
 
 void ParsePoints(const nlohmann::json& points_json, Manifest& manifest) {
+    // r145 (05-8): sin tope de cuenta, decenas de miles de points
+    // mínimos se muestreaban por tick (count hasta 4096 cada uno);
+    // mismo orden que flags/actions/enforce. Un nombre ya presente
+    // no crece (emplace conserva el primero).
+    constexpr size_t kMaxPoints = 4096;
     for (const auto& [name, def] : points_json.items()) {
+        if (manifest.points.size() >= kMaxPoints &&
+            !manifest.points.contains(name)) {
+            break;
+        }
+        // r118 (05-8): a non-object point (or a mistyped
+        // type/pointer/root/addr/hop/candidate) threw here
+        // and discarded the whole package, where the
+        // neighbouring parsers skip the entry. Skip it.
+        if (!def.is_object()) {
+            continue;
+        }
         DataPoint point;
-        if (def.contains("type")) {
-            point.type = ParseValueType(def.at("type").get<std::string>());
-        }
-        point.is_pointer = def.value("pointer", false);
-        point.root_bind = def.value("root", std::string{});
-        if (def.contains("player") && def.at("player").is_object()) {
-            const auto& pl = def.at("player");
-            point.player.vtable = pl.contains("vtable") ? ParseNumber(pl.at("vtable")) : 0;
-            point.player.pos_offset =
-                pl.contains("pos_offset") ? ParseNumber(pl.at("pos_offset")) : 0;
-            point.player.min_samples = static_cast<int>(
-                pl.contains("min_samples") ? ParseNumber(pl.at("min_samples")) : 90);
-            point.player.min_abs =
-                static_cast<float>(pl.contains("min_abs") ? ParseNumber(pl.at("min_abs")) : 1000);
+        point.type = ParseValueType(StringViewOr(def, "type")); // r163 (05-1)
+        point.is_pointer = BoolOr(def, "pointer");
+        point.root_bind = StringOr(def, "root");
+        // r156 (05-1): player/array y sus campos se buscaban
+        // dos veces cada uno (contains + at) por point (hasta
+        // 4.096); un find por clave, mismo veredicto.
+        const auto numero_o_cero = [](const nlohmann::json& j, const char* key) {
+            const auto it = j.find(key);
+            return it == j.end() ? s64{0} : ParseNumber(*it);
+        };
+        if (const auto player_it = def.find("player");
+            player_it != def.end() && player_it->is_object()) {
+            const auto& pl = *player_it;
+            point.player.vtable = numero_o_cero(pl, "vtable");
+            point.player.pos_offset = numero_o_cero(pl, "pos_offset");
+            point.player.min_samples = ParseBoundedField(
+                pl, "min_samples", 90, 0, std::numeric_limits<s32>::max());
+            point.player.min_abs = ParseFiniteFloatField(pl, "min_abs", 1000.0f);
             if (point.chain.empty()) {
                 point.chain.push_back(0);
             }
         }
-        if (def.contains("array") && def.at("array").is_object()) {
-            const auto& a = def.at("array");
-            point.array.vtable = a.contains("vtable") ? ParseNumber(a.at("vtable")) : 0;
-            point.array.stride = a.contains("stride") ? ParseNumber(a.at("stride")) : 0;
-            point.array.index = a.contains("index") ? ParseNumber(a.at("index")) : 0;
-            point.array.min_run =
-                static_cast<int>(a.contains("min_run") ? ParseNumber(a.at("min_run")) : 8);
+        if (const auto array_it = def.find("array");
+            array_it != def.end() && array_it->is_object()) {
+            const auto& a = *array_it;
+            point.array.vtable = numero_o_cero(a, "vtable");
+            point.array.stride = numero_o_cero(a, "stride");
+            point.array.index = numero_o_cero(a, "index");
+            point.array.min_run = ParseBoundedField(
+                a, "min_run", 8, 0, std::numeric_limits<s32>::max());
             if (point.chain.empty()) {
                 point.chain.push_back(0);
             }
         }
-        point.count = def.contains("count") ? std::min(ParseNumber(def.at("count")), PnrtMaxCount) : 1; // PNRT: capped
-        point.count_bind = def.value("count_bind", std::string{});
+        // r156 (05-2): count/shift/mask/bit/popcount/stride/
+        // offset, contains + at (popcount tres veces) por
+        // point; un find por clave, mismo veredicto.
+        if (const auto count_it = def.find("count"); count_it != def.end()) {
+            point.count = std::min(ParseNumber(*count_it), PnrtMaxCount); // PNRT: capped
+        }
+        point.count_bind = StringOr(def, "count_bind");
         // Integer post-read modifiers: shift, mask, bit (= shift n, mask 1), popcount.
-        if (def.contains("shift")) {
-            point.shift = static_cast<s32>(std::clamp<s64>(ParseNumber(def.at("shift")), 0, 63));
+        if (const auto shift_it = def.find("shift"); shift_it != def.end()) {
+            point.shift = static_cast<s32>(std::clamp<s64>(ParseNumber(*shift_it), 0, 63));
         }
-        if (def.contains("mask")) {
-            const auto& m = def.at("mask");
+        if (const auto mask_it = def.find("mask"); mask_it != def.end()) {
+            const auto& m = *mask_it;
             point.has_mask = true;
             if (m.is_number_unsigned()) {
                 point.mask = m.get<u64>();
             } else if (m.is_number_integer()) {
                 point.mask = static_cast<u64>(m.get<s64>());
             } else if (m.is_string()) {
-                const auto text = m.get<std::string>();
+                const std::string& text = m.get_ref<const std::string&>();
                 const bool hex = text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0;
                 point.mask = std::strtoull(text.c_str(), nullptr, hex ? 16 : 10);
             }
         }
-        if (def.contains("bit")) {
-            point.shift = static_cast<s32>(std::clamp<s64>(ParseNumber(def.at("bit")), 0, 63));
+        if (const auto bit_it = def.find("bit"); bit_it != def.end()) {
+            point.shift = static_cast<s32>(std::clamp<s64>(ParseNumber(*bit_it), 0, 63));
             point.has_mask = true;
             point.mask = 1;
         }
-        if (def.contains("popcount") && def.at("popcount").is_boolean()) {
-            point.popcount = def.at("popcount").get<bool>();
+        if (const auto pop_it = def.find("popcount");
+            pop_it != def.end() && pop_it->is_boolean()) {
+            point.popcount = pop_it->get<bool>();
         }
-        if (def.contains("stride")) {
-            point.stride = ParseNumber(def.at("stride"));
+        if (const auto stride_it = def.find("stride"); stride_it != def.end()) {
+            point.stride = ParseNumber(*stride_it);
         }
         if (point.HasModifiers() && (point.type == ValueType::F32 || point.is_pointer)) {
             LOG_WARNING(Core, "DSMod: point '{}': shift/mask/bit/popcount ignored on a {} point",
-                        name, point.is_pointer ? "pointer" : "f32");
+                        BoundedTextForLog(name), // r178 (05-3)
+                        point.is_pointer ? "pointer" : "f32");
             point.shift = 0;
             point.has_mask = false;
             point.popcount = false;
         }
-        if (def.contains("ptr") && def.at("ptr").is_array()) {
+        // r156 (05-3): ptr/addr/text_scan/find y list_next/
+        // list_node_at/any/offset, contains + at por point y
+        // por hop (hasta 256); un find por clave.
+        const auto ptr_it = def.find("ptr");
+        if (ptr_it != def.end() && ptr_it->is_array()) {
             bool first = true;
-            for (const auto& hop : def.at("ptr")) {
+            for (const auto& hop : *ptr_it) {
+                // r146 (05-3): sin tope de saltos, un point con
+                // cientos de miles de hops en el manifiesto de
+                // 4 MiB se re-recorría por elemento muestreado
+                // (count hasta 4096) en cada tick. Una cadena
+                // real es de un puñado de saltos; 256 sobra.
+                // Cota defensiva nueva, no verificada contra
+                // el paquete legítimo mayor.
+                if (point.hops.size() >= 256 ||
+                    point.chain.size() >= 256) {
+                    break;
+                }
                 if (hop.is_object()) {
                     // Indexed hop: step into an array, optionally at an index the game itself
                     // chooses (index_bind), which is how you follow a selection.
                     ChainHop parsed;
-                    parsed.offset = hop.contains("offset") ? ParseNumber(hop.at("offset")) : 0;
-                    parsed.stride = hop.contains("stride") ? ParseNumber(hop.at("stride")) : 0;
+                    parsed.offset = numero_o_cero(hop, "offset");
+                    parsed.stride = numero_o_cero(hop, "stride");
                     // "index": "$i" means this hop walks with the array element being sampled,
                     // which is what turns one declaration into a whole inventory.
-                    if (hop.contains("index") && hop.at("index").is_string() &&
-                        hop.at("index").get<std::string>() == "$i") {
-                        parsed.index_from_array = true;
-                    } else {
-                        parsed.index = hop.contains("index") ? ParseNumber(hop.at("index")) : 0;
+                    // r153 (05-10): «index» se buscaba hasta
+                    // cuatro veces por hop (contains + tres
+                    // at, cada uno un descenso del mapa) y
+                    // get<std::string> copiaba el valor para
+                    // compararlo con «$i». Una búsqueda y
+                    // comparación por referencia.
+                    if (const auto index_it = hop.find("index");
+                        index_it != hop.end()) {
+                        if (index_it->is_string() &&
+                            index_it->get_ref<const std::string&>() == "$i") {
+                            parsed.index_from_array = true;
+                        } else {
+                            parsed.index = ParseNumber(*index_it);
+                        }
                     }
-                    parsed.index_bind = hop.value("index_bind", std::string{});
-                    parsed.static_fields = hop.value("static_fields", false);
-                    if (hop.contains("list_next")) {
+                    parsed.index_bind = StringOr(hop, "index_bind");
+                    parsed.static_fields = BoolOr(hop, "static_fields");
+                    if (const auto list_it = hop.find("list_next");
+                        list_it != hop.end()) {
                         parsed.is_list = true;
-                        parsed.list_next = ParseNumber(hop.at("list_next"));
-                        parsed.list_node_at =
-                            hop.contains("list_node_at") ? ParseNumber(hop.at("list_node_at")) : 0;
+                        parsed.list_next = ParseNumber(*list_it);
+                        parsed.list_node_at = numero_o_cero(hop, "list_node_at");
                     }
                     point.hops.push_back(parsed);
                     point.chain.push_back(parsed.offset);
                     first = false;
                     continue;
                 }
-                ParseAddressToken(hop.get<std::string>(), point, first);
+                if (!hop.is_string()) {
+                    first = false;
+                    continue;
+                }
+                ParseAddressToken(hop.get_ref<const std::string&>(), point, first);
                 if (!first && !point.chain.empty()) {
                     ChainHop parsed;
                     if (point.chain.back() == StaticFieldsToken) {
@@ -398,28 +755,51 @@ void ParsePoints(const nlohmann::json& points_json, Manifest& manifest) {
                 }
                 first = false;
             }
-        } else if (def.contains("addr")) {
-            ParseAddressToken(def.at("addr").get<std::string>(), point, true);
+        } else if (const auto addr_it = def.find("addr");
+                   addr_it != def.end() && addr_it->is_string()) {
+            ParseAddressToken(addr_it->get_ref<const std::string&>(), point, true);
         }
-        point.class_name = def.value("class_name", std::string{});
+        point.class_name = StringOr(def, "class_name");
         if (!point.class_name.empty() && point.chain.empty()) {
             point.chain.push_back(0);
         }
-        if (def.contains("text_scan")) {
-            const auto& ts = def.at("text_scan");
-            if (ts.contains("any") && ts.at("any").is_array()) {
-                for (const auto& c : ts.at("any"))
-                    point.text_scan.candidates.push_back(c.get<std::string>());
+        if (const auto ts_it = def.find("text_scan");
+            ts_it != def.end() && ts_it->is_object()) {
+            const auto& ts = *ts_it;
+            if (const auto any_it = ts.find("any");
+                any_it != ts.end() && any_it->is_array()) {
+                // r146 (05-5): candidatos sin tope de cuenta ni
+                // de largo alimentaban el escaneo del heap
+                // (256 MiB de palabras) y su autómata; un
+                // manifiesto artesanal retenía megas de
+                // candidatos. Cotas defensivas nuevas.
+                size_t candidate_bytes = 0;
+                for (const auto& c : *any_it) {
+                    if (point.text_scan.candidates.size() >= 1024 ||
+                        candidate_bytes >= 65536) {
+                        break;
+                    }
+                    if (c.is_string()) {
+                        const auto& text =
+                            c.get_ref<const std::string&>();
+                        if (text.size() > 1024 ||
+                            candidate_bytes + text.size() > 65536) {
+                            continue;
+                        }
+                        candidate_bytes += text.size();
+                        point.text_scan.candidates.push_back(text);
+                    }
+                }
             }
-            point.text_scan.offset = ts.contains("offset") ? ParseNumber(ts.at("offset")) : 0;
+            point.text_scan.offset = numero_o_cero(ts, "offset");
             if (point.chain.empty()) {
                 point.chain.push_back(0);
             }
         }
-        if (def.contains("find")) {
+        if (const auto find_it = def.find("find"); find_it != def.end()) {
             // A scanned address stands in for the chain's first hop, so a package can point at
             // code or data it located by shape rather than by a written-down address.
-            point.find = ParsePattern(def.at("find"));
+            point.find = ParsePattern(*find_it);
             if (point.chain.empty()) {
                 point.chain.push_back(0);
             }
@@ -427,8 +807,8 @@ void ParsePoints(const nlohmann::json& points_json, Manifest& manifest) {
         if (point.chain.empty()) {
             continue;
         }
-        if (def.contains("offset")) {
-            point.offset = ParseNumber(def.at("offset"));
+        if (const auto offset_it = def.find("offset"); offset_it != def.end()) {
+            point.offset = ParseNumber(*offset_it); // r156 (05-2)
         }
         manifest.points.emplace(name, std::move(point));
     }
@@ -441,100 +821,180 @@ void ParseDerived(const nlohmann::json& list, std::vector<DerivedPoint>& out) {
     if (!list.is_array()) {
         return;
     }
+    // r124 (05-7): the same-name lookup below was a linear
+    // find over `out` per entry -- a manifest of tens of
+    // thousands of derived entries (4 MiB of minimal ones)
+    // parsed quadratically, as settings did before r111.
+    // Index by name once; replacement keeps its slot, as
+    // the find did (the data file wins a clash in place).
+    // r145 (05-9): sin tope de cuenta ni de términos/fuentes por
+    // entrada, decenas de miles de derived se evaluaban por tick;
+    // mismo orden que flags/actions. Reemplazar por nombre no crece.
+    constexpr size_t kMaxDerived = 4096;
+    constexpr size_t kMaxDerivedTerms = 4096;
+    std::unordered_map<std::string, size_t> by_name;
+    by_name.reserve(std::min(out.size() + list.size(), kMaxDerived));
+    for (size_t i = 0; i < out.size(); ++i) {
+        by_name.emplace(out[i].name, i);
+    }
     const auto number = [](const nlohmann::json& v, f64 fallback) {
-        return v.is_number() ? v.get<f64>() : fallback;
+        // r119 (05-8): 1e999/overflow read as inf factor/add;
+        // publish() then dropped the value silently. A
+        // non-finite constant is the fallback, as elsewhere.
+        if (!v.is_number()) {
+            return fallback;
+        }
+        const f64 n = v.get<f64>();
+        return std::isfinite(n) ? n : fallback;
     };
     for (const auto& d : list) {
-        if (!d.is_object() || !d.contains("name") || !d.at("name").is_string()) {
+        // r154 (05-5): «name» se buscaba tres veces por entrada
+        // (contains + dos at) y en cada término objeto «point»
+        // tres y «factor» dos (hasta 4.096 derivados x 4.096
+        // términos). Un find por clave, mismo veredicto.
+        if (!d.is_object()) {
+            continue;
+        }
+        const auto name_it = d.find("name");
+        if (name_it == d.end() || !name_it->is_string()) {
             continue;
         }
         DerivedPoint entry;
-        entry.name = d.at("name").get<std::string>();
+        entry.name = name_it->get<std::string>();
         if (entry.name.empty()) {
             continue;
         }
-        if (d.contains("terms") && d.at("terms").is_array()) {
-            for (const auto& t : d.at("terms")) {
+        if (out.size() >= kMaxDerived && !by_name.contains(entry.name)) {
+            break;
+        }
+        // r156 (05-4): el resto de derived (terms/add/floor/
+        // round/hold/any_eq/select/cmp/nonzero/countdown/
+        // expr) buscaba cada clave dos o tres veces por
+        // entrada (hasta 4.096) y get<f64> dos veces por
+        // operando; un find y un get, mismo veredicto.
+        if (const auto terms_it = d.find("terms");
+            terms_it != d.end() && terms_it->is_array()) {
+            for (const auto& t : *terms_it) {
+                if (entry.terms.size() >= kMaxDerivedTerms) {
+                    break;
+                }
                 if (t.is_string()) {
                     entry.terms.emplace_back(t.get<std::string>(), 1.0);
                 } else if (t.is_array() && !t.empty() && t[0].is_string()) {
                     entry.terms.emplace_back(t[0].get<std::string>(),
                                              t.size() > 1 ? number(t[1], 1.0) : 1.0);
                 } else if (t.is_object()) {
-                    const std::string src = t.contains("point") && t.at("point").is_string()
-                                                ? t.at("point").get<std::string>()
-                                                : std::string{};
-                    const f64 factor = t.contains("factor") ? number(t.at("factor"), 1.0) : 1.0;
+                    const auto point_it = t.find("point");
+                    const std::string src =
+                        point_it != t.end() && point_it->is_string()
+                            ? point_it->get<std::string>()
+                            : std::string{};
+                    const auto factor_it = t.find("factor");
+                    const f64 factor =
+                        factor_it != t.end() ? number(*factor_it, 1.0) : 1.0;
                     if (!src.empty()) {
                         entry.terms.emplace_back(src, factor);
                     }
                 }
             }
         }
-        if (d.contains("add")) {
-            entry.add = number(d.at("add"), 0.0);
+        if (const auto add_it = d.find("add"); add_it != d.end()) {
+            entry.add = number(*add_it, 0.0);
         }
-        entry.floor =
-            d.contains("floor") && d.at("floor").is_boolean() && d.at("floor").get<bool>();
-        entry.round =
-            d.contains("round") && d.at("round").is_boolean() && d.at("round").get<bool>();
-        if (d.contains("hold_last_nonzero") && d.at("hold_last_nonzero").is_string()) {
-            entry.hold_last_nonzero = d.at("hold_last_nonzero").get<std::string>();
+        const auto bool_o_falso = [&d](const char* key) {
+            const auto it = d.find(key);
+            return it != d.end() && it->is_boolean() && it->get<bool>();
+        };
+        entry.floor = bool_o_falso("floor");
+        entry.round = bool_o_falso("round");
+        if (const auto hold_it = d.find("hold_last_nonzero");
+            hold_it != d.end() && hold_it->is_string()) {
+            entry.hold_last_nonzero = hold_it->get<std::string>();
         }
-        if (d.contains("hold_gate") && d.at("hold_gate").is_string()) {
-            entry.hold_gate = d.at("hold_gate").get<std::string>();
+        if (const auto gate_it = d.find("hold_gate");
+            gate_it != d.end() && gate_it->is_string()) {
+            entry.hold_gate = gate_it->get<std::string>();
         }
-        if (d.contains("any_eq") && d.at("any_eq").is_object()) {
-            const auto& a = d.at("any_eq");
-            entry.any_eq_array = a.value("array", std::string{});
-            entry.any_eq_count = a.contains("count") ? ParseNumber(a.at("count")) : 0;
-            entry.any_eq_value = a.contains("value") ? ParseNumber(a.at("value")) : 0;
+        if (const auto any_it = d.find("any_eq");
+            any_it != d.end() && any_it->is_object()) {
+            const auto& a = *any_it;
+            entry.any_eq_array = StringOr(a, "array"); // r119 (05-2): value<string> threw the package away
+            const auto numero_o_cero = [](const nlohmann::json& j, const char* key) {
+                const auto it = j.find(key);
+                return it == j.end() ? s64{0} : ParseNumber(*it);
+            };
+            // r227 (05-2): count sin tope, gemelo del grave
+            // r226 en slot_write; el bucle paraba al primer
+            // elemento ausente, pero el producto derived x
+            // count escaneaba millones de claves por tick.
+            // Tope PnrtMaxCount+1, no PnrtMaxCount: un count
+            // mayor que el array sigue siendo "falta" (el
+            // elemento 4096 no existe), como hasta ahora.
+            entry.any_eq_count = std::min(numero_o_cero(a, "count"), PnrtMaxCount + 1);
+            entry.any_eq_value = numero_o_cero(a, "value");
         }
-        if (d.contains("select") && d.at("select").is_string()) {
-            entry.select = d.at("select").get<std::string>();
-            entry.select_then = d.value("then", std::string{});
-            entry.select_else = d.value("else", std::string{});
+        if (const auto select_it = d.find("select");
+            select_it != d.end() && select_it->is_string()) {
+            entry.select = select_it->get<std::string>();
+            entry.select_then = StringOr(d, "then"); // r119 (05-2)
+            entry.select_else = StringOr(d, "else");
         }
         // "cmp": "eq"|"ne"|"ge"|"gt"|"le"|"lt" with "a"/"b", each either a JSON number (a
         // constant) or a string (a published name).
-        if (d.contains("cmp") && d.at("cmp").is_string()) {
-            entry.cmp_op = d.at("cmp").get<std::string>();
+        if (const auto cmp_it = d.find("cmp");
+            cmp_it != d.end() && cmp_it->is_string()) {
+            entry.cmp_op = cmp_it->get<std::string>();
             const auto parse_operand = [](const nlohmann::json& v) {
                 DerivedPoint::CmpOperand op;
                 if (v.is_number()) {
-                    op.is_const = true;
-                    op.const_value = v.get<f64>();
+                    const f64 n = v.get<f64>(); // r119 (05-8)
+                    if (std::isfinite(n)) {
+                        op.is_const = true;
+                        op.const_value = n;
+                    }
                 } else if (v.is_string()) {
                     op.name = v.get<std::string>();
                 }
                 return op;
             };
-            entry.cmp_a = d.contains("a") ? parse_operand(d.at("a")) : DerivedPoint::CmpOperand{};
-            entry.cmp_b = d.contains("b") ? parse_operand(d.at("b")) : DerivedPoint::CmpOperand{};
+            const auto operando = [&d, &parse_operand](const char* key) {
+                const auto it = d.find(key);
+                return it == d.end() ? DerivedPoint::CmpOperand{}
+                                     : parse_operand(*it);
+            };
+            entry.cmp_a = operando("a");
+            entry.cmp_b = operando("b");
         }
         // "all_nonzero"/"any_nonzero": [<published name>, ...].
-        if (d.contains("all_nonzero") && d.at("all_nonzero").is_array()) {
+        const auto all_it = d.find("all_nonzero");
+        const auto any_nz_it = d.find("any_nonzero");
+        if (all_it != d.end() && all_it->is_array()) {
             entry.nonzero_require_all = true;
-            for (const auto& s : d.at("all_nonzero")) {
-                if (s.is_string()) {
+            for (const auto& s : *all_it) {
+                if (s.is_string() &&
+                    entry.nonzero_sources.size() < kMaxDerivedTerms) {
                     entry.nonzero_sources.push_back(s.get<std::string>());
                 }
             }
-        } else if (d.contains("any_nonzero") && d.at("any_nonzero").is_array()) {
+        } else if (any_nz_it != d.end() && any_nz_it->is_array()) {
             entry.nonzero_require_all = false;
-            for (const auto& s : d.at("any_nonzero")) {
-                if (s.is_string()) {
+            for (const auto& s : *any_nz_it) {
+                if (s.is_string() &&
+                    entry.nonzero_sources.size() < kMaxDerivedTerms) {
                     entry.nonzero_sources.push_back(s.get<std::string>());
                 }
             }
         }
         // Runtime 16: "countdown": <target name or constant>, "now": <name> (default
         // "@clock.epoch") -> max(0, target - now).
-        if (d.contains("countdown")) {
-            const auto& t = d.at("countdown");
+        if (const auto cd_it = d.find("countdown"); cd_it != d.end()) {
+            const auto& t = *cd_it;
             if (t.is_number()) {
-                entry.countdown_target.is_const = true;
-                entry.countdown_target.const_value = t.get<f64>();
+                const f64 n = t.get<f64>(); // r119 (05-8)
+                if (std::isfinite(n)) {
+                    entry.countdown_target.is_const = true;
+                    entry.countdown_target.const_value = n;
+                }
             } else if (t.is_string()) {
                 entry.countdown_target.name = t.get<std::string>();
             }
@@ -545,95 +1005,117 @@ void ParseDerived(const nlohmann::json& list, std::vector<DerivedPoint>& out) {
         }
         // Runtime 17: "expr": "<expression>" (mod_expr.h), compiled once here. A compile error is
         // logged and the value publishes 0.
-        if (d.contains("expr") && d.at("expr").is_string()) {
-            entry.expr = d.at("expr").get<std::string>();
+        if (const auto expr_it = d.find("expr");
+            expr_it != d.end() && expr_it->is_string()) {
+            entry.expr = expr_it->get<std::string>();
             entry.expr_program = CompileExpr(entry.expr);
             if (!entry.expr_program->Ok()) {
-                LOG_WARNING(Core, "DSMod: derived '{}': expr \"{}\": {} (publishes 0)", entry.name,
-                            entry.expr, entry.expr_program->error);
+                LOG_WARNING(Core, "DSMod: derived '{}': expr \"{}\": {} (publishes 0)",
+                            BoundedTextForLog(entry.name), BoundedTextForLog(entry.expr),
+                            BoundedTextForLog(entry.expr_program->error)); // r119 (05-9)
             }
         }
-        const auto same = std::ranges::find(out, entry.name, &DerivedPoint::name);
-        if (same != out.end()) {
-            *same = std::move(entry);
+        if (const auto same = by_name.find(entry.name); same != by_name.end()) {
+            out[same->second] = std::move(entry);
         } else {
+            by_name.emplace(entry.name, out.size());
             out.push_back(std::move(entry));
         }
     }
 }
 
 /// "name" or "!name" -> a gate on a published value.
-PointGate ParseGate(const nlohmann::json& j, const char* key) {
+// r160 (05-9): el valor ya hallado, para que quien ya
+// buscó la clave (anim/bind) no la re-busque con at().
+PointGate ParseGateValue(const nlohmann::json& value) {
     PointGate gate;
-    if (!j.contains(key) || !j.at(key).is_string()) {
+    if (!value.is_string()) {
         return gate;
     }
-    std::string text = j.at(key).get<std::string>();
+    std::string_view text = value.get_ref<const std::string&>();
     if (!text.empty() && text.front() == '!') {
         gate.negate = true;
-        text.erase(text.begin());
+        text.remove_prefix(1);
     }
-    gate.point = std::move(text);
+    gate.point.assign(text);
     return gate;
+}
+
+PointGate ParseGate(const nlohmann::json& j, const char* key) {
+    // r154 (05-6): contains + dos at por gate y erase(begin)
+    // desplazaba la cadena entera (un nombre de megas) tras
+    // copiarla. Un find y asignar la vista sin el «!».
+    const auto it = j.find(key);
+    return it == j.end() ? PointGate{} : ParseGateValue(*it);
 }
 
 /// A drag-to-scroll region: page "scrolls" entry or a widget's inline "scroll" object.
 std::optional<ScrollRegion> ParseScrollRegion(const nlohmann::json& j) {
-    if (!j.is_object() || !j.contains("id") || !j.at("id").is_string() || !j.contains("rect") ||
-        !j.at("rect").is_array() || j.at("rect").size() != 4) {
+    // r156 (05-5): id/rect/axes/rect_alt se buscaban dos o
+    // tres veces (rect otra por componente) y axes se
+    // copiaba entero para compararlo con tres nombres
+    // cortos; un find por clave y vista, mismo veredicto.
+    const auto id_it = j.find("id");
+    const auto rect_it = j.find("rect");
+    if (!j.is_object() || id_it == j.end() || !id_it->is_string() ||
+        rect_it == j.end() || !rect_it->is_array() || rect_it->size() != 4) {
         LOG_WARNING(Core, "DSMod: scroll region needs a string \"id\" and a 4-number \"rect\"");
         return std::nullopt;
     }
     ScrollRegion r;
-    r.id = j.at("id").get<std::string>();
+    r.id = id_it->get<std::string>();
     for (size_t i = 0; i < 4; ++i) {
-        r.rect[i] = static_cast<s32>(std::clamp<s64>(ParseNumber(j.at("rect")[i]), -PnrtMaxCoordinate, PnrtMaxCoordinate)); // PNRT: capped
+        r.rect[i] = static_cast<s32>(std::clamp<s64>(ParseNumber((*rect_it)[i]), -PnrtMaxCoordinate, PnrtMaxCoordinate)); // PNRT: capped
     }
-    r.count_bind = j.value("count_bind", std::string{});
+    r.count_bind = StringOr(j, "count_bind"); // r119 (05-3): value<T> threw the package away
     r.row_h = ParseBoundedField(j, "row_h", 0, 0, PnrtMaxField); // r55: capado al leer
     r.cols = ParseBoundedField(j, "cols", 1, 1, 65536); // r55
     r.pad = ParseBoundedField(j, "pad", 0, -4096, PnrtMaxField); // r55
     r.show = ParseGate(j, "show_bind");
-    r.reset_bind = j.value("reset_bind", std::string{});
-    r.follow_bind = j.value("follow_bind", std::string{});
-    r.follow_open = j.value("follow_open", false);
-    r.fling = j.value("fling", true);
-    r.friction = std::clamp(static_cast<float>(j.value("friction", 0.135)), 0.0001f, 0.99f);
+    r.reset_bind = StringOr(j, "reset_bind"); // r119 (05-3)
+    r.follow_bind = StringOr(j, "follow_bind");
+    r.follow_open = BoolOr(j, "follow_open", false);
+    r.fling = BoolOr(j, "fling", true);
+    r.friction = std::clamp(ParseFiniteFloatField(j, "friction", 0.135f), 0.0001f, 0.99f); // r118 (05-5)
     r.bar_src = StringOr(j, "bar_src");
     r.bar_track_src = StringOr(j, "bar_track_src");
     r.bar_color = ParseColor(j, "bar", 0);
     r.bar_track = ParseColor(j, "bar_track", 0);
     r.bar_w = ParseBoundedField(j, "bar_w", 6, 1, 8192); // r55
     // Two-axis scrolling (runtime 22); every key optional.
-    if (j.contains("axes")) {
-        const std::string axes = j.at("axes").is_string() ? j.at("axes").get<std::string>() : "";
+    if (const auto axes_it = j.find("axes"); axes_it != j.end()) {
+        const std::string_view axes =
+            axes_it->is_string()
+                ? std::string_view{axes_it->get_ref<const std::string&>()}
+                : std::string_view{};
         if (axes == "x") {
             r.axes = ScrollRegion::AxisX;
         } else if (axes == "xy" || axes == "yx") {
             r.axes = ScrollRegion::AxisX | ScrollRegion::AxisY;
         } else if (axes != "y") {
             LOG_WARNING(Core, "DSMod: scroll region '{}': \"axes\" must be \"x\", \"y\" or \"xy\"; using y",
-                        r.id);
+                        BoundedTextForLog(r.id)); // r119 (05-9)
         }
     }
-    r.lock_axis = j.value("lock_axis", false);
+    r.lock_axis = BoolOr(j, "lock_axis", false); // r119 (05-3)
     r.content_w = ParseBoundedField(j, "content_w", 0, 0, PnrtMaxField); // r55
     r.content_h = ParseBoundedField(j, "content_h", 0, 0, PnrtMaxField); // r55
-    r.content_w_bind = j.value("content_w_bind", std::string{});
-    r.content_h_bind = j.value("content_h_bind", std::string{});
+    r.content_w_bind = StringOr(j, "content_w_bind"); // r119 (05-3)
+    r.content_h_bind = StringOr(j, "content_h_bind");
     // "rect_alt" (runtime 25): this region's rect while canvas_alt is the active canvas
     // (ModRuntime::ApplyCanvasVariant). Absent = keeps `rect` on both. Same parsing and same
     // malformed handling as a widget's "rect_alt" above: anything but a 4-number array leaves it
     // unset rather than erroring the whole region out.
-    if (j.contains("rect_alt") && j.at("rect_alt").is_array() && j.at("rect_alt").size() == 4) {
+    if (const auto alt_it = j.find("rect_alt");
+        alt_it != j.end() && alt_it->is_array() && alt_it->size() == 4) {
         std::array<s32, 4> alt{};
         for (size_t i = 0; i < 4; ++i) {
-            alt[i] = ParseCoordinate(j.at("rect_alt")[i]);
+            alt[i] = ParseCoordinate((*alt_it)[i]);
         }
         r.rect_alt = alt;
     }
     if (r.rect[2] <= 0 || r.rect[3] <= 0) {
-        LOG_WARNING(Core, "DSMod: scroll region '{}' has an empty rect", r.id);
+        LOG_WARNING(Core, "DSMod: scroll region '{}' has an empty rect", BoundedTextForLog(r.id));
     }
     return r;
 }
@@ -643,19 +1125,36 @@ std::optional<ScrollRegion> ParseScrollRegion(const nlohmann::json& j) {
 s64 ParseKeepBound(const nlohmann::json& v, bool& follows_index) {
     follows_index = false;
     if (v.is_string()) {
-        std::string text = v.get<std::string>();
-        std::erase(text, ' ');
+        // r154 (05-7): copia entera, erase de espacios
+        // desplazando y dos substr más, por bound. Una sola
+        // cadena sin espacios construida en una pasada; el
+        // resto es su vista y ParseNumber lee la misma
+        // cadena de antes (con el «+» ya quitado si lo hay).
+        const std::string& raw = v.get_ref<const std::string&>();
+        std::string text;
+        text.reserve(raw.size());
+        for (const char c : raw) {
+            if (c != ' ') {
+                text.push_back(c);
+            }
+        }
         if (text.starts_with("{i}")) {
             follows_index = true;
-            const std::string rest = text.substr(3);
+            std::string_view rest{text};
+            rest.remove_prefix(3);
             if (rest.empty()) {
                 return 0;
             }
-            return ParseNumber(nlohmann::json(rest.front() == '+' ? rest.substr(1) : rest), 0);
+            if (rest.front() == '+') {
+                rest.remove_prefix(1);
+            }
+            return ParseNumber(nlohmann::json(std::string{rest}), 0);
         }
         return ParseNumber(v, 0);
     }
-    return static_cast<s64>(v.get<long long>());
+    // r118 (05-2): get<long long> on 1e300 was UB and on a
+    // bool/object threw the whole package away.
+    return NumberToS64Clamped(v);
 }
 
 /// "light" / "click" / ... (also false / "none" = off); nullopt for anything else.
@@ -666,7 +1165,11 @@ std::optional<HapticStrength> ParseHapticStrength(const nlohmann::json& v) {
     if (!v.is_string()) {
         return std::nullopt;
     }
-    const auto text = v.get<std::string>();
+    // r154 (05-8): get<std::string> copiaba el valor entero
+    // (de megas en un manifiesto artesanal) para compararlo
+    // con nombres cortos, en haptic y en easing; y easing /
+    // haptic-override buscaban la clave dos y tres veces.
+    const std::string& text = v.get_ref<const std::string&>();
     for (size_t i = 0; i < HapticStrengthNames.size(); ++i) {
         if (text == HapticStrengthNames[i]) {
             return static_cast<HapticStrength>(i);
@@ -686,22 +1189,24 @@ std::optional<HapticStrength> ParseHapticStrength(const nlohmann::json& v) {
 
 /// A widget's / action's "haptic" key: -1 when absent (or not understood).
 HapticOverride ParseHapticOverride(const nlohmann::json& j) {
-    if (!j.contains("haptic")) {
+    const auto it = j.find("haptic"); // r154 (05-8)
+    if (it == j.end()) {
         return -1;
     }
-    if (const auto strength = ParseHapticStrength(j.at("haptic"))) {
+    if (const auto strength = ParseHapticStrength(*it)) {
         return static_cast<HapticOverride>(*strength);
     }
     LOG_WARNING(Core, "DSMod: haptic '{}' not understood (off/light/click/confirm/heavy/reject)",
-                j.at("haptic").dump());
+                BoundedJsonForLog(*it)); // r117 (05-4)
     return -1;
 }
 
 Easing ParseEasing(const nlohmann::json& j, const char* key, Easing fallback) {
-    if (!j.contains(key) || !j.at(key).is_string()) {
+    const auto it = j.find(key); // r154 (05-8)
+    if (it == j.end() || !it->is_string()) {
         return fallback;
     }
-    const auto text = j.at(key).get<std::string>();
+    const std::string& text = it->get_ref<const std::string&>();
     if (text == "linear") {
         return Easing::Linear;
     }
@@ -715,7 +1220,7 @@ Easing ParseEasing(const nlohmann::json& j, const char* key, Easing fallback) {
         return Easing::EaseInOut;
     }
     LOG_WARNING(Core, "DSMod: easing '{}' not understood (linear/ease_in/ease_out/ease_in_out)",
-                text);
+                BoundedTextForLog(text)); // r119 (05-9)
     return fallback;
 }
 
@@ -728,20 +1233,25 @@ void ParseHaptics(const nlohmann::json& j, HapticsConfig& out) {
     if (!j.is_object()) {
         return;
     }
-    out.enabled =
-        !j.contains("enabled") || !j.at("enabled").is_boolean() || j.at("enabled").get<bool>();
-    if (j.contains("respect_system") && j.at("respect_system").is_boolean()) {
-        out.respect_system = j.at("respect_system").get<bool>();
+    // r157 (05-1): contains+at por clave (enabled tres
+    // veces, cada kind tres); un find por clave.
+    const auto enabled_it = j.find("enabled");
+    out.enabled = enabled_it == j.end() || !enabled_it->is_boolean() ||
+                  enabled_it->get<bool>();
+    if (const auto it = j.find("respect_system");
+        it != j.end() && it->is_boolean()) {
+        out.respect_system = it->get<bool>();
     }
     for (size_t k = 0; k < HapticKindNames.size(); ++k) {
-        if (!j.contains(HapticKindNames[k])) {
+        const auto it = j.find(HapticKindNames[k]);
+        if (it == j.end()) {
             continue;
         }
-        if (const auto strength = ParseHapticStrength(j.at(HapticKindNames[k]))) {
+        if (const auto strength = ParseHapticStrength(*it)) {
             out.strength[k] = *strength;
         } else {
             LOG_WARNING(Core, "DSMod: haptics.{} '{}' not understood", HapticKindNames[k],
-                        j.at(HapticKindNames[k]).dump());
+                        BoundedJsonForLog(*it)); // r117 (05-4)
         }
     }
 }
@@ -753,16 +1263,22 @@ void ParseHaptics(const nlohmann::json& j, HapticsConfig& out) {
 void ParseNav(const nlohmann::json& json, NavConfig& out) {
     out = NavConfig{};
     out.enabled = NavDefaultOn(&json, nullptr);
-    if (json.contains("haptics") && json.at("haptics").is_object() &&
-        json.at("haptics").contains("nav")) {
-        if (const auto strength = ParseHapticStrength(json.at("haptics").at("nav"))) {
-            out.haptic = static_cast<s8>(*strength);
+    // r157 (05-1): haptics/nav se buscaban hasta cinco
+    // veces; un find por clave.
+    if (const auto haptics_it = json.find("haptics");
+        haptics_it != json.end() && haptics_it->is_object()) {
+        if (const auto nav_haptic_it = haptics_it->find("nav");
+            nav_haptic_it != haptics_it->end()) {
+            if (const auto strength = ParseHapticStrength(*nav_haptic_it)) {
+                out.haptic = static_cast<s8>(*strength);
+            }
         }
     }
-    if (!json.contains("nav")) {
+    const auto nav_it = json.find("nav");
+    if (nav_it == json.end()) {
         return;
     }
-    const auto& j = json.at("nav");
+    const auto& j = *nav_it;
     if (j.is_boolean()) {
         out.enabled = j.get<bool>();
         return;
@@ -772,29 +1288,36 @@ void ParseNav(const nlohmann::json& json, NavConfig& out) {
         return;
     }
     out.enabled = true; // an explicit "nav" object opts in, whatever the package's min_runtime
-    if (j.contains("enabled") && j.at("enabled").is_boolean()) {
-        out.enabled = j.at("enabled").get<bool>();
+    if (const auto it = j.find("enabled");
+        it != j.end() && it->is_boolean()) {
+        out.enabled = it->get<bool>();
     }
-    if (j.contains("toggle") && j.at("toggle").is_string()) {
-        const auto text = j.at("toggle").get<std::string>();
+    if (const auto it = j.find("toggle");
+        it != j.end() && it->is_string()) {
+        // r157 (05-2): toggle se copiaba entero (artesanal,
+        // de megas) antes de juzgar el acorde y otra vez si
+        // valía; referencia y copia solo al quedarse.
+        const std::string& text = it->get_ref<const std::string&>();
         if (const auto mask = Nav::ParseChord(text)) {
             out.toggle = text;
             out.toggle_mask = *mask;
         } else {
             LOG_WARNING(Core,
                         "DSMod: nav.toggle '{}' is not a chord of two or more buttons; using {}",
-                        text, Nav::DefaultToggle);
+                        BoundedTextForLog(text), Nav::DefaultToggle); // r119 (05-9)
         }
     }
     out.color = ParseColor(j, "color", out.color);
-    if (j.contains("frame") && j.at("frame").is_number()) {
-        out.frame = static_cast<s32>(std::clamp(j.at("frame").get<f64>(), -1.0, 64.0));
+    if (const auto it = j.find("frame");
+        it != j.end() && it->is_number()) {
+        out.frame = static_cast<s32>(std::clamp(it->get<f64>(), -1.0, 64.0));
     }
-    if (j.contains("src") && j.at("src").is_string()) {
-        out.src = j.at("src").get<std::string>();
+    if (const auto it = j.find("src");
+        it != j.end() && it->is_string()) {
+        out.src = it->get<std::string>();
     }
-    if (j.contains("haptic")) {
-        if (const auto strength = ParseHapticStrength(j.at("haptic"))) {
+    if (const auto it = j.find("haptic"); it != j.end()) {
+        if (const auto strength = ParseHapticStrength(*it)) {
             out.haptic = static_cast<s8>(*strength);
         }
     }
@@ -807,57 +1330,74 @@ void ParseImageStyleKeys(const nlohmann::json& w, Widget& widget) {
     const auto number = [](const nlohmann::json& v) {
         return v.is_number() ? v.get<f64>() : static_cast<f64>(ParseNumber(v));
     };
-    if (w.contains("rotate") && w.at("rotate").is_number()) {
-        const f64 deg = w.at("rotate").get<f64>();
+    // r157 (05-3): contains+at por clave y widget; un find.
+    if (const auto it = w.find("rotate");
+        it != w.end() && it->is_number()) {
+        const f64 deg = it->get<f64>();
         widget.rotate = std::isfinite(deg) ? static_cast<float>(std::fmod(deg, 360.0)) : 0.0f;
     }
     widget.rotate_bind = StringOr(w, "rotate_bind");
     widget.scale_bind = StringOr(w, "scale_bind");
-    if (w.contains("pivot") && w.at("pivot").is_array() && w.at("pivot").size() == 2) {
-        const f64 px = number(w.at("pivot")[0]), py = number(w.at("pivot")[1]);
-        if (std::isfinite(px) && std::isfinite(py)) {
-            widget.pivot = {static_cast<float>(px), static_cast<float>(py)};
+    if (const auto it = w.find("pivot");
+        it != w.end() && it->is_array() && it->size() == 2) {
+        const f64 px = number((*it)[0]), py = number((*it)[1]);
+        // r118 (05-5): finite as double is not finite as
+        // float -- 1e300 entered as an inf pivot.
+        const float fx = static_cast<float>(px), fy = static_cast<float>(py);
+        if (std::isfinite(fx) && std::isfinite(fy)) {
+            widget.pivot = {fx, fy};
             widget.has_pivot = true;
         }
     }
-    if (w.contains("tint")) {
-        widget.tint = ParseColor(w, "tint", 0xFFFFFFFFu);
+    if (const auto it = w.find("tint"); it != w.end()) {
+        widget.tint = ParseColorValue(*it, 0xFFFFFFFFu); // r157 (05-3)
         widget.has_tint = true;
     }
     widget.tint_bind = StringOr(w, "tint_bind");
-    if (w.contains("tint_colors") && w.at("tint_colors").is_array()) {
-        for (const auto& c : w.at("tint_colors")) {
-            nlohmann::json wrap = nlohmann::json::object();
-            wrap["c"] = c;
-            widget.tint_colors.push_back(ParseColor(wrap, "c", 0xFFFFFFFFu));
+    if (const auto it = w.find("tint_colors");
+        it != w.end() && it->is_array()) {
+        for (const auto& c : *it) {
+            // r157 (05-4): cada entrada se copiaba entera a
+            // un objeto envoltorio (copia profunda de una
+            // entrada artesanal) para que ParseColor la
+            // buscara otra vez; el valor, como color_map.
+            widget.tint_colors.push_back(ParseColorValue(c, 0xFFFFFFFFu));
         }
     }
-    if (w.contains("fill") && w.at("fill").is_string()) {
-        const std::string fill = w.at("fill").get<std::string>();
+    if (const auto it = w.find("fill");
+        it != w.end() && it->is_string()) {
+        // r157 (05-5): fill/fill_dir se copiaban enteros
+        // por widget para compararlos con tres literales.
+        const std::string& fill = it->get_ref<const std::string&>();
         if (fill == "tile") {
             widget.fill = ImageFill::Tile;
         } else if (fill == "slice") {
             widget.fill = ImageFill::Slice;
         } else if (fill != "stretch") {
-            LOG_WARNING(Core, "DSMod: widget '{}': fill '{}' not understood; stretch", widget.id,
-                        fill);
+            LOG_WARNING(Core, "DSMod: widget '{}': fill '{}' not understood; stretch",
+                        BoundedTextForLog(widget.id), BoundedTextForLog(fill)); // r119 (05-9)
         }
     }
-    if (w.contains("slice") && w.at("slice").is_array() && w.at("slice").size() == 4) {
+    if (const auto it = w.find("slice");
+        it != w.end() && it->is_array() && it->size() == 4) {
         for (size_t i = 0; i < 4; ++i) {
-            widget.slice[i] = static_cast<s32>(std::clamp<s64>(ParseNumber(w.at("slice")[i]), 0,
+            widget.slice[i] = static_cast<s32>(std::clamp<s64>(ParseNumber((*it)[i]), 0,
                                                                1 << 16));
         }
     }
-    if (w.contains("fill_dir") && w.at("fill_dir").is_string()) {
-        const std::string dir = w.at("fill_dir").get<std::string>();
+    if (const auto it = w.find("fill_dir");
+        it != w.end() && it->is_string()) {
+        const std::string& dir = it->get_ref<const std::string&>(); // r157 (05-5)
         widget.fill_dir = dir == "left"   ? BarFillDir::Left
                           : dir == "up"   ? BarFillDir::Up
                           : dir == "down" ? BarFillDir::Down
                                           : BarFillDir::Right;
     }
-    if (widget.type == WidgetType::Bar && w.contains("image") && w.at("image").is_string()) {
-        widget.fill_image = w.at("image").get<std::string>();
+    if (widget.type == WidgetType::Bar) {
+        if (const auto it = w.find("image");
+            it != w.end() && it->is_string()) {
+            widget.fill_image = it->get<std::string>();
+        }
     }
 }
 
@@ -867,20 +1407,32 @@ std::shared_ptr<const ChartSpec> ParseChartSpec(const nlohmann::json& w, const W
                                                 const std::string& page_id, size_t index) {
     auto spec = std::make_shared<ChartSpec>();
     spec->key = widget.id.empty() ? page_id + "#" + std::to_string(index) : widget.id;
-    if (w.contains("samples")) {
-        spec->samples = static_cast<u32>(std::clamp<s64>(ParseNumber(w.at("samples"), 60), 2, 1024));
+    // r157 (05-6): contains+at por clave (min/max cinco
+    // búsquedas y dos get) y style copiado entero para
+    // compararlo con «bar»; un find y referencia.
+    if (const auto it = w.find("samples"); it != w.end()) {
+        spec->samples = static_cast<u32>(std::clamp<s64>(ParseNumber(*it, 60), 2, 1024));
     }
-    if (w.contains("interval_ms")) {
+    if (const auto it = w.find("interval_ms"); it != w.end()) {
         spec->interval_ms =
-            static_cast<u32>(std::clamp<s64>(ParseNumber(w.at("interval_ms"), 1000), 16, 3600000));
+            static_cast<u32>(std::clamp<s64>(ParseNumber(*it, 1000), 16, 3600000));
     }
-    spec->style =
-        StringOr(w, "style", "line") == "bar" ? ChartSpec::Style::Bar : ChartSpec::Style::Line;
+    if (const auto it = w.find("style");
+        it != w.end() && it->is_string() &&
+        it->get_ref<const std::string&>() == "bar") {
+        spec->style = ChartSpec::Style::Bar;
+    } else {
+        spec->style = ChartSpec::Style::Line;
+    }
     for (const auto& [key, has, out] :
          {std::tuple{"min", &spec->has_min, &spec->min}, std::tuple{"max", &spec->has_max, &spec->max}}) {
-        if (w.contains(key) && w.at(key).is_number() && std::isfinite(w.at(key).get<f64>())) {
-            *has = true;
-            *out = w.at(key).get<f64>();
+        if (const auto it = w.find(key);
+            it != w.end() && it->is_number()) {
+            const f64 value = it->get<f64>();
+            if (std::isfinite(value)) {
+                *has = true;
+                *out = value;
+            }
         }
     }
     return spec;
@@ -888,20 +1440,36 @@ std::shared_ptr<const ChartSpec> ParseChartSpec(const nlohmann::json& w, const W
 
 /// A widget's "anim" (null when absent or unusable).
 std::shared_ptr<const WidgetAnim> ParseWidgetAnim(const nlohmann::json& w) {
-    if (!w.contains("anim") || !w.at("anim").is_object()) {
+    // r157 (05-7): contains+at por clave y widget.
+    const auto anim_it = w.find("anim");
+    if (anim_it == w.end() || !anim_it->is_object()) {
         return nullptr;
     }
-    const auto& a = w.at("anim");
+    const auto& a = *anim_it;
     auto anim = std::make_shared<WidgetAnim>();
-    anim->gate = ParseGate(a, "bind");
+    // r160 (05-9): bind se buscaba en ParseGate y otra vez
+    // con at() para la clave por defecto, por widget animado
+    // (8.192 por página); un find. Gate no vacío implica
+    // bind cadena no vacía tras el «!», como antes del at().
+    const auto bind_it = a.find("bind");
+    anim->gate = bind_it == a.end() ? PointGate{} : ParseGateValue(*bind_it);
     if (anim->gate.Empty()) {
         LOG_WARNING(Core, "DSMod: widget anim without a \"bind\" ignored");
         return nullptr;
     }
-    anim->key = a.contains("group") && a.at("group").is_string() ? a.at("group").get<std::string>()
-                                                                 : a.at("bind").get<std::string>();
-    const std::string from =
-        a.contains("from") && a.at("from").is_string() ? a.at("from").get<std::string>() : "right";
+    if (const auto it = a.find("group");
+        it != a.end() && it->is_string()) {
+        anim->key = it->get<std::string>();
+    } else {
+        anim->key.assign(bind_it->get_ref<const std::string&>()); // r160 (05-9)
+    }
+    // r157 (05-7): from se copiaba entero para compararlo
+    // con cinco literales; vista sobre el original.
+    const auto from_it = a.find("from");
+    const std::string_view from =
+        from_it != a.end() && from_it->is_string()
+            ? std::string_view{from_it->get_ref<const std::string&>()}
+            : std::string_view{"right"};
     if (from == "left") {
         anim->from = WidgetAnim::From::Left;
     } else if (from == "top") {
@@ -914,23 +1482,25 @@ std::shared_ptr<const WidgetAnim> ParseWidgetAnim(const nlohmann::json& w) {
         // The group grows out of / shrinks into a named widget's rect instead of sliding in
         // from a box edge.
         anim->from = WidgetAnim::From::Widget;
-        anim->origin_widget = from.substr(7);
+        anim->origin_widget.assign(from.substr(7));
         if (anim->origin_widget.empty()) {
             LOG_WARNING(Core, "DSMod: anim from 'widget:' needs an id after the colon");
         }
     } else if (from != "right") {
         LOG_WARNING(Core,
                     "DSMod: anim from '{}' not understood (right/left/top/bottom/fade/widget:<id>)",
-                    from);
+                    BoundedTextForLog(from)); // r119 (05-9)
     }
-    if (a.contains("ms") && a.at("ms").is_number()) {
-        anim->ms = static_cast<u32>(std::clamp(a.at("ms").get<f64>(), 0.0, 5000.0));
+    if (const auto it = a.find("ms");
+        it != a.end() && it->is_number()) {
+        anim->ms = static_cast<u32>(std::clamp(it->get<f64>(), 0.0, 5000.0));
     }
     anim->easing = ParseEasing(a, "easing", Easing::EaseOut);
-    if (a.contains("box") && a.at("box").is_array() && a.at("box").size() == 4) {
+    if (const auto it = a.find("box");
+        it != a.end() && it->is_array() && it->size() == 4) {
         for (size_t i = 0; i < 4; ++i) {
             // r84: cast s32 sin capar (gemelo r55): 2^32+5 envolvia a un box de 5 px
-            anim->box[i] = static_cast<s32>(std::clamp<s64>(ParseNumber(a.at("box")[i]),
+            anim->box[i] = static_cast<s32>(std::clamp<s64>(ParseNumber((*it)[i]),
                                                             -PnrtMaxCoordinate, PnrtMaxCoordinate));
         }
         anim->has_box = anim->box[2] > 0 && anim->box[3] > 0;
@@ -942,9 +1512,12 @@ std::shared_ptr<const WidgetAnim> ParseWidgetAnim(const nlohmann::json& w) {
 /// a `{"kind": "page", ...}` action takes, duplicated rather than shared with that parsing
 /// block so this stays a small, anchored addition.
 void ParsePageBindTarget(const nlohmann::json& t, PageBindTarget& out) {
-    out.page = t.value("page", std::string{});
-    if (t.contains("transition") && t.at("transition").is_string()) {
-        const auto tr = t.at("transition").get<std::string>();
+    out.page = StringOr(t, "page"); // r119 (05-3)
+    if (const auto it = t.find("transition");
+        it != t.end() && it->is_string()) {
+        // r157 (05-8): transition copiado entero para
+        // compararlo con seis literales; referencia.
+        const std::string& tr = it->get_ref<const std::string&>();
         if (tr == "slide_up") {
             out.transition = PageTransition::SlideUp;
         } else if (tr == "slide_down") {
@@ -956,24 +1529,29 @@ void ParsePageBindTarget(const nlohmann::json& t, PageBindTarget& out) {
         } else if (tr == "fade") {
             out.transition = PageTransition::Fade;
         } else if (tr != "none") {
-            LOG_WARNING(Core, "DSMod: page_binds transition '{}' not understood", tr);
+            LOG_WARNING(Core, "DSMod: page_binds transition '{}' not understood", BoundedTextForLog(tr));
         }
     }
-    if (t.contains("duration_ms") && t.at("duration_ms").is_number()) {
-        out.duration_ms = static_cast<u32>(std::clamp(t.at("duration_ms").get<f64>(), 0.0, 2000.0));
+    if (const auto it = t.find("duration_ms");
+        it != t.end() && it->is_number()) {
+        out.duration_ms = static_cast<u32>(std::clamp(it->get<f64>(), 0.0, 2000.0));
     }
     out.easing = ParseEasing(t, "easing", Easing::EaseOut);
-    if (t.contains("shadow") && t.at("shadow").is_number()) {
-        out.shadow = static_cast<float>(std::clamp(t.at("shadow").get<f64>(), 0.0, 1.0));
+    if (const auto it = t.find("shadow");
+        it != t.end() && it->is_number()) {
+        out.shadow = static_cast<float>(std::clamp(it->get<f64>(), 0.0, 1.0));
     }
-    out.origin = t.value("origin", std::string{});
+    out.origin = StringOr(t, "origin"); // r119 (05-3)
 }
 
 /// An action value: integer, float, "$payload" (flagged separately) or "$name".
 ActionValue ParseActionValue(const nlohmann::json& v) {
     ActionValue out;
     if (v.is_string()) {
-        const auto text = v.get<std::string>();
+        // r157 (05-8): el texto se copiaba entero y luego
+        // otra vez sin el «$» al quedarse; referencia y
+        // una sola copia, la retenida.
+        const std::string& text = v.get_ref<const std::string&>();
         if (text.size() > 1 && text.front() == '$') {
             out.ref = text.substr(1);
         } else {
@@ -983,7 +1561,8 @@ ActionValue ParseActionValue(const nlohmann::json& v) {
         out.value = v.get<bool>() ? 1 : 0;
     } else if (v.is_number_float()) {
         out.as_float = v.get<f64>();
-        out.value = static_cast<s64>(*out.as_float);
+        // r118 (05-1): 1e300 cast straight to s64 was UB.
+        out.value = NumberToS64Clamped(v);
     } else {
         out.value = ParseNumber(v);
     }
@@ -991,15 +1570,24 @@ ActionValue ParseActionValue(const nlohmann::json& v) {
 }
 
 float JsonFloat(const nlohmann::json& j, const char* key, float fallback) {
-    return j.contains(key) && j.at(key).is_number() ? static_cast<float>(j.at(key).get<f64>())
-                                                    : fallback;
+    // r118 (05-4): 1e300 arrived as inf (overlay/label
+    // coordinates, size_world/size_max, group min_zoom):
+    // the r117 (05-6) widget fields were judged, these
+    // map ones were not. Finite as float, or the default.
+    return ParseFiniteFloatField(j, key, fallback);
 }
 
 void ParseFloatPair(const nlohmann::json& j, const char* key, float& a, float& b) {
-    if (j.contains(key) && j.at(key).is_array() && j.at(key).size() == 2 &&
-        j.at(key)[0].is_number() && j.at(key)[1].is_number()) {
-        a = static_cast<float>(j.at(key)[0].get<f64>());
-        b = static_cast<float>(j.at(key)[1].get<f64>());
+    // r157 (05-9): siete búsquedas de la misma clave.
+    if (const auto it = j.find(key);
+        it != j.end() && it->is_array() && it->size() == 2 &&
+        (*it)[0].is_number() && (*it)[1].is_number()) {
+        const float x = static_cast<float>((*it)[0].get<f64>());
+        const float y = static_cast<float>((*it)[1].get<f64>());
+        if (std::isfinite(x) && std::isfinite(y)) {
+            a = x;
+            b = y;
+        }
     }
 }
 
@@ -1027,16 +1615,27 @@ std::shared_ptr<const MapWidgetExtras> ParseMapWidgetExtras(const nlohmann::json
         return nullptr;
     }
     auto extras = std::make_shared<MapWidgetExtras>();
-    if (w.contains("groups") && w.at("groups").is_object()) {
-        for (const auto& [name, g] : w.at("groups").items()) {
-            if (!g.is_object()) {
+    // r157 (05-10): tras el none_of de las 18 claves,
+    // cada una se volvía a buscar con contains+at (y por
+    // grupo/overlay hasta 4.096); un find por clave.
+    if (const auto groups_it = w.find("groups");
+        groups_it != w.end() && groups_it->is_object()) {
+        for (const auto& [name, g] : groups_it->items()) {
+            // r147 (05-7): sin tope, la firma de redraw
+            // recorría todos los grupos por widget y tick.
+            if (!g.is_object() || name.size() > 4096 ||
+                extras->groups.size() >= 4096) {
                 continue;
             }
             MapWidgetExtras::Group group;
             group.show = ParseGate(g, "show_bind");
             group.hide = ParseGate(g, "hide_bind");
-            if (g.contains("hide_in") && g.at("hide_in").is_array()) {
-                for (const auto& v : g.at("hide_in")) {
+            if (const auto hide_it = g.find("hide_in");
+                hide_it != g.end() && hide_it->is_array()) {
+                for (const auto& v : *hide_it) {
+                    if (group.hide_in.size() >= 4096) {
+                        break; // r147 (05-7)
+                    }
                     group.hide_in.push_back(ParseNumber(v));
                 }
                 group.hide.negate = false;
@@ -1046,57 +1645,62 @@ std::shared_ptr<const MapWidgetExtras> ParseMapWidgetExtras(const nlohmann::json
             extras->groups[name] = std::move(group);
         }
     }
-    if (w.contains("label_style") && w.at("label_style").is_object()) {
-        const auto& ls = w.at("label_style");
+    if (const auto ls_it = w.find("label_style");
+        ls_it != w.end() && ls_it->is_object()) {
+        const auto& ls = *ls_it;
         auto& st = extras->label_style;
         st.text_scale = ParseBoundedField(ls, "text_scale", st.text_scale, 0, 1024); // r55
         st.color = ParseColor(ls, "color", st.color);
         st.outline_color = ParseColor(ls, "outline_color", st.outline_color);
         st.outline = ParseBoundedField(ls, "outline", st.outline, 0, 64); // r55
         st.opacity = std::clamp(JsonFloat(ls, "opacity", st.opacity), 0.0f, 1.0f);
-        st.avoid_overlap = ls.value("avoid_overlap", st.avoid_overlap);
+        st.avoid_overlap = BoolOr(ls, "avoid_overlap", st.avoid_overlap);
     }
-    extras->on_map_tap = w.value("on_map_tap", std::string{});
-    extras->on_marker_tap = w.value("on_marker_tap", std::string{});
-    extras->empty_tap_deselects = w.value("empty_tap_deselects", true);
+    extras->on_map_tap = StringOr(w, "on_map_tap");
+    extras->on_marker_tap = StringOr(w, "on_marker_tap");
+    extras->empty_tap_deselects = BoolOr(w, "empty_tap_deselects", true);
     extras->tap_enabled = ParseGate(w, "tap_enabled_bind");
     extras->marker_hit_px = ParseBoundedField(w, "marker_hit_px", 32, 32, 8192); // r55
     // Runtime 14: the bound default view rect (all four binds, or none takes effect).
     static constexpr std::array rect_keys{"view_rect_x0_bind", "view_rect_y0_bind",
                                           "view_rect_x1_bind", "view_rect_y1_bind"};
     for (size_t i = 0; i < rect_keys.size(); ++i) {
-        extras->view_rect_binds[i] = w.value(rect_keys[i], std::string{});
+        extras->view_rect_binds[i] = StringOr(w, rect_keys[i]);
     }
     extras->view_rect_pad = std::max(0.0f, JsonFloat(w, "view_rect_pad", 0.0f));
     // Runtime 14: a bound base picture and world-space overlays.
     // A bind key must name a published value; a wrong type is skipped with a warning rather
     // than failing the whole manifest.
     const auto bind_name = [&w](const char* key) -> std::string {
-        if (!w.contains(key)) {
+        const auto it = w.find(key); // r157 (05-10)
+        if (it == w.end()) {
             return {};
         }
-        if (!w.at(key).is_string()) {
+        if (!it->is_string()) {
             LOG_WARNING(Core, "DSMod: map widget {} must be a name; ignored", key);
             return {};
         }
-        return w.at(key).get<std::string>();
+        return it->get<std::string>();
     };
     extras->image_bind = bind_name("image_bind");
     extras->marker_rotate_bind = bind_name("marker_rotate_bind");
     extras->view_rotate_bind = bind_name("view_rotate_bind"); // runtime 22
     extras->marker_tint = ParseColor(w, "marker_tint", 0xFFFFFFFFu);
-    if (w.contains("overlays") && w.at("overlays").is_array()) {
-        for (const auto& o : w.at("overlays")) {
-            if (!o.is_object()) {
+    if (const auto overlays_it = w.find("overlays");
+        overlays_it != w.end() && overlays_it->is_array()) {
+        for (const auto& o : *overlays_it) {
+            // r147 (05-7): firma y dibujo recorren overlays.
+            if (!o.is_object() || extras->overlays.size() >= 4096) {
                 continue;
             }
             MapWidgetExtras::Overlay ov;
-            ov.src = o.value("src", std::string{});
-            ov.src_bind = o.value("src_bind", std::string{});
-            ov.src_detail_bind = o.value("src_detail_bind", std::string{});
-            ov.mask_bind = o.value("mask_bind", std::string{}); // runtime 24
-            if (o.contains("src_hold") && o.at("src_hold").is_boolean()) {
-                ov.src_hold = o.at("src_hold").get<bool>(); // runtime 25
+            ov.src = StringOr(o, "src");
+            ov.src_bind = StringOr(o, "src_bind");
+            ov.src_detail_bind = StringOr(o, "src_detail_bind");
+            ov.mask_bind = StringOr(o, "mask_bind"); // runtime 24
+            if (const auto it = o.find("src_hold");
+                it != o.end() && it->is_boolean()) {
+                ov.src_hold = it->get<bool>(); // runtime 25
             }
             ov.detail_threshold = std::max(1.0f, JsonFloat(o, "detail_threshold", 210.0f));
             ov.x0 = JsonFloat(o, "x0", 0.0f);
@@ -1118,9 +1722,15 @@ std::shared_ptr<const MapWidgetExtras> ParseMapWidgetExtras(const nlohmann::json
         LOG_WARNING(Core, "DSMod: map widget has only some view_rect_*_bind keys; the view rect "
                           "needs all four and is ignored");
     }
-    if (w.contains("marker_tap_groups") && w.at("marker_tap_groups").is_array()) {
-        for (const auto& g : w.at("marker_tap_groups")) {
-            if (g.is_string()) {
+    if (const auto tap_it = w.find("marker_tap_groups");
+        tap_it != w.end() && tap_it->is_array()) {
+        for (const auto& g : *tap_it) {
+            // r147 (05-5/05-7): tope como las demás tablas.
+            if (extras->marker_tap_groups.size() >= 4096) {
+                break;
+            }
+            if (g.is_string() &&
+                g.get_ref<const std::string&>().size() <= 4096) {
                 extras->marker_tap_groups.push_back(g.get<std::string>());
             }
         }
@@ -1132,28 +1742,135 @@ std::shared_ptr<const MapWidgetExtras> ParseMapWidgetExtras(const nlohmann::json
 /// shared by the inline manifest path and the module-provided "map.areas_src" (runtime 12).
 void ParseMapAreasInto(const nlohmann::json& areas,
                        std::unordered_map<std::string, MapArea>& out) {
+    // r118 (05-6): a malformed area/icon/layer/occluder
+    // (non-object entry, mistyped geo/x/structural/gain,
+    // a missing "t", a string in a triangle) threw here
+    // and discarded the whole package, and 1e300 entered
+    // as inf coordinates/boxes/gains. Skip the entry or
+    // keep the default, as the neighbouring parsers do.
+    if (!areas.is_object()) {
+        return;
+    }
+    // r147 (05-6): ninguna lista de un área tenía tope de
+    // cuenta (marcadores, etiquetas, dynamic_markers,
+    // capas, categorías, polígonos, tris, camera_rects,
+    // overview) ni de longitud de campo. Inline salen de
+    // un manifiesto de 4 MiB, pero areas_src es JSON de
+    // módulo de hasta 64 MiB: millones de marcadores se
+    // recorrían en firma y dibujo por redraw, un polígono
+    // de millones de coordenadas costaba filas x aristas
+    // al construir su máscara y un campo bind enorme se
+    // hasheaba por slot y tick. Topes generosos por área
+    // y presupuestos totales de coordenadas/tris; cotas
+    // defensivas, no verificadas contra el paquete
+    // legítimo mayor: lo que pase se salta, como una
+    // entrada malformada.
+    constexpr size_t kMaxAreas = 4096;
+    constexpr size_t kMaxMarkers = 16384;
+    constexpr size_t kMaxLabels = 16384;
+    constexpr size_t kMaxDynamicMarkers = 1024;
+    constexpr size_t kMaxLayers = 1024;
+    constexpr size_t kMaxCategories = 256;
+    constexpr size_t kMaxOccluders = 4096;
+    constexpr size_t kMaxCameraRects = 16384;
+    constexpr size_t kMaxOverviewRegions = 256;
+    constexpr size_t kMaxField = 4096;
+    constexpr size_t kMaxIconName = 256;
+    const auto too_long = [](size_t max, const std::string& s) {
+        return s.size() > max;
+    };
+    const auto finite4 = [](const nlohmann::json& v, std::array<float, 4>& dst) {
+        if (!v.is_array() || v.size() != 4) {
+            return false;
+        }
+        std::array<float, 4> tmp{};
+        for (size_t i = 0; i < 4; ++i) {
+            if (!v[i].is_number()) {
+                return false;
+            }
+            tmp[i] = static_cast<float>(v[i].get<double>());
+            if (!std::isfinite(tmp[i])) {
+                return false;
+            }
+        }
+        dst = tmp;
+        return true;
+    };
+    const auto finite6 = [](const nlohmann::json& v, std::array<float, 6>& dst) {
+        if (!v.is_array() || v.size() != 6) {
+            return false;
+        }
+        std::array<float, 6> tmp{};
+        for (size_t i = 0; i < 6; ++i) {
+            if (!v[i].is_number()) {
+                return false;
+            }
+            tmp[i] = static_cast<float>(v[i].get<double>());
+            if (!std::isfinite(tmp[i])) {
+                return false;
+            }
+        }
+        dst = tmp;
+        return true;
+    };
     for (const auto& [name, area] : areas.items()) {
+        if (!area.is_object() || name.size() > kMaxField ||
+            (out.size() >= kMaxAreas && !out.contains(name))) {
+            continue;
+        }
         MapArea entry;
-        entry.geo = area.value("geo", std::string{});
-        entry.image = area.value("image", std::string{});
-        entry.no_pin = area.value("no_pin", false);
-        entry.follow_pad = area.value("follow_pad", entry.follow_pad);
-        entry.clamp_view = area.value("clamp_view", false);
-        if (area.contains("overview_regions")) {
+        entry.geo = StringOr(area, "geo");
+        entry.image = StringOr(area, "image");
+        if (too_long(kMaxField, entry.geo) || too_long(kMaxField, entry.image)) {
+            continue;
+        }
+        size_t tri_budget = 262144;  // overview+occluders+vignettes
+        size_t poly_budget = 262144; // coordenadas de polígonos
+        entry.no_pin = BoolOr(area, "no_pin");
+        entry.follow_pad = ParseFiniteFloatField(area, "follow_pad", entry.follow_pad);
+        entry.clamp_view = BoolOr(area, "clamp_view");
+        // r158 (05-1): contains+at por clave (overview tres
+        // búsquedas, t tres por región, min/max siete por
+        // área); un find por clave.
+        if (const auto overview_it = area.find("overview_regions");
+            overview_it != area.end() && overview_it->is_array()) {
             entry.overview_regions.emplace();
-            for (const auto& region : area.at("overview_regions")) {
-                MapArea::OverviewRegion value;
-                value.kind = region.value("kind", std::string{});
-                if (value.kind != "room" && value.kind != "station" &&
-                    value.kind != "transport" && value.kind != "zone") {
+            for (const auto& region : *overview_it) {
+                if (!region.is_object() ||
+                    entry.overview_regions->size() >= kMaxOverviewRegions) {
                     continue;
                 }
-                for (const auto& triangle : region.at("t")) {
-                    if (!triangle.is_array() || triangle.size() != 6) {
+                MapArea::OverviewRegion value;
+                // r158 (05-1): kind se copiaba entero antes de
+                // juzgarlo contra cuatro literales; referencia
+                // y copia solo si vale (la que se queda).
+                const auto kind_it = region.find("kind");
+                const std::string_view kind =
+                    kind_it != region.end() && kind_it->is_string()
+                        ? std::string_view{kind_it->get_ref<const std::string&>()}
+                        : std::string_view{};
+                if (kind != "room" && kind != "station" && kind != "transport" &&
+                    kind != "zone") {
+                    continue;
+                }
+                value.kind = kind;
+                const auto t_it = region.find("t");
+                if (t_it == region.end() || !t_it->is_array()) {
+                    continue;
+                }
+                for (const auto& triangle : *t_it) {
+                    if (!triangle.is_array() || triangle.size() != 6 ||
+                        !std::ranges::all_of(triangle, [](const nlohmann::json& v) {
+                            return v.is_number();
+                        })) {
                         continue;
                     }
                     const auto points = triangle.get<std::array<float, 6>>();
+                    if (tri_budget == 0) {
+                        break;
+                    }
                     if (std::ranges::all_of(points, [](float v) { return std::isfinite(v); })) {
+                        --tri_budget;
                         value.tris.push_back(points);
                     }
                 }
@@ -1162,139 +1879,208 @@ void ParseMapAreasInto(const nlohmann::json& areas,
                 }
             }
         }
-        if (area.contains("min") && area.at("min").size() == 2) {
-            entry.min_x = area.at("min")[0].get<float>();
-            entry.min_y = area.at("min")[1].get<float>();
+        for (const auto& [key, fx, fy] :
+             {std::tuple{"min", &entry.min_x, &entry.min_y},
+              std::tuple{"max", &entry.max_x, &entry.max_y}}) {
+            if (const auto it = area.find(key);
+                it != area.end() && it->is_array() && it->size() == 2 &&
+                (*it)[0].is_number() && (*it)[1].is_number()) {
+                const float x = static_cast<float>((*it)[0].get<double>());
+                const float y = static_cast<float>((*it)[1].get<double>());
+                if (std::isfinite(x) && std::isfinite(y)) {
+                    *fx = x;
+                    *fy = y;
+                }
+            }
         }
-        if (area.contains("max") && area.at("max").size() == 2) {
-            entry.max_x = area.at("max")[0].get<float>();
-            entry.max_y = area.at("max")[1].get<float>();
-        }
-        if (area.contains("icons")) {
-            for (const auto& m : area.at("icons")) {
+        // r158 (05-2): contains+at por marcador (icons tres,
+        // structural/collectible tres, bx/pb/hb dos);
+        // un find por clave.
+        if (const auto icons_it = area.find("icons");
+            icons_it != area.end() && icons_it->is_array()) {
+            for (const auto& m : *icons_it) {
+                if (!m.is_object() || entry.markers.size() >= kMaxMarkers) {
+                    continue;
+                }
                 MapMarker marker;
-                marker.kind = m.value("k", std::string{});
-                marker.icon = m.value("i", std::string{});
-                marker.x = m.value("x", 0.0f);
-                marker.y = m.value("y", 0.0f);
-                marker.name = m.value("n", std::string{});
-                marker.vignette = m.value("v", std::string{});
+                marker.kind = StringOr(m, "k");
+                marker.icon = StringOr(m, "i");
+                marker.x = ParseFiniteFloatField(m, "x", 0.0f);
+                marker.y = ParseFiniteFloatField(m, "y", 0.0f);
+                marker.name = StringOr(m, "n");
+                marker.vignette = StringOr(m, "v");
                 marker.hidden = !marker.vignette.empty(); // hidden until dispel confirmed
                 marker.show = ParseGate(m, "show_bind");
                 marker.hide = ParseGate(m, "hide_bind");
-                marker.group = m.value("group", std::string{});
+                marker.group = StringOr(m, "group");
                 marker.opacity = std::clamp(JsonFloat(m, "opacity", 1.0f), 0.0f, 1.0f);
                 marker.size = ParseBoundedField(m, "size", 0, 0, PnrtMaxField); // r55
                 // Explicit per-icon behaviour, in place of the old Door/Blockage/ Adquired
                 // string conventions. Unset here, each is computed from `icon` at draw time
                 // using that same convention -- see mod_types_map.h's MapMarker.
-                if (m.contains("structural")) {
-                    marker.structural = m.at("structural").get<bool>();
+                if (const auto it = m.find("structural");
+                    it != m.end() && it->is_boolean()) {
+                    marker.structural = it->get<bool>();
                 }
-                marker.open_icon = m.value("open_icon", std::string{});
-                marker.collected_icon = m.value("collected_icon", std::string{});
-                if (m.contains("collectible")) {
-                    marker.collectible = m.at("collectible").get<bool>();
+                marker.open_icon = StringOr(m, "open_icon");
+                marker.collected_icon = StringOr(m, "collected_icon");
+                if (const auto it = m.find("collectible");
+                    it != m.end() && it->is_boolean()) {
+                    marker.collectible = it->get<bool>();
                 }
-                if (m.contains("bx") && m.at("bx").size() == 4) {
-                    const auto& bx = m.at("bx");
-                    marker.bx0 = bx[0].get<float>();
-                    marker.by0 = bx[1].get<float>();
-                    marker.bx1 = bx[2].get<float>();
-                    marker.by1 = bx[3].get<float>();
+                std::array<float, 4> box{};
+                if (const auto it = m.find("bx"); it != m.end() && finite4(*it, box)) {
+                    marker.bx0 = box[0];
+                    marker.by0 = box[1];
+                    marker.bx1 = box[2];
+                    marker.by1 = box[3];
                     marker.has_box = true;
                 }
-                if (m.contains("pb") && m.at("pb").size() == 4) {
-                    const auto& pb = m.at("pb");
-                    marker.px0 = pb[0].get<float>();
-                    marker.py0 = pb[1].get<float>();
-                    marker.px1 = pb[2].get<float>();
-                    marker.py1 = pb[3].get<float>();
+                if (const auto it = m.find("pb"); it != m.end() && finite4(*it, box)) {
+                    marker.px0 = box[0];
+                    marker.py0 = box[1];
+                    marker.px1 = box[2];
+                    marker.py1 = box[3];
                     marker.has_pulse_box = true;
                 }
-                if (m.contains("hb") && m.at("hb").size() == 4) {
-                    const auto& hb = m.at("hb");
-                    marker.hx0 = hb[0].get<float>();
-                    marker.hy0 = hb[1].get<float>();
-                    marker.hx1 = hb[2].get<float>();
-                    marker.hy1 = hb[3].get<float>();
+                if (const auto it = m.find("hb"); it != m.end() && finite4(*it, box)) {
+                    marker.hx0 = box[0];
+                    marker.hy0 = box[1];
+                    marker.hx1 = box[2];
+                    marker.hy1 = box[3];
                     marker.has_hint_box = true;
+                }
+                if (too_long(kMaxIconName, marker.icon) ||
+                    too_long(kMaxIconName, marker.open_icon) ||
+                    too_long(kMaxIconName, marker.collected_icon) ||
+                    too_long(kMaxField, marker.kind) ||
+                    too_long(kMaxField, marker.name) ||
+                    too_long(kMaxField, marker.vignette) ||
+                    too_long(kMaxField, marker.group) ||
+                    too_long(kMaxField, marker.show.point) ||
+                    too_long(kMaxField, marker.hide.point)) {
+                    continue;
                 }
                 entry.markers.push_back(std::move(marker));
             }
         }
-        if (area.contains("dynamic_markers") && area.at("dynamic_markers").is_array()) {
-            for (const auto& d : area.at("dynamic_markers")) {
-                if (!d.is_object()) {
+        // r158 (05-3): contains+at por marcador dinámico
+        // (count/hide/bar_max dos, icon_by_kind/frames/pulse
+        // tres, range siete); un find por clave.
+        if (const auto dyn_it = area.find("dynamic_markers");
+            dyn_it != area.end() && dyn_it->is_array()) {
+            for (const auto& d : *dyn_it) {
+                if (!d.is_object() ||
+                    entry.dynamic_markers.size() >= kMaxDynamicMarkers) {
                     continue;
                 }
                 DynamicMarkerDef dm;
-                dm.group = d.value("group", std::string{});
-                dm.count = d.contains("count") ? std::min(ParseNumber(d.at("count")), PnrtMaxCount) : 0; // PNRT: capped
-                dm.x = d.value("x", std::string{});
-                dm.y = d.value("y", std::string{});
-                dm.kind = d.value("kind", std::string{});
-                if (d.contains("hide_when_kind")) {
-                    dm.has_hide_kind = true;
-                    dm.hide_when_kind = ParseNumber(d.at("hide_when_kind"));
+                dm.group = StringOr(d, "group");
+                if (const auto it = d.find("count"); it != d.end()) {
+                    dm.count = std::min(ParseNumber(*it), PnrtMaxCount); // PNRT: capped
+                } else {
+                    dm.count = 0;
                 }
-                if (d.contains("icon_by_kind") && d.at("icon_by_kind").is_object()) {
-                    for (const auto& [k, icon] : d.at("icon_by_kind").items()) {
-                        if (icon.is_string()) {
+                dm.x = StringOr(d, "x");
+                dm.y = StringOr(d, "y");
+                dm.kind = StringOr(d, "kind");
+                if (const auto it = d.find("hide_when_kind"); it != d.end()) {
+                    dm.has_hide_kind = true;
+                    dm.hide_when_kind = ParseNumber(*it);
+                }
+                if (const auto it = d.find("icon_by_kind");
+                    it != d.end() && it->is_object()) {
+                    for (const auto& [k, icon] : it->items()) {
+                        if (dm.icon_by_kind.size() >= 4096) {
+                            break;
+                        }
+                        if (icon.is_string() &&
+                            icon.get_ref<const std::string&>().size() <= kMaxIconName) {
                             dm.icon_by_kind[ParseNumber(nlohmann::json(k))] =
                                 icon.get<std::string>();
                         }
                     }
                 }
-                dm.icon_default = d.value("icon_default", std::string{});
-                dm.icon = d.value("icon", std::string{});
+                dm.icon_default = StringOr(d, "icon_default");
+                dm.icon = StringOr(d, "icon");
                 ParseFloatPair(d, "scale", dm.scale_x, dm.scale_y);
                 ParseFloatPair(d, "offset", dm.offset_x, dm.offset_y);
                 ParseFloatPair(d, "anchor", dm.anchor_x, dm.anchor_y);
                 dm.size = ParseBoundedField(d, "size", 0, 0, PnrtMaxField); // r55
                 dm.selected_size = ParseBoundedField(d, "selected_size", 0, 0, PnrtMaxField); // r55
-                dm.selected_icon = d.value("selected_icon", std::string{});
+                dm.selected_icon = StringOr(d, "selected_icon");
                 dm.selected_icon_size = ParseBoundedField(d, "selected_icon_size", 0, 0, PnrtMaxField); // r55
                 dm.opacity = std::clamp(JsonFloat(d, "opacity", 1.0f), 0.0f, 1.0f);
                 dm.show = ParseGate(d, "show_bind");
                 dm.hide = ParseGate(d, "hide_bind");
                 // Runtime 14: per-slot pictures, world size, bar, dim and frame / tint.
-                dm.icon_src_bind = d.value("icon_src_bind", std::string{});
+                dm.icon_src_bind = StringOr(d, "icon_src_bind");
                 dm.size_world = std::max(0.0f, JsonFloat(d, "size_world", 0.0f));
                 dm.size_max = std::max(0.0f, JsonFloat(d, "size_max", 0.0f));
-                dm.bar_bind = d.value("bar_bind", std::string{});
-                dm.bar_max_bind = d.value("bar_max_bind", std::string{});
-                dm.bar_max = d.contains("bar_max") ? ParseNumber(d.at("bar_max")) : 100;
+                dm.bar_bind = StringOr(d, "bar_bind");
+                dm.bar_max_bind = StringOr(d, "bar_max_bind");
+                if (const auto it = d.find("bar_max"); it != d.end()) {
+                    dm.bar_max = ParseNumber(*it);
+                } else {
+                    dm.bar_max = 100;
+                }
                 dm.bar_color = ParseColor(d, "bar_color", dm.bar_color);
                 dm.bar_bg = ParseColor(d, "bar_bg", dm.bar_bg);
                 dm.bar_h = ParseBoundedField(d, "bar_h", 0, 0, PnrtMaxField); // r55
-                dm.dim_bind = d.value("dim_bind", std::string{});
-                dm.frame_color_bind = d.value("frame_color_bind", std::string{});
+                dm.dim_bind = StringOr(d, "dim_bind");
+                dm.frame_color_bind = StringOr(d, "frame_color_bind");
                 dm.frame_px = ParseBoundedField(d, "frame_px", 0, 0, 8192); // r55
-                dm.tint_bind = d.value("tint_bind", std::string{});
+                dm.tint_bind = StringOr(d, "tint_bind");
                 // Time-animated markers (runtime 22).
-                if (d.contains("frames") && d.at("frames").is_array()) {
-                    for (const auto& f : d.at("frames")) {
-                        if (f.is_string() && !f.get<std::string>().empty() &&
+                if (const auto it = d.find("frames");
+                    it != d.end() && it->is_array()) {
+                    for (const auto& f : *it) {
+                        if (f.is_string() && !f.get_ref<const std::string&>().empty() &&
+                            f.get_ref<const std::string&>().size() <= kMaxField &&
                             dm.frames.size() < 256) {
                             dm.frames.push_back(f.get<std::string>());
                         }
                     }
                 }
                 dm.frame_ms = ParseBoundedField(d, "frame_ms", 100, 1, 60000); // r55: el clamp iba tras el cast
-                if (d.contains("pulse") && d.at("pulse").is_object()) {
-                    const auto& p = d.at("pulse");
+                if (const auto pulse_it = d.find("pulse");
+                    pulse_it != d.end() && pulse_it->is_object()) {
+                    const auto& p = *pulse_it;
                     dm.pulse.period_ms = ParseBoundedField(p, "period_ms", 1000, 1, 60000); // r55
                     const auto range = [&p](const char* key, float& lo, float& hi) {
-                        if (p.contains(key) && p.at(key).is_array() && p.at(key).size() == 2 &&
-                            p.at(key)[0].is_number() && p.at(key)[1].is_number()) {
-                            lo = std::clamp(p.at(key)[0].get<float>(), 0.0f, 8.0f);
-                            hi = std::clamp(p.at(key)[1].get<float>(), 0.0f, 8.0f);
+                        if (const auto it = p.find(key);
+                            it != p.end() && it->is_array() && it->size() == 2 &&
+                            (*it)[0].is_number() && (*it)[1].is_number()) {
+                            lo = std::clamp((*it)[0].get<float>(), 0.0f, 8.0f);
+                            hi = std::clamp((*it)[1].get<float>(), 0.0f, 8.0f);
                         }
                     };
                     range("alpha", dm.pulse.alpha_lo, dm.pulse.alpha_hi);
                     range("scale", dm.pulse.scale_lo, dm.pulse.scale_hi);
-                    dm.pulse.grow = p.value("mode", std::string{"breathe"}) == "grow";
+                    // r158 (05-3): mode copiado entero para un
+                    // literal; referencia (ausente/no cadena es
+                    // «breathe», tampoco «grow»).
+                    dm.pulse.grow = false;
+                    if (const auto it = p.find("mode");
+                        it != p.end() && it->is_string()) {
+                        dm.pulse.grow =
+                            it->get_ref<const std::string&>() == "grow";
+                    }
+                }
+                if (too_long(kMaxField, dm.group) || too_long(kMaxField, dm.x) ||
+                    too_long(kMaxField, dm.y) || too_long(kMaxField, dm.kind) ||
+                    too_long(kMaxIconName, dm.icon) ||
+                    too_long(kMaxIconName, dm.icon_default) ||
+                    too_long(kMaxIconName, dm.selected_icon) ||
+                    too_long(kMaxField, dm.icon_src_bind) ||
+                    too_long(kMaxField, dm.bar_bind) ||
+                    too_long(kMaxField, dm.bar_max_bind) ||
+                    too_long(kMaxField, dm.dim_bind) ||
+                    too_long(kMaxField, dm.frame_color_bind) ||
+                    too_long(kMaxField, dm.tint_bind) ||
+                    too_long(kMaxField, dm.show.point) ||
+                    too_long(kMaxField, dm.hide.point)) {
+                    continue;
                 }
                 if (dm.count > 0 && !dm.x.empty() && !dm.y.empty()) {
                     entry.dynamic_markers.push_back(std::move(dm));
@@ -1302,118 +2088,212 @@ void ParseMapAreasInto(const nlohmann::json& areas,
                     LOG_WARNING(Core,
                                 "DSMod: area '{}': dynamic_markers entry without "
                                 "count/x/y ignored",
-                                name);
+                                BoundedTextForLog(name)); // r178 (05-3)
                 }
             }
         }
-        if (area.contains("labels") && area.at("labels").is_array()) {
-            for (const auto& l : area.at("labels")) {
-                if (!l.is_object()) {
+        // r158 (05-4): contains+at por etiqueta (text/
+        // text_src tres, color/outline dos y ParseColor
+        // re-buscaba la clave); un find y el valor.
+        if (const auto labels_it = area.find("labels");
+            labels_it != area.end() && labels_it->is_array()) {
+            for (const auto& l : *labels_it) {
+                if (!l.is_object() || entry.labels.size() >= kMaxLabels) {
                     continue;
                 }
                 MapLabel label;
-                if (l.contains("text") && l.at("text").is_string()) {
-                    label.text = l.at("text").get<std::string>();
+                if (const auto it = l.find("text");
+                    it != l.end() && it->is_string()) {
+                    label.text = it->get_ref<const std::string&>();
                 }
-                if (l.contains("text_src") && l.at("text_src").is_string()) {
-                    label.text_src = l.at("text_src").get<std::string>();
+                if (const auto it = l.find("text_src");
+                    it != l.end() && it->is_string()) {
+                    label.text_src = it->get_ref<const std::string&>();
                 }
                 label.x = JsonFloat(l, "x", 0.0f);
                 label.y = JsonFloat(l, "y", 0.0f);
                 label.show = ParseGate(l, "show_bind");
                 label.hide = ParseGate(l, "hide_bind");
-                label.group = l.value("group", std::string{});
+                label.group = StringOr(l, "group");
                 label.opacity = std::clamp(JsonFloat(l, "opacity", 1.0f), 0.0f, 1.0f);
                 label.text_scale = ParseBoundedField(l, "text_scale", 0, 0, 1024); // r55
-                if (l.contains("color")) {
-                    label.color = ParseColor(l, "color", 0xFFFFFFFFu);
+                if (const auto it = l.find("color"); it != l.end()) {
+                    label.color = ParseColorValue(*it, 0xFFFFFFFFu);
                 }
-                if (l.contains("outline_color")) {
-                    label.outline_color = ParseColor(l, "outline_color", 0xFF000000u);
+                if (const auto it = l.find("outline_color"); it != l.end()) {
+                    label.outline_color = ParseColorValue(*it, 0xFF000000u);
                 }
                 label.outline = ParseBoundedField(l, "outline", -1, -1, 64); // r55
+                if (too_long(kMaxField, label.text) ||
+                    too_long(kMaxField, label.text_src) ||
+                    too_long(kMaxField, label.group) ||
+                    too_long(kMaxField, label.show.point) ||
+                    too_long(kMaxField, label.hide.point)) {
+                    continue;
+                }
                 entry.labels.push_back(std::move(label));
             }
         }
-        if (area.contains("layers")) {
-            for (const auto& l : area.at("layers")) {
+        // r158 (05-5): contains+at por capa/categoría
+        // (layers/room_categories tres, gain cuatro con la
+        // re-búsqueda de ParseFiniteFloatField y dos get,
+        // polys/bake/visited_map tres); un find por clave.
+        if (const auto layers_it = area.find("layers");
+            layers_it != area.end() && layers_it->is_array()) {
+            for (const auto& l : *layers_it) {
+                if (!l.is_object() || entry.layers.size() >= kMaxLayers) {
+                    continue;
+                }
                 MapLayer layer;
-                layer.geo = l.value("geo", std::string{});
-                layer.kind = l.value("kind", std::string{});
-                if (layer.kind.empty()) {
+                layer.geo = StringOr(l, "geo");
+                layer.kind = StringOr(l, "kind");
+                // r153 (05-4): un geo pasado de kMaxField se
+                // descarta abajo, pero antes se copiaba en
+                // minúsculas entero (hasta el manifiesto) y
+                // se escaneaba seis veces, con una cadena
+                // «.candidato.» asignada por candidato y
+                // capa (hasta 1024). Solo se infiere el
+                // kind de un geo que puede quedarse, y los
+                // candidatos ya llevan sus puntos.
+                if (layer.kind.empty() && !too_long(kMaxField, layer.geo)) {
                     // Legacy manifests used asset names as an implicit type. Keep those
                     // packages loadable while making new manifests explicit and generic.
-                    std::string lower = layer.geo;
-                    std::transform(
-                        lower.begin(), lower.end(), lower.begin(),
-                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    if (lower.find(".emmy.") != std::string::npos) {
-                        layer.kind = "zone";
-                    }
-                    for (const auto& candidate :
-                         {"water", "magnet", "zone", "heat", "freeze"}) {
-                        if (lower.find(std::string{"."} + candidate + ".") !=
-                            std::string::npos) {
-                            layer.kind = candidate;
-                            break;
+                    // r183 (05-3): copia en minúsculas del geo
+                    // entero y hasta seis find por capa (hasta
+                    // 1.024); una pasada por los puntos con la
+                    // misma prioridad (water manda, luego
+                    // magnet/zone/heat/freeze, emmy es zone y
+                    // si no hazard), sin copiar.
+                    const std::string_view geo = layer.geo;
+                    unsigned seen = 0; // water/magnet/zone/heat/freeze/emmy
+                    const auto word_at = [&geo](size_t at, std::string_view word) {
+                        if (at + word.size() + 1 > geo.size() ||
+                            geo[at + word.size()] != '.') {
+                            return false;
+                        }
+                        for (size_t k = 0; k < word.size(); ++k) {
+                            if (std::tolower(static_cast<unsigned char>(geo[at + k])) !=
+                                word[k]) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+                    for (size_t at = 0; at < geo.size() && !(seen & 1u); ++at) {
+                        if (geo[at] != '.') {
+                            continue;
+                        }
+                        const size_t start = at + 1;
+                        if (word_at(start, "water")) {
+                            seen |= 1u;
+                        } else if (word_at(start, "magnet")) {
+                            seen |= 2u;
+                        } else if (word_at(start, "zone")) {
+                            seen |= 4u;
+                        } else if (word_at(start, "heat")) {
+                            seen |= 8u;
+                        } else if (word_at(start, "freeze")) {
+                            seen |= 16u;
+                        } else if (word_at(start, "emmy")) {
+                            seen |= 32u;
                         }
                     }
-                    if (layer.kind.empty()) {
-                        layer.kind = "hazard";
-                    }
+                    layer.kind = (seen & 1u)    ? "water"
+                                 : (seen & 2u)  ? "magnet"
+                                 : (seen & 4u)  ? "zone"
+                                 : (seen & 8u)  ? "heat"
+                                 : (seen & 16u) ? "freeze"
+                                 : (seen & 32u) ? "zone"
+                                                : "hazard";
                 }
                 layer.color = ParseColor(l, "color", 0xFF808080u);
                 // Generic colour-by-state (the color_bind/color_map primitive), and the
                 // three behaviour flags that replace matching `kind` against a string
                 // literal.
-                layer.color_bind = l.value("color_bind", std::string{});
+                layer.color_bind = StringOr(l, "color_bind");
                 layer.color_map = ParseColorMap(l, "color_map");
-                layer.category = l.value("category", std::string{});
-                layer.live_clip = l.value("live_clip", false);
-                layer.post_fog = l.value("post_fog", false);
-                if (l.contains("gain")) {
-                    layer.gain = static_cast<float>(l.value("gain", 1.0));
+                layer.category = StringOr(l, "category");
+                layer.live_clip = BoolOr(l, "live_clip");
+                layer.post_fog = BoolOr(l, "post_fog");
+                if (const auto it = l.find("gain");
+                    it != l.end() && it->is_number()) {
+                    // ParseFiniteFloatField sobre el valor ya
+                    // hallado: finito como float o el defecto.
+                    const float gain = static_cast<float>(it->get<double>());
+                    if (std::isfinite(gain)) {
+                        layer.gain = gain;
+                    }
                 }
-                if (!layer.geo.empty()) {
+                if (!layer.geo.empty() && !too_long(kMaxField, layer.geo) &&
+                    !too_long(kMaxField, layer.kind) &&
+                    !too_long(kMaxField, layer.category) &&
+                    !too_long(kMaxField, layer.color_bind)) {
                     entry.layers.push_back(std::move(layer));
                 }
             }
         }
-        const auto parse_polys = [](const auto& arr, std::vector<std::vector<float>>& out) {
+        const auto parse_polys = [&poly_budget](const auto& arr,
+                                                std::vector<std::vector<float>>& out) {
+            if (!arr.is_array()) {
+                return;
+            }
+            out.reserve(out.size() + std::min(arr.size(), poly_budget / 6));
             for (const auto& poly : arr) {
+                if (!poly.is_array() || poly.size() > poly_budget) {
+                    continue; // r147 (05-6): presupuesto de coordenadas
+                }
+                poly_budget -= poly.size();
                 std::vector<float> flat;
-                for (const auto& c : poly)
-                    flat.push_back(c.template get<float>());
-                if (flat.size() >= 6)
+                flat.reserve(poly.size()); // r136 (05-4): un float por coordenada
+                bool ok = true;
+                for (const auto& c : poly) {
+                    if (!c.is_number()) {
+                        ok = false;
+                        break;
+                    }
+                    const float v = static_cast<float>(c.template get<double>());
+                    if (!std::isfinite(v)) {
+                        ok = false;
+                        break;
+                    }
+                    flat.push_back(v);
+                }
+                if (ok && flat.size() >= 6)
                     out.push_back(std::move(flat));
             }
         };
         // N named, ordered room categories, replacing gold_polys/transport_polys/emmy_polys
         // (a plain reshape of the same already-baked poly data). Array order = precedence,
         // highest first.
-        if (area.contains("room_categories") && area.at("room_categories").is_array()) {
-            for (const auto& rc : area.at("room_categories")) {
+        if (const auto cats_it = area.find("room_categories");
+            cats_it != area.end() && cats_it->is_array()) {
+            for (const auto& rc : *cats_it) {
+                if (!rc.is_object() ||
+                    entry.room_categories.size() >= kMaxCategories) {
+                    continue;
+                }
                 MapRoomCategory cat;
-                cat.id = rc.value("id", std::string{});
+                cat.id = StringOr(rc, "id");
                 if (cat.id.empty()) {
                     LOG_WARNING(Core,
                                 "DSMod: area '{}': room_categories entry without an id "
                                 "ignored",
-                                name);
+                                BoundedTextForLog(name)); // r178 (05-3)
                     continue;
                 }
-                if (rc.contains("polys")) {
-                    parse_polys(rc.at("polys"), cat.polys);
+                if (const auto it = rc.find("polys"); it != rc.end()) {
+                    parse_polys(*it, cat.polys);
                 }
                 cat.color = ParseColor(rc, "color", 0u);
-                cat.color_bind = rc.value("color_bind", std::string{});
+                cat.color_bind = StringOr(rc, "color_bind");
                 cat.color_map = ParseColorMap(rc, "color_map");
-                cat.class_gain = static_cast<float>(rc.value("class_gain", 1.0));
-                cat.reveal_before_unlock = rc.value("reveal_before_unlock", false);
-                if (rc.contains("bake")) {
-                    const auto& bk = rc.at("bake");
-                    cat.bake.mode = bk.value("mode", std::string{"polys"});
-                    cat.bake.gain = static_cast<float>(bk.value("gain", 1.0));
+                cat.class_gain = ParseFiniteFloatField(rc, "class_gain", 1.0f);
+                cat.reveal_before_unlock = BoolOr(rc, "reveal_before_unlock");
+                if (const auto bake_it = rc.find("bake");
+                    bake_it != rc.end() && bake_it->is_object()) {
+                    const auto& bk = *bake_it;
+                    cat.bake.mode = StringOr(bk, "mode", "polys");
+                    cat.bake.gain = ParseFiniteFloatField(bk, "gain", 1.0f);
                 }
                 // Per-category counterpart of map.style's visited_gain/
                 // visited_tint/visited_amount -- see MapRoomCategory's own doc comment
@@ -1423,15 +2303,20 @@ void ParseMapAreasInto(const nlohmann::json& areas,
                                                      std::numeric_limits<s32>::min(),
                                                      std::numeric_limits<s32>::max()); // r55
                 cat.visited_tint = ParseColor(rc, "visited_tint", cat.visited_tint);
-                cat.visited_amount =
-                    static_cast<int>(rc.value("visited_amount", cat.visited_amount));
+                cat.visited_amount = ParseBoundedField(
+                    rc, "visited_amount", cat.visited_amount,
+                    std::numeric_limits<s32>::min(), std::numeric_limits<s32>::max());
                 // "visited_map": {"<state>": {visited_gain/visited_tint/visited_amount}} --
                 // per-state overrides keyed like color_map (MapRoomCategory::visited_map);
                 // an omitted field falls back to the category-level value just parsed.
-                if (rc.contains("visited_map") && rc.at("visited_map").is_object()) {
+                if (const auto vm_it = rc.find("visited_map");
+                    vm_it != rc.end() && vm_it->is_object()) {
                     auto vm = std::make_shared<
                         std::unordered_map<s64, MapRoomCategory::VisitedCorrection>>();
-                    for (const auto& [text_key, value] : rc.at("visited_map").items()) {
+                    for (const auto& [text_key, value] : vm_it->items()) {
+                        if (vm->size() >= 4096) {
+                            break; // r147 (05-6)
+                        }
                         const bool hex =
                             text_key.starts_with("0x") || text_key.starts_with("-0x");
                         char* end = nullptr;
@@ -1441,7 +2326,8 @@ void ParseMapAreasInto(const nlohmann::json& areas,
                             LOG_WARNING(Core,
                                         "DSMod: area '{}' category '{}': visited_map "
                                         "entry '{}' ignored",
-                                        name, cat.id, text_key);
+                                        BoundedTextForLog(name), BoundedTextForLog(cat.id), // r178 (05-3)
+                                        BoundedTextForLog(text_key));
                             continue;
                         }
                         MapRoomCategory::VisitedCorrection vc{
@@ -1449,52 +2335,86 @@ void ParseMapAreasInto(const nlohmann::json& areas,
                                               std::numeric_limits<s32>::min(),
                                               std::numeric_limits<s32>::max()), // r55
                             ParseColor(value, "visited_tint", cat.visited_tint),
-                            static_cast<int>(
-                                value.value("visited_amount", cat.visited_amount))};
+                            ParseBoundedField(value, "visited_amount", cat.visited_amount,
+                                              std::numeric_limits<s32>::min(),
+                                              std::numeric_limits<s32>::max())};
                         vm->insert_or_assign(static_cast<s64>(ikey), vc);
                     }
                     cat.visited_map = std::move(vm);
                 }
+                if (too_long(kMaxField, cat.id) ||
+                    too_long(kMaxField, cat.color_bind) ||
+                    too_long(kMaxField, cat.bake.mode)) {
+                    continue;
+                }
                 entry.room_categories.push_back(std::move(cat));
             }
         }
-        if (area.contains("occluders")) {
-            for (const auto& oc : area.at("occluders")) {
+        // r158 (05-6): contains+at por oclusor/viñeta
+        // (occluders tres, t tres); un find por clave.
+        if (const auto occluders_it = area.find("occluders");
+            occluders_it != area.end() && occluders_it->is_array()) {
+            for (const auto& oc : *occluders_it) {
+                const auto t_it = oc.is_object() ? oc.find("t") : oc.end();
+                if (!oc.is_object() || t_it == oc.end() || !t_it->is_array() ||
+                    entry.occluders.size() >= kMaxOccluders) {
+                    continue;
+                }
                 MapArea::MapOccluder o;
-                o.name = oc.value("n", std::string{});
-                for (const auto& tr : oc.at("t")) {
-                    if (tr.size() == 6) {
-                        o.tris.push_back({tr[0].get<float>(), tr[1].get<float>(),
-                                          tr[2].get<float>(), tr[3].get<float>(),
-                                          tr[4].get<float>(), tr[5].get<float>()});
+                o.name = StringOr(oc, "n");
+                for (const auto& tr : *t_it) {
+                    std::array<float, 6> tri{};
+                    if (tri_budget == 0) {
+                        break;
+                    }
+                    if (finite6(tr, tri)) {
+                        --tri_budget;
+                        o.tris.push_back(tri);
                     }
                 }
-                if (!o.name.empty() && !o.tris.empty()) {
+                if (!o.name.empty() && !o.tris.empty() &&
+                    !too_long(kMaxField, o.name)) {
                     entry.occluders.push_back(std::move(o));
                 }
             }
         }
-        if (area.contains("vignettes")) {
-            for (const auto& vg : area.at("vignettes")) {
+        // r158 (05-6): contains+at por oclusor/viñeta
+        // (vignettes tres, t tres); un find por clave.
+        if (const auto vignettes_it = area.find("vignettes");
+            vignettes_it != area.end() && vignettes_it->is_array()) {
+            for (const auto& vg : *vignettes_it) {
+                const auto t_it = vg.is_object() ? vg.find("t") : vg.end();
+                if (!vg.is_object() || t_it == vg.end() || !t_it->is_array() ||
+                    entry.vignettes.size() >= kMaxOccluders) {
+                    continue;
+                }
                 MapArea::MapOccluder v;
-                v.name = vg.value("n", std::string{});
-                for (const auto& tr : vg.at("t")) {
-                    if (tr.size() == 6) {
-                        v.tris.push_back({tr[0].get<float>(), tr[1].get<float>(),
-                                          tr[2].get<float>(), tr[3].get<float>(),
-                                          tr[4].get<float>(), tr[5].get<float>()});
+                v.name = StringOr(vg, "n");
+                for (const auto& tr : *t_it) {
+                    std::array<float, 6> tri{};
+                    if (tri_budget == 0) {
+                        break;
+                    }
+                    if (finite6(tr, tri)) {
+                        --tri_budget;
+                        v.tris.push_back(tri);
                     }
                 }
-                if (!v.name.empty() && !v.tris.empty()) {
+                if (!v.name.empty() && !v.tris.empty() &&
+                    !too_long(kMaxField, v.name)) {
                     entry.vignettes.push_back(std::move(v));
                 }
             }
         }
-        if (area.contains("camera_rects")) {
-            for (const auto& r : area.at("camera_rects")) {
-                if (r.size() == 4) {
-                    entry.camera_rects.push_back({r[0].get<float>(), r[1].get<float>(),
-                                                  r[2].get<float>(), r[3].get<float>()});
+        if (const auto rects_it = area.find("camera_rects");
+            rects_it != area.end() && rects_it->is_array()) {
+            for (const auto& r : *rects_it) {
+                if (entry.camera_rects.size() >= kMaxCameraRects) {
+                    break;
+                }
+                std::array<float, 4> rect{};
+                if (finite4(r, rect)) {
+                    entry.camera_rects.push_back(rect);
                 }
             }
         }
@@ -1502,45 +2422,144 @@ void ParseMapAreasInto(const nlohmann::json& areas,
     }
 }
 
+// r152 (05-2): clock and host key discovery walked the whole
+// JSON twice and scanned every string/key five times between
+// them (two clock needles, three host needles) on a manifest
+// of up to 4 MiB, at every package load and again for the data
+// file. One walk, one scan per text: each '@' is checked
+// against the needles still needed. Same verdicts, including
+// the "countdown" object key counting as clock only.
+std::pair<bool, bool> JsonReferencesClockHostKeys(const nlohmann::json& json, bool need_clock,
+                                                  bool need_host) {
+    bool clock = !need_clock;
+    bool host = !need_host;
+    const auto scan = [&](std::string_view text) {
+        for (size_t at = text.find('@'); at != std::string_view::npos && !(clock && host);
+             at = text.find('@', at + 1)) {
+            const std::string_view rest = text.substr(at);
+            // r164 (05-1): cada «@» probaba los cinco
+            // prefijos en orden; la segunda letra deja
+            // un solo candidato, mismo veredicto.
+            if (rest.size() >= 2) {
+                switch (rest[1]) {
+                case 'c':
+                case 'g':
+                    if (!clock && rest.starts_with(rest[1] == 'c' ? "@clock." : "@game.")) {
+                        clock = true;
+                    }
+                    break;
+                case 'd':
+                case 'p':
+                case 's':
+                    if (!host &&
+                        rest.starts_with(rest[1] == 'd'   ? "@device."
+                                         : rest[1] == 'p' ? "@perf."
+                                                          : "@screen.")) {
+                        host = true;
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    };
+    std::vector<const nlohmann::json*> stack{&json};
+    while (!stack.empty() && !(clock && host)) {
+        const nlohmann::json& at = *stack.back();
+        stack.pop_back();
+        if (at.is_string()) {
+            scan(at.get_ref<const std::string&>());
+        } else if (at.is_object()) {
+            stack.reserve(stack.size() + at.size());
+            for (const auto& [key, value] : at.items()) {
+                if (!clock && key == "countdown") {
+                    clock = true;
+                }
+                scan(key);
+                stack.push_back(&value);
+            }
+        } else if (at.is_array()) {
+            stack.reserve(stack.size() + at.size());
+            for (const auto& value : at) {
+                stack.push_back(&value);
+            }
+        }
+    }
+    return {clock, host};
+}
+
 void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
-    manifest.format = json.value("format", 1u);
-    manifest.name = json.value("name", std::string{"dual screen mod"});
-    manifest.poll_hz = json.value("poll_hz", 60u);
-    manifest.canvas_w = std::min(json.value("canvas_w", 0u), PnrtMaxCanvas); // PNRT: capped (as alt_w, alt_h below)
-    manifest.canvas_h = std::min(json.value("canvas_h", 0u), PnrtMaxCanvas);
+    manifest.format = ManifestFormatIsOne(json) ? 1u : 0u; // r110 (05-2)
+    manifest.name = StringOr(json, "name", "dual screen mod"); // r119 (05-4): value<T>/get<T> here threw the whole package away on one mistyped key
+    // r117 (05-3): value<u32> wrapped a negative to ~4 billion
+    // (canvas -1 became the 8192 cap, view_idle_ms -1 never
+    // idles) and a float past u32 was UB in nlohmann's cast, as
+    // r55 fixed for s32 fields. Bounded at the read, same caps.
+    manifest.poll_hz = static_cast<u32>(
+        ParseBoundedField(json, "poll_hz", 60, 0, std::numeric_limits<s32>::max()));
+    manifest.canvas_w = static_cast<u32>(ParseBoundedField(json, "canvas_w", 0, 0, PnrtMaxCanvas));
+    manifest.canvas_h = static_cast<u32>(ParseBoundedField(json, "canvas_h", 0, 0, PnrtMaxCanvas));
     // "canvas_alt" (runtime 25): {"w", "h", "when": "portrait" (default) | "narrow"}. Malformed,
     // not an object, or zero w/h is ignored (logged), leaving canvas selection exactly as before.
-    if (json.contains("canvas_alt")) {
-        const auto& ca = json.at("canvas_alt");
-        const u32 alt_w = ca.is_object() ? std::min(ca.value("w", 0u), PnrtMaxCanvas) : 0u; // PNRT: capped
-        const u32 alt_h = ca.is_object() ? std::min(ca.value("h", 0u), PnrtMaxCanvas) : 0u;
+    // r158 (05-7): contains+at en la cabecera del
+    // manifiesto (canvas_alt/font_page_h/tables/
+    // frame_hook/haptics/anim_hz/preload, de dos a tres
+    // búsquedas) y frame_hook/when copiados enteros para
+    // juzgarlos; un find y referencia.
+    if (const auto ca_it = json.find("canvas_alt"); ca_it != json.end()) {
+        const auto& ca = *ca_it;
+        const u32 alt_w = ca.is_object()
+                              ? static_cast<u32>(ParseBoundedField(ca, "w", 0, 0, PnrtMaxCanvas))
+                              : 0u; // r117 (05-3)
+        const u32 alt_h = ca.is_object()
+                              ? static_cast<u32>(ParseBoundedField(ca, "h", 0, 0, PnrtMaxCanvas))
+                              : 0u;
         if (ca.is_object() && alt_w != 0 && alt_h != 0) {
             manifest.canvas_alt_w = alt_w;
             manifest.canvas_alt_h = alt_h;
-            manifest.canvas_alt_when = ca.value("when", std::string{"portrait"}) == "narrow"
-                                           ? CanvasAltWhen::Narrow
-                                           : CanvasAltWhen::Portrait;
+            const auto when_it = ca.find("when");
+            manifest.canvas_alt_when =
+                when_it != ca.end() && when_it->is_string() &&
+                        when_it->get_ref<const std::string&>() == "narrow"
+                    ? CanvasAltWhen::Narrow
+                    : CanvasAltWhen::Portrait;
         } else {
             LOG_WARNING(Core,
                         "DSMod: canvas_alt needs an object with non-zero 'w' and 'h'; ignored");
         }
     }
-    manifest.debug_page = Common::DSMod::DevToolsEnabled && json.value("debug_page", false);
-    manifest.font_metrics_src = json.value("font", std::string{});
-    manifest.font_atlas_src = json.value("font_atlas", std::string{});
-    if (json.contains("font_page_h") && json.at("font_page_h").is_number_unsigned()) {
-        manifest.font_page_h = static_cast<u32>(
-            std::min<u64>(json.at("font_page_h").get<u64>(), 65535)); // runtime 17
+    manifest.debug_page = Common::DSMod::DevToolsEnabled && BoolOr(json, "debug_page", false);
+    manifest.font_metrics_src = StringOr(json, "font");
+    manifest.font_atlas_src = StringOr(json, "font_atlas");
+    if (const auto it = json.find("font_page_h");
+        it != json.end() && it->is_number_unsigned()) {
+        manifest.font_page_h =
+            static_cast<u32>(std::min<u64>(it->get<u64>(), 65535)); // runtime 17
     }
     NxAssets::ParseManifestExtras(json, manifest); // "composites", long font keys
-    if (json.contains("tables") && json.at("tables").is_object()) {
-        for (const auto& [tname, arr] : json.at("tables").items()) {
-            if (!arr.is_array())
+    if (const auto tables_it = json.find("tables");
+        tables_it != json.end() && tables_it->is_object()) {
+        // r147 (05-7): sin tope de tablas ni de valores
+        // totales retenidos; presupuesto total como las
+        // demás tablas (4096 tablas, 262144 valores).
+        size_t table_values_left = 262144;
+        for (const auto& [tname, arr] : tables_it->items()) {
+            if (!arr.is_array() || tname.size() > 4096 ||
+                manifest.tables.size() >= 4096)
                 continue;
             std::vector<std::string> vals;
-            vals.reserve(arr.size());
-            for (const auto& v : arr)
-                vals.push_back(v.is_string() ? v.get<std::string>() : std::string{});
+            vals.reserve(std::min(arr.size(), table_values_left));
+            for (const auto& v : arr) {
+                if (table_values_left == 0) {
+                    break;
+                }
+                --table_values_left;
+                vals.push_back(v.is_string() &&
+                                       v.get_ref<const std::string&>().size() <= 4096
+                                   ? v.get<std::string>()
+                                   : std::string{});
+            }
             size_t longest = 0;
             for (const auto& v : vals)
                 longest = std::max(longest, v.size());
@@ -1548,17 +2567,17 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                 manifest.table_max_len[tname] = longest;
         }
     }
-    manifest.find_spec = json.value("find", std::string{});
-    manifest.trace_target = json.value("trace", std::string{});
-    manifest.dump_registry = Common::DSMod::DevToolsEnabled && json.value("dump_registry", false);
-    manifest.uses_clock_keys = JsonReferencesClockKeys(json); // the data file may add to it
-    manifest.uses_host_keys = JsonReferencesHostKeys(json);   // likewise
-    if (json.contains("module_tick_hidden")) {
-        manifest.module_tick_hidden = json.at("module_tick_hidden").get<bool>();
-    }
-    manifest.describe_string = json.value("describe", std::string{});
-    if (json.contains("frame_hook")) {
-        const auto hook = json.at("frame_hook").get<std::string>();
+    manifest.find_spec = StringOr(json, "find");
+    manifest.trace_target = StringOr(json, "trace");
+    manifest.dump_registry = Common::DSMod::DevToolsEnabled && BoolOr(json, "dump_registry", false);
+    // r152 (05-2): one fused walk (the data file may add to it).
+    std::tie(manifest.uses_clock_keys, manifest.uses_host_keys) =
+        JsonReferencesClockHostKeys(json, true, true);
+    manifest.module_tick_hidden = BoolOr(json, "module_tick_hidden", manifest.module_tick_hidden);
+    manifest.describe_string = StringOr(json, "describe");
+    if (const auto it = json.find("frame_hook");
+        it != json.end() && it->is_string()) {
+        const std::string& hook = it->get_ref<const std::string&>();
         if (!hook.empty() && hook.front() == '$') {
             manifest.frame_hook_symbol = hook.substr(1);
         } else {
@@ -1568,190 +2587,352 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
         }
     }
     manifest.background = ParseColor(json, "background", ToPixelOrder(manifest.background));
-    if (json.contains("haptics")) {
-        ParseHaptics(json.at("haptics"), manifest.haptics);
+    if (const auto it = json.find("haptics"); it != json.end()) {
+        ParseHaptics(*it, manifest.haptics);
     }
     // "nav" (runtime 17): controller navigation of the second screen (mod_nav.cpp).
     ParseNav(json, manifest.nav);
-    if (json.contains("anim_hz") && json.at("anim_hz").is_number()) {
-        manifest.anim_hz = static_cast<u32>(std::clamp(json.at("anim_hz").get<f64>(), 1.0, 240.0));
+    if (const auto it = json.find("anim_hz");
+        it != json.end() && it->is_number()) {
+        manifest.anim_hz =
+            static_cast<u32>(std::clamp(it->get<f64>(), 1.0, 240.0));
     }
     // "preload": picture sources to decode once the package is up (PumpNxAssets).
-    if (json.contains("preload") && json.at("preload").is_array()) {
-        for (const auto& p : json.at("preload")) {
-            if (p.is_string() && !p.get<std::string>().empty() && manifest.preload.size() < 1024) {
-                manifest.preload.push_back(p.get<std::string>());
+    if (const auto preload_it = json.find("preload");
+        preload_it != json.end() && preload_it->is_array()) {
+        for (const auto& p : *preload_it) {
+            // r123 (05-9): each source was copied twice and its
+            // length never judged -- one megabyte source stayed
+            // retained in preload. Judged in place, copied once,
+            // bounded as package paths elsewhere (1024 bytes).
+            if (!p.is_string() || manifest.preload.size() >= 1024) {
+                continue;
+            }
+            const auto& source = p.get_ref<const std::string&>();
+            if (!source.empty() && source.size() <= 1024) {
+                manifest.preload.push_back(source);
             }
         }
     }
     // "page_binds" -- edge-triggered automatic page switches. Absent/empty = no behaviour change
     // for every package that predates this.
-    if (json.contains("page_binds") && json.at("page_binds").is_array()) {
-        for (const auto& b : json.at("page_binds")) {
-            if (!b.is_object() || !b.contains("point") || !b.at("point").is_string() ||
-                !b.contains("equals")) {
+    // r158 (05-8): contains+at por page_bind (page_binds
+    // tres, point seis, equals cinco, when_* tres);
+    // un find por clave.
+    if (const auto binds_it = json.find("page_binds");
+        binds_it != json.end() && binds_it->is_array()) {
+        // r125 (05-9): no cap stood here or on enforce -- both
+        // are walked every tick (DrivePageBinds/ApplyEnforceRules),
+        // so a 4 MiB manifest of minimal entries made hundreds
+        // of thousands of per-tick rules. Same bound as the
+        // neighbouring maps (4096); the rest are not read.
+        constexpr size_t kMaxPageBinds = 4096;
+        for (const auto& b : *binds_it) {
+            if (manifest.page_binds.size() >= kMaxPageBinds) {
+                LOG_WARNING(Core, "DSMod: page_binds passes {} entries, the rest ignored",
+                            kMaxPageBinds);
+                break;
+            }
+            const auto point_it = b.is_object() ? b.find("point") : b.end();
+            const auto equals_it = b.is_object() ? b.find("equals") : b.end();
+            if (!b.is_object() || point_it == b.end() || !point_it->is_string() ||
+                equals_it == b.end()) {
                 LOG_WARNING(Core,
                             "DSMod: page_binds entry needs a string \"point\" and \"equals\"");
                 continue;
             }
-            PageBind bind;
-            bind.point = b.at("point").get<std::string>();
-            bind.equals = b.at("equals").is_number_float()
-                              ? b.at("equals").get<f64>()
-                              : static_cast<f64>(ParseNumber(b.at("equals")));
-            bind.ready = ParseGate(b, "ready_bind");
-            if (b.contains("when_equal") && b.at("when_equal").is_object()) {
-                ParsePageBindTarget(b.at("when_equal"), bind.when_equal);
+            // r125 (05-9): the point name copied whole, however
+            // long; a name past any point's (preload's bound)
+            // can never bind.
+            if (point_it->get_ref<const std::string&>().size() > 1024) {
+                continue;
             }
-            if (b.contains("when_not_equal") && b.at("when_not_equal").is_object()) {
-                ParsePageBindTarget(b.at("when_not_equal"), bind.when_not_equal);
+            PageBind bind;
+            bind.point = point_it->get_ref<const std::string&>();
+            bind.equals = equals_it->is_number_float()
+                              ? equals_it->get<f64>()
+                              : static_cast<f64>(ParseNumber(*equals_it));
+            bind.ready = ParseGate(b, "ready_bind");
+            if (const auto it = b.find("when_equal");
+                it != b.end() && it->is_object()) {
+                ParsePageBindTarget(*it, bind.when_equal);
+            }
+            if (const auto it = b.find("when_not_equal");
+                it != b.end() && it->is_object()) {
+                ParsePageBindTarget(*it, bind.when_not_equal);
             }
             if (bind.when_equal.page.empty() && bind.when_not_equal.page.empty()) {
                 LOG_WARNING(
                     Core,
                     "DSMod: page_binds on '{}' has no when_equal.page / when_not_equal.page, "
                     "ignored",
-                    bind.point);
+                    BoundedTextForLog(bind.point)); // r119 (05-9)
                 continue;
             }
             manifest.page_binds.push_back(std::move(bind));
         }
     }
 
-    if (json.contains("pages")) {
-        for (const auto& page_json : json.at("pages")) {
+    // r158 (05-9): contains+at por página/widget
+    // (pages/scrolls/widgets tres, src_names/
+    // src_thresholds/hidden_icons/label_offset/names
+    // tres, le/keep_*/hide_eq dos, marker_*/src_rect/
+    // empty_rect hasta nueve, src_hold/rect/rect_alt
+    // tres o más) y align copiado entero para dos
+    // literales; un find por clave y referencia.
+    if (const auto pages_it = json.find("pages");
+        pages_it != json.end() && pages_it->is_array()) {
+        // r118 (05-9): a non-array "pages", a non-object
+        // page/widget, a mistyped widget key or a
+        // non-string names/src_names/hidden_icons entry
+        // threw and discarded the whole package; shake/
+        // drag_scale took 1e300 as inf and src_rect/
+        // empty_rect/drag_under_src_rect/mirror took inf
+        // or threw on a string. Skip/default, as neighbours.
+        // r145 (05-10): sin tope de páginas/widgets, una página
+        // artesanal con decenas de miles de widgets mínimos se
+        // expandía/recorría por tick/redraw. Cotas generosas nuevas,
+        // no verificadas contra el paquete legítimo mayor.
+        constexpr size_t kMaxPages = 512;
+        constexpr size_t kMaxWidgetsPerPage = 8192;
+        constexpr size_t kMaxScrollsPerPage = 1024;
+        for (const auto& page_json : *pages_it) {
+            if (manifest.pages.size() >= kMaxPages) {
+                break;
+            }
+            if (!page_json.is_object()) {
+                continue;
+            }
             Page page;
-            page.id = page_json.value("id", std::string{});
-            page.title = page_json.value("title", std::string{});
-            if (page_json.contains("scrolls") && page_json.at("scrolls").is_array()) {
-                for (const auto& sj : page_json.at("scrolls")) {
+            page.id = StringOr(page_json, "id");
+            page.title = StringOr(page_json, "title");
+            if (const auto scrolls_it = page_json.find("scrolls");
+                scrolls_it != page_json.end() && scrolls_it->is_array()) {
+                for (const auto& sj : *scrolls_it) {
+                    if (page.scrolls.size() >= kMaxScrollsPerPage) {
+                        break;
+                    }
                     if (auto region = ParseScrollRegion(sj)) {
                         if (FindScrollRegion(page, region->id) != nullptr) {
-                            LOG_WARNING(Core, "DSMod: page '{}' repeats scroll id '{}'", page.id,
-                                        region->id);
+                            LOG_WARNING(Core, "DSMod: page '{}' repeats scroll id '{}'", BoundedTextForLog(page.id),
+                                        BoundedTextForLog(region->id)); // r119 (05-9)
                             continue;
                         }
                         page.scrolls.push_back(std::move(*region));
                     }
                 }
             }
-            if (page_json.contains("widgets")) {
-                for (const auto& w : page_json.at("widgets")) {
-                    Widget widget;
-                    widget.type = ParseWidgetType(w.value("type", std::string{"label"}));
-                    widget.src = w.value("src", std::string{});
-                    widget.x_bind = w.value("x_bind", std::string{});
-                    widget.y_bind = w.value("y_bind", std::string{});
-                    widget.x_scale = w.value("x_scale", 1.0f);
-                    widget.y_scale = w.value("y_scale", 1.0f);
-                    widget.fill_bind = w.value("fill_bind", std::string{});
-                    widget.bind_text = w.value("bind_text", std::string{});
-                    widget.src_bind = w.value("src_bind", std::string{});
-                    if (w.contains("src_names") && w.at("src_names").is_array()) {
-                        for (const auto& n : w.at("src_names"))
-                            widget.src_names.push_back(n.get<std::string>());
+            // r146 (05-1): repeat estaba acotado por widget
+            // (65536) y los widgets por página (8192), pero el
+            // producto no: 8192 plantillas mínimas con
+            // repeat=65536 expandían 536M clones por
+            // redraw/tick/nav (bad_alloc sin capturar fuera
+            // del worker de redraw). Presupuesto total de
+            // elementos por página, 4x el repeat máximo de
+            // una plantilla; cota defensiva nueva, no
+            // verificada contra la página legítima mayor.
+            s64 page_repeat_budget = 262144;
+            if (const auto widgets_it = page_json.find("widgets");
+                widgets_it != page_json.end() && widgets_it->is_array()) {
+                for (const auto& w : *widgets_it) {
+                    if (page.widgets.size() >= kMaxWidgetsPerPage) {
+                        break;
                     }
-                    if (w.contains("src_thresholds") && w.at("src_thresholds").is_array()) {
-                        for (const auto& trow : w.at("src_thresholds")) {
-                            widget.src_thresholds.emplace_back(
-                                static_cast<s64>(trow.value("le", 0)),
-                                trow.value("src", std::string{}));
+                    if (!w.is_object()) {
+                        continue;
+                    }
+                    Widget widget;
+                    widget.type = ParseWidgetType(StringViewOr(w, "type")); // r163 (05-2)
+                    widget.src = StringOr(w, "src");
+                    widget.x_bind = StringOr(w, "x_bind");
+                    widget.y_bind = StringOr(w, "y_bind");
+                    widget.x_scale = ParseFiniteFloatField(w, "x_scale", 1.0f); // r117 (05-6)
+                    widget.y_scale = ParseFiniteFloatField(w, "y_scale", 1.0f);
+                    widget.fill_bind = StringOr(w, "fill_bind");
+                    widget.bind_text = StringOr(w, "bind_text");
+                    widget.src_bind = StringOr(w, "src_bind");
+                    // r149 (05-3): src_names/src_thresholds/names
+                    // had no count or length cap (hidden_icons
+                    // already did): a crafted manifest declared
+                    // hundreds of thousands of entries in one
+                    // widget, scanned linearly per draw
+                    // (src_thresholds) and copied whole into
+                    // every repeat clone. Same order of cap as
+                    // hidden_icons; defensive, not verified
+                    // against the largest legitimate package --
+                    // entries past the cap are dropped, as with
+                    // hidden_icons.
+                    if (const auto it = w.find("src_names");
+                        it != w.end() && it->is_array()) {
+                        for (const auto& n : *it) {
+                            if (widget.src_names.size() >= 4096) {
+                                break;
+                            }
+                            if (n.is_string() &&
+                                n.get_ref<const std::string&>().size() <= 1024) {
+                                widget.src_names.push_back(n.get<std::string>());
+                            }
                         }
                     }
-                    widget.table = w.value("table", std::string{});
-                    widget.src_format = w.value("src_format", std::string{});
-                    widget.hide_bind = w.value("hide_bind", std::string{});
+                    if (const auto it = w.find("src_thresholds");
+                        it != w.end() && it->is_array()) {
+                        for (const auto& trow : *it) {
+                            if (widget.src_thresholds.size() >= 4096) {
+                                break;
+                            }
+                            if (!trow.is_object()) {
+                                continue;
+                            }
+                            std::string src = StringOr(trow, "src");
+                            if (src.size() <= 1024) {
+                                const auto le_it = trow.find("le");
+                                widget.src_thresholds.emplace_back(
+                                    le_it != trow.end()
+                                        ? NumberToS64Clamped(*le_it)
+                                        : 0,
+                                    std::move(src));
+                            }
+                        }
+                    }
+                    widget.table = StringOr(w, "table");
+                    widget.src_format = StringOr(w, "src_format");
+                    widget.hide_bind = StringOr(w, "hide_bind");
                     {
-                        const std::string al = w.value("align", std::string{"left"});
+                        const auto al_it = w.find("align");
+                        const std::string_view al =
+                            al_it != w.end() && al_it->is_string()
+                                ? std::string_view{
+                                      al_it->get_ref<const std::string&>()}
+                                : std::string_view{"left"};
                         widget.align = al == "center" ? 1 : al == "right" ? 2 : 0;
                     }
-                    widget.flip_x = w.value("flip_x", false);
-                    widget.flip_y = w.value("flip_y", false);
-                    widget.spin = static_cast<float>(w.value("spin", 0.0));
-                    widget.shake = static_cast<float>(w.value("shake", 0.0));
-                    widget.need_bind = w.value("need_bind", std::string{});
-                    widget.suffix = w.value("suffix", std::string{});
-                    widget.area_label = w.value("area_label", true);
-                    widget.hidden_icons = w.value("hidden_icons", std::vector<std::string>{});
-                    widget.pill = w.value("pill", false);
+                    widget.flip_x = BoolOr(w, "flip_x", false);
+                    widget.flip_y = BoolOr(w, "flip_y", false);
+                    widget.spin = ParseFiniteFloatField(w, "spin", 0.0f); // r117 (05-6)
+                    widget.shake = ParseFiniteFloatField(w, "shake", 0.0f);
+                    widget.need_bind = StringOr(w, "need_bind");
+                    widget.suffix = StringOr(w, "suffix");
+                    widget.area_label = BoolOr(w, "area_label", true);
+                    if (const auto it = w.find("hidden_icons");
+                        it != w.end() && it->is_array()) {
+                        for (const auto& n : *it) {
+                            if (widget.hidden_icons.size() >= 4096) {
+                                break; // r147 (05-5)
+                            }
+                            if (n.is_string() &&
+                                n.get_ref<const std::string&>().size() <= 256) {
+                                widget.hidden_icons.push_back(n.get<std::string>());
+                            }
+                        }
+                    }
+                    widget.pill = BoolOr(w, "pill", false);
                     widget.frame = ParseBoundedField(w, "frame", 2, 0, 8192); // r55
                     widget.border = ParseBoundedField(w, "border", 3, 0, 8192); // r55
                     widget.text_inset = ParseBoundedField(w, "text_inset", 12, -PnrtMaxField, PnrtMaxField); // r55
                     widget.gap = ParseBoundedField(w, "gap", -1, -1, PnrtMaxField); // r55
-                    if (w.contains("label_offset") && w.at("label_offset").is_array() &&
-                        w.at("label_offset").size() == 2) {
-                        const auto& lo = w.at("label_offset");
+                    if (const auto lo_it = w.find("label_offset");
+                        lo_it != w.end() && lo_it->is_array() && lo_it->size() == 2) {
+                        const auto& lo = *lo_it;
                         widget.label_offset = {ParseCoordinate(lo[0]), // r55: como rect
                                                ParseCoordinate(lo[1])};
                     }
-                    widget.pulse = w.value("pulse", false);
-                    if (w.contains("keep_min"))
-                        widget.keep_min = ParseKeepBound(w.at("keep_min"), widget.keep_min_i);
-                    if (w.contains("keep_max"))
-                        widget.keep_max = ParseKeepBound(w.at("keep_max"), widget.keep_max_i);
-                    if (w.contains("hide_eq")) {
-                        widget.hide_eq = static_cast<s64>(w.at("hide_eq").get<long long>());
+                    widget.pulse = BoolOr(w, "pulse", false);
+                    if (const auto it = w.find("keep_min"); it != w.end())
+                        widget.keep_min = ParseKeepBound(*it, widget.keep_min_i);
+                    if (const auto it = w.find("keep_max"); it != w.end())
+                        widget.keep_max = ParseKeepBound(*it, widget.keep_max_i);
+                    if (const auto it = w.find("hide_eq");
+                        it != w.end() && it->is_number()) {
+                        // r118 (05-2): as keep_min/keep_max.
+                        widget.hide_eq = NumberToS64Clamped(*it);
                         widget.hide_eq_on = true;
                     }
-                    widget.area_bind = w.value("area_bind", std::string{});
-                    widget.marker_x_bind = w.value("marker_x_bind", std::string{});
-                    widget.marker_y_bind = w.value("marker_y_bind", std::string{});
-                    widget.marker_scale = static_cast<float>(w.value("marker_scale", 1.0));
-                    widget.marker_icon = w.value("marker_icon", std::string{});
-                    widget.actor_x_bind = w.value("actor_x_bind", std::string{});
-                    widget.actor_y_bind = w.value("actor_y_bind", std::string{});
-                    widget.actor_icon = w.value("actor_icon", std::string{});
-                    widget.actor_reveal_required = w.value("actor_reveal_required", false);
-                    widget.follow_window = static_cast<float>(w.value("follow_window", 0.0));
-                    widget.marker_src = w.value("marker_src", std::string{});
+                    widget.area_bind = StringOr(w, "area_bind");
+                    widget.marker_x_bind = StringOr(w, "marker_x_bind");
+                    widget.marker_y_bind = StringOr(w, "marker_y_bind");
+                    widget.marker_scale = ParseFiniteFloatField(w, "marker_scale", 1.0f); // r117 (05-6)
+                    widget.marker_icon = StringOr(w, "marker_icon");
+                    widget.actor_x_bind = StringOr(w, "actor_x_bind");
+                    widget.actor_y_bind = StringOr(w, "actor_y_bind");
+                    widget.actor_icon = StringOr(w, "actor_icon");
+                    widget.actor_reveal_required = BoolOr(w, "actor_reveal_required", false);
+                    widget.follow_window = ParseFiniteFloatField(w, "follow_window", 0.0f); // r117 (05-6)
+                    widget.marker_src = StringOr(w, "marker_src");
                     for (const auto& [key, target] :
                          {std::pair{"marker_size", &widget.marker_size},
                           std::pair{"marker_anchor", &widget.marker_anchor}}) {
-                        if (w.contains(key) && w.at(key).is_array() && w.at(key).size() == 2) {
-                            (*target)[0] = static_cast<float>(w.at(key)[0].get<double>());
-                            (*target)[1] = static_cast<float>(w.at(key)[1].get<double>());
+                        if (const auto it = w.find(key);
+                            it != w.end() && it->is_array() && it->size() == 2 &&
+                            (*it)[0].is_number() && (*it)[1].is_number()) {
+                            // r117 (05-1): 1e300 arrived as inf;
+                            // DrawMarkerPicture's u0 = (l-qx)/mw
+                            // was inf/inf and the NaN cast to s32
+                            // in the DrawImageRegion arguments.
+                            // Not finite as float: keep the default.
+                            const float a = static_cast<float>((*it)[0].get<double>());
+                            const float b = static_cast<float>((*it)[1].get<double>());
+                            if (std::isfinite(a) && std::isfinite(b)) {
+                                (*target)[0] = a;
+                                (*target)[1] = b;
+                            }
                         }
                     }
-                    widget.view_idle_ms = w.value("view_idle_ms", 0u);
-                    widget.room_bind = w.value("room_bind", std::string{});
-                    widget.area = w.value("area", std::string{});
-                    widget.empty_src = w.value("empty_src", std::string{});
+                    widget.view_idle_ms = static_cast<u32>(ParseBoundedField( // r117 (05-3)
+                        w, "view_idle_ms", 0, 0, std::numeric_limits<s32>::max()));
+                    widget.room_bind = StringOr(w, "room_bind");
+                    widget.area = StringOr(w, "area");
+                    widget.empty_src = StringOr(w, "empty_src");
                     for (const auto& [key, target] :
                          {std::pair{"src_rect", &widget.src_rect},
                           std::pair{"empty_rect", &widget.empty_rect}}) {
-                        if (w.contains(key) && w.at(key).is_array() && w.at(key).size() == 4) {
+                        if (const auto it = w.find(key);
+                            it != w.end() && it->is_array() && it->size() == 4 &&
+                            std::ranges::all_of(*it, [](const nlohmann::json& v) {
+                                return v.is_number() &&
+                                       std::isfinite(static_cast<float>(v.get<double>()));
+                            })) {
                             for (size_t i = 0; i < 4; ++i) {
-                                (*target)[i] = static_cast<float>(w.at(key)[i].get<double>());
+                                (*target)[i] = static_cast<float>((*it)[i].get<double>());
                             }
                         }
                     }
                     widget.src_fade_ms =
                         ParseBoundedField(w, "src_fade_ms", 0, 0, 1000); // r55
-                    widget.src_fade_bind = w.value("src_fade_bind", std::string{});
+                    widget.src_fade_bind = StringOr(w, "src_fade_bind");
                     // "src_hold" (runtime 25): false = no last-known-good hold / cross-fade.
-                    if (w.contains("src_hold") && w.at("src_hold").is_boolean()) {
-                        widget.src_hold = w.at("src_hold").get<bool>();
+                    if (const auto it = w.find("src_hold");
+                        it != w.end() && it->is_boolean()) {
+                        widget.src_hold = it->get<bool>();
                     }
-                    if (w.contains("rect") && w.at("rect").is_array() && w.at("rect").size() == 4) {
+                    if (const auto it = w.find("rect");
+                        it != w.end() && it->is_array() && it->size() == 4) {
                         for (size_t i = 0; i < 4; ++i) {
-                            widget.rect[i] = ParseCoordinate(w.at("rect")[i]);
+                            widget.rect[i] = ParseCoordinate((*it)[i]);
                         }
                     }
                     // "rect_alt" (runtime 25): this widget's rect while canvas_alt is the active
                     // canvas (ModRuntime::ApplyCanvasVariant). Absent = keeps `rect` on both.
-                    if (w.contains("rect_alt") && w.at("rect_alt").is_array() &&
-                        w.at("rect_alt").size() == 4) {
+                    if (const auto it = w.find("rect_alt");
+                        it != w.end() && it->is_array() && it->size() == 4) {
                         std::array<s32, 4> alt{};
                         for (size_t i = 0; i < 4; ++i) {
-                            alt[i] = ParseCoordinate(w.at("rect_alt")[i]);
+                            alt[i] = ParseCoordinate((*it)[i]);
                         }
                         widget.rect_alt = alt;
                     }
                     widget.text = StringOr(w, "text");
-                    widget.bind = w.value("bind", std::string{});
-                    if (w.contains("names") && w.at("names").is_array()) {
-                        for (const auto& n : w.at("names"))
-                            widget.names.push_back(n.get<std::string>());
+                    widget.bind = StringOr(w, "bind");
+                    if (const auto it = w.find("names");
+                        it != w.end() && it->is_array()) {
+                        for (const auto& n : *it) {
+                            if (widget.names.size() >= 4096) {
+                                break; // r149 (05-3): as src_names above
+                            }
+                            if (n.is_string() &&
+                                n.get_ref<const std::string&>().size() <= 1024) {
+                                widget.names.push_back(n.get<std::string>());
+                            }
+                        }
                     }
                     widget.pad = ParseBoundedField(w, "pad", 0, -4096, 4096); // r55: también es el ancho %0*lld
                     widget.div = ParseBoundedField(w, "div", 1, std::numeric_limits<s32>::min(),
@@ -1760,67 +2941,101 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                                                    std::numeric_limits<s32>::max()); // r55
                     widget.add = ParseBoundedField(w, "add", 0, std::numeric_limits<s32>::min(),
                                                    std::numeric_limits<s32>::max()); // r55
-                    widget.max_bind = w.value("max_bind", std::string{});
-                    widget.max_sep = w.value("max_sep", std::string{});
-                    if (w.contains("max")) {
-                        widget.max_const = ParseNumber(w.at("max"));
-                    } else if (w.contains("max_const")) {
-                        widget.max_const = ParseNumber(w.at("max_const"));
+                    widget.max_bind = StringOr(w, "max_bind");
+                    widget.max_sep = StringOr(w, "max_sep");
+                    // r158 (05-10): contains+at en el resto
+                    // del widget (max/max_const/outline dos y
+                    // ParseColor re-buscaba, rise/slant tres,
+                    // repeat/repeat_*/scroll* dos o tres,
+                    // view_*_bind seis, pan_bounds/payload
+                    // dos, drag_under_* hasta nueve, text_map
+                    // tres, wrap_width_alt dos y ParseBounded
+                    // re-buscaba, r17_flag/input_block tres,
+                    // group_sep tres, mirror nueve, nav_order
+                    // tres) y scroll_follow/icon_style
+                    // copiados enteros para literales; un
+                    // find por clave y referencia.
+                    if (const auto it = w.find("max"); it != w.end()) {
+                        widget.max_const = ParseNumber(*it);
+                    } else if (const auto it = w.find("max_const");
+                               it != w.end()) {
+                        widget.max_const = ParseNumber(*it);
                     }
                     widget.color = ParseColor(w, "color", ToPixelOrder(widget.color));
                     widget.bg = ParseColor(w, "bg", ToPixelOrder(widget.bg));
-                    if (w.contains("outline")) {
-                        widget.text_outline = ParseColor(w, "outline", 0u);
+                    if (const auto it = w.find("outline"); it != w.end()) {
+                        widget.text_outline = ParseColorValue(*it, 0u);
                         widget.text_outline_px =
                             ParseBoundedField(w, "outline_px", 2, 0, 12); // r55
                     }
-                    if (w.contains("rise") && w.at("rise").is_number())
-                        widget.text_rise = std::clamp(w.at("rise").get<float>(), -8.0f, 8.0f);
+                    if (const auto it = w.find("rise");
+                        it != w.end() && it->is_number())
+                        widget.text_rise = std::clamp(it->get<float>(), -8.0f, 8.0f);
                     // Leaning text (runtime 22): "slant_deg", or the common
                     // 9 degree "italic": true.
-                    if (w.contains("slant_deg") && w.at("slant_deg").is_number()) {
+                    if (const auto it = w.find("slant_deg");
+                        it != w.end() && it->is_number()) {
                         widget.text_slant =
-                            std::clamp(w.at("slant_deg").get<float>(), -30.0f, 30.0f);
-                    } else if (w.value("italic", false)) {
+                            std::clamp(it->get<float>(), -30.0f, 30.0f);
+                    } else if (BoolOr(w, "italic", false)) {
                         widget.text_slant = 9.0f;
                     }
                     widget.text_scale = ParseBoundedField(w, "text_scale", 3, 0, 1024); // r55
-                    widget.on_tap = w.value("on_tap", std::string{});
-                    widget.on_hold = w.value("on_hold", std::string{});
+                    widget.on_tap = StringOr(w, "on_tap");
+                    widget.on_hold = StringOr(w, "on_hold");
                     widget.hold_ms = ParseBoundedField(w, "hold_ms", 0, 0, 3600000); // r55
-                    widget.on_swipe_left = w.value("on_swipe_left", std::string{});
-                    widget.on_swipe_right = w.value("on_swipe_right", std::string{});
-                    widget.on_swipe_up = w.value("on_swipe_up", std::string{});
-                    widget.on_swipe_down = w.value("on_swipe_down", std::string{});
-                    widget.on_pan = w.value("on_pan", std::string{});
-                    widget.on_pinch = w.value("on_pinch", std::string{});
+                    widget.on_swipe_left = StringOr(w, "on_swipe_left");
+                    widget.on_swipe_right = StringOr(w, "on_swipe_right");
+                    widget.on_swipe_up = StringOr(w, "on_swipe_up");
+                    widget.on_swipe_down = StringOr(w, "on_swipe_down");
+                    widget.on_pan = StringOr(w, "on_pan");
+                    widget.on_pinch = StringOr(w, "on_pinch");
                     widget.swipe_px = ParseBoundedField(w, "swipe_px", 0, 0, PnrtMaxField); // r55
-                    widget.id = w.value("id", std::string{});
-                    widget.repeat = w.contains("repeat") ? std::min(ParseNumber(w.at("repeat")), PnrtMaxRepeat) : 0; // PNRT: capped
-                    widget.repeat_bind = w.value("repeat_bind", std::string{});
+                    widget.id = StringOr(w, "id");
+                    if (const auto it = w.find("repeat"); it != w.end()) {
+                        widget.repeat = std::min(ParseNumber(*it), PnrtMaxRepeat); // PNRT: capped
+                    } else {
+                        widget.repeat = 0;
+                    }
+                    if (widget.repeat > 0) { // r146 (05-1): presupuesto de página
+                        widget.repeat = std::min(widget.repeat, page_repeat_budget);
+                        page_repeat_budget -= widget.repeat;
+                    }
+                    widget.repeat_bind = StringOr(w, "repeat_bind");
                     widget.repeat_div = ParseBoundedField(w, "repeat_div", 1,
                                                           std::numeric_limits<s32>::min(),
                                                           std::numeric_limits<s32>::max()); // r55
                     widget.repeat_cols = ParseBoundedField(w, "repeat_cols", 0, 0, 65536); // r55
-                    widget.repeat_row_dy =
-                        w.contains("repeat_row_dy") ? ParseCoordinate(w.at("repeat_row_dy")) : 0;
-                    widget.pack = w.value("pack", false);
-                    if (w.contains("scroll")) {
+                    if (const auto it = w.find("repeat_row_dy"); it != w.end()) {
+                        widget.repeat_row_dy = ParseCoordinate(*it);
+                    } else {
+                        widget.repeat_row_dy = 0;
+                    }
+                    widget.pack = BoolOr(w, "pack", false);
+                    if (const auto scroll_it = w.find("scroll");
+                        scroll_it != w.end()) {
                         // A region id, or an inline region definition (first one wins per id).
-                        const auto& sv = w.at("scroll");
+                        const auto& sv = *scroll_it;
                         if (sv.is_string()) {
                             widget.scroll = sv.get<std::string>();
                         } else if (auto region = ParseScrollRegion(sv)) {
                             widget.scroll = region->id;
-                            if (FindScrollRegion(page, region->id) == nullptr) {
+                            // r148 (05-8): la inline saltaba el
+                            // tope por página de las declaradas;
+                            // con 8192 widgets la página pasaba
+                            // de 9000 regiones y FindScrollRegion
+                            // es lineal por widget/tick.
+                            if (page.scrolls.size() < kMaxScrollsPerPage &&
+                                FindScrollRegion(page, region->id) == nullptr) {
                                 page.scrolls.push_back(std::move(*region));
                             }
                         }
                     }
-                    if (w.contains("scroll_follow")) {
-                        const std::string f = w.at("scroll_follow").is_string()
-                                                  ? w.at("scroll_follow").get<std::string>()
-                                                  : "";
+                    if (const auto it = w.find("scroll_follow"); it != w.end()) {
+                        const std::string_view f =
+                            it->is_string()
+                                ? std::string_view{it->get_ref<const std::string&>()}
+                                : std::string_view{};
                         if (f == "x") {
                             widget.scroll_follow = ScrollRegion::AxisX;
                         } else if (f == "y") {
@@ -1829,32 +3044,45 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                             LOG_WARNING(Core,
                                         "DSMod: widget '{}': \"scroll_follow\" must be \"x\", \"y\" or "
                                         "\"xy\"; using xy",
-                                        widget.id);
+                                        BoundedTextForLog(widget.id)); // r178 (05-3)
                         }
                     }
-                    widget.repeat_dx =
-                        w.contains("repeat_dx") ? ParseCoordinate(w.at("repeat_dx")) : 0;
-                    widget.repeat_dy =
-                        w.contains("repeat_dy") ? ParseCoordinate(w.at("repeat_dy")) : 0;
-                    widget.pan_zoom = w.value("pan_zoom", false);
-                    widget.min_zoom = w.value("min_zoom", 1.0f);
-                    widget.max_zoom = w.value("max_zoom", 8.0f);
+                    if (const auto it = w.find("repeat_dx"); it != w.end()) {
+                        widget.repeat_dx = ParseCoordinate(*it);
+                    } else {
+                        widget.repeat_dx = 0;
+                    }
+                    if (const auto it = w.find("repeat_dy"); it != w.end()) {
+                        widget.repeat_dy = ParseCoordinate(*it);
+                    } else {
+                        widget.repeat_dy = 0;
+                    }
+                    widget.pan_zoom = BoolOr(w, "pan_zoom", false);
+                    widget.min_zoom = ParseFiniteFloatField(w, "min_zoom", 1.0f); // r117 (05-6)
+                    widget.max_zoom = ParseFiniteFloatField(w, "max_zoom", 8.0f);
+                    if (widget.min_zoom <= 0.0f) {
+                        widget.min_zoom = 1.0f;
+                    }
+                    if (widget.max_zoom < widget.min_zoom) {
+                        widget.max_zoom = widget.min_zoom;
+                    }
                     // Bound default view (runtime 15, mod_view_default.h):
                     // a non-map pan_zoom widget only (a map has view_rect_*_bind).
-                    if (w.contains("view_zoom_bind") || w.contains("view_cx_bind") ||
-                        w.contains("view_cy_bind")) {
+                    if (w.find("view_zoom_bind") != w.end() ||
+                        w.find("view_cx_bind") != w.end() ||
+                        w.find("view_cy_bind") != w.end()) {
                         ViewDefaultBinds vd;
-                        vd.zoom_bind = w.value("view_zoom_bind", std::string{});
-                        vd.cx_bind = w.value("view_cx_bind", std::string{});
-                        vd.cy_bind = w.value("view_cy_bind", std::string{});
-                        vd.reset_bind = w.value("view_reset_bind", std::string{});
+                        vd.zoom_bind = StringOr(w, "view_zoom_bind");
+                        vd.cx_bind = StringOr(w, "view_cx_bind");
+                        vd.cy_bind = StringOr(w, "view_cy_bind");
+                        vd.reset_bind = StringOr(w, "view_reset_bind");
                         if (!widget.pan_zoom || widget.type == WidgetType::Map ||
                             vd.zoom_bind.empty() || vd.cx_bind.empty() || vd.cy_bind.empty()) {
                             LOG_WARNING(Core,
                                         "DSMod: widget '{}': view_zoom_bind / view_cx_bind / "
                                         "view_cy_bind need all three on a non-map pan_zoom "
                                         "widget; ignored",
-                                        widget.id);
+                                        BoundedTextForLog(widget.id)); // r178 (05-3)
                         } else {
                             widget.view_default =
                                 std::make_shared<const ViewDefaultBinds>(std::move(vd));
@@ -1863,8 +3091,9 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                     // Image "pan_bounds" {u0, v0, u1, v1}: the part of the src_rect picture the
                     // pan / zoom window may show (fractions, each clamped to 0..1). Older runtimes
                     // ignore the key.
-                    if (w.contains("pan_bounds")) {
-                        const auto& pb = w.at("pan_bounds");
+                    if (const auto pb_it = w.find("pan_bounds");
+                        pb_it != w.end()) {
+                        const auto& pb = *pb_it;
                         std::array<float, 4> bounds{0.0f, 0.0f, 1.0f, 1.0f};
                         bool numbers = pb.is_array() && pb.size() == 4;
                         for (size_t i = 0; numbers && i < 4; ++i) {
@@ -1878,24 +3107,25 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                             LOG_WARNING(Core,
                                         "DSMod: widget '{}': pan_bounds needs four numbers "
                                         "[u0, v0, u1, v1]; ignored",
-                                        widget.id);
+                                        BoundedTextForLog(widget.id)); // r178 (05-3)
                         } else if (bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) {
                             LOG_WARNING(Core,
                                         "DSMod: widget '{}': pan_bounds [{}, {}, {}, {}] is empty "
                                         "or inverted (u1 <= u0 or v1 <= v0); ignored",
-                                        widget.id, bounds[0], bounds[1], bounds[2], bounds[3]);
+                                        BoundedTextForLog(widget.id), bounds[0], bounds[1], bounds[2], bounds[3]); // r178 (05-3)
                         } else if (widget.type != WidgetType::Image || !widget.pan_zoom) {
                             LOG_WARNING(Core,
                                         "DSMod: widget '{}': pan_bounds needs a pan_zoom image "
                                         "widget; ignored",
-                                        widget.id);
+                                        BoundedTextForLog(widget.id)); // r178 (05-3)
                         } else {
                             widget.pan_bounds = bounds;
                         }
                     }
                     // Tap-select / drag-and-drop.
-                    if (w.contains("payload")) {
-                        const auto& pv = w.at("payload");
+                    if (const auto pv_it = w.find("payload");
+                        pv_it != w.end()) {
+                        const auto& pv = *pv_it;
                         if (pv.is_string()) {
                             widget.payload = pv.get<std::string>();
                         } else if (pv.is_number_integer()) {
@@ -1906,46 +3136,78 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                                 std::clamp(pv.get<f64>(), -9.0e18, 9.0e18)));
                         }
                     }
-                    widget.select_group = w.value("select_group", std::string{});
-                    widget.draggable = w.value("draggable", false);
-                    widget.drag_scale = static_cast<float>(w.value("drag_scale", 1.15));
-                    widget.drop_action = w.value("drop_action", std::string{});
-                    widget.accept_group = w.value("accept_group", std::string{});
-                    widget.highlight_src = w.value("highlight_src", std::string{});
+                    widget.select_group = StringOr(w, "select_group");
+                    widget.draggable = BoolOr(w, "draggable", false);
+                    widget.drag_scale = ParseFiniteFloatField(w, "drag_scale", 1.15f);
+                    widget.drop_action = StringOr(w, "drop_action");
+                    widget.accept_group = StringOr(w, "accept_group");
+                    widget.highlight_src = StringOr(w, "highlight_src");
                     widget.highlight_color = ParseColor(w, "highlight_color", 0u);
                     // Drag ghost underlay.
-                    widget.drag_under_src = w.value("drag_under_src", std::string{});
-                    if (w.contains("drag_under_src_rect") &&
-                        w.at("drag_under_src_rect").is_array() &&
-                        w.at("drag_under_src_rect").size() == 4) {
+                    widget.drag_under_src = StringOr(w, "drag_under_src");
+                    if (const auto it = w.find("drag_under_src_rect");
+                        it != w.end() && it->is_array() && it->size() == 4 &&
+                        std::ranges::all_of(*it,
+                                            [](const nlohmann::json& v) {
+                                                return v.is_number() &&
+                                                       std::isfinite(static_cast<float>(
+                                                           v.get<double>()));
+                                            })) {
                         for (size_t i = 0; i < 4; ++i) {
                             widget.drag_under_src_rect[i] =
-                                static_cast<float>(w.at("drag_under_src_rect")[i].get<double>());
+                                static_cast<float>((*it)[i].get<double>());
                         }
                     }
-                    if (w.contains("drag_under_rect") && w.at("drag_under_rect").is_array() &&
-                        w.at("drag_under_rect").size() == 4) {
+                    if (const auto it = w.find("drag_under_rect");
+                        it != w.end() && it->is_array() && it->size() == 4) {
                         for (size_t i = 0; i < 4; ++i) {
                             widget.drag_under_rect[i] =
-                                ParseCoordinate(w.at("drag_under_rect")[i]); // r55: como rect
+                                ParseCoordinate((*it)[i]); // r55: como rect
                         }
                     }
                     widget.drag_under_tint = ParseColor(w, "drag_under_tint", 0xFFFFFFFFu);
                     widget.drag_under_color = ParseColor(w, "drag_under_color", 0u);
                     // Text by key and multi-line labels.
-                    widget.text_src = w.value("text_src", std::string{});
-                    widget.text_bind = w.value("text_bind", std::string{});
-                    if (w.contains("text_map") && w.at("text_map").is_object()) {
+                    widget.text_src = StringOr(w, "text_src");
+                    widget.text_bind = StringOr(w, "text_bind");
+                    if (const auto text_map_it = w.find("text_map");
+                        text_map_it != w.end() && text_map_it->is_object()) {
                         auto map = std::make_shared<std::unordered_map<s64, std::string>>();
-                        for (const auto& [key, ref] : w.at("text_map").items()) {
+                        // r124 (05-9): as ParseColorMap -- entry
+                        // and value caps; a megabyte value was
+                        // copied and retained whole per entry.
+                        constexpr size_t kMaxTextMapEntries = 4096;
+                        constexpr size_t kMaxTextMapValue = 4096;
+                        size_t bad_entries = 0; // r144 (05-5): as ParseColorMap
+                        for (const auto& [key, ref] : text_map_it->items()) {
+                            if (map->size() >= kMaxTextMapEntries) {
+                                LOG_WARNING(Core,
+                                            "DSMod: text_map passes {} entries, the rest "
+                                            "ignored",
+                                            kMaxTextMapEntries);
+                                break;
+                            }
                             const bool hex = key.starts_with("0x") || key.starts_with("-0x");
                             char* end = nullptr;
                             const long long value = std::strtoll(key.c_str(), &end, hex ? 16 : 10);
-                            if (!ref.is_string() || end == key.c_str() || *end != '\0') {
-                                LOG_WARNING(Core, "DSMod: text_map entry '{}' ignored", key);
+                            if (!ref.is_string() || end == key.c_str() || *end != '\0' ||
+                                ref.get_ref<const std::string&>().size() > kMaxTextMapValue) {
+                                // r123 (05-8): package key logged whole.
+                                if (bad_entries < 20) { // r144 (05-5)
+                                    LOG_WARNING(Core, "DSMod: text_map entry '{}' ignored",
+                                                BoundedTextForLog(key));
+                                }
+                                ++bad_entries;
                                 continue;
                             }
-                            map->emplace(static_cast<s64>(value), ref.get<std::string>());
+                            map->emplace(static_cast<s64>(value),
+                                         ref.get_ref<const std::string&>());
+                        }
+                        if (bad_entries > 20) { // r144 (05-5)
+                            LOG_WARNING(Core,
+                                        "DSMod: text_map had {} more bad entries, not "
+                                        "spelled out",
+                                        bad_entries - 20);
                         }
                         widget.text_map = std::move(map);
                     }
@@ -1953,19 +3215,26 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                     // "wrap_width_alt" (runtime 25): the same field while canvas_alt is active
                     // (ApplyCanvasVariant swaps it in alongside rect_alt, mod_redraw.cpp).
                     // Absent or non-number leaves it unset -- unchanged from runtime <= 24.
-                    if (w.contains("wrap_width_alt") && w.at("wrap_width_alt").is_number()) {
+                    if (const auto it = w.find("wrap_width_alt");
+                        it != w.end() && it->is_number()) {
                         widget.wrap_width_alt =
-                            ParseBoundedField(w, "wrap_width_alt", 0, 0, PnrtMaxField); // r55
+                            ParseBoundedValue(*it, 0, 0, PnrtMaxField); // r55
                     }
                     widget.max_lines = ParseBoundedField(w, "max_lines", 0, 0, 65536); // r55
                     widget.line_gap = ParseBoundedField(w, "line_gap", -1, -1, PnrtMaxField); // r55
-                    widget.icon_silhouette =
-                        w.value("icon_style", std::string{"color"}) == "silhouette";
-                    widget.color_markup = w.value("color_markup", false);
-                    widget.outline_copy = w.value("outline_copy", false);
+                    if (const auto it = w.find("icon_style");
+                        it != w.end() && it->is_string()) {
+                        widget.icon_silhouette =
+                            it->get_ref<const std::string&>() == "silhouette";
+                    } else {
+                        widget.icon_silhouette = false;
+                    }
+                    widget.color_markup = BoolOr(w, "color_markup", false);
+                    widget.outline_copy = BoolOr(w, "outline_copy", false);
                     // Runtime 17: text-sized Label/Button boxes and grouped Value numbers.
                     const auto r17_flag = [&w](const char* key) {
-                        return w.contains(key) && w.at(key).is_boolean() && w.at(key).get<bool>();
+                        const auto it = w.find(key);
+                        return it != w.end() && it->is_boolean() && it->get<bool>();
                     };
                     widget.auto_w = r17_flag("auto_w");
                     widget.fit_text = r17_flag("fit_text");
@@ -1974,15 +3243,14 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                     widget.text_center_h =
                         ParseBoundedField(w, "text_center_h", 0, 0, 16384); // r55
                     widget.group = r17_flag("group");
-                    if (w.contains("group_sep") && w.at("group_sep").is_string()) {
-                        widget.group_sep = w.at("group_sep").get<std::string>();
+                    if (const auto it = w.find("group_sep");
+                        it != w.end() && it->is_string()) {
+                        widget.group_sep = it->get_ref<const std::string&>();
                     }
-                    widget.tap_block = w.value("tap_block", false);
+                    widget.tap_block = BoolOr(w, "tap_block", false);
                     // A tap-only block let a drag on a panel pan the map underneath; both keys
                     // now own the whole gesture.
-                    widget.input_block = widget.tap_block || (w.contains("input_block") &&
-                                                              w.at("input_block").is_boolean() &&
-                                                              w.at("input_block").get<bool>());
+                    widget.input_block = widget.tap_block || r17_flag("input_block");
                     widget.haptic = ParseHapticOverride(w);
                     widget.anim = ParseWidgetAnim(w);
                     ParseImageStyleKeys(w, widget); // runtime 16
@@ -1995,19 +3263,32 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                     page.widgets.push_back(std::move(widget));
                 }
             }
-            if (page_json.contains("mirror") && page_json.at("mirror").is_array() &&
-                page_json.at("mirror").size() == 4) {
+            if (const auto mirror_it = page_json.find("mirror");
+                mirror_it != page_json.end() && mirror_it->is_array() &&
+                mirror_it->size() == 4 &&
+                std::ranges::all_of(*mirror_it, [](const nlohmann::json& v) {
+                    return v.is_number() && std::isfinite(static_cast<float>(v.get<double>()));
+                })) {
                 page.mirror = true;
                 for (size_t i = 0; i < 4; ++i) {
                     page.mirror_rect[i] =
-                        static_cast<float>(page_json.at("mirror")[i].get<double>());
+                        static_cast<float>((*mirror_it)[i].get<double>());
                 }
             }
-            page.no_auto_leave = page_json.value("no_auto_leave", false);
-            if (page_json.contains("nav_order") && page_json.at("nav_order").is_array()) {
-                for (const auto& id : page_json.at("nav_order")) {
+            page.no_auto_leave = BoolOr(page_json, "no_auto_leave", false);
+            if (const auto nav_it = page_json.find("nav_order");
+                nav_it != page_json.end() && nav_it->is_array()) {
+                for (const auto& id : *nav_it) {
+                    // r123 (05-10): retained without bound and
+                    // walked on every navigation tick; cap the
+                    // count (not the id length: a long widget id
+                    // must still match), judged before copying.
+                    if (page.nav_order.size() >= 8192) {
+                        break;
+                    }
                     if (id.is_string()) {
-                        page.nav_order.push_back(id.get<std::string>());
+                        page.nav_order.push_back(
+                            id.get_ref<const std::string&>());
                     }
                 }
             }
@@ -2015,154 +3296,254 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
         }
     }
 
-    if (json.contains("il2cpp")) {
-        const auto& layout = json.at("il2cpp");
-        if (layout.contains("name")) {
-            manifest.il2cpp.name = ParseNumber(layout.at("name"));
+    // r159 (05-1): contains+at por clave (il2cpp tres,
+    // name/methods/method_count dos cada una); un find.
+    if (const auto il2cpp_it = json.find("il2cpp");
+        il2cpp_it != json.end() && il2cpp_it->is_object()) { // r119 (05-4)
+        const auto& layout = *il2cpp_it;
+        if (const auto it = layout.find("name"); it != layout.end()) {
+            manifest.il2cpp.name = ParseNumber(*it);
         }
-        if (layout.contains("methods")) {
-            manifest.il2cpp.methods = ParseNumber(layout.at("methods"));
+        if (const auto it = layout.find("methods"); it != layout.end()) {
+            manifest.il2cpp.methods = ParseNumber(*it);
         }
-        if (layout.contains("method_count")) {
-            manifest.il2cpp.method_count = ParseNumber(layout.at("method_count"));
+        if (const auto it = layout.find("method_count"); it != layout.end()) {
+            manifest.il2cpp.method_count = ParseNumber(*it);
         }
         LOG_INFO(Core, "DSMod: Il2CppClass layout name={:X} methods={:X} count={:X}",
                  manifest.il2cpp.name, manifest.il2cpp.methods, manifest.il2cpp.method_count);
     }
-    if (json.contains("enforce_gate")) {
-        manifest.enforce_gate = json.at("enforce_gate").value("point", std::string{});
-        manifest.enforce_gate_max = json.at("enforce_gate").value("max", 64);
+    if (const auto gate_it = json.find("enforce_gate"); // r159 (05-1)
+        gate_it != json.end() && gate_it->is_object()) {
+        manifest.enforce_gate = StringOr(*gate_it, "point"); // r119 (05-4)
+        manifest.enforce_gate_max = ParseBoundedField( // r117 (05-3)
+            *gate_it, "max", 64, std::numeric_limits<s32>::min(),
+            std::numeric_limits<s32>::max());
     }
     // Which point name means "a real game session is active" for InGameplayHonest() (the baseline
     // every RE search tool gates on). Default "energy" -- unset, this is byte-for-byte the old
     // hardcoded behaviour.
-    if (json.contains("gameplay_point")) {
-        manifest.gameplay_point = json.at("gameplay_point").get<std::string>();
+    if (const auto gp_it = json.find("gameplay_point"); // r159 (05-1)
+        gp_it != json.end() && gp_it->is_string()) {
+        manifest.gameplay_point = gp_it->get_ref<const std::string&>();
     }
-    if (json.contains("map")) {
-        const auto& map_json = json.at("map");
-        if (map_json.contains("zone_area")) {
-            for (const auto& [zone, area] : map_json.at("zone_area").items()) {
-                manifest.zone_area[std::stoll(zone)] = area.get<std::string>();
+    // r159 (05-2): contains+at (map dos, zone_area/rooms
+    // tres cada una); un find por clave.
+    if (const auto map_it = json.find("map"); map_it != json.end()) {
+        const auto& map_json = *map_it;
+        // r117 (05-10): a malformed entry here threw and
+        // discarded the whole package (stoll on a non-numeric
+        // zone key, get<string> on a number, value() on a
+        // non-object room), where the neighbouring parsers warn
+        // and skip the entry. Skip it; the rest still loads.
+        if (map_json.is_object()) {
+            if (const auto za_it = map_json.find("zone_area");
+                za_it != map_json.end() && za_it->is_object()) {
+            for (const auto& [zone, area] : za_it->items()) {
+                // r147 (05-7): deuda de r146, sin tope.
+                if (!area.is_string() || manifest.zone_area.size() >= 4096 ||
+                    area.get_ref<const std::string&>().size() > 4096) {
+                    continue;
+                }
+                try {
+                    size_t used = 0;
+                    const s64 zone_id = std::stoll(zone, &used);
+                    if (used == zone.size()) {
+                        manifest.zone_area[zone_id] = area.get<std::string>();
+                    }
+                } catch (const std::exception&) {
+                    continue;
+                }
+            }
             }
         }
-        if (map_json.contains("rooms")) {
-            for (const auto& [name, room] : map_json.at("rooms").items()) {
+        if (map_json.is_object()) {
+            if (const auto rooms_it = map_json.find("rooms");
+                rooms_it != map_json.end() && rooms_it->is_object()) {
+            for (const auto& [name, room] : rooms_it->items()) {
+                if (!room.is_object() || name.size() > 4096 ||
+                    manifest.map_rooms.size() >= 16384) {
+                    continue; // r147 (05-7): deuda de r146
+                }
                 MapRoom entry;
-                entry.area = room.value("area", std::string{});
-                entry.sprite = room.value("sprite", std::string{});
-                entry.x = room.value("x", 0.0f);
-                entry.y = room.value("y", 0.0f);
-                entry.w = room.value("w", 0.0f);
-                entry.h = room.value("h", 0.0f);
-                manifest.map_rooms.emplace(name, entry);
+                // r159 (05-2): area/sprite se copiaban enteros
+                // antes de juzgar su tamaño (16.384 rooms);
+                // vista y copia solo si valen.
+                const std::string_view area = StringViewOr(room, "area"); // r118 (05-7)
+                const std::string_view sprite = StringViewOr(room, "sprite");
+                if (area.size() > 4096 || sprite.size() > 4096) {
+                    continue;
+                }
+                entry.area = area;
+                entry.sprite = sprite;
+                entry.x = ParseFiniteFloatField(room, "x", 0.0f); // r117 (05-6)
+                entry.y = ParseFiniteFloatField(room, "y", 0.0f);
+                entry.w = ParseFiniteFloatField(room, "w", 0.0f);
+                entry.h = ParseFiniteFloatField(room, "h", 0.0f);
+                manifest.map_rooms.emplace(name, std::move(entry)); // r159 (05-2)
+            }
             }
         }
         LOG_INFO(Core, "DSMod: map has {} rooms across {} zones", manifest.map_rooms.size(),
                  manifest.zone_area.size());
     }
-    if (json.contains("map") &&
-        (json.at("map").contains("areas") || json.at("map").contains("areas_src"))) {
-        const auto& mj = json.at("map");
-        manifest.icon_atlas = mj.value("atlas", std::string{});
+    // r159 (05-3): map se buscaba tres veces y areas/
+    // areas_src dos cada una, y areas otra vez al final;
+    // un find por clave, reutilizado.
+    const auto map2_it = json.find("map");
+    const bool map2_object = map2_it != json.end() && map2_it->is_object();
+    const auto areas_it = map2_object ? map2_it->find("areas") : json.end();
+    const auto areas_src_it = map2_object ? map2_it->find("areas_src") : json.end();
+    if (map2_object &&
+        (areas_it != map2_it->end() || areas_src_it != map2_it->end())) {
+        const auto& mj = *map2_it;
+        manifest.icon_atlas = StringOr(mj, "atlas"); // r118 (05-7)
         // Runtime 12: the module generates the areas (asset-free package); the inline "areas"
         // are the authored template shown until the module's data is installed.
-        manifest.map_areas_src = mj.value("areas_src", std::string{});
+        manifest.map_areas_src =
+            areas_src_it != mj.end() && areas_src_it->is_string()
+                ? areas_src_it->get_ref<const std::string&>()
+                : std::string{};
         manifest.icon_cell = ParseBoundedField(mj, "cell", 0, 0, 8192); // r55
         // map.style overrides the renderer palette / sizes; anything omitted keeps its default.
-        if (mj.contains("style")) {
-            const auto& st = mj.at("style");
+        if (const auto style_it = mj.find("style"); // r159 (05-3)
+            style_it != mj.end() && style_it->is_object()) {
+            // r118 (05-7): style fields read with value<T>
+            // threw on a mistyped key (discarding the
+            // package), took 1e300 as inf gains/grid/pulse,
+            // wrapped negative fade_ticks/periods to ~4
+            // billion and cast huge floats to int (UB).
+            const auto& st = *style_it;
             auto& s = manifest.map_style;
-            s.opacity = std::clamp(st.value("opacity", s.opacity), 0.0f, 1.0f);
+            s.opacity = std::clamp(ParseFiniteFloatField(st, "opacity", s.opacity), 0.0f, 1.0f);
             s.room_fill = ParseColor(st, "room_fill", s.room_fill);
-            if (st.contains("room_class_color")) {
-                s.room_class_color = ParseColor(st, "room_class_color", s.room_fill);
+            // r159 (05-4): contains y ParseColor re-buscaba;
+            // un find y ParseColorValue sobre el valor.
+            if (const auto it = st.find("room_class_color"); it != st.end()) {
+                s.room_class_color = ParseColorValue(*it, s.room_fill);
             }
             s.border = ParseColor(st, "border", s.border);
-            s.revealed_dim = static_cast<int>(st.value("revealed_dim", s.revealed_dim));
+            s.revealed_dim = ParseBoundedField(st, "revealed_dim", s.revealed_dim, std::numeric_limits<s32>::min(),
+                                       std::numeric_limits<s32>::max());
             s.visited_gain = ParseBoundedField(st, "visited_gain", s.visited_gain,
                                                std::numeric_limits<s32>::min(),
                                                std::numeric_limits<s32>::max()); // r55
             s.visited_tint = ParseColor(st, "visited_tint", s.visited_tint);
-            s.visited_amount = static_cast<int>(st.value("visited_amount", s.visited_amount));
-            s.hazard_tint = static_cast<int>(st.value("hazard_tint", s.hazard_tint));
-            s.water_tint = static_cast<int>(st.value("water_tint", s.water_tint));
-            s.fade_ticks = static_cast<u32>(st.value("fade_ticks", s.fade_ticks));
+            s.visited_amount = ParseBoundedField(st, "visited_amount", s.visited_amount, std::numeric_limits<s32>::min(),
+                                       std::numeric_limits<s32>::max());
+            s.hazard_tint = ParseBoundedField(st, "hazard_tint", s.hazard_tint, std::numeric_limits<s32>::min(),
+                                       std::numeric_limits<s32>::max());
+            s.water_tint = ParseBoundedField(st, "water_tint", s.water_tint, std::numeric_limits<s32>::min(),
+                                       std::numeric_limits<s32>::max());
+            s.fade_ticks = static_cast<u32>(ParseBoundedField(
+                st, "fade_ticks", static_cast<s32>(std::min<u32>(s.fade_ticks, 0x7FFFFFFFu)), 0,
+                std::numeric_limits<s32>::max()));
             s.item_icon = ParseBoundedField(st, "item_icon", s.item_icon, 0, 65536); // r55
             s.door_icon = ParseBoundedField(st, "door_icon", s.door_icon, 0, 65536); // r55
             s.marker_icon = ParseBoundedField(st, "marker_icon", s.marker_icon, 0, 65536); // r55
             s.raster_px =
                 ParseBoundedField(st, "raster_px", s.raster_px, 256, 8192); // r55
-            s.reveal_required = st.value("reveal_required", s.reveal_required);
+            s.reveal_required = BoolOr(st, "reveal_required", s.reveal_required);
             s.wall_color = ParseColor(st, "wall_color", s.wall_color);
             // station_color/transport_color/zone_active_color/zone_inactive_color/
             // zone_class_scale/zone_color_gain moved to per-category fields on
             // map.areas.<a>.room_categories[].
             s.category_dim_before_unlock =
-                st.value("category_dim_before_unlock", s.category_dim_before_unlock);
-            s.hazard_gain = st.value("hazard_gain", s.hazard_gain);
-            s.water_gain = st.value("water_gain", s.water_gain);
-            s.water_clip_live = st.value("water_clip_live", s.water_clip_live);
-            s.water_full_visible = st.value("water_full_visible", s.water_full_visible);
+                ParseFiniteFloatField(st, "category_dim_before_unlock",
+                                      s.category_dim_before_unlock);
+            s.hazard_gain = ParseFiniteFloatField(st, "hazard_gain", s.hazard_gain);
+            s.water_gain = ParseFiniteFloatField(st, "water_gain", s.water_gain);
+            s.water_clip_live = BoolOr(st, "water_clip_live", s.water_clip_live);
+            s.water_full_visible = BoolOr(st, "water_full_visible", s.water_full_visible);
             s.occluder_color = ParseColor(st, "occluder_color", s.occluder_color);
-            s.grid_tile_world_size =
-                std::max(1.0f, st.value("grid_tile_world_size", s.grid_tile_world_size));
-            if (st.contains("marker_colors") && st.at("marker_colors").is_array()) {
-                const auto& colors = st.at("marker_colors");
+            s.grid_tile_world_size = std::max(
+                1.0f, ParseFiniteFloatField(st, "grid_tile_world_size", s.grid_tile_world_size));
+            // r159 (05-4): marker_colors tres búsquedas y
+            // cada color se copiaba a un objeto nuevo para
+            // que ParseColor lo re-buscara; valor directo.
+            if (const auto colors_it = st.find("marker_colors");
+                colors_it != st.end() && colors_it->is_array()) {
+                const auto& colors = *colors_it;
                 for (size_t i = 0; i < s.marker_colors.size() && i < colors.size(); ++i) {
-                    nlohmann::json value;
-                    value["color"] = colors[i];
-                    s.marker_colors[i] = ParseColor(value, "color", s.marker_colors[i]);
+                    s.marker_colors[i] =
+                        ParseColorValue(colors[i], s.marker_colors[i]);
                 }
             }
             s.marker_back_color = ParseColor(st, "marker_back_color", s.marker_back_color);
             s.marker_glyph_color = ParseColor(st, "marker_glyph_color", s.marker_glyph_color);
             s.marker_pulse_color = ParseColor(st, "marker_pulse_color", s.marker_pulse_color);
-            s.marker_pulse_gain =
-                std::max(0.0f, st.value("marker_pulse_gain", s.marker_pulse_gain));
+            s.marker_pulse_gain = std::max(
+                0.0f, ParseFiniteFloatField(st, "marker_pulse_gain", s.marker_pulse_gain));
             // Formerly the two hardcoded literals at the pulse composite call site
             // (GeometryMapDraw::DrawBaseLayer, mod_ui_map_widget.cpp)
             // -- see MapStyle's own doc comment.
-            s.marker_pulse_peak =
-                std::clamp(st.value("marker_pulse_peak", s.marker_pulse_peak), 0.0f, 1.0f);
+            s.marker_pulse_peak = std::clamp(
+                ParseFiniteFloatField(st, "marker_pulse_peak", s.marker_pulse_peak), 0.0f, 1.0f);
             s.marker_pulse_period = std::max<u32>(
-                2u, static_cast<u32>(st.value("marker_pulse_period", s.marker_pulse_period)));
-            s.custom_marker_icon = st.value("custom_marker_icon", s.custom_marker_icon);
+                2u, static_cast<u32>(ParseBoundedField(
+                        st, "marker_pulse_period",
+                        static_cast<s32>(std::min<u32>(s.marker_pulse_period, 0x7FFFFFFFu)), 0,
+                        std::numeric_limits<s32>::max())));
+            s.custom_marker_icon = StringOr(st, "custom_marker_icon", s.custom_marker_icon);
             s.custom_marker_back_icon =
-                st.value("custom_marker_back_icon", s.custom_marker_back_icon);
-            s.door_prefix = st.value("door_prefix", s.door_prefix);
-            if (st.contains("structural_prefixes") && st.at("structural_prefixes").is_array()) {
+                StringOr(st, "custom_marker_back_icon", s.custom_marker_back_icon);
+            s.door_prefix = StringOr(st, "door_prefix", s.door_prefix);
+            if (const auto prefixes_it = st.find("structural_prefixes"); // r159 (05-4)
+                prefixes_it != st.end() && prefixes_it->is_array()) {
                 s.structural_prefixes.clear();
-                for (const auto& prefix : st.at("structural_prefixes")) {
-                    if (prefix.is_string()) {
+                for (const auto& prefix : *prefixes_it) {
+                    if (s.structural_prefixes.size() >= 4096) {
+                        break; // r147 (05-5)
+                    }
+                    if (prefix.is_string() &&
+                        prefix.get_ref<const std::string&>().size() <= 256) {
                         s.structural_prefixes.push_back(prefix.get<std::string>());
                     }
                 }
             }
-            s.door_closed_suffix = st.value("door_closed_suffix", s.door_closed_suffix);
-            s.door_open_suffix = st.value("door_open_suffix", s.door_open_suffix);
-            s.door_opened_left = st.value("door_opened_left", s.door_opened_left);
-            s.door_opened_right = st.value("door_opened_right", s.door_opened_right);
-            s.collected_suffix = st.value("collected_suffix", s.collected_suffix);
-            s.collected_fallback = st.value("collected_fallback", s.collected_fallback);
-            s.collectible_kind = st.value("collectible_kind", s.collectible_kind);
+            s.door_closed_suffix = StringOr(st, "door_closed_suffix", s.door_closed_suffix);
+            s.door_open_suffix = StringOr(st, "door_open_suffix", s.door_open_suffix);
+            s.door_opened_left = StringOr(st, "door_opened_left", s.door_opened_left);
+            s.door_opened_right = StringOr(st, "door_opened_right", s.door_opened_right);
+            s.collected_suffix = StringOr(st, "collected_suffix", s.collected_suffix);
+            s.collected_fallback = StringOr(st, "collected_fallback", s.collected_fallback);
+            s.collectible_kind = StringOr(st, "collectible_kind", s.collectible_kind);
             s.item_blink_period = std::max<u32>(
-                2u, static_cast<u32>(st.value("item_blink_period", s.item_blink_period)));
-            s.item_blink_low = std::clamp(st.value("item_blink_low", s.item_blink_low), 0.0f, 1.0f);
+                2u, static_cast<u32>(ParseBoundedField(
+                        st, "item_blink_period",
+                        static_cast<s32>(std::min<u32>(s.item_blink_period, 0x7FFFFFFFu)), 0,
+                        std::numeric_limits<s32>::max())));
+            s.item_blink_low =
+                std::clamp(ParseFiniteFloatField(st, "item_blink_low", s.item_blink_low), 0.0f, 1.0f);
             s.player_blink_period = std::max<u32>(
-                2u, static_cast<u32>(st.value("player_blink_period", s.player_blink_period)));
-            s.player_blink_low =
-                std::clamp(st.value("player_blink_low", s.player_blink_low), 0.0f, 1.0f);
+                2u, static_cast<u32>(ParseBoundedField(
+                        st, "player_blink_period",
+                        static_cast<s32>(std::min<u32>(s.player_blink_period, 0x7FFFFFFFu)), 0,
+                        std::numeric_limits<s32>::max())));
+            s.player_blink_low = std::clamp(
+                ParseFiniteFloatField(st, "player_blink_low", s.player_blink_low), 0.0f, 1.0f);
             s.pin_outer = ParseBoundedField(st, "pin_outer", s.pin_outer, 0, 256); // r55
             s.pin_inner = ParseBoundedField(st, "pin_inner", s.pin_inner, 0, 256); // r55
             s.pin_core = ParseBoundedField(st, "pin_core", s.pin_core, 0, 256); // r55
         }
-        if (mj.contains("icons")) {
-            for (const auto& [name, cell] : mj.at("icons").items()) {
+        // r159 (05-5): icons tres búsquedas e ink cuatro
+        // por celda (16.384); un find por clave.
+        if (const auto icons_it = mj.find("icons");
+            icons_it != mj.end() && icons_it->is_object()) {
+            for (const auto& [name, cell] : icons_it->items()) {
+                // r147 (05-7): sin tope; y una celda no objeto
+                // o un ink no array lanzaba en nlohmann y
+                // tumbaba el paquete entero.
+                if (!cell.is_object() || name.size() > 256 ||
+                    manifest.icon_cells.size() >= 16384) {
+                    continue;
+                }
                 manifest.icon_cells[name] = {ParseBoundedField(cell, "r", 0, 0, 65536), // r55
                                              ParseBoundedField(cell, "c", 0, 0, 65536)};
-                if (cell.contains("ink") && cell.at("ink").size() == 4) {
-                    const auto& ink = cell.at("ink");
+                if (const auto ink_it = cell.find("ink");
+                    ink_it != cell.end() && ink_it->is_array() &&
+                    ink_it->size() == 4) {
+                    const auto& ink = *ink_it;
                     manifest.icon_ink[name] = {
                         ParseBoundedValue(ink[0], 0, 0, 255), ParseBoundedValue(ink[1], 0, 0, 255),
                         ParseBoundedValue(ink[2], 0, 0, 255),
@@ -2170,85 +3551,240 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                 }
             }
         }
-        if (mj.contains("areas")) {
-            ParseMapAreasInto(mj.at("areas"), manifest.map_areas);
+        if (areas_it != mj.end()) { // r159 (05-5)
+            ParseMapAreasInto(*areas_it, manifest.map_areas);
         }
         LOG_INFO(Core, "DSMod: geometry map with {} areas, {} icon cells",
                  manifest.map_areas.size(), manifest.icon_cells.size());
     }
-    if (json.contains("sprite_map")) {
-        for (const auto& [key, value] : json.at("sprite_map").items()) {
-            manifest.sprite_map[key] = value.get<std::string>();
+    // r159 (05-6): contains+at por tabla (sprite_map y
+    // flags tres búsquedas cada una); un find.
+    if (const auto sprite_it = json.find("sprite_map");
+        sprite_it != json.end() && sprite_it->is_object()) { // r117 (05-10)
+        for (const auto& [key, value] : sprite_it->items()) {
+            // r147 (05-7): deuda de r146, sin tope.
+            if (value.is_string() && key.size() <= 4096 &&
+                value.get_ref<const std::string&>().size() <= 4096 &&
+                manifest.sprite_map.size() < 4096) {
+                manifest.sprite_map[key] = value.get<std::string>();
+            }
         }
     }
-    if (json.contains("flags")) {
-        for (const auto& [name, value] : json.at("flags").items()) {
+    if (const auto flags_it = json.find("flags");
+        flags_it != json.end() && flags_it->is_object()) { // r119 (05-4): items() on a non-object threw
+        // r144 (05-6): no count or name bound stood here, unlike
+        // persist_flags/settings -- a crafted manifest retained
+        // hundreds of thousands of flags (or one megabyte name),
+        // copied whole into the runtime flags at load. Same
+        // bounds as persist_flags (4096 names of 256 bytes);
+        // settings still seeds its own defaults after this.
+        constexpr size_t kMaxFlags = 4096;
+        bool flags_over = false;
+        size_t bad_flag_names = 0;
+        for (const auto& [name, value] : flags_it->items()) {
+            if (manifest.flag_defaults.size() >= kMaxFlags) {
+                flags_over = true;
+                break;
+            }
+            if (name.empty() || name.size() > 256) {
+                if (bad_flag_names < 20) {
+                    LOG_WARNING(Core, "DSMod: \"flags\" name '{}' is not a flag name",
+                                BoundedTextForLog(name));
+                }
+                ++bad_flag_names;
+                continue;
+            }
             // Flags are ints: true/false stay 1/0, a number is a multi-state value.
             manifest.flag_defaults[name] =
                 value.is_boolean() ? (value.get<bool>() ? 1 : 0) : ParseNumber(value);
         }
+        if (flags_over) {
+            LOG_WARNING(Core, "DSMod: \"flags\" passes {} names, the rest ignored", kMaxFlags);
+        }
+        if (bad_flag_names > 20) {
+            LOG_WARNING(Core, "DSMod: \"flags\" had {} more bad names, not spelled out",
+                        bad_flag_names - 20);
+        }
     }
-    if (json.contains("persist_flags")) {
+    // r159 (05-7): persist_flags dos búsquedas, get_ref
+    // tres veces por entrada (4.096) y contains+insert
+    // dos sondas del conjunto; un find, una referencia y
+    // una sonda (insert ya dice si estaba).
+    if (const auto persist_it = json.find("persist_flags");
+        persist_it != json.end()) {
         // Runtime flags kept across sessions (mod_persist.h): restored at load over "flags".
-        const auto& list = json.at("persist_flags");
+        const auto& list = *persist_it;
         if (!list.is_array()) {
             LOG_WARNING(Core, "DSMod: \"persist_flags\" must be an array of flag names");
         } else {
+            // Seen names in a set (r111, 05-6): the find over the
+            // names so far made tens of thousands of persisted
+            // flags quadratic at load, for the same verdict.
+            constexpr size_t kMaxPersistFlags = 4096;
+            // r179 (05-9): vistas sobre persist_flags/JSON
+            // sin copiar cada nombre al conjunto; capacidad
+            // reservada para que push_back no las invalide.
+            if (manifest.persist_flags.size() < kMaxPersistFlags) {
+                manifest.persist_flags.reserve(
+                    manifest.persist_flags.size() +
+                    std::min(list.size(), kMaxPersistFlags - manifest.persist_flags.size()));
+            }
+            std::unordered_set<std::string_view> seen_persist{manifest.persist_flags.begin(),
+                                                              manifest.persist_flags.end()};
+            // r141 (05-3): a lo sumo kMaxPersistFlags nombres nuevos.
+            seen_persist.reserve(manifest.persist_flags.size() +
+                                 std::min(list.size(), kMaxPersistFlags));
+            // r123 (05-6): no count or length bound -- tens of
+            // thousands of names (or one of megabytes) rode into
+            // Pick/dump on every flag change. Flag bound as in
+            // settings (256 bytes); count bounded so the saved
+            // JSON stays well under its cap with settings added.
+            bool persist_over = false;
+            size_t bad_names = 0; // r144 (05-5): as ParseColorMap
             for (const auto& entry : list) {
-                if (!entry.is_string() || entry.get<std::string>().empty()) {
-                    LOG_WARNING(Core, "DSMod: \"persist_flags\" entry {} is not a flag name",
-                                entry.dump());
+                if (!entry.is_string()) {
+                    if (bad_names < 20) {
+                        LOG_WARNING(Core,
+                                    "DSMod: \"persist_flags\" entry {} is not a flag name",
+                                    BoundedJsonForLog(entry)); // r117 (05-4)
+                    }
+                    ++bad_names;
                     continue;
                 }
-                auto name = entry.get<std::string>();
-                if (std::find(manifest.persist_flags.begin(), manifest.persist_flags.end(),
-                              name) == manifest.persist_flags.end()) {
-                    manifest.persist_flags.push_back(std::move(name));
+                const auto& name = entry.get_ref<const std::string&>();
+                if (name.empty() || name.size() > 256) {
+                    if (bad_names < 20) {
+                        LOG_WARNING(Core,
+                                    "DSMod: \"persist_flags\" entry {} is not a flag name",
+                                    BoundedJsonForLog(entry)); // r117 (05-4)
+                    }
+                    ++bad_names;
+                    continue;
                 }
+                if (!seen_persist.insert(name).second) {
+                    continue;
+                }
+                if (manifest.persist_flags.size() >= kMaxPersistFlags) {
+                    persist_over = true;
+                    break;
+                }
+                manifest.persist_flags.push_back(name);
+            }
+            if (persist_over) {
+                LOG_WARNING(Core,
+                            "DSMod: \"persist_flags\" passes {} names, the rest ignored",
+                            kMaxPersistFlags);
+            }
+            if (bad_names > 20) { // r144 (05-5)
+                LOG_WARNING(Core,
+                            "DSMod: \"persist_flags\" had {} more bad names, not spelled out",
+                            bad_names - 20);
             }
         }
     }
-    if (json.contains("derived")) {
-        ParseDerived(json.at("derived"), manifest.derived);
+    // r159 (05-8): derived/enforce contains+at, y cada
+    // regla copiaba action entero antes de juzgar si
+    // estaba vacío (y flag aunque se descartara);
+    // un find y vista, descarte antes de copiar.
+    if (const auto derived_it = json.find("derived"); derived_it != json.end()) {
+        ParseDerived(*derived_it, manifest.derived);
     }
-    if (json.contains("enforce")) {
-        for (const auto& e : json.at("enforce")) {
+    if (const auto enforce_it = json.find("enforce");
+        enforce_it != json.end() && enforce_it->is_array()) { // r117 (05-10)
+        constexpr size_t kMaxEnforceRules = 4096; // r125 (05-9): as page_binds
+        for (const auto& e : *enforce_it) {
+            if (manifest.enforce.size() >= kMaxEnforceRules) {
+                LOG_WARNING(Core, "DSMod: enforce passes {} entries, the rest ignored",
+                            kMaxEnforceRules);
+                break;
+            }
+            if (!e.is_object()) {
+                continue;
+            }
+            const std::string_view action_name = StringViewOr(e, "action"); // r119 (05-6)
+            if (action_name.empty()) {
+                continue;
+            }
             EnforceRule rule;
-            rule.action = e.value("action", std::string{});
-            rule.every_ms = e.value("every_ms", 500u);
-            rule.flag = e.value("flag", std::string{});
-            rule.flag_value = e.value("value", true);
-            if (!rule.action.empty()) {
-                manifest.enforce.push_back(std::move(rule));
-            }
+            rule.action = action_name;
+            rule.every_ms = static_cast<u32>(ParseBoundedField( // r117 (05-3)
+                e, "every_ms", 500, 0, std::numeric_limits<s32>::max()));
+            rule.flag = StringOr(e, "flag");
+            rule.flag_value = BoolOr(e, "value", true);
+            manifest.enforce.push_back(std::move(rule));
         }
     }
-    if (json.contains("sequences")) {
-        for (const auto& [name, sj] : json.at("sequences").items()) {
+    // r159 (05-9): contains+at por clave (sequences tres,
+    // steps cuatro por secuencia, reject/expect/args dos
+    // o tres por paso: 4.096 x 4.096) y else_step se
+    // re-buscaba si venían reject y expect; un find.
+    if (const auto sequences_it = json.find("sequences");
+        sequences_it != json.end() && sequences_it->is_object()) { // r117 (05-10)
+        // r146 (05-8): sequences sin tope de cuenta, pasos ni
+        // args, a diferencia de actions/enforce (4096): un
+        // manifiesto de 4 MiB retenía decenas de miles de
+        // secuencias con miles de pasos, sondeadas por
+        // every_ms. Mismo orden de cota que las vecinas;
+        // args de una llamada guest son un puñado.
+        constexpr size_t kMaxSequences = 4096;
+        constexpr size_t kMaxSequenceSteps = 4096;
+        constexpr size_t kMaxCallArgs = 64;
+        for (const auto& [name, sj] : sequences_it->items()) {
+            if (manifest.sequences.size() >= kMaxSequences &&
+                !manifest.sequences.contains(name)) {
+                LOG_WARNING(Core, "DSMod: sequences passes {} entries, the rest ignored",
+                            kMaxSequences);
+                break;
+            }
+            const auto steps_it = sj.is_object() ? sj.find("steps") : sj.end();
+            if (steps_it == sj.end() || !steps_it->is_array()) {
+                continue;
+            }
             CallSequence sequence;
-            sequence.every_ms = sj.value("every_ms", 0u);
-            sequence.flag = sj.value("flag", std::string{});
-            sequence.out = sj.value("out", std::string{});
-            for (const auto& st : sj.at("steps")) {
+            sequence.every_ms = static_cast<u32>(ParseBoundedField( // r117 (05-3)
+                sj, "every_ms", 0, 0, std::numeric_limits<s32>::max()));
+            sequence.flag = StringOr(sj, "flag");
+            sequence.out = StringOr(sj, "out");
+            for (const auto& st : *steps_it) {
+                if (sequence.steps.size() >= kMaxSequenceSteps) {
+                    break;
+                }
+                if (!st.is_object()) {
+                    continue;
+                }
                 CallStep step;
-                step.fn = st.value("fn", std::string{});
-                step.ret_float = st.value("float", false);
-                step.save = st.value("save", std::string{});
-                step.out = st.value("out", std::string{});
-                step.out_addr = st.value("out_addr", std::string{});
-                step.out_text = st.value("out_text", std::string{});
-                if (st.contains("reject")) {
+                step.fn = StringOr(st, "fn");
+                step.ret_float = BoolOr(st, "float", false);
+                step.save = StringOr(st, "save");
+                step.out = StringOr(st, "out");
+                step.out_addr = StringOr(st, "out_addr");
+                step.out_text = StringOr(st, "out_text");
+                bool else_done = false;
+                const auto parse_else = [&]() {
+                    if (!else_done) {
+                        else_done = true;
+                        step.else_step = ParseBoundedField(
+                            st, "else_step", -1,
+                            std::numeric_limits<s32>::min(),
+                            std::numeric_limits<s32>::max());
+                    }
+                };
+                if (const auto it = st.find("reject"); it != st.end()) {
                     step.has_reject = true;
-                    step.reject = ParseNumber(st.at("reject"));
-                    step.else_step = st.value("else_step", -1);
+                    step.reject = ParseNumber(*it);
+                    parse_else();
                 }
-                if (st.contains("expect")) {
+                if (const auto it = st.find("expect"); it != st.end()) {
                     step.has_expect = true;
-                    step.expect = ParseNumber(st.at("expect"));
-                    step.else_step = st.value("else_step", -1);
+                    step.expect = ParseNumber(*it);
+                    parse_else();
                 }
-                if (st.contains("args")) {
-                    for (const auto& a : st.at("args")) {
+                if (const auto args_it = st.find("args");
+                    args_it != st.end() && args_it->is_array()) {
+                    for (const auto& a : *args_it) {
+                        if (step.args.size() >= kMaxCallArgs) {
+                            break;
+                        }
                         step.args.push_back(a.is_string() ? a.get<std::string>()
                                                           : std::to_string(ParseNumber(a)));
                     }
@@ -2259,16 +3795,40 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
         }
         LOG_INFO(Core, "DSMod: {} call sequence(s) declared", manifest.sequences.size());
     }
-    if (json.contains("actions")) {
-        for (const auto& [name, a] : json.at("actions").items()) {
+    // r159 (05-10): contains+at por clave en actions y
+    // cada tipo (4.096 acciones, writes 4.096 por
+    // acción), kind/fn/transition copiados enteros para
+    // juzgarlos y argument re-buscado tras su find;
+    // un find por clave y vistas.
+    if (const auto actions_it = json.find("actions");
+        actions_it != json.end() && actions_it->is_object()) { // r119 (05-5)
+        // r144 (05-7): no cap on retained actions, and every
+        // publish walks all of them hunting SlotWrite
+        // (mod_input) -- hundreds of thousands of minimal
+        // crafted actions were walked per tick. Same bound as
+        // the other per-tick tables (page_binds/enforce, 4096);
+        // settings still adds its own rows after this.
+        constexpr size_t kMaxActions = 4096;
+        for (const auto& [name, a] : actions_it->items()) {
+            if (manifest.actions.size() >= kMaxActions) {
+                LOG_WARNING(Core, "DSMod: actions passes {} entries, the rest ignored",
+                            kMaxActions);
+                break;
+            }
+            if (!a.is_object()) {
+                continue;
+            }
             Action action;
             action.name = name;
             action.enabled = ParseGate(a, "enabled_bind");
             action.haptic = ParseHapticOverride(a);
-            const auto kind = a.value("kind", std::string{});
+            const std::string_view kind = StringViewOr(a, "kind");
             // "value": integer, float, "$payload", or "$<name>" (map/marker context, published).
             const auto parse_value = [&action](const nlohmann::json& v) {
-                if (v.is_string() && v.get<std::string>() == "$payload") {
+                // r155 (05-7): copia entera para comparar con
+                // «$payload» (un valor artesanal de megas por
+                // acción); por referencia, mismo veredicto.
+                if (v.is_string() && v.get_ref<const std::string&>() == "$payload") {
                     action.value_from_payload = true;
                     return;
                 }
@@ -2279,40 +3839,64 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
             };
             if (kind == "write") {
                 action.kind = ActionKind::Write;
-                action.point = a.value("point", std::string{});
-                if (a.contains("value")) {
-                    parse_value(a.at("value"));
+                action.point = StringOr(a, "point");
+                if (const auto it = a.find("value"); it != a.end()) {
+                    parse_value(*it);
                 }
-                action.swap_point = a.value("swap_point", std::string{});
+                action.swap_point = StringOr(a, "swap_point");
             } else if (kind == "slot_write") {
                 action.kind = ActionKind::SlotWrite;
-                action.slot = a.value("slot", std::string{});
-                action.count = a.contains("count") ? ParseNumber(a.at("count")) : 0;
-                action.free_value = a.contains("free_value") ? ParseNumber(a.at("free_value")) : 0;
-                action.select = a.value("select", std::string{});
-                if (a.contains("writes") && a.at("writes").is_array()) {
-                    for (const auto& wr : a.at("writes")) {
-                        if (wr.is_object() && wr.contains("point") && wr.contains("value")) {
-                            action.writes.emplace_back(wr.at("point").get<std::string>(),
-                                                       ParseActionValue(wr.at("value")));
+                action.slot = StringOr(a, "slot");
+                { const auto it = a.find("count");
+                  // r226 (05-1): sin tope, un count enorme
+                  // hacia escanear slot_write sin fin en el
+                  // tick; el mismo tope que el count de un
+                  // punto (PnrtMaxCount).
+                  action.count = it == a.end() ? 0
+                      : std::min(ParseNumber(*it), PnrtMaxCount); }
+                { const auto it = a.find("free_value");
+                  action.free_value = it == a.end() ? 0 : ParseNumber(*it); }
+                action.select = StringOr(a, "select");
+                if (const auto writes_it = a.find("writes");
+                    writes_it != a.end() && writes_it->is_array()) {
+                    for (const auto& wr : *writes_it) {
+                        // r148 (05-9): sin tope por acción, una
+                        // sola retenía ~170k writes mínimos y al
+                        // ejecutarla se reservaban/planificaban
+                        // todos. Cota defensiva, no verificada
+                        // contra el paquete legítimo mayor.
+                        if (action.writes.size() >= 4096) {
+                            break;
+                        }
+                        if (!wr.is_object()) {
+                            continue;
+                        }
+                        const auto point_it = wr.find("point");
+                        const auto value_it = wr.find("value");
+                        if (point_it != wr.end() && point_it->is_string() &&
+                            point_it->get_ref<const std::string&>().size() <= 1024 &&
+                            value_it != wr.end()) {
+                            action.writes.emplace_back(
+                                point_it->get_ref<const std::string&>(),
+                                ParseActionValue(*value_it));
                         }
                     }
                 }
             } else if (kind == "map_select") {
                 action.kind = ActionKind::MapSelect;
-                action.group = a.value("group", std::string{});
+                action.group = StringOr(a, "group");
                 action.value = -1;
-                if (a.contains("value")) {
-                    parse_value(a.at("value"));
+                if (const auto it = a.find("value"); it != a.end()) {
+                    parse_value(*it);
                 }
             } else if (kind == "button") {
                 action.kind = ActionKind::Button;
-                action.button = a.value("button", std::string{});
+                action.button = StringOr(a, "button");
                 // r84: value<u32> con un float/string tiraba (paquete descartado) y un
                 // entero enorme dejaba frames/repeat/gap/hold_map sin tope util
                 action.frames = static_cast<u32>(ParseBoundedField(a, "frames", 4, 0, 36000));
                 action.repeat = static_cast<u32>(ParseBoundedField(a, "repeat", 1, 0, 255));
-                action.button_neg = a.value("button_neg", std::string{});
+                action.button_neg = StringOr(a, "button_neg");
                 // RunAction skips a chord that does not parse; say so once, here, rather than on
                 // every tap or enforce tick.
                 const auto valid_chord = [](std::string_view chord) {
@@ -2328,27 +3912,36 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                                     "DSMod: action '{}': input chord '{}' not understood; the "
                                     "action is skipped (a positive axis before another token "
                                     "needs \"++\", e.g. \"LX++A\")",
-                                    name, *chord);
+                                    BoundedTextForLog(name), BoundedTextForLog(*chord)); // r119 (05-9)
                     }
                 }
-                action.counter = a.value("counter", std::string{});
-                action.target = a.contains("target") ? ParseNumber(a.at("target")) : 0;
-                action.modulo = a.contains("modulo") ? ParseNumber(a.at("modulo")) : 0;
-                if (a.contains("delta")) {
-                    action.delta = ParseNumber(a.at("delta"));
+                action.counter = StringOr(a, "counter");
+                { const auto it = a.find("target");
+                  action.target = it == a.end() ? 0 : ParseNumber(*it); }
+                { const auto it = a.find("modulo");
+                  action.modulo = it == a.end() ? 0 : ParseNumber(*it); }
+                if (const auto it = a.find("delta"); it != a.end()) {
+                    action.delta = ParseNumber(*it);
                     action.use_delta = true;
                 }
                 action.gap = static_cast<u32>(ParseBoundedField(a, "gap", 18, 0, 36000));
-                if (a.contains("hold_map") && a.at("hold_map").is_array()) {
-                    for (const auto& h : a.at("hold_map"))
+                if (const auto hold_it = a.find("hold_map");
+                    hold_it != a.end() && hold_it->is_array()) {
+                    for (const auto& h : *hold_it) {
+                        if (action.hold_map.size() >= 4096) { // r148 (05-9)
+                            break;
+                        }
                         action.hold_map.push_back(
                             static_cast<u32>(ParseBoundedValue(h, 2, 0, 36000)));
+                    }
                 }
             } else if (kind == "call") {
                 action.kind = ActionKind::Call;
                 DataPoint fn_point;
-                if (a.contains("fn")) {
-                    const auto fn = a.at("fn").get<std::string>();
+                if (const auto fn_it = a.find("fn");
+                    fn_it != a.end() && fn_it->is_string()) {
+                    const std::string_view fn =
+                        fn_it->get_ref<const std::string&>();
                     if (!fn.empty() && fn.front() == '$') {
                         action.call_fn_symbol = fn.substr(1);
                     } else {
@@ -2356,29 +3949,41 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                         action.call_fn = fn_point.chain.empty() ? 0 : fn_point.chain.front();
                     }
                 }
-                if (a.contains("args")) {
-                    for (const auto& arg : a.at("args")) {
+                if (const auto args_it = a.find("args");
+                    args_it != a.end() && args_it->is_array()) {
+                    for (const auto& arg : *args_it) {
+                        if (action.args.size() >= 64) { // r146 (05-8)
+                            break;
+                        }
                         action.args.push_back(arg.is_string() ? arg.get<std::string>()
                                                               : std::to_string(ParseNumber(arg)));
                     }
                 }
             } else if (kind == "module") {
                 action.kind = ActionKind::Module;
-                action.module_action = a.value("action", std::string{});
-                if (a.contains("argument") && a.at("argument").is_string() &&
-                    a.at("argument").get<std::string>() == "$payload") {
+                action.module_action = StringOr(a, "action");
+                // r155 (05-7): idem, y un find no contains+at+at.
+                if (const auto arg = a.find("argument");
+                    arg != a.end() && arg->is_string() &&
+                    arg->get_ref<const std::string&>() == "$payload") {
                     action.value_from_payload = true;
                 } else {
-                    action.value = a.value("argument", s64{0});
+                    // r119 (05-5, grave): value<s64> on 1e300 was
+                    // UB in nlohmann's cast, on a string it threw.
+                    action.value = arg != a.end()
+                                       ? NumberToS64Clamped(*arg)
+                                       : s64{0};
                 }
             } else if (kind == "sequence") {
                 action.kind = ActionKind::Sequence;
-                action.sequence = a.value("sequence", std::string{});
+                action.sequence = StringOr(a, "sequence");
             } else if (kind == "page") {
                 action.kind = ActionKind::Page;
-                action.page = a.value("page", std::string{});
-                if (a.contains("transition") && a.at("transition").is_string()) {
-                    const auto tr = a.at("transition").get<std::string>();
+                action.page = StringOr(a, "page");
+                if (const auto tr_it = a.find("transition");
+                    tr_it != a.end() && tr_it->is_string()) {
+                    const std::string_view tr =
+                        tr_it->get_ref<const std::string&>();
                     if (tr == "slide_up") {
                         action.transition = PageTransition::SlideUp;
                     } else if (tr == "slide_down") {
@@ -2390,26 +3995,28 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                     } else if (tr == "fade") {
                         action.transition = PageTransition::Fade;
                     } else if (tr != "none") {
-                        LOG_WARNING(Core, "DSMod: page transition '{}' not understood", tr);
+                        LOG_WARNING(Core, "DSMod: page transition '{}' not understood", BoundedTextForLog(tr));
                     }
                 }
-                if (a.contains("duration_ms") && a.at("duration_ms").is_number()) {
+                if (const auto it = a.find("duration_ms");
+                    it != a.end() && it->is_number()) {
                     action.duration_ms =
-                        static_cast<u32>(std::clamp(a.at("duration_ms").get<f64>(), 0.0, 2000.0));
+                        static_cast<u32>(std::clamp(it->get<f64>(), 0.0, 2000.0));
                 }
                 action.easing = ParseEasing(a, "easing", Easing::EaseOut);
-                if (a.contains("shadow") && a.at("shadow").is_number()) {
+                if (const auto it = a.find("shadow");
+                    it != a.end() && it->is_number()) {
                     action.shadow =
-                        static_cast<float>(std::clamp(a.at("shadow").get<f64>(), 0.0, 1.0));
+                        static_cast<float>(std::clamp(it->get<f64>(), 0.0, 1.0));
                 }
                 // Grow/Shrink only; harmless on slide_up/slide_down, just unused.
-                action.origin = a.value("origin", std::string{});
+                action.origin = StringOr(a, "origin");
             } else if (kind == "flag" || kind == "set_value") {
                 action.kind = ActionKind::Flag;
-                action.flag = a.value("flag", std::string{});
+                action.flag = StringOr(a, "flag");
                 action.flag_value = -1;
-                if (a.contains("value")) {
-                    const auto& v = a.at("value");
+                if (const auto value_it = a.find("value"); value_it != a.end()) {
+                    const auto& v = *value_it;
                     if (v.is_boolean()) {
                         action.flag_value = v.get<bool>() ? 1 : 0;
                     } else {
@@ -2418,19 +4025,30 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
                         action.flag_int = action.value;
                     }
                 }
-                action.cycle = a.contains("cycle") ? ParseNumber(a.at("cycle")) : 0;
+                { const auto it = a.find("cycle");
+                  action.cycle = it == a.end() ? 0 : ParseNumber(*it); }
             } else if (kind == "view_reset") {
                 action.kind = ActionKind::ViewReset;
-                action.view = a.value("view", std::string{});
+                action.view = StringOr(a, "view");
             } else if (kind == "view_zoom_step") {
                 // Runtime 25: a generic map/image pan_zoom "+/-" step, clamped to the widget's own
                 // zoom limits and centred on the view's current centre (mod_view_default.h's
                 // GlideViewZoomStep, RunAction). A package using it should declare
                 // "min_runtime": 25, same as every other runtime-25-only feature.
                 action.kind = ActionKind::ViewZoomStep;
-                action.view = a.value("view", std::string{});
-                if (a.contains("factor") && a.at("factor").is_number()) {
-                    action.zoom_factor = a.at("factor").get<f64>();
+                action.view = StringOr(a, "view");
+                if (const auto factor_it = a.find("factor");
+                    factor_it != a.end() && factor_it->is_number()) {
+                    // r116 (05-9): 1e300 is a positive f64 but inf
+                    // as the float GlideViewZoomStep takes (its
+                    // header is not in this tree, so no clamp
+                    // there can be relied on). Only a factor that
+                    // stays finite as float is taken; the action
+                    // then refuses as non-positive at run time.
+                    const f64 factor = factor_it->get<f64>();
+                    if (std::isfinite(static_cast<float>(factor))) {
+                        action.zoom_factor = factor;
+                    }
                 }
             }
             if (action.kind != ActionKind::None) {
@@ -2438,10 +4056,11 @@ void ParseManifestJson(const nlohmann::json& json, Manifest& manifest) {
             }
         }
     }
-    if (json.contains("settings")) {
+    if (const auto settings_it = json.find("settings"); // r159 (05-10)
+        settings_it != json.end()) {
         // Runtime 17: the built-in "@settings" page (mod_settings.h). Last: it reads the canvas,
         // pages, actions, "flags" and "persist_flags" parsed above.
-        ApplySettings(ParseSettings(json.at("settings")), manifest);
+        ApplySettings(ParseSettings(*settings_it), manifest);
     }
 }
 
@@ -2480,11 +4099,7 @@ bool PrepareDualScreenManifestReload(const nlohmann::json& json, const Manifest&
             if (!title->is_string()) {
                 return false;
             }
-            auto value = title->get<std::string>();
-            std::ranges::transform(value, value.begin(), [](unsigned char c) {
-                return static_cast<char>(std::toupper(c));
-            });
-            if (value != std::format("{:016X}", current.title_id)) {
+            if (!TitleIdMatches(title->get_ref<const std::string&>(), current.title_id)) { // r155 (05-7)
                 return false;
             }
         }
@@ -2495,6 +4110,65 @@ bool PrepareDualScreenManifestReload(const nlohmann::json& json, const Manifest&
         candidate.table_max_len.clear();
         candidate.derived.clear();
         candidate.page_binds.clear();
+        // r116 (05-2/05-3): candidate = current kept every other
+        // collection ParseManifestJson accumulates into (preload,
+        // map rooms/zones, icons, map areas, sprite_map, flag
+        // defaults, persist_flags, enforce, sequences) and every
+        // scalar it only sets when present (canvas_alt,
+        // font_page_h, module_tick_hidden, frame_hook/_symbol,
+        // background, anim_hz, enforce_gate, gameplay_point,
+        // il2cpp, the map icon/atlas/style fields, haptics), so a
+        // reload without those keys kept the old manifest's alive
+        // and one with them duplicated preload/enforce/persist
+        // entries; settings defaults also entered with try_emplace
+        // over the old flag_defaults, so a changed default never
+        // took. Clear/reset exactly what the manifest parse owns,
+        // to a fresh Manifest's defaults; identity (title_id,
+        // asset_dir, mod_dir_name, running_build_id, data_file,
+        // build_id_file, valid) stays.
+        // map_rooms/zone_area/il2cpp/sprite_map/derived can also
+        // come from the data file: ReloadManifest now re-parses
+        // that file whole after the swap (as Discover does)
+        // instead of re-adding only points/derived/sprite_map,
+        // so the data side is rebuilt too and nothing of either
+        // old file survives a key's removal.
+        {
+            const Manifest fresh;
+            candidate.preload.clear();
+            candidate.icon_cells.clear();
+            candidate.icon_ink.clear();
+            candidate.map_areas.clear();
+            candidate.sprite_map.clear();
+            candidate.flag_defaults.clear();
+            candidate.persist_flags.clear();
+            candidate.enforce.clear();
+            candidate.sequences.clear();
+            candidate.canvas_alt_w = fresh.canvas_alt_w;
+            candidate.canvas_alt_h = fresh.canvas_alt_h;
+            candidate.canvas_alt_when = fresh.canvas_alt_when;
+            candidate.font_page_h = fresh.font_page_h;
+            candidate.module_tick_hidden = fresh.module_tick_hidden;
+            candidate.frame_hook = fresh.frame_hook;
+            candidate.frame_hook_symbol = fresh.frame_hook_symbol;
+            candidate.background = fresh.background;
+            candidate.anim_hz = fresh.anim_hz;
+            candidate.enforce_gate = fresh.enforce_gate;
+            candidate.enforce_gate_max = fresh.enforce_gate_max;
+            candidate.gameplay_point = fresh.gameplay_point;
+            candidate.icon_atlas = fresh.icon_atlas;
+            candidate.map_areas_src = fresh.map_areas_src;
+            candidate.icon_cell = fresh.icon_cell;
+            candidate.map_style = fresh.map_style;
+            candidate.haptics = fresh.haptics;
+            candidate.map_rooms.clear();
+            candidate.zone_area.clear();
+            candidate.il2cpp = fresh.il2cpp;
+            candidate.points.clear();
+            candidate.spies.clear();
+            candidate.patches.clear();
+            candidate.symbols.clear();
+            candidate.metadata_anchor = fresh.metadata_anchor;
+        }
         ParseManifestJson(json, candidate);
         if (candidate.format != 1 || (!candidate.debug_page && candidate.pages.empty())) {
             return false;
@@ -2511,7 +4185,331 @@ bool IsUsableDualScreenManifest(const nlohmann::json& json) noexcept {
         Manifest candidate;
         ParseManifestJson(json, candidate);
         // Discover appends this page after parsing, so a debug-only package is usable too.
-        return candidate.debug_page || !candidate.pages.empty();
+        return candidate.format == 1 &&
+               (candidate.debug_page || !candidate.pages.empty()); // r110 (05-2)
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// r103: the per-build data file's parse, shared by Discover and by the load plan's package
+// selection (IsUsableDualScreenPackage below). It throws on malformed data, as it did inline
+// in Discover: that throw is what discards a package there, so the selection that installs
+// the guest helper/mailbox must run the very same parse or the two can pick different
+// packages (plan from a package whose data file Discover rejects, page from the next).
+void ParsePackageDataJson(const nlohmann::json& data_json_value, Manifest& manifest,
+                          const std::string& candidate) {
+    const auto* const data_json = &data_json_value;
+    manifest.data_file = candidate;
+    // r152 (05-2): fused, and only for what is still missing.
+    if (!manifest.uses_clock_keys || !manifest.uses_host_keys) {
+        const auto [clock, host] = JsonReferencesClockHostKeys(
+            *data_json, !manifest.uses_clock_keys, !manifest.uses_host_keys);
+        manifest.uses_clock_keys = manifest.uses_clock_keys || clock;
+        manifest.uses_host_keys = manifest.uses_host_keys || host;
+    }
+    // r160 (05-1): gemelo de datos de r159: points/derived/
+    // map contains+at; un find por clave.
+    if (const auto points_it = data_json->find("points");
+        points_it != data_json->end()) {
+        ParsePoints(*points_it, manifest);
+    }
+    if (const auto derived_it = data_json->find("derived");
+        derived_it != data_json->end()) {
+        ParseDerived(*derived_it, manifest.derived);
+    }
+    // Symbols let a manifest stay version-independent: only this file changes per
+    // build.
+    if (const auto map_it = data_json->find("map"); map_it != data_json->end()) {
+        const auto& map_json = *map_it;
+        // r117 (05-10): a malformed entry here threw and
+        // discarded the whole package (stoll on a non-numeric
+        // zone key, get<string> on a number, value() on a
+        // non-object room), where the neighbouring parsers warn
+        // and skip the entry. Skip it; the rest still loads.
+        if (map_json.is_object()) {
+            if (const auto za_it = map_json.find("zone_area");
+                za_it != map_json.end() && za_it->is_object()) {
+            for (const auto& [zone, area] : za_it->items()) {
+                // r147 (05-7): deuda de r146, sin tope.
+                if (!area.is_string() || manifest.zone_area.size() >= 4096 ||
+                    area.get_ref<const std::string&>().size() > 4096) {
+                    continue;
+                }
+                try {
+                    size_t used = 0;
+                    const s64 zone_id = std::stoll(zone, &used);
+                    if (used == zone.size()) {
+                        manifest.zone_area[zone_id] = area.get<std::string>();
+                    }
+                } catch (const std::exception&) {
+                    continue;
+                }
+            }
+            }
+        }
+        if (map_json.is_object()) {
+            if (const auto rooms_it = map_json.find("rooms");
+                rooms_it != map_json.end() && rooms_it->is_object()) {
+            for (const auto& [name, room] : rooms_it->items()) {
+                if (!room.is_object() || name.size() > 4096 ||
+                    manifest.map_rooms.size() >= 16384) {
+                    continue; // r147 (05-7): deuda de r146
+                }
+                MapRoom entry;
+                // r159 (05-2): area/sprite se copiaban enteros
+                // antes de juzgar su tamaño (16.384 rooms);
+                // vista y copia solo si valen.
+                const std::string_view area = StringViewOr(room, "area"); // r118 (05-7)
+                const std::string_view sprite = StringViewOr(room, "sprite");
+                if (area.size() > 4096 || sprite.size() > 4096) {
+                    continue;
+                }
+                entry.area = area;
+                entry.sprite = sprite;
+                entry.x = ParseFiniteFloatField(room, "x", 0.0f); // r117 (05-6)
+                entry.y = ParseFiniteFloatField(room, "y", 0.0f);
+                entry.w = ParseFiniteFloatField(room, "w", 0.0f);
+                entry.h = ParseFiniteFloatField(room, "h", 0.0f);
+                manifest.map_rooms.emplace(name, std::move(entry)); // r159 (05-2)
+            }
+            }
+        }
+        LOG_INFO(Core, "DSMod: map has {} rooms across {} zones",
+                 manifest.map_rooms.size(), manifest.zone_area.size());
+    }
+    // r160 (05-2): sprite_map tres búsquedas; un find.
+    if (const auto sprite_it = data_json->find("sprite_map");
+        sprite_it != data_json->end() && sprite_it->is_object()) { // r117 (05-10)
+        for (const auto& [key, value] : sprite_it->items()) {
+            if (value.is_string() && key.size() <= 4096 &&
+                value.get_ref<const std::string&>().size() <= 4096 &&
+                manifest.sprite_map.size() < 4096) {
+                manifest.sprite_map[key] = value.get<std::string>();
+            }
+        }
+    }
+    // r119 (05-7): the data file's spies/patches/symbols/
+    // anchor/il2cpp read with at()/value()/get<string> and
+    // items() on non-containers: one mistyped entry threw
+    // and discarded the whole package, and a patch word
+    // parsed by prefix/wrapped ("1FF000000" -> 0xFF000000,
+    // "zz" -> 0) writing a word the package never wrote.
+    // Skip the entry, as the manifest neighbours do; the
+    // load-plan selection runs this same parse (r103), so
+    // the two still pick the same package.
+    // r160 (05-3): metadata_anchor tres búsquedas y copia
+    // entera para ParseAddressToken (vista); un find y vista.
+    if (const auto anchor_it = data_json->find("metadata_anchor");
+        anchor_it != data_json->end() && anchor_it->is_string()) {
+        DataPoint anchor;
+        ParseAddressToken(anchor_it->get_ref<const std::string&>(), anchor, true);
+        manifest.metadata_anchor = anchor.chain.empty() ? 0 : anchor.chain.front();
+    }
+    // r146 (05-9): spies/patches/symbols del data file sin
+    // tope de cuenta (ni de palabras por parche), a
+    // diferencia de points/actions (4096): decenas de
+    // miles de entradas mínimas se retenían y los parches
+    // se recorrían/logueaban al aplicar. Mismo orden de
+    // cota; presupuesto total de palabras de parche.
+    constexpr size_t kMaxDataEntries = 4096;
+    // r160 (05-4): spies tres búsquedas; un find.
+    if (const auto spies_it = data_json->find("spies");
+        spies_it != data_json->end() && spies_it->is_array()) {
+        for (const auto& spy : *spies_it) {
+            if (manifest.spies.size() >= kMaxDataEntries) {
+                break;
+            }
+            if (!spy.is_object()) {
+                continue;
+            }
+            // r160 (05-4): name/symbol se copiaban enteros
+            // antes de juzgar si estaban vacíos (4.096);
+            // vistas y copia solo si se retiene.
+            const std::string_view name = StringViewOr(spy, "name");
+            const std::string_view symbol = StringViewOr(spy, "symbol");
+            const u32 reg = static_cast<u32>(ParseBoundedField( // r117 (05-3)
+                spy, "reg", 0, 0, std::numeric_limits<s32>::max()));
+            if (!name.empty() && !symbol.empty()) {
+                SpyPoint point;
+                point.name = name;
+                point.symbol = symbol;
+                point.reg = reg;
+                manifest.spies.push_back(std::move(point));
+            }
+        }
+        LOG_INFO(Core, "DSMod: {} spy point(s) declared", manifest.spies.size());
+    }
+    // r160 (05-5): patches tres búsquedas; un find.
+    if (const auto patches_it = data_json->find("patches");
+        patches_it != data_json->end() && patches_it->is_array()) {
+        size_t patch_words_budget = 262144; // r146 (05-9)
+        for (const auto& pj : *patches_it) {
+            if (manifest.patches.size() >= kMaxDataEntries ||
+                patch_words_budget == 0) {
+                break;
+            }
+            if (!pj.is_object()) {
+                continue;
+            }
+            // r160 (05-5): at/write contains+at y at otra vez
+            // al parsear, por parche (4.096); un find por clave
+            // y vista para ParseAddressToken.
+            const auto at_it = pj.find("at");
+            const auto write_it = pj.find("write");
+            if (at_it == pj.end() || !at_it->is_string() ||
+                write_it == pj.end() || !write_it->is_array()) {
+                continue;
+            }
+            GuestPatch patch;
+            DataPoint at_point;
+            ParseAddressToken(at_it->get_ref<const std::string&>(), at_point, true);
+            patch.at = at_point.chain.empty() ? 0 : at_point.chain.front();
+            patch.why = StringOr(pj, "why");
+            patch.optional = BoolOr(pj, "optional", false);
+            bool words_ok = true;
+            for (const auto& word : *write_it) { // r160 (05-5)
+                if (patch.words.size() >= 4096 ||
+                    patch.words.size() >= patch_words_budget) {
+                    words_ok = false;
+                    break;
+                }
+                if (!word.is_string()) {
+                    words_ok = false;
+                    break;
+                }
+                // r160 (05-5): cada palabra se copiaba entera
+                // y erase(0,2) la desplazaba antes de juzgar
+                // su tamaño; vista, prefijo por remove_prefix
+                // y valor hex a mano tras validar (<=8 hex,
+                // el mismo u32 que stoul).
+                std::string_view text = word.get_ref<const std::string&>();
+                if (text.starts_with("0x") || text.starts_with("0X")) {
+                    text.remove_prefix(2);
+                }
+                if (text.empty() || text.size() > 8 ||
+                    !std::ranges::all_of(text, [](unsigned char c) { return std::isxdigit(c); })) {
+                    words_ok = false;
+                    break;
+                }
+                u32 value = 0;
+                for (const unsigned char c : text) {
+                    value = value * 16 +
+                            static_cast<u32>(c <= '9' ? c - '0'
+                                             : c <= 'F' ? c - 'A' + 10
+                                                        : c - 'a' + 10);
+                }
+                patch.words.push_back(value);
+            }
+            if (words_ok && patch.at != 0 && !patch.words.empty()) {
+                patch_words_budget -= patch.words.size();
+                manifest.patches.push_back(std::move(patch));
+            }
+        }
+        LOG_INFO(Core, "DSMod: {} code patch(es) declared", manifest.patches.size());
+    }
+    // r160 (05-6): il2cpp tres búsquedas y name/methods/
+    // method_count contains+at; un find por clave.
+    if (const auto il2cpp_it = data_json->find("il2cpp");
+        il2cpp_it != data_json->end() && il2cpp_it->is_object()) {
+        const auto& layout = *il2cpp_it;
+        if (const auto it = layout.find("name"); it != layout.end()) {
+            manifest.il2cpp.name = ParseNumber(*it);
+        }
+        if (const auto it = layout.find("methods"); it != layout.end()) {
+            manifest.il2cpp.methods = ParseNumber(*it);
+        }
+        if (const auto it = layout.find("method_count"); it != layout.end()) {
+            manifest.il2cpp.method_count = ParseNumber(*it);
+        }
+        LOG_INFO(Core, "DSMod: Il2CppClass layout name={:X} methods={:X} count={:X}",
+                 manifest.il2cpp.name, manifest.il2cpp.methods,
+                 manifest.il2cpp.method_count);
+    }
+    // r160 (05-7): symbols tres búsquedas; un find. Y al
+    // tope, contains+operator[] hasheaban dos veces por
+    // símbolo (4.096): find solo al tope (bajo el tope el
+    // emplace de abajo es la única sonda), mismo corte.
+    if (const auto symbols_it = data_json->find("symbols");
+        symbols_it != data_json->end() && symbols_it->is_object()) {
+        for (const auto& [name, value] : symbols_it->items()) {
+            const bool at_cap = manifest.symbols.size() >= kMaxDataEntries;
+            auto existing = at_cap ? manifest.symbols.find(name)
+                                   : manifest.symbols.end();
+            if (at_cap && existing == manifest.symbols.end()) {
+                break;
+            }
+            Manifest::Symbol symbol;
+            if (value.is_string()) {
+                DataPoint sym;
+                ParseAddressToken(value.get_ref<const std::string&>(), sym, true); // r160 (05-7)
+                symbol.address = sym.chain.empty() ? 0 : sym.chain.front();
+            } else if (value.is_object()) {
+                // r160 (05-7): class/find/address contains+at
+                // (y at otra vez) por símbolo; un find y vista.
+                if (const auto class_it = value.find("class");
+                    class_it != value.end() && class_it->is_string()) {
+                    DataPoint cls;
+                    ParseAddressToken(class_it->get_ref<const std::string&>(), cls,
+                                      true);
+                    symbol.class_slot = cls.chain.empty() ? 0 : cls.chain.front();
+                }
+                symbol.method = StringOr(value, "method");
+                if (const auto find_it = value.find("find");
+                    find_it != value.end()) {
+                    symbol.find = ParsePattern(*find_it);
+                }
+                symbol.class_name = StringOr(value, "class_name");
+                if (const auto address_it = value.find("address");
+                    address_it != value.end() && address_it->is_string()) {
+                    DataPoint addr;
+                    ParseAddressToken(address_it->get_ref<const std::string&>(), addr,
+                                      true);
+                    symbol.address = addr.chain.empty() ? 0 : addr.chain.front();
+                }
+            }
+            if (existing != manifest.symbols.end()) { // r160 (05-7)
+                existing->second = std::move(symbol);
+            } else {
+                manifest.symbols.emplace(name, std::move(symbol));
+            }
+        }
+    }
+    manifest.build_id_file = candidate;
+}
+
+bool IsUsableDualScreenPackage(const nlohmann::json& manifest_json,
+                               const FileSys::VirtualDir& ds_dir,
+                               const std::string& build_id_short) noexcept {
+    // r103: IsUsableDualScreenManifest plus the data file Discover would parse for this
+    // build, in Discover's own candidate order. The load plan's selection uses this, so a
+    // package Discover would skip for bad data cannot contribute its load plan either.
+    try {
+        Manifest candidate;
+        ParseManifestJson(manifest_json, candidate);
+        if (candidate.format != 1) { // r110 (05-2)
+            return false;
+        }
+        if (!candidate.debug_page && candidate.pages.empty()) {
+            return false;
+        }
+        if (!ds_dir) {
+            return false;
+        }
+        std::string build_id_lower = build_id_short;
+        std::ranges::transform(build_id_lower, build_id_lower.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        for (const auto& name :
+             {build_id_short + ".json", build_id_lower + ".json", std::string{"data.json"}}) {
+            const auto data_json = ReadPackageJson(ds_dir->GetFile(name));
+            if (!data_json) {
+                continue;
+            }
+            ParsePackageDataJson(*data_json, candidate, name);
+            break;
+        }
+        return true;
     } catch (const std::exception&) {
         return false;
     }
@@ -2579,7 +4577,7 @@ Manifest ModRuntime::UpdateRequiredManifest(u64 title_id, u32 required,
     m.background = 0xFF101014u;
     Page page;
     page.id = "update_required";
-    page.title = "UPDATE EDEN DUO";
+    page.title = "ACTUALIZA EDEN DUO"; // r132 (05-10): interfaz en español
     const auto label = [&page](std::string id, s32 y, std::string text, s32 scale, u32 color) {
         Widget w;
         w.type = WidgetType::Label;
@@ -2598,14 +4596,14 @@ Manifest ModRuntime::UpdateRequiredManifest(u64 title_id, u32 required,
     band.bg = 0xFFE0202Au;
     band.color = 0;
     page.widgets.push_back(std::move(band));
-    label("update_title", 360, "UPDATE EDEN DUO", 14, 0xFFFFFFFFu);
-    label("update_line1", 500, "This package needs a newer Eden Duo", 7, 0xFFE6ECF2u);
+    label("update_title", 360, "ACTUALIZA EDEN DUO", 14, 0xFFFFFFFFu);
+    label("update_line1", 500, "Este paquete necesita un Eden Duo más nuevo", 7, 0xFFE6ECF2u);
     const std::string runtime =
         required == std::numeric_limits<u32>::max()
-            ? std::format("runtime ?, have {}", DualScreenRuntimeVersion)
-            : std::format("runtime {}, have {}", required, DualScreenRuntimeVersion);
+            ? std::format("runtime ?, tienes {}", DualScreenRuntimeVersion)
+            : std::format("runtime {}, tienes {}", required, DualScreenRuntimeVersion);
     label("update_line2", 580, runtime, 7, 0xFFFFC040u);
-    label("update_line3", 660, "Update Eden Duo to use it.", 7, 0xFFE6ECF2u);
+    label("update_line3", 660, "Actualiza Eden Duo para usarlo.", 7, 0xFFE6ECF2u);
     std::string dir = mod_dir.substr(0, 60);
     label("update_package", 800, dir, 4, 0xFF8890A0u);
     m.pages.push_back(std::move(page));
@@ -2674,25 +4672,54 @@ std::optional<Manifest> ModRuntime::Discover(System& system, u64 title_id,
     std::ranges::sort(subdirs,
                       [](const auto& a, const auto& b) { return a->GetName() < b->GetName(); });
     {
+        // r160 (05-10): los listados de Discover crecían sin
+        // reserva (recopia al crecer) y el de dualscreen
+        // creaba un temporal por archivo (nombre + " ");
+        // reserva por los largos y append sin temporal,
+        // mismos bytes de log.
+        // r178 (05-4): el listado entero (subcarpetas sin
+        // tope) se construia y volcaba solo para el log;
+        // prefijo de 80 bytes y total, como BoundedTextForLog.
         std::string names;
+        size_t names_total = 0;
+        bool first_name = true;
         for (const auto& subdir : subdirs) {
-            names += names.empty() ? "" : ", ";
-            names += subdir->GetName();
+            const std::string piece_storage{subdir->GetName()}; // r178 (05-4): GetName puede ir por valor
+            const std::string_view piece{piece_storage};
+            names_total += (first_name ? 0 : 2) + piece.size();
+            // r179 (05-5): joined copiaba la pieza entera
+            // para un prefijo de 80; prefijo directo.
+            if (names.size() < 80) {
+                if (!first_name) {
+                    names.append(", ", 0, std::min<size_t>(2, 80 - names.size()));
+                }
+                if (names.size() < 80) {
+                    names.append(piece.substr(0, 80 - names.size()));
+                }
+            }
+            first_name = false;
+        }
+        names = BoundedTextForLog(names);
+        if (names_total > 80) {
+            names += "... (" + std::to_string(names_total) + " bytes)";
         }
         LOG_INFO(Core, "DSMod: scanning '{}' for title {:016X}: [{}], {} disabled add-on(s)",
-                 load_dir->GetFullPath(), title_id, names, disabled.size());
+                 BoundedTextForLog(load_dir->GetFullPath()), title_id, names, disabled.size());
     }
 
+    // r148 (05-10): find lineal por subcarpeta; subcarpetas ×
+    // deshabilitados de settings artesanales al descubrir.
+    const std::unordered_set<std::string_view> disabled_set{disabled.begin(), disabled.end()};
     for (const auto& subdir : subdirs) {
-        if (std::ranges::find(disabled, subdir->GetName()) != disabled.end()) {
+        if (disabled_set.contains(subdir->GetName())) {
             if (subdir->GetSubdirectory("dualscreen")) {
-                LOG_INFO(Core, "DSMod: '{}' skipped: turned off in Add-ons", subdir->GetName());
+                LOG_INFO(Core, "DSMod: '{}' skipped: turned off in Add-ons", BoundedTextForLog(subdir->GetName())); // r178 (05-4)
             }
             continue;
         }
         const auto ds_dir = subdir->GetSubdirectory("dualscreen");
         if (!ds_dir) {
-            LOG_INFO(Core, "DSMod: '{}' skipped: no dualscreen/ folder", subdir->GetName());
+            LOG_INFO(Core, "DSMod: '{}' skipped: no dualscreen/ folder", BoundedTextForLog(subdir->GetName())); // r178 (05-4)
             continue;
         }
         try {
@@ -2702,22 +4729,21 @@ std::optional<Manifest> ModRuntime::Discover(System& system, u64 title_id,
             }
             if (!manifest_json->is_object()) {
                 LOG_WARNING(Core, "DSMod: '{}' uses an unsupported package format",
-                            subdir->GetName());
+                            BoundedTextForLog(subdir->GetName())); // r178 (05-4)
                 continue;
             }
-            if (manifest_json->contains("title_id")) {
-                const auto& id = manifest_json->at("title_id");
+            // r155 (05-7): un find y por referencia, no
+            // contains+at y copia del title_id por candidata.
+            if (const auto id_it = manifest_json->find("title_id");
+                id_it != manifest_json->end()) {
+                const auto& id = *id_it;
                 if (!id.is_string()) {
-                    LOG_WARNING(Core, "DSMod: '{}' has an invalid title ID", subdir->GetName());
+                    LOG_WARNING(Core, "DSMod: '{}' has an invalid title ID", BoundedTextForLog(subdir->GetName())); // r178 (05-4)
                     continue;
                 }
-                std::string title = id.get<std::string>();
-                std::ranges::transform(title, title.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::toupper(c));
-                });
-                if (title != std::format("{:016X}", title_id)) {
+                if (!TitleIdMatches(id.get_ref<const std::string&>(), title_id)) {
                     LOG_WARNING(Core, "DSMod: '{}' belongs to a different title",
-                                subdir->GetName());
+                                BoundedTextForLog(subdir->GetName())); // r178 (05-4)
                     continue;
                 }
             }
@@ -2728,7 +4754,7 @@ std::optional<Manifest> ModRuntime::Discover(System& system, u64 title_id,
             const auto package_file = subdir->GetFile("package.json");
             const auto package_json = ReadPackageJson(package_file);
             if (package_file && (!package_json || !package_json->is_object())) {
-                LOG_WARNING(Core, "DSMod: malformed package metadata in {}", subdir->GetName());
+                LOG_WARNING(Core, "DSMod: malformed package metadata in {}", BoundedTextForLog(subdir->GetName())); // r178 (05-4)
                 continue;
             }
             {
@@ -2739,14 +4765,14 @@ std::optional<Manifest> ModRuntime::Discover(System& system, u64 title_id,
                         Core,
                         "DSMod: '{}' needs dual-screen runtime {} (this Eden has {}): "
                         "This package needs a newer Eden (runtime {}, have {}). Update Eden.",
-                        subdir->GetName(), required, DualScreenRuntimeVersion, required,
+                        BoundedTextForLog(subdir->GetName()), required, DualScreenRuntimeVersion, required, // r178 (05-4)
                         DualScreenRuntimeVersion);
                     return UpdateRequiredManifest(title_id, required, subdir->GetName());
                 }
             }
-            if (manifest_json->value("format", 1u) != 1u) {
+            if (!ManifestFormatIsOne(*manifest_json)) { // r110 (05-2)
                 LOG_WARNING(Core, "DSMod: '{}' uses an unsupported package format",
-                            subdir->GetName());
+                            BoundedTextForLog(subdir->GetName())); // r178 (05-4)
                 continue;
             }
             Manifest manifest;
@@ -2768,12 +4794,28 @@ std::optional<Manifest> ModRuntime::Discover(System& system, u64 title_id,
                 return static_cast<char>(std::tolower(c));
             });
             {
+                const auto& files = ds_dir->GetFiles(); // r160 (05-10)
+                // r178 (05-4): idem, listado de dualscreen/.
                 std::string listing;
-                for (const auto& f : ds_dir->GetFiles()) {
-                    listing += f->GetName() + " ";
+                size_t listing_total = 0;
+                for (const auto& f : files) {
+                    const std::string piece_storage{f->GetName()};
+                    const std::string_view piece{piece_storage};
+                    listing_total += piece.size() + 1;
+                    // r179 (05-5): idem, sin copiar la pieza.
+                    if (listing.size() < 80) {
+                        listing.append(piece.substr(0, 80 - listing.size()));
+                        if (listing.size() < 80) {
+                            listing += ' ';
+                        }
+                    }
+                }
+                listing = BoundedTextForLog(listing);
+                if (listing_total > 80) {
+                    listing += "... (" + std::to_string(listing_total) + " bytes)";
                 }
                 LOG_INFO(Core, "DSMod: '{}/dualscreen' contains [{}], looking for '{}.json'",
-                         subdir->GetName(), listing, build_id_short);
+                         BoundedTextForLog(subdir->GetName()), listing, build_id_short);
             }
             for (const auto& candidate :
                  {build_id_short + ".json", build_id_lower + ".json", std::string{"data.json"}}) {
@@ -2781,148 +4823,29 @@ std::optional<Manifest> ModRuntime::Discover(System& system, u64 title_id,
                 if (!data_json) {
                     continue;
                 }
-                manifest.data_file = candidate;
-                manifest.uses_clock_keys =
-                    manifest.uses_clock_keys || JsonReferencesClockKeys(*data_json);
-                manifest.uses_host_keys =
-                    manifest.uses_host_keys || JsonReferencesHostKeys(*data_json);
-                if (data_json->contains("points")) {
-                    ParsePoints(data_json->at("points"), manifest);
-                }
-                if (data_json->contains("derived")) {
-                    ParseDerived(data_json->at("derived"), manifest.derived);
-                }
-                // Symbols let a manifest stay version-independent: only this file changes per
-                // build.
-                if (data_json->contains("map")) {
-                    const auto& map_json = data_json->at("map");
-                    if (map_json.contains("zone_area")) {
-                        for (const auto& [zone, area] : map_json.at("zone_area").items()) {
-                            manifest.zone_area[std::stoll(zone)] = area.get<std::string>();
-                        }
-                    }
-                    if (map_json.contains("rooms")) {
-                        for (const auto& [name, room] : map_json.at("rooms").items()) {
-                            MapRoom entry;
-                            entry.area = room.value("area", std::string{});
-                            entry.sprite = room.value("sprite", std::string{});
-                            entry.x = room.value("x", 0.0f);
-                            entry.y = room.value("y", 0.0f);
-                            entry.w = room.value("w", 0.0f);
-                            entry.h = room.value("h", 0.0f);
-                            manifest.map_rooms.emplace(name, entry);
-                        }
-                    }
-                    LOG_INFO(Core, "DSMod: map has {} rooms across {} zones",
-                             manifest.map_rooms.size(), manifest.zone_area.size());
-                }
-                if (data_json->contains("sprite_map")) {
-                    for (const auto& [key, value] : data_json->at("sprite_map").items()) {
-                        manifest.sprite_map[key] = value.get<std::string>();
-                    }
-                }
-                if (data_json->contains("metadata_anchor")) {
-                    DataPoint anchor;
-                    ParseAddressToken(data_json->at("metadata_anchor").get<std::string>(), anchor,
-                                      true);
-                    manifest.metadata_anchor = anchor.chain.empty() ? 0 : anchor.chain.front();
-                }
-                if (data_json->contains("spies")) {
-                    for (const auto& spy : data_json->at("spies")) {
-                        SpyPoint point;
-                        point.name = spy.value("name", std::string{});
-                        point.symbol = spy.value("symbol", std::string{});
-                        point.reg = spy.value("reg", 0u);
-                        if (!point.name.empty() && !point.symbol.empty()) {
-                            manifest.spies.push_back(std::move(point));
-                        }
-                    }
-                    LOG_INFO(Core, "DSMod: {} spy point(s) declared", manifest.spies.size());
-                }
-                if (data_json->contains("patches")) {
-                    for (const auto& pj : data_json->at("patches")) {
-                        GuestPatch patch;
-                        DataPoint at_point;
-                        ParseAddressToken(pj.at("at").get<std::string>(), at_point, true);
-                        patch.at = at_point.chain.empty() ? 0 : at_point.chain.front();
-                        patch.why = pj.value("why", std::string{});
-                        patch.optional = pj.value("optional", false);
-                        for (const auto& word : pj.at("write")) {
-                            patch.words.push_back(static_cast<u32>(
-                                std::strtoull(word.get<std::string>().c_str(), nullptr, 16)));
-                        }
-                        if (patch.at != 0 && !patch.words.empty()) {
-                            manifest.patches.push_back(std::move(patch));
-                        }
-                    }
-                    LOG_INFO(Core, "DSMod: {} code patch(es) declared", manifest.patches.size());
-                }
-                if (data_json->contains("il2cpp")) {
-                    const auto& layout = data_json->at("il2cpp");
-                    if (layout.contains("name")) {
-                        manifest.il2cpp.name = ParseNumber(layout.at("name"));
-                    }
-                    if (layout.contains("methods")) {
-                        manifest.il2cpp.methods = ParseNumber(layout.at("methods"));
-                    }
-                    if (layout.contains("method_count")) {
-                        manifest.il2cpp.method_count = ParseNumber(layout.at("method_count"));
-                    }
-                    LOG_INFO(Core, "DSMod: Il2CppClass layout name={:X} methods={:X} count={:X}",
-                             manifest.il2cpp.name, manifest.il2cpp.methods,
-                             manifest.il2cpp.method_count);
-                }
-                if (data_json->contains("symbols")) {
-                    for (const auto& [name, value] : data_json->at("symbols").items()) {
-                        Manifest::Symbol symbol;
-                        if (value.is_string()) {
-                            DataPoint sym;
-                            ParseAddressToken(value.get<std::string>(), sym, true);
-                            symbol.address = sym.chain.empty() ? 0 : sym.chain.front();
-                        } else if (value.is_object()) {
-                            if (value.contains("class")) {
-                                DataPoint cls;
-                                ParseAddressToken(value.at("class").get<std::string>(), cls, true);
-                                symbol.class_slot = cls.chain.empty() ? 0 : cls.chain.front();
-                            }
-                            symbol.method = value.value("method", std::string{});
-                            if (value.contains("find")) {
-                                symbol.find = ParsePattern(value.at("find"));
-                            }
-                            symbol.class_name = value.value("class_name", std::string{});
-                            if (value.contains("address")) {
-                                DataPoint addr;
-                                ParseAddressToken(value.at("address").get<std::string>(), addr,
-                                                  true);
-                                symbol.address = addr.chain.empty() ? 0 : addr.chain.front();
-                            }
-                        }
-                        manifest.symbols[name] = std::move(symbol);
-                    }
-                }
-                manifest.build_id_file = candidate;
+                ParsePackageDataJson(*data_json, manifest, candidate);
                 break;
             }
 
             if (manifest.debug_page) {
                 Page debug;
                 debug.id = "__debug";
-                debug.title = "OFFSET DEBUG";
+                debug.title = "DEPURAR OFFSETS"; // r132 (05-10)
                 manifest.pages.push_back(std::move(debug));
             }
             manifest.valid = !manifest.pages.empty();
             if (!manifest.valid) {
-                LOG_WARNING(Core, "DSMod: '{}' has no pages, ignoring", manifest.mod_dir_name);
+                LOG_WARNING(Core, "DSMod: '{}' has no pages, ignoring", BoundedTextForLog(manifest.mod_dir_name)); // r178 (05-4)
                 continue;
             }
             LOG_INFO(Core,
                      "DSMod: loaded '{}' ({} pages, {} points, data file '{}') for title {:016X}",
-                     manifest.mod_dir_name, manifest.pages.size(), manifest.points.size(),
+                     BoundedTextForLog(manifest.mod_dir_name), manifest.pages.size(), manifest.points.size(), // r178 (05-4)
                      manifest.build_id_file.empty() ? "none" : manifest.build_id_file, title_id);
             return manifest;
         } catch (const std::exception& error) {
-            LOG_WARNING(Core, "DSMod: ignoring invalid package '{}': {}", subdir->GetName(),
-                        error.what());
+            LOG_WARNING(Core, "DSMod: ignoring invalid package '{}': {}",
+                        BoundedTextForLog(subdir->GetName()), BoundedTextForLog(error.what())); // r178 (05-4)
         }
     }
     LOG_INFO(Core, "DSMod: title {:016X} has no dual-screen package ({} mod dirs scanned)",
@@ -2982,6 +4905,20 @@ void ModRuntime::ReloadManifest() {
         LOG_WARNING(Core, "DSMod reload deferred: guest suspension is busy; retry reload");
         return;
     }
+    // r221 (05-1): current_page y settings_return_page son
+    // indices del manifiesto viejo; tras la recarga solo se
+    // acotaba current_page, asi que reordenar/quitar paginas
+    // dejaba al jugador en otra pagina y el «volver» de
+    // ajustes apuntaba a la que ocupara ese indice (ABA).
+    // Se guardan los id y se remapean tras el data file.
+    const std::optional<std::string> old_current_id =
+        current_page < manifest.pages.size()
+            ? std::optional<std::string>{manifest.pages[current_page].id}
+            : std::nullopt;
+    const std::optional<std::string> old_return_id =
+        settings_return_page < manifest.pages.size()
+            ? std::optional<std::string>{manifest.pages[settings_return_page].id}
+            : std::nullopt;
     {
         manifest = std::move(replacement);
         // Runtime 25: the freshly parsed widgets are the authored default, not whatever the old
@@ -3002,20 +4939,31 @@ void ModRuntime::ReloadManifest() {
         }
     }
     if (!manifest.data_file.empty()) {
+        // r116 (05-2): the whole data file, as Discover parses it
+        // over the manifest -- re-adding only points/derived/
+        // sprite_map left the old file's rooms, zones, symbols,
+        // spies, patches and il2cpp layout in place (Prepare
+        // cleared them with the manifest's own), so a reload
+        // could neither drop nor change them. A data file that
+        // no longer parses leaves the manifest-only package a
+        // cold start would also get past Discover's skip... it
+        // would skip the package there; here the manifest is
+        // already swapped, so say so and keep it manifest-only
+        // rather than throwing through the tick.
         if (const auto dj = ReadPackageJson(manifest.asset_dir->GetFile(manifest.data_file))) {
-            manifest.uses_clock_keys = manifest.uses_clock_keys || JsonReferencesClockKeys(*dj);
-            manifest.uses_host_keys = manifest.uses_host_keys || JsonReferencesHostKeys(*dj);
-            if (dj->contains("points")) {
-                manifest.points.clear();
-                ParsePoints(dj->at("points"), manifest);
-            }
-            if (dj->contains("derived")) {
-                ParseDerived(dj->at("derived"), manifest.derived);
-            }
-            if (dj->contains("sprite_map")) {
-                manifest.sprite_map.clear();
-                for (const auto& [k, v] : dj->at("sprite_map").items())
-                    manifest.sprite_map[k] = v.get<std::string>();
+            try {
+                // r217 (05-2): ParsePackageDataJson mutates in place,
+                // section by section; a throw midway (a bad zone id, an
+                // allocation) left the points/derived/map/patches parsed
+                // so far in the live manifest while the log said
+                // "manifest alone". Parse into a copy and commit whole.
+                Manifest with_data = manifest;
+                ParsePackageDataJson(*dj, with_data, manifest.data_file);
+                manifest = std::move(with_data);
+            } catch (const std::exception& error) {
+                LOG_WARNING(Core, "DSMod reload: data file '{}' does not parse ({}); "
+                                  "continuing with the manifest alone",
+                            BoundedTextForLog(manifest.data_file), BoundedTextForLog(error.what())); // r178 (05-4)
             }
         }
     }
@@ -3025,10 +4973,10 @@ void ModRuntime::ReloadManifest() {
         // guarded.
         std::scoped_lock ilk{asset_cache_mutex};
         image_cache.clear();
+        image_failed.clear(); // r228 (05-1): con su cerrojo, como image_cache
     }
     map_water_solid.clear();
     map_water_pixels.clear();
-    image_failed.clear();
     ResetNxAssets();
     canvas.SetFont(nullptr, nullptr);
     canvas.SetFontPages(nullptr);
@@ -3085,14 +5033,41 @@ void ModRuntime::ReloadManifest() {
     ui_signature_valid = false;
     widget_sig_page = ~size_t{0}; // a hot-reload can change widget definitions/order outright
     sequence_last_run.clear();
+    // r228 (05-3): los valores spy/sequence del manifiesto
+    // viejo se seguian publicando cada tick (SampleState) y
+    // el modulo podia leer textos viejos por __sequence:
+    // tras recargar sin esas definiciones. Fuera con el resto
+    // del estado del manifiesto anterior.
+    spy_values.clear();
+    sequence_values.clear();
+    sequence_addresses.clear();
+    sequence_texts.clear();
     {
         std::scoped_lock view_lock{view_mutex};
         view_state.clear();
         map_follow_state.clear();
         ++follow_state_epoch;
     }
-    if (!manifest.pages.empty() && current_page >= manifest.pages.size())
-        current_page = manifest.pages.size() - 1;
+    {
+        const auto remap =
+            [this](const std::optional<std::string>& id) -> std::optional<size_t> {
+            if (!id) {
+                return std::nullopt;
+            }
+            for (size_t i = 0; i < manifest.pages.size(); ++i) {
+                if (manifest.pages[i].id == *id) {
+                    return i;
+                }
+            }
+            return std::nullopt;
+        };
+        if (const auto at = remap(old_current_id)) {
+            current_page = *at;
+        } else if (!manifest.pages.empty() && current_page >= manifest.pages.size()) {
+            current_page = manifest.pages.size() - 1;
+        }
+        settings_return_page = remap(old_return_id).value_or(0);
+    }
     interact_groups_ready = false;
     map_groups_ready = false;
     map_draw_records.clear();
@@ -3108,9 +5083,35 @@ void ModRuntime::ReloadManifest() {
     text_scan_cache.clear();
     text_scan_attempt.clear();
     entry_array_cache.clear();
+    entry_array_cursor.clear(); // r130 (06-5): sweep state of the old manifest's specs, as the cache above
+    entry_array_swept_tick.clear(); // r130 (06-5)
     pattern_cache.clear();
     symbol_cache.clear();
     method_info_cache.clear();
+    // r131 (05-10): the IL2CPP class caches are keyed by the old
+    // manifest's class names and layout too -- a kept miss tick
+    // suppressed the retry, a kept cursor resumed mid-module
+    // instead of the whole first lap, and a kept slot/name
+    // address was served without revalidation.
+    class_slot_cache.clear();
+    class_name_address_cache.clear();
+    class_slot_miss_tick.clear();
+    class_slot_cursor.clear();
+    class_slot_slice_tick.clear();
+    // r131 (06-1): SelectLiveInventory's state is not keyed by
+    // spec at all -- with a changed stride/value offset the
+    // confirmed selection was returned on the vtable test
+    // alone, and the hash baseline/cursor were the old spec's.
+    entry_inv_confirmed = {};
+    entry_inv_sel = {};
+    entry_inv_first = {};
+    entry_inv_cursor = {};
+    entry_inv_swept_tick = {};
+    entry_inv_confirm_tick = {};
+    entry_inv_confirm_hash = {};
+    entry_inv_frozen_checks = {};
+    entry_inv_hash.clear();
+    entry_inv_scan_now.clear();
     page_bind_state.clear(); // re-arm cold against the fresh manifest.page_binds
     chart_sampler.Reset();   // runtime 17: chart keys follow the new pages
     ResetInteraction("reload");

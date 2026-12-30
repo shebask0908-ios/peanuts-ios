@@ -7,22 +7,90 @@
 #import <IOBluetooth/IOBluetooth.h>   // IOBluetoothHostController: this Mac's own Bluetooth address, which a bonded controller wakes toward
 #endif
 #include "dm.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>  /* r113-15: strcasecmp */
 #include <stdatomic.h>
 #include <os/lock.h>
 
 static dm_switch2_front g_front;
 static s2_pad *g_pads;
 static int g_verbose, g_motion_right = 1, g_motion = 1, g_active = 1, g_joy = 1;   // g_joy: each Joy-Con reported on its own (not with DM_PAD_MERGE)
+static int g_enabled = 1;   // r114-17: DM_SW2 de la partida en curso
 static float g_gyro = S2_GYRO_RAD;
 static int8_t g_map[6];
 static int g_map_set;               // DM_SW2_MAP overrides the per-layout maps
 static uint8_t g_host[6];           // this host's Bluetooth address, little endian, as a bonded controller's wake advertisement carries it
 static int g_host_known;
 
+/* r120-18: env_nonzero (r110-11) ya no se usa: los
+ * interruptores 0/1 pasan por env_01 de abajo. */
+/* r120-18: DM_SW2/VERBOSE/PAD_MERGE/MOTION basura
+ * caia a env_nonzero en silencio («basura» apagaba
+ * Switch 2/motion, «2»/«1abc» encendia). Solo 0/1;
+ * lo demas, defecto y [RED] saneado (clase r108-15).
+ * s2_nombre_log se define abajo: declarada aqui. */
+static const char *s2_nombre_log(const char *s);
+static int env_01(const char *nombre, const char *e,
+                  int defecto) {
+    if (!e || !*e) return defecto;
+    if (!strcmp(e, "0")) return 0;
+    if (!strcmp(e, "1")) return 1;
+    LOG("[RED] [sw2] %s=%s no es 0/1; queda %d",
+        nombre, s2_nombre_log(e), defecto);
+    return defecto;
+}
 s2_pad *dm_switch2_pads(void) { return g_pads; }
+
+/* r119-16: valores de env y descripciones de error
+ * viajaban crudos al log (un salto/ESC en DM_SW2_*
+ * inyectaba lineas/ANSI, gemelo de r118-15 en
+ * DmGamepad, que este archivo no comparte). Copia
+ * saneada acotada, sin partir UTF-8 al cortar. */
+static const char *s2_nombre_log(const char *s) {
+    static _Thread_local char buf[96];
+    if (!s) s = "?";
+    /* r120-13: UTF-8 invalido del env viajaba tal
+     * cual (gemelo de r119-15); byte a '?'. */
+    size_t i = 0, o = 0;
+    while (s[i] && o + 1 < sizeof buf) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            buf[o++] = c < 0x20 || c == 0x7f ? ' ' : (char)c;
+            i++;
+            continue;
+        }
+        size_t want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3
+                    : c >= 0xC2 ? 2 : 0;
+        int ok = want && o + want < sizeof buf;
+        for (size_t j = 1; ok && j < want; j++)
+            ok = ((unsigned char)s[i + j] & 0xC0) == 0x80;
+        if (ok && want == 3) {
+            unsigned v = ((c & 0x0F) << 12)
+                | (((unsigned char)s[i + 1] & 0x3F) << 6)
+                | ((unsigned char)s[i + 2] & 0x3F);
+            ok = v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF);
+        }
+        if (ok && want == 4) {
+            unsigned v = ((c & 0x07) << 18)
+                | (((unsigned char)s[i + 1] & 0x3F) << 12)
+                | (((unsigned char)s[i + 2] & 0x3F) << 6)
+                | ((unsigned char)s[i + 3] & 0x3F);
+            ok = v >= 0x10000 && v <= 0x10FFFF;
+        }
+        if (!ok) {
+            if (want && o + want >= sizeof buf
+                    && s[i + 1]) break;
+            buf[o++] = '?'; i++;
+        } else {
+            for (size_t j = 0; j < want; j++) buf[o++] = s[i++];
+        }
+    }
+    buf[o] = 0;
+    return buf;
+}
 
 // Rumble: each player's values as the game sets them, with their times (s2_rumble_log), written by the rumble queue (dm_switch2_rumble) and read by the main queue's tick. Every
 // 15 ms each controller sends a packet of the next three 5 ms slots (switch2_proto.h, Rumble timing), the last one ending S2_RUMBLE_LAG_NS before the tick
@@ -41,6 +109,10 @@ static dispatch_source_t g_rumble_timer;
 static struct { uint64_t last, maxgap, ticks, sent, busy, t0; } g_rstat;   // DM_SW2_VERBOSE: the rumble tick's spacing and the packets sent, each second
 static dispatch_source_t s2_every(double s, double leeway, dispatch_block_t b) {
     dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    /* r122-16: sin fuente, set_timer/set_handler/resume
+     * caian en NULL (crash) en vez de quedarse sin tick;
+     * los llamantes ya toleran _tick/g_rumble_timer nil. */
+    if (!t || !b) { if (t) dispatch_release(t); return nil; }
     dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(s * NSEC_PER_SEC)), (uint64_t)(s * NSEC_PER_SEC), (uint64_t)(leeway * NSEC_PER_SEC));
     dispatch_source_set_event_handler(t, b); dispatch_resume(t);
     return t;
@@ -76,7 +148,7 @@ static int s2_shown(s2_pad *p, uint16_t pid) {
     int pl = s2_player(p); uint32_t id = pl < 0 ? 0 : pid == S2_PID_PRO ? dm_player_npad(pl) : dm_joy_npad(pl, pid == S2_PID_JOYCON_R);
     return id < 8 ? (int)id : 0;
 }
-static int s2_blocked(void) { return !g_active || (g_front.blocked && g_front.blocked()); }
+static int s2_blocked(void) { return !g_enabled || !g_active || (g_front.blocked && g_front.blocked()); }
 // Which Joy-Cons a pad holds, to the npad layer (dm_joy_attach): a Pro Controller 2 is 0
 static void s2_sync_sides(s2_pad *p) {
     int pl = g_joy ? s2_player(p) : -1; if (pl < 0) return;
@@ -123,7 +195,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ S2Session *s = w; if (s && !s->_handshaken) [s fail:@"handshake timed out"]; });
 }
 - (void)fail:(NSString *)why {
-    LOG("[sw2] %s: %s", s2_kind(_pid), why.UTF8String);
+    LOG("[sw2] %s: %s", s2_kind(_pid), s2_nombre_log(why.UTF8String));  /* r119-16 */
     [g_central cancelPeripheralConnection:_peripheral];   // didDisconnect cleans up; a session that never connected is dropped there too
     if (!_live) s2_session_closed(self);
 }
@@ -460,7 +532,14 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
         float acc[3], rot[3]; s2_motion(r.raw, map, _rest.have ? _rest.bias : NULL, g_gyro, acc, rot);
         dm_motion_set_hid(player, acc, rot, ts);
     }
-    if (_pid == S2_PID_PRO || !g_joy || player < 0) return;
+    if (_pid == S2_PID_PRO || !g_joy || player < 0) {
+        /* r112-15: sin anotar el contador del raton
+         * mientras espera jugador, al unirse el primer
+         * delta era todo el movimiento acumulado. */
+        _mouseSeen = _mouseOn && s2_mouse_present(&r);
+        _mouseX = r.mouse_x; _mouseY = r.mouse_y;
+        return;
+    }
     int right = _pid == S2_PID_JOYCON_R;
     if (!blocked) {   // the Joy-Con's own buttons, stick and sensor, in its own frame (upright: the pair's map)
         int32_t st[2]; s2_joy_stick(dev, right, st);
@@ -476,7 +555,13 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
         }
     }
     _mouseSeen = _mouseOn && s2_mouse_present(&r); _mouseX = r.mouse_x; _mouseY = r.mouse_y;
-    [self gesture:r.buttons right:right];
+    /* r111-14: el gesto SL+SR / L+R se procesaba tambien
+     * bloqueado (alerta/prompt/fondo): separaba o unia
+     * la pareja y cambiaba jugadores con la tarjeta
+     * arriba. Bloqueado se olvida el hold, para que al
+     * soltar no dispare con el since viejo. */
+    if (blocked) _hold = (s2_hold){0};
+    else [self gesture:r.buttons right:right];
 }
 // SL + SR held on a Joy-Con of a pair: it plays alone. L on a left one alone and R on a right one alone, held together: they pair (switch2_proto.h, s2_gesture)
 - (void)gesture:(uint32_t)b right:(int)right {
@@ -600,6 +685,13 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
     s2_advert a; if (!s2_advert_parse((const uint8_t *)d.bytes + 2, d.length - 2, &a)) return;
     int use = s2_advert_use(&a, g_host_known ? g_host : NULL);
     if (!_tried) { _tried = [NSMutableDictionary new]; _told = [NSMutableSet new]; }
+    /* r112-16: _tried/_told crecian sin tope por cada
+     * identificador anunciado (un vecino con UUIDs
+     * rotando los llenaba toda la sesion). */
+    if (_tried.count > 512 || _told.count > 512) {
+        [_tried removeAllObjects];
+        [_told removeAllObjects];
+    }
     if (use == S2_ADV_IGNORE) {   // waking toward another host (a Switch 2 nearby): not touched, logged once
         if (![_told containsObject:p.identifier]) { [_told addObject:p.identifier]; LOG("[sw2] a %s woke for another host: left alone (hold its Sync button to pair it with this Mac)", s2_kind(a.pid)); }
         return;
@@ -627,12 +719,12 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
 }
 - (void)centralManager:(CBCentralManager *)c didConnectPeripheral:(CBPeripheral *)p { [g_sessions[p.identifier] begin]; }
 - (void)centralManager:(CBCentralManager *)c didFailToConnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
-    LOG("[sw2] connect failed: %s", e.localizedDescription.UTF8String ?: "unknown");
+    LOG("[sw2] connect failed: %s", s2_nombre_log(e.localizedDescription.UTF8String));  /* r119-16 */
     S2Session *s = g_sessions[p.identifier]; if (s) s2_session_closed(s);
 }
 - (void)centralManager:(CBCentralManager *)c didDisconnectPeripheral:(CBPeripheral *)p error:(NSError *)e {
     S2Session *s = g_sessions[p.identifier]; if (!s) return;
-    LOG("[sw2] %s disconnected%s%s", s2_kind(s.pid), e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
+    LOG("[sw2] %s disconnected%s%s", s2_kind(s.pid), e ? ": " : "", e ? s2_nombre_log(e.localizedDescription.UTF8String) : "");
     s2_session_closed(s);
 }
 @end
@@ -664,22 +756,135 @@ static void s2_rumble_timer(void) {
 }
 
 int dm_switch2_start(const dm_switch2_front *front) {
-    const char *e = getenv("DM_SW2"); if (!e || !atoi(e)) return 0;   // off by default: no Bluetooth client, so no permission prompt
-    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSBluetoothAlwaysUsageDescription"]) {
-        LOG("[sw2] Switch 2 controllers are off: this app's Info.plist has no NSBluetoothAlwaysUsageDescription (an app packed with a newer pack_app.py has it)");
+    /* r122-16: front NULL se desreferenciaba en
+     * g_front = *front mas abajo (crash al arrancar la
+     * partida en vez de quedarse sin Switch 2). */
+    if (!front) { LOG("[RED] [sw2] dm_switch2_start sin front; Switch 2 apagado"); g_enabled = 0; return 0; }
+    const char *e = getenv("DM_SW2");
+    if (!env_01("DM_SW2", e, 0)) {   // off by default; r120-18: no Bluetooth client, so no permission prompt
+        /* r114-17: en la segunda partida con DM_SW2=0 se
+         * devolvia 0 pero el central y las sesiones de la
+         * primera seguian vivos y reportando al juego. Sin
+         * desmontar sesiones (r111-13), la puerta de
+         * reportes queda cerrada esta partida. */
+        g_enabled = 0;
+        if (g_central) LOG("[sw2] DM_SW2=0 this game: Switch 2 input blocked (Bluetooth sessions kept, not reported)");
         return 0;
     }
+    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"NSBluetoothAlwaysUsageDescription"]) {
+        LOG("[sw2] Switch 2 controllers are off: this app's Info.plist has no NSBluetoothAlwaysUsageDescription (an app packed with a newer pack_app.py has it)");
+        g_enabled = 0;
+        return 0;
+    }
+    g_enabled = 1;
+    /* r111-13: pads_start corre en cada DmGamepad y un
+     * segundo dm_switch2_start reseteaba g_sessions y
+     * creaba otro CBCentralManager: las sesiones vivas
+     * quedaban huerfanas (pads en g_pads sin sesion que
+     * los desconecte). r114-17: sesiones/central solo la
+     * primera vez, pero el env (verbose/merge/motion/
+     * lado/mapa/gyro/host) se relee en cada partida como
+     * el resto de pads_start, con los defectos repuestos
+     * antes de parsear. */
     g_front = *front;
-    e = getenv("DM_SW2_VERBOSE"); g_verbose = e && atoi(e);
-    e = getenv("DM_PAD_MERGE"); g_joy = !(e && atoi(e));   // merged, every pad is player 1: no pad holds a game's Joy-Cons apart
-    e = getenv("DM_SW2_MOTION"); g_motion = !e || atoi(e);
-    e = getenv("DM_SW2_MOTION_SIDE"); g_motion_right = !(e && (e[0] == 'L' || e[0] == 'l'));
-    e = getenv("DM_SW2_MAP"); if (e && !(g_map_set = s2_map_parse(e, g_map))) LOG("[sw2] DM_SW2_MAP is not six numbers of 1..6 (signs allowed), like -1,-2,-3,4,5,6: using the built-in maps");
-    e = getenv("DM_SW2_GYRO_DPS"); if (e && atof(e) > 0) g_gyro = (float)atof(e) * 3.14159265358979323846f / 180.f;
-    g_sessions = [NSMutableDictionary new];
-    g_delegate = [S2Central new];
-    unsigned v[6]; char sep; e = getenv("DM_SW2_HOST");
-    if (e && sscanf(e, "%x%c%x%c%x%c%x%c%x%c%x", &v[0], &sep, &v[1], &sep, &v[2], &sep, &v[3], &sep, &v[4], &sep, &v[5]) == 11) { for (int i = 0; i < 6; i++) g_host[i] = (uint8_t)v[5 - i]; g_host_known = 1; }
-    s2_central_start();   // the main queue: the pad callbacks run where the front end's do. On the Mac this Mac's address is read once Bluetooth is allowed (centralManagerDidUpdateState)
+    g_motion_right = 1; g_map_set = 0;
+    g_gyro = S2_GYRO_RAD; g_host_known = 0;
+    e = getenv("DM_SW2_VERBOSE"); g_verbose = env_01("DM_SW2_VERBOSE", e, 0);  /* r120-18 */
+    e = getenv("DM_PAD_MERGE"); g_joy = !env_01("DM_PAD_MERGE", e, 0);   // merged, every pad is player 1: no pad holds a game's Joy-Cons apart
+    e = getenv("DM_SW2_MOTION"); g_motion = env_01("DM_SW2_MOTION", e, 1);
+    /* r113-15: cualquier basura («izquierda», «x») caia
+     * a derecha en silencio, la clase de r108-15. */
+    e = getenv("DM_SW2_MOTION_SIDE");
+    if (e && *e) {
+        if (!strcmp(e, "L") || !strcmp(e, "l")
+                || !strcasecmp(e, "left"))
+            g_motion_right = 0;
+        else if (!strcmp(e, "R") || !strcmp(e, "r")
+                || !strcasecmp(e, "right"))
+            g_motion_right = 1;
+        else
+            LOG("[RED] [sw2] DM_SW2_MOTION_SIDE=%s no es "
+                "L/R; queda el derecho", s2_nombre_log(e));
+    }
+    /* r121-16: DM_SW2_MAP vacio logueaba como roto (el
+     * resto de env vacio = sin fijar) y el roto no
+     * nombraba el valor ni era [RED]. */
+    e = getenv("DM_SW2_MAP"); if (e && *e && !(g_map_set = s2_map_parse(e, g_map))) LOG("[RED] [sw2] DM_SW2_MAP=%s is not six numbers of 1..6 (signs allowed), like -1,-2,-3,4,5,6: using the built-in maps", s2_nombre_log(e));
+    /* r110-13: atof aceptaba «inf»/«1e30» (g_gyro inf y
+     * el motion salia NaN) y basura tras el numero
+     * («0.06abc»). Estricto y finito, como r108-15. */
+    e = getenv("DM_SW2_GYRO_DPS");
+    if (e && *e) {
+        /* r124-20: la coma decimal («0,5») se rechazaba
+         * aqui y shake/rumble si la aceptan (r21). */
+        char buf[64];
+        const char *src = e;
+        if (strlen(e) < sizeof buf) {
+            snprintf(buf, sizeof buf, "%s", e);
+            if (!strchr(buf, '.')) {
+                char *cm = strchr(buf, ',');
+                if (cm) *cm = '.';
+            }
+            src = buf;
+        }
+        char *end = NULL;
+        double v = strtod(src, &end);
+        /* r123-13: strtod aceptaba hex («0x1p4» = 16) y
+         * blanco inicial como numero limpio, la clase
+         * que r122-14 cerro en haptics. */
+        const char *ini = src[0] == '+' || src[0] == '-' ? src + 1 : src;
+        if (end != src && end && !*end && v > 0 && v <= 1000
+                && !isspace((unsigned char)ini[0])
+                && !(ini[0] == '0'
+                     && (ini[1] == 'x' || ini[1] == 'X')))
+            g_gyro = (float)v * 3.14159265358979323846f / 180.f;
+        else
+            LOG("[RED] [sw2] DM_SW2_GYRO_DPS=%s no es un numero en (0,1000]; queda el defecto", s2_nombre_log(e));
+    }
+    if (!g_central) {   // r114-17: solo la primera partida
+        g_sessions = [NSMutableDictionary new];
+        g_delegate = [S2Central new];
+    }
+    /* r110-14: sscanf %x aceptaba «1ff» (truncado a ff),
+     * signos, separadores mezclados y basura tras el
+     * ultimo octeto: una direccion distinta de la escrita
+     * en silencio y el wake/pairing no casaba nunca.
+     * Forma exacta aa:bb:cc:dd:ee:ff (o con '-'). */
+    e = getenv("DM_SW2_HOST");
+    if (e && *e) {
+        unsigned v[6];
+        /* r113-14: con una cadena corta («aa:») el bucle
+         * leia o[1] tras el NUL antes de mirar la
+         * longitud; primero la forma exacta. */
+        int ok = strlen(e) == 17;
+        /* r123-14: cada separador se miraba suelto y una
+         * forma mezclada («aa-bb:cc-dd:ee-ff») pasaba,
+         * contra la forma exacta de r110-14. Uno solo. */
+        char sep = ok ? e[2] : 0;
+        if (sep != ':' && sep != '-') ok = 0;
+        for (int i = 0; i < 6 && ok; i++) {
+            const char *o = e + i * 3;
+            if (!isxdigit((unsigned char)o[0])
+                    || !isxdigit((unsigned char)o[1])
+                    || (i < 5 && o[2] != sep)
+                    || (i == 5 && o[2] != '\0'))
+                ok = 0;
+            else {
+                char tmp[3] = {o[0], o[1], 0};
+                v[i] = (unsigned)strtoul(tmp, NULL, 16);
+            }
+        }
+        /* r124-12: la direccion cero pasaba la forma y
+         * quedaba como host conocido para pairing (el
+         * sscanf gemelo de la linea 666 si la rechaza). */
+        if (ok && !(v[0] | v[1] | v[2] | v[3] | v[4] | v[5]))
+            ok = 0;
+        if (ok) {  /* r113-14: longitud ya afirmada */
+            for (int i = 0; i < 6; i++) g_host[i] = (uint8_t)v[5 - i];
+            g_host_known = 1;
+        } else
+            LOG("[RED] [sw2] DM_SW2_HOST=%s no es aa:bb:cc:dd:ee:ff; se usa sin pairing", s2_nombre_log(e));
+    }
+    if (!g_central) s2_central_start();   // r114-17; the main queue: the pad callbacks run where the front end's do. On the Mac this Mac's address is read once Bluetooth is allowed (centralManagerDidUpdateState)
     return 1;
 }

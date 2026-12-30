@@ -36,6 +36,72 @@ enum ModKits {
     private static let clavePublicaSPKI =
         "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEqiFdh7Ic5uuyMd0tgHXulOuZ6wxe"
         + "m+5QKSmoWn/CqFn4naBB2gByWWcYMVR2Ot5JiLeIFB4pKC32Puf2FTp31g=="
+    // La clave construida una vez
+    // (r153-08.6): firmado() decodificaba el
+    // base64 y construía la P256 en cada
+    // verificación de lista/kit.
+    private static let clavePublica:
+        P256.Signing.PublicKey? = {
+            guard let spki = Data(
+                base64Encoded: clavePublicaSPKI),
+                  spki.count >= 65
+            else { return nil }
+            return try? P256.Signing.PublicKey(
+                x963Representation: spki.suffix(65))
+        }()
+
+    /// CRLF/CR a LF y corte por LF, por
+    /// bytes (r195-08.4): contains/range/
+    /// hasPrefix/dropFirst y split por
+    /// grafemas no cortaban como el
+    /// split("\n") de Java tras normalizar
+    /// —un LF con marca combinada detrás
+    /// es un solo Character distinto de
+    /// "\n" y la línea no se partía, y el
+    /// CRLF con marca tras el LF dejaba
+    /// una línea de más—. Los bytes 13/10
+    /// solo aparecen en CR/LF. Mismas
+    /// líneas que el original, vacías
+    /// incluidas; las env no van por aquí
+    /// (lineasEnv/lineasManuales casan
+    /// entre sí como hasta ahora).
+    private static func saltosFisicos(
+        _ texto: some StringProtocol) -> String {
+        guard texto.utf8.contains(13) else {
+            return String(texto)
+        }
+        var salida: [UInt8] = []
+        salida.reserveCapacity(texto.utf8.count)
+        var trasCR = false
+        for byte in texto.utf8 {
+            if trasCR {
+                trasCR = false
+                if byte == 10 { continue }
+            }
+            if byte == 13 {
+                salida.append(10)
+                trasCR = true
+            } else {
+                salida.append(byte)
+            }
+        }
+        return String(decoding: salida, as: UTF8.self)
+    }
+
+    /// Trozos por LF byte a byte, vacías
+    /// incluidas, sin copiar el texto.
+    private static func trozosPorLF<S: StringProtocol>(
+        _ texto: S) -> [Substring] {
+        var trozos: [Substring] = []
+        var inicio = texto.startIndex
+        for indice in texto.utf8.indices
+        where texto.utf8[indice] == 10 {
+            trozos.append(texto[inicio..<indice])
+            inicio = texto.index(after: indice)
+        }
+        trozos.append(texto[inicio...])
+        return trozos
+    }
 
     /// Líneas físicas (CRLF/CR/LF), como el `split("\n")`
     /// tras normalizar del original. `components(
@@ -49,13 +115,7 @@ enum ModKits {
     /// solo por «\n» (r69) y sus detectores casan con
     /// eso vía `lineasEnv`, no con el original.
     static func lineasFisicas(_ texto: String) -> [String] {
-        let normalizado = texto.contains("\r")
-            ? texto.replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-            : texto
-        return normalizado.split(separator: "\n",
-                                 omittingEmptySubsequences: false)
-            .map(String.init)
+        trozosFisicos(texto).map(String.init)
     }
 
     /// lineasFisicas en trozos sin copiar (r92): el
@@ -68,17 +128,10 @@ enum ModKits {
         // Genérico (r95): analizarLista copiaba el
         // resto de la lista a String solo para
         // partirlo; un Substring comparte el texto.
-        if texto.contains("\r") {
-            return String(texto).replacingOccurrences(
-                    of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r",
-                                      with: "\n")
-                .split(separator: "\n",
-                       omittingEmptySubsequences: false)
+        if texto.utf8.contains(13) {
+            return trozosPorLF(saltosFisicos(texto))
         }
-        return texto.split(
-            separator: "\n",
-            omittingEmptySubsequences: false)
+        return trozosPorLF(texto)
     }
 
     /// Líneas env como el arranque tras r69: solo
@@ -149,13 +202,56 @@ enum ModKits {
     static func reescribirEnv(_ lineas: [Substring],
                               cambio: Bool,
                               original: String) -> String? {
-        guard cambio || lineas.contains(where: {
-            recorteJavaVacio($0)
-        }) else { return nil }
-        let nuevo = lineas.filter {
-            !recorteJavaVacio($0)
-        }.joined(separator: "\n")
-        return nuevo == original ? nil : nuevo
+        // Una pasada (r178-08.1): contains
+        // buscaba una línea vacía, filter las
+        // re-juzgaba todas, joined copiaba el
+        // entorno entero (megas) y la igualdad
+        // con el original lo re-escaneaba. Se
+        // monta solo si hay cambio o vacía, y
+        // la igualdad se lleva byte a byte al
+        // montar: mismo nil y mismo texto.
+        var vacias: Set<Int> = []
+        // Por índices (r202-08.1):
+        // enumerated copiaba cada línea
+        // del entorno (megas) en las dos
+        // pasadas para juzgarla/unirla.
+        for indice in lineas.indices
+        where recorteJavaVacio(lineas[indice]) {
+            vacias.insert(indice)
+        }
+        guard cambio || !vacias.isEmpty else { return nil }
+        var nuevo = ""
+        var primero = true
+        var igualAlOriginal = true
+        var indiceOriginal = original.utf8.startIndex
+        func comparar(_ trozo: Substring) {
+            guard igualAlOriginal else { return }
+            for byte in trozo.utf8 {
+                guard indiceOriginal < original.utf8.endIndex,
+                      original.utf8[indiceOriginal] == byte
+                else {
+                    igualAlOriginal = false
+                    return
+                }
+                indiceOriginal = original.utf8
+                    .index(after: indiceOriginal)
+            }
+        }
+        for indice in lineas.indices
+        where !vacias.contains(indice) {
+            if !primero {
+                nuevo += "\n"
+                comparar("\n")
+            }
+            primero = false
+            nuevo += lineas[indice]
+            comparar(lineas[indice])
+        }
+        if igualAlOriginal,
+           indiceOriginal != original.utf8.endIndex {
+            igualAlOriginal = false
+        }
+        return igualAlOriginal ? nil : nuevo
     }
 
     /// Recorte como el `trim()` de Java del original: solo
@@ -217,9 +313,111 @@ enum ModKits {
     /// puede formar esos prefijos, y si la hubiera
     /// dentro de la zona, el resto no parsea como
     /// UUID/id y no se toca nada.
+    /// Escalares cuyo plegado de caja y forma
+    /// canónica son ellos mismos (r146-08.11):
+    /// latinas minúsculas sin ß, griegas sin ς,
+    /// cirílicas minúsculas, kana, CJK, hangul
+    /// precompuesto, hebreas y árabes sin
+    /// marcas. Sin marcas combinadas en los
+    /// rangos, la precomposición tampoco mueve
+    /// la secuencia. Fuera de aquí manda ICU.
+    static func esIdentidadPlegadoAPFS(
+        _ texto: String) -> Bool {
+        texto.unicodeScalars.allSatisfy { escalar in
+            switch escalar.value {
+            case 0..<128, 0xE0...0xF6, 0xF8...0xFE,
+                 0xFF, 0x3B1...0x3C1, 0x3C3...0x3CB,
+                 0x430...0x44F, 0x451,
+                 0x3041...0x3096, 0x30A1...0x30FA,
+                 0x4E00...0x9FFF, 0xAC00...0xD7A3,
+                 0x5D0...0x5EA, 0x627...0x64A:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    // Caché de plegados cortos (r146-08.11): el
+    // mismo componente envoltorio no ASCII se
+    // plegaba con ICU por cada nombre del mod.
+    private static let cerrojoPlegadoAPFS = NSLock()
+    nonisolated(unsafe) private static var
+        cachePlegadoAPFS: [String: String] = [:]
+    nonisolated(unsafe) private static var
+        cacheClaveAPFS: [String: String] = [:]
+
+    private static func plegadoAPFSCacheado(
+        _ texto: String,
+        clave: Bool) -> String {
+        // Tope por prefijo (r175-08.5):
+        // utf8.count recorría entero un
+        // componente de zip de 64 KiB por
+        // entrada para no cachearlo, y la
+        // clave resumida contaba y copiaba
+        // a Data un id de megas por
+        // sincronización/render.
+        let cacheable = texto.utf8.prefix(65).count <= 64
+        if cacheable {
+            cerrojoPlegadoAPFS.lock()
+            let guardado = clave
+                ? cacheClaveAPFS[texto]
+                : cachePlegadoAPFS[texto]
+            cerrojoPlegadoAPFS.unlock()
+            if let guardado { return guardado }
+        }
+        let plegado = texto.folding(
+            options: [.caseInsensitive], locale: nil)
+        let resultado = clave
+            ? plegado
+                .precomposedStringWithCanonicalMapping
+            : plegado
+        if cacheable {
+            cerrojoPlegadoAPFS.lock()
+            if clave {
+                if cacheClaveAPFS.count < 8192 {
+                    cacheClaveAPFS[texto] = resultado
+                }
+            } else if cachePlegadoAPFS.count < 8192 {
+                cachePlegadoAPFS[texto] = resultado
+            }
+            cerrojoPlegadoAPFS.unlock()
+        }
+        return resultado
+    }
+
     static func plegadoAPFS(_ texto: String) -> String {
-        texto.folding(options: [.caseInsensitive],
-                      locale: nil)
+        // ASCII sin ICU (r145-08.11): el plegado de
+        // caja de un texto ASCII es bajar A-Z y
+        // nada más, pero se pagaba una llamada ICU
+        // por componente de ruta: un mod artesanal
+        // de 162 098 nombres «a/a/…/romfs/f» (100
+        // componentes cada uno, dentro de los
+        // topes de nombresEnZip) eran ~16 millones
+        // de plegados al canonicalizar y filtrar.
+        var hayMayuscula = false
+        var hayNoASCII = false
+        for byte in texto.utf8 {
+            if byte >= 128 { hayNoASCII = true }
+            if (65...90).contains(byte) {
+                hayMayuscula = true
+            }
+        }
+        if !hayNoASCII {
+            return hayMayuscula
+                ? minusculasASCII(texto) : texto
+        }
+        // No ASCII identidad o repetido
+        // (r146-08.11): «é/é/…/romfs/f» en
+        // 162 098 nombres pagaba ICU por
+        // componente igual que el «a/a/…» de
+        // r145; la vía ASCII no lo cubría.
+        if esIdentidadPlegadoAPFS(texto) {
+            return hayMayuscula
+                ? minusculasASCII(texto) : texto
+        }
+        return plegadoAPFSCacheado(texto,
+                                   clave: false)
     }
 
     /// Sufijo/prefijo del plegado APFS sin plegar la
@@ -266,8 +464,21 @@ enum ModKits {
     static func algunSufijoPlegadoAPFS(
         _ texto: some StringProtocol,
         _ sufijos: [String]) -> Bool {
-        guard let mayor = sufijos.map(\.utf8.count).max()
-        else { return false }
+        // Mayor sin array (r154-08.4): map
+        // construía la lista de largos por
+        // nombre (hasta 200 000 en la
+        // disposición) para quedarse con el
+        // máximo de tres o cuatro sufijos.
+        var mayor = 0
+        for sufijo in sufijos {
+            // Sufijo vacío casa siempre, como
+            // hasSuffix("") de antes.
+            if sufijo.isEmpty { return true }
+            if sufijo.utf8.count > mayor {
+                mayor = sufijo.utf8.count
+            }
+        }
+        guard mayor > 0 else { return false }
         let cola = texto.utf8.suffix(4 * mayor)
         let plegada = plegadoAPFS(
             String(decoding: cola, as: UTF8.self))
@@ -283,26 +494,102 @@ enum ModKits {
     /// «kyline» y «.nro». La aguja es ASCII y sus
     /// variantes plegadas (ſkyline, sKyline) siguen
     /// conteniendo «yline» en crudo.
-    static func contieneASCII(
-        _ texto: String, _ aguja: String) -> Bool {
+    // Agujas del prefiltro, una vez
+    // (r154-08.3): contieneASCII asignaba
+    // la aguja bajada y la ventana en cada
+    // nombre (200 000 por mod, dos agujas)
+    // y removeFirst desplazaba la ventana
+    // en cada byte, con la comparación
+    // entera ventana==aguja también por
+    // byte. KMP sobre la aguja estática:
+    // sin asignar y una pasada. Los pi de
+    // «yline» y «.nro» son cero (ningún
+    // prefijo se repite como sufijo).
+    private static let agujaYline: [UInt8] =
+        Array("yline".utf8)
+    private static let agujaNro: [UInt8] =
+        Array(".nro".utf8)
+
+    static func contieneYline(_ texto: String) -> Bool {
+        contieneASCII(texto, aguja: agujaYline)
+    }
+
+    static func contieneNro(_ texto: String) -> Bool {
+        contieneASCII(texto, aguja: agujaNro)
+    }
+
+    /// Las dos agujas en una pasada
+    /// (r158-08.5): codigoEnRomfs
+    /// escaneaba cada nombre entero dos
+    /// veces (yline y .nro, hasta
+    /// 200 000 nombres de 1 KiB). Los pi
+    /// de las dos son cero, como en
+    /// contieneASCII, y el veredicto es
+    /// el mismo: las dos presentes.
+    static func contieneYlineYNro(
+        _ texto: String) -> Bool {
+        var casadosY = 0
+        var casadosN = 0
+        var hayY = false
+        var hayN = false
+        for byte in texto.utf8 {
+            let bajo = byte >= 65 && byte <= 90
+                ? byte + 32 : byte
+            if !hayY {
+                while casadosY > 0,
+                      bajo != agujaYline[casadosY] {
+                    casadosY = 0
+                }
+                if bajo == agujaYline[casadosY] {
+                    casadosY += 1
+                    if casadosY == agujaYline.count {
+                        hayY = true
+                    }
+                }
+            }
+            if !hayN {
+                while casadosN > 0,
+                      bajo != agujaNro[casadosN] {
+                    casadosN = 0
+                }
+                if bajo == agujaNro[casadosN] {
+                    casadosN += 1
+                    if casadosN == agujaNro.count {
+                        hayN = true
+                    }
+                }
+            }
+            if hayY, hayN { return true }
+        }
+        return false
+    }
+
+    private static func contieneASCII(
+        _ texto: String, aguja: [UInt8]) -> Bool {
         // Sin copiar el nombre a [UInt8] (r95):
         // eran hasta 200.000 copias de 1 KiB por
-        // mod para buscar «yline» y «.nro». Una
-        // ventana de los últimos bytes en
-        // minúscula dice lo mismo.
-        let busca = Array(aguja.utf8).map {
-            $0 >= 65 && $0 <= 90 ? $0 + 32 : $0
-        }
-        guard !busca.isEmpty else { return true }
-        var ventana: [UInt8] = []
-        ventana.reserveCapacity(busca.count)
+        // mod para buscar «yline» y «.nro».
+        // La aguja ya va en minúsculas; el
+        // texto se baja byte a byte, como la
+        // ventana de antes: mismo veredicto,
+        // también con solapes (pi cero basta
+        // para estas dos agujas: al fallar, el
+        // byte que falla se reintenta como
+        // inicio, que es lo que KMP haría con
+        // pi cero).
+        var casados = 0
         for byte in texto.utf8 {
-            ventana.append(byte >= 65 && byte <= 90
-                           ? byte + 32 : byte)
-            if ventana.count > busca.count {
-                ventana.removeFirst()
+            let bajo = byte >= 65 && byte <= 90
+                ? byte + 32 : byte
+            while casados > 0, bajo != aguja[casados] {
+                casados = 0
             }
-            if ventana == busca { return true }
+            if bajo == aguja[casados] {
+                casados += 1
+                if casados == aguja.count {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -336,8 +623,29 @@ enum ModKits {
     /// precompuesto que las claves de duplicado de
     /// datos usaban sin el trío (r55).
     static func claveAPFS(_ texto: String) -> String {
-        plegadoAPFS(texto)
-            .precomposedStringWithCanonicalMapping
+        // ASCII sin ICU (r145-08.11): plegado y
+        // forma canónica de un ASCII son bajar
+        // A-Z; la precomposición también se
+        // pagaba por componente envoltorio.
+        var hayMayuscula = false
+        var hayNoASCII = false
+        for byte in texto.utf8 {
+            if byte >= 128 { hayNoASCII = true }
+            if (65...90).contains(byte) {
+                hayMayuscula = true
+            }
+            // Parada (r177-08.8): con las dos
+            // banderas el resto del nombre (hasta
+            // 200 000 por mod) se escaneaba igual.
+            if hayMayuscula, hayNoASCII { break }
+        }
+        if !hayNoASCII
+            || esIdentidadPlegadoAPFS(texto) {
+            return hayMayuscula
+                ? minusculasASCII(texto) : texto
+        }
+        return plegadoAPFSCacheado(texto,
+                                   clave: true)
     }
 
     /// Clave APFS de un id/nombre guardado que puede
@@ -352,8 +660,31 @@ enum ModKits {
     /// difieran en caja/forma ya no comparten
     /// carpeta posible, porque ninguno cabe en disco.
     static func claveAPFSResumida(_ texto: String) -> String {
-        texto.utf8.count <= 1024 ? claveAPFS(texto)
-            : "sha256:" + sha256Hex(Data(texto.utf8))
+        if texto.utf8.prefix(1025).count <= 1024 {
+            // r245 (06-5): la corta va prefijada; sin
+            // prefijo, un nombre literal
+            // «sha256:<64 hex>» producía la misma
+            // clave que el nombre largo cuya huella
+            // es esa y uno bloqueaba al otro como
+            // duplicado (sospecha r241-06-6). Con
+            // «c:» en toda corta y «sha256:» solo en
+            // la resumida, las dos formas no casan
+            // nunca entre sí. Quien consulta un
+            // conjunto de estas claves tiene que
+            // pasar por esta función, no por
+            // claveAPFS a secas.
+            return "c:" + claveAPFS(texto)
+        }
+        // Huella sin copiar a Data, como
+        // sha256HexLineas: mismos bytes.
+        var hash = SHA256()
+        if texto.utf8.withContiguousStorageIfAvailable({
+            hash.update(bufferPointer:
+                UnsafeRawBufferPointer($0))
+        }) == nil {
+            hash.update(data: Data(texto.utf8))
+        }
+        return "sha256:" + hexMinusculas(hash.finalize())
     }
 
     /// Forma ASCII exacta por bytes, sin regex (r92):
@@ -364,12 +695,22 @@ enum ModKits {
     /// ([0-9A-Fa-f] y afines): por bytes es el mismo
     /// veredicto, también con ligaduras o ancho
     /// completo, que no son bytes de la clase.
-    static func esHexASCII(_ texto: String,
+    static func esHexASCII(_ texto: some StringProtocol,
                            minimo: Int, maximo: Int,
                            soloMayusculas: Bool = false,
                            soloMinusculas: Bool = false)
         -> Bool {
-        let n = texto.utf8.count
+        // Tope por prefijo (r175-08.4): utf8.count
+        // recorría entero un campo de megas de la
+        // lista/receta (20 000 filas) para
+        // rechazarlo por largo; igual en los
+        // demás ayudantes ASCII de aquí.
+        // r205-08.4: maximo+1 desbordaba
+        // con Int.max y prefix(-) cerraba
+        // con maximo < -1.
+        let n = maximo < 0 ? Int.max
+            : maximo == Int.max ? texto.utf8.count
+            : texto.utf8.prefix(maximo + 1).count
         guard n >= minimo, n <= maximo else { return false }
         return texto.utf8.allSatisfy { b in
             (48...57).contains(b)
@@ -381,16 +722,27 @@ enum ModKits {
     static func esDigitosASCII(_ texto: some StringProtocol,
                                minimo: Int, maximo: Int)
         -> Bool {
-        let n = texto.utf8.count
+        // r205-08.4: maximo+1 desbordaba
+        // con Int.max y prefix(-) cerraba
+        // con maximo < -1.
+        let n = maximo < 0 ? Int.max
+            : maximo == Int.max ? texto.utf8.count
+            : texto.utf8.prefix(maximo + 1).count
         guard n >= minimo, n <= maximo else { return false }
         return texto.utf8.allSatisfy { (48...57).contains($0) }
     }
 
     /// «[a-z]{1,16}» / «[a-z0-9-]{1,32}» de la lista.
-    static func esClaveLista(_ texto: String,
-                             maximo: Int,
-                             conDigitosGuion: Bool) -> Bool {
-        let n = texto.utf8.count
+    static func esClaveLista(
+        _ texto: some StringProtocol,
+        maximo: Int,
+        conDigitosGuion: Bool) -> Bool {
+        // r205-08.4: maximo+1 desbordaba
+        // con Int.max y prefix(-) cerraba
+        // con maximo < -1.
+        let n = maximo < 0 ? Int.max
+            : maximo == Int.max ? texto.utf8.count
+            : texto.utf8.prefix(maximo + 1).count
         guard n >= 1, n <= maximo else { return false }
         return texto.utf8.allSatisfy { b in
             (97...122).contains(b)
@@ -404,35 +756,93 @@ enum ModKits {
     /// comparación (r92): compararVersionesKit la
     /// compilaba dos veces por pareja al buscar el
     /// kit más nuevo entre miles.
-    static func numerosVersionKit(_ texto: String)
+    static func numerosVersionKit(_ texto: some StringProtocol)
         -> [Int]? {
-        guard texto.utf8.count <= 11 else { return nil }
-        let trozos = texto.split(separator: ".",
-                                 omittingEmptySubsequences: false)
-        guard trozos.count == 3 else { return nil }
+        // Por bytes (r155-08.7): split
+        // asignaba los tres trozos y cada
+        // uno se recontaba y se convertía
+        // con Int, por fila kit y por
+        // comparación. Mismo formato:
+        // tres trozos de 1-3 dígitos sin
+        // cero a la izquierda salvo el 0.
+        guard texto.utf8.prefix(12).count <= 11
+        else { return nil }
         var salida: [Int] = []
-        for trozo in trozos {
-            guard esDigitosASCII(trozo, minimo: 1, maximo: 3),
-                  trozo.count == 1 || trozo.first != "0",
-                  let n = Int(trozo) else { return nil }
-            salida.append(n)
+        salida.reserveCapacity(3)
+        var valor = 0
+        var digitos = 0
+        var primeroCero = false
+        for byte in texto.utf8 {
+            if byte == 46 {  // .
+                guard digitos >= 1,
+                      digitos == 1 || !primeroCero
+                else { return nil }
+                salida.append(valor)
+                valor = 0
+                digitos = 0
+                primeroCero = false
+            } else {
+                guard byte >= 48, byte <= 57,
+                      digitos < 3 else { return nil }
+                if digitos == 0 { primeroCero = byte == 48 }
+                valor = valor * 10 + Int(byte - 48)
+                digitos += 1
+            }
         }
+        guard digitos >= 1, digitos == 1 || !primeroCero
+        else { return nil }
+        salida.append(valor)
+        guard salida.count == 3 else { return nil }
         return salida
     }
 
     /// Fecha «yyyy-MM-dd» de la fila kit, por bytes.
-    static func esFechaLista(_ texto: String) -> Bool {
-        guard texto.utf8.count == 10 else { return false }
-        let b = Array(texto.utf8)
-        guard b[4] == 45, b[7] == 45
+    static func esFechaLista(_ texto: some StringProtocol) -> Bool {
+        // Sin array de bytes ni de días
+        // (r155-08.7): Array(utf8),
+        // enumerated/allSatisfy, tres
+        // reduce sobre rebanadas y el
+        // literal de 12 días, por fila kit.
+        guard texto.utf8.prefix(11).count == 10
         else { return false }
-        return b.enumerated().allSatisfy { i, byte in
-            i == 4 || i == 7 || (48...57).contains(byte)
+        var ano = 0
+        var mes = 0
+        var dia = 0
+        var indice = 0
+        for byte in texto.utf8 {
+            if indice == 4 || indice == 7 {
+                guard byte == 45 else { return false }
+            } else {
+                guard byte >= 48, byte <= 57
+                else { return false }
+                let digito = Int(byte - 48)
+                if indice < 4 {
+                    ano = ano * 10 + digito
+                } else if indice < 7 {
+                    mes = mes * 10 + digito
+                } else {
+                    dia = dia * 10 + digito
+                }
+            }
+            indice += 1
         }
+        // Fecha de calendario (r124-08.15): la forma
+        // sola aceptaba 2026-02-30 y 2026-99-99.
+        guard ano >= 1, mes >= 1, mes <= 12
+        else { return false }
+        let bisiesto = ano % 4 == 0
+            && (ano % 100 != 0 || ano % 400 == 0)
+        let diasMes: Int
+        switch mes {
+        case 2: diasMes = bisiesto ? 29 : 28
+        case 4, 6, 9, 11: diasMes = 30
+        default: diasMes = 31
+        }
+        return dia >= 1 && dia <= diasMes
     }
 
     /// «[1-9][0-9]{0,n-1}» de necesita/tamaño.
-    static func esEnteroLista(_ texto: String,
+    static func esEnteroLista(_ texto: some StringProtocol,
                               maximoDigitos: Int) -> Bool {
         esDigitosASCII(texto, minimo: 1,
                        maximo: maximoDigitos)
@@ -447,7 +857,12 @@ enum ModKits {
     static func esPalabraASCII(_ texto: String,
                                minimo: Int,
                                maximo: Int) -> Bool {
-        let n = texto.utf8.count
+        // r205-08.4: maximo+1 desbordaba
+        // con Int.max y prefix(-) cerraba
+        // con maximo < -1.
+        let n = maximo < 0 ? Int.max
+            : maximo == Int.max ? texto.utf8.count
+            : texto.utf8.prefix(maximo + 1).count
         guard n >= minimo, n <= maximo else { return false }
         return texto.utf8.allSatisfy { b in
             (48...57).contains(b) || (65...90).contains(b)
@@ -458,7 +873,7 @@ enum ModKits {
     /// «[0-9A-Za-z.\\-]{1,32}» (versión companion).
     static func esVersionCompanion(_ texto: String)
         -> Bool {
-        let n = texto.utf8.count
+        let n = texto.utf8.prefix(33).count
         guard n >= 1, n <= 32 else { return false }
         return texto.utf8.allSatisfy { b in
             (48...57).contains(b) || (65...90).contains(b)
@@ -479,6 +894,13 @@ enum ModKits {
         while let b = resto.first,
               (48...57).contains(b) {
             enteros += 1
+            // Salida temprana (r149-08.6): pasado
+            // el máximo de enteros el veredicto
+            // ya es false y el resto del campo
+            // (potencialmente enorme) no lo cambia.
+            if enteros > (conSigno ? 4 : 3) {
+                return false
+            }
             resto = resto.dropFirst()
         }
         guard enteros >= 1,
@@ -548,13 +970,27 @@ enum ModKits {
                     continue
                 }
             }
-            guard escalar.value <= 0xFFFF,
-                  escalar.properties.generalCategory
-                      == .decimalNumber,
-                  let valor = escalar.properties.numericValue,
-                  valor >= 0, valor <= 9,
-                  valor == valor.rounded()
-            else { return nil }
+            // Vía rápida ASCII (r149-08.6): las
+            // propiedades Unicode se consultaban
+            // por dígito, y un campo de megas de
+            // ceros a la izquierda (sin desbordar)
+            // se escaneaba entero con ellas. Fuera
+            // de ASCII, Nd y numericValue como
+            // antes.
+            let valor: Double
+            if (48...57).contains(escalar.value) {
+                valor = Double(escalar.value - 48)
+            } else {
+                guard escalar.value <= 0xFFFF,
+                      escalar.properties.generalCategory
+                          == .decimalNumber,
+                      let numerico = escalar.properties
+                          .numericValue,
+                      numerico >= 0, numerico <= 9,
+                      numerico == numerico.rounded()
+                else { return nil }
+                valor = numerico
+            }
             digitos += 1
             // Desbordado, el veredicto ya es nil (r91):
             // se seguía recorriendo el campo entero
@@ -594,13 +1030,12 @@ enum ModKits {
         // Booleano de verdad, como en FeedKits (r83):
         // bool(forKey:) convierte «true»/1 en sí.
         get {
-            guard let numero = UserDefaults.standard
-                    .object(forKey: "modkits.allowed")
-                    as? NSNumber,
-                  ["c", "B"].contains(
-                      String(cString: numero.objCType))
-            else { return false }
-            return numero.boolValue
+            // Tipo por byte (r151-08.4), como
+            // el resto de lecturas JSON.
+            return KitsPnk.esBoolJSON(
+                UserDefaults.standard
+                    .object(forKey: "modkits.allowed"),
+                true)
         }
         set { UserDefaults.standard.set(newValue, forKey: "modkits.allowed") }
     }
@@ -625,6 +1060,46 @@ enum ModKits {
         let port: String
         let nombre: String
         var coincide: [String] = []
+    }
+
+    /// Clave de duplicados de kit como
+    /// tupla de trozos (r181-08.6): era la
+    /// cadena interpolada «title/port/
+    /// version» por fila (5 000). Los
+    /// trozos referencian la lista sin
+    /// copiarla; misma detección.
+    private struct ClaveKitLista: Hashable {
+        let titleID: Substring
+        let port: Substring
+        let version: Substring
+    }
+
+    /// ¿El archivo de la fila es el esperado
+    /// «modkit-<title>-<port>-<sha12>.zip»,
+    /// comparado por tramos sin interpolar
+    /// la cadena esperada por fila
+    /// (r181-08.6)? Title, port y sha ya
+    /// vienen validados en ASCII, así que
+    /// el cotejo por bytes da el mismo
+    /// veredicto que la igualdad de cadenas.
+    private static func archivoModKitCasa(
+        _ archivo: Substring, titleID: Substring,
+        port: Substring, sha256: Substring) -> Bool {
+        var i = archivo.utf8.startIndex
+        let fin = archivo.utf8.endIndex
+        func consume(_ trozo: Substring) -> Bool {
+            for byte in trozo.utf8 {
+                guard i < fin, archivo.utf8[i] == byte
+                else { return false }
+                i = archivo.utf8.index(after: i)
+            }
+            return true
+        }
+        return consume("modkit-")
+            && consume(titleID) && consume("-")
+            && consume(port) && consume("-")
+            && consume(sha256.prefix(12))
+            && consume(".zip") && i == fin
     }
 
     struct Nota: Equatable {
@@ -655,29 +1130,84 @@ enum ModKits {
         // la lista (1 MiB) se copiaba a String
         // y cada línea otra vez al partirla.
         let resto: Substring
-        if texto.hasPrefix(cabecera + "\r\n") {
+        // r233 (05-1): la cabecera sola, sin salto
+        // final, es la lista vacía como con «\n»
+        // (la última fila tampoco lo exige); se
+        // rechazaba entera.
+        if texto == cabecera {
+            resto = texto[text.endIndex...]
+        } else if texto.hasPrefix(cabecera + "\r\n") {
             resto = texto.dropFirst(cabecera.count + 2)
         } else if texto.hasPrefix(cabecera + "\n")
                     || texto.hasPrefix(cabecera + "\r") {
             resto = texto.dropFirst(cabecera.count + 1)
         } else { return nil }
         var libro = Libro()
-        var clavesKit: Set<String> = []
+        var clavesKit: Set<ClaveKitLista> = []
         var filas = 0
-        for linea in trozosFisicos(resto) {
-            if linea.isEmpty { continue }
+        // Por índices (r204-08.1): el for
+        // copiaba cada trozo de línea
+        // (hasta 20 000 filas) para
+        // juzgarla; se lee en el sitio.
+        // Mismas filas y mismo libro.
+        let lineasLista = trozosFisicos(resto)
+        for indiceLinea in lineasLista.indices {
+            if lineasLista[indiceLinea].isEmpty {
+                continue
+            }
             // Topes de filas/campos: 1 MiB de filas mínimas
             // (o una fila con cien mil campos) se guardaban
             // enteros en el libro y se recorrían en cada
             // pantalla de mods.
             filas += 1
             guard filas <= 20_000 else { return nil }
+            // Clase desconocida se salta antes de
+            // partir (r150-08.2): partir y copiar
+            // los campos de una fila futura de
+            // casi 1 MiB para saltarla entera era
+            // el coste que r132-08.11 evitaba en
+            // veredicto pero no en trabajo. El
+            // primer campo en trozo dice lo mismo.
+            // Clase desconocida se salta antes de
+            // juzgar sus campos (r132-08.11): el
+            // comentario de analizarLista lo promete
+            // («una lista sirve a toda la línea»),
+            // pero la guarda de abajo exigía antes
+            // title ID hex16, puerto y 4-32 campos,
+            // así que una fila de una clase futura
+            // con otra forma anulaba la lista
+            // firmada entera. Una clase sin forma
+            // [a-z]{1,16} sigue anulando: no es una
+            // clase, es una fila rota.
+            let primeraClase = lineasLista[indiceLinea][
+                ..<(lineasLista[indiceLinea]
+                    .firstIndex(of: "\t")
+                    ?? lineasLista[indiceLinea]
+                        .endIndex)]
+            // Sin array literal ni copia de la
+            // clase por fila (r153-08.8): hasta
+            // 20 000 filas por análisis de lista.
+            if esClaveLista(primeraClase, maximo: 16,
+                            conDigitosGuion: false),
+               primeraClase != "kit",
+               primeraClase != "note",
+               primeraClase != "mod",
+               primeraClase != "match",
+               primeraClase != "entry" {
+                continue
+            }
             // maxSplits como en el manifiesto (r66): con
             // más de 32 campos c.count da 33 y la lista
             // se rechaza igual, sin materializarlos.
-            let c = linea.split(separator: "\t", maxSplits: 32,
+            // Trozos sin copiar (r161-08.4):
+            // map(String.init) copiaba todos
+            // los campos de cada fila (20 000),
+            // también los que solo se validan
+            // o se descartan; solo se copia lo
+            // que el libro retiene.
+            let c = lineasLista[indiceLinea]
+                .split(separator: "\t", maxSplits: 32,
                                 omittingEmptySubsequences: false)
-                .map(String.init)
             // Sin tope por campo: la lista entera ya viene
             // acotada a 1 MiB y el original no lo pone; una
             // nota o una URL de catálogo de más de 512
@@ -698,21 +1228,66 @@ enum ModKits {
                 guard libro.mods.count < 5000 else { return nil }
                 // El nombre se enseña y se guarda en la fila
                 // del mod: cortado como el del catálogo.
+                // Sin copiar el campo entero
+                // (r181-08.4): String(c[3]) copiaba
+                // casi 1 MiB de una fila para
+                // acotarlo a 128. Con los primeros
+                // 256 bytes basta para el mismo
+                // corte: un grafema que cruza el
+                // tope de 128 queda fuera igual
+                // recortado a 256, y el corte por
+                // escalares solo mira 128 bytes.
                 libro.mods.append(ModConKit(
-                    titleID: c[1], port: c[2],
-                    nombre: textoSeguroAcotado(c[3], maximo: 128)))
+                    titleID: String(c[1]),
+                    port: String(c[2]),
+                    nombre: textoSeguroAcotado(
+                        String(decoding: c[3].utf8
+                            .prefix(256),
+                               as: UTF8.self),
+                        maximo: 128)))
                 continue
             }
             if c[0] == "match", c.count == 4 {
-                guard var ultimo = libro.mods.last,
-                      ultimo.titleID == c[1], ultimo.port == c[2],
-                      !c[3].hasPrefix("/"), !c[3].contains("..")
+                // En sitio (r155-08.5): copiar
+                // el último mod y añadir a su
+                // coincide copiaba el array por
+                // CoW en cada fila match (hasta
+                // 128 por mod, cuadrático).
+                // Barra y «..» por bytes
+                // (r198-08.6): hasPrefix y
+                // contains buscaban por
+                // grafemas en cada fila match
+                // (hasta 128 por mod); el byte
+                // 47 solo es «/» y el 46, «.».
+                var hayDoblePunto = false
+                var previoPunto = false
+                for byte in c[3].utf8 {
+                    if byte == 46, previoPunto {
+                        hayDoblePunto = true
+                        break
+                    }
+                    previoPunto = byte == 46
+                }
+                // Sin copiar el último mod
+                // (r204-08.2): last copiaba el
+                // ModConKit entero (con su
+                // coincide de hasta 128 filas)
+                // por fila match para leer
+                // titleID/port/cuenta; se lee
+                // en el sitio. Mismo juicio.
+                guard !libro.mods.isEmpty,
+                      libro.mods[libro.mods.count - 1]
+                        .titleID == c[1],
+                      libro.mods[libro.mods.count - 1]
+                        .port == c[2],
+                      c[3].utf8.first != 47, !hayDoblePunto
                 else { return nil }
-                guard ultimo.coincide.count < 128 else {
+                guard libro.mods[libro.mods.count - 1]
+                        .coincide.count < 128 else {
                     return nil
                 }
-                ultimo.coincide.append(c[3])
-                libro.mods[libro.mods.count - 1] = ultimo
+                libro.mods[libro.mods.count - 1]
+                    .coincide.append(String(c[3]))
                 continue
             }
             if c[0] == "entry" {
@@ -720,11 +1295,25 @@ enum ModKits {
                     guard libro.entradas.count < 5000 else {
                         return nil
                     }
-                    libro.entradas.append(c)
+                    // Por índices con reserva
+                    // (r204-08.3): map copiaba
+                    // cada campo a través del
+                    // cierre y el array crecía
+                    // realojando, por entrada
+                    // (hasta 5 000 × 32 campos).
+                    // Mismos campos y orden.
+                    var campos: [String] = []
+                    campos.reserveCapacity(c.count)
+                    for indiceCampo in c.indices {
+                        campos.append(
+                            String(c[indiceCampo]))
+                    }
+                    libro.entradas.append(campos)
                 }
                 continue
             }
-            guard ["kit", "note", "mod", "match"].contains(c[0])
+            guard c[0] == "kit" || c[0] == "note"
+                    || c[0] == "mod" || c[0] == "match"
             else { continue }
             guard numerosVersionKit(c[3]) != nil
             else { return nil }
@@ -741,16 +1330,30 @@ enum ModKits {
                       esEnteroLista(c[7], maximoDigitos: 7),
                       let tamano = Int(c[7]),
                       tamano <= maxKit,
-                      c[6] == "modkit-\(c[1])-\(c[2])-\(c[8].prefix(12)).zip",
-                      clavesKit.insert(
-                          "\(c[1])/\(c[2])/\(c[3])").inserted
+                      archivoModKitCasa(
+                          c[6], titleID: c[1],
+                          port: c[2], sha256: c[8]),
+                      clavesKit.insert(ClaveKitLista(
+                          titleID: c[1], port: c[2],
+                          version: c[3])).inserted
                 else { return nil }
                 guard libro.kits.count < 5000 else { return nil }
                 libro.kits.append(Kit(
-                    titleID: c[1], port: c[2], version: c[3],
-                    fecha: c[4], necesita: necesita, archivo: c[6],
-                    tamano: tamano, sha256: c[8]))
+                    titleID: String(c[1]),
+                    port: String(c[2]),
+                    version: String(c[3]),
+                    fecha: String(c[4]),
+                    necesita: necesita,
+                    archivo: String(c[6]),
+                    tamano: tamano,
+                    sha256: String(c[8])))
             } else if c[0] == "note", c.count >= 6,
+                      // Recortado una vez (r150-08.2):
+                      // la guarda y la nota recortaban
+                      // el texto (casi 1 MiB) dos veces.
+                      let textoNota = String(
+                          recortarJavaTrozo(c[5])),
+                      !textoNota.isEmpty,
                       // KitNotes.note: tipo [a-z]{1,16} y
                       // texto no vacío ya recortado; una
                       // nota imposible anula la lista en
@@ -760,12 +1363,14 @@ enum ModKits {
                       // trim() de Java, como KitNotes.note:
                       // solo NBSP vale allí y anulaba la
                       // lista aquí; solo U+0001 al revés.
-                      !recortarJava(c[5]).isEmpty {
+                      true {
                 guard libro.notas.count < 5000 else { return nil }
                 libro.notas.append(Nota(
-                    titleID: c[1], port: c[2],
-                    version: c[3], tipo: c[4],
-                    texto: recortarJava(c[5])))
+                    titleID: String(c[1]),
+                    port: String(c[2]),
+                    version: String(c[3]),
+                    tipo: String(c[4]),
+                    texto: textoNota))
             } else {
                 return nil
             }
@@ -776,30 +1381,110 @@ enum ModKits {
     /// ¿La clave de las releases firmó estos bytes? ECDSA P-256
     /// sobre SHA-256, firma DER (Kits.signed del original).
     static func firmado(_ datos: Data, firma: Data) -> Bool {
-        guard let spki = Data(base64Encoded: clavePublicaSPKI),
-              spki.count >= 65,
-              let clave = try? P256.Signing.PublicKey(
-                  x963Representation: spki.suffix(65)),
+        guard let clave = clavePublica,
               let firmaECDSA = try? P256.Signing.ECDSASignature(
                   derRepresentation: firma)
         else { return false }
         return clave.isValidSignature(firmaECDSA, for: datos)
     }
 
-    private static func carpeta() -> URL? {
-        guard let base = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask).first
+    /// modkits como archivo (r116-08.13), gemelo
+    /// de kits/kits-feed de r115-08.13: carpeta()
+    /// la devolvía igual y actualizar moría tras
+    /// bajar la lista con «no se pudo guardar»,
+    /// sin decir qué quitar; guardar un kit, con
+    /// el Cocoa crudo. Mensaje con el nombre, o
+    /// nil si no hay archivo.
+    // Carpeta una vez (r153-08.5):
+    // carpeta()/mensajeCarpetaComoArchivo()/
+    // espacioLibreModKits() pagaban fm.urls
+    // en cada llamada, y libroGuardado (que
+    // modConKit pide por mod registrado,
+    // hasta 500 en una selección) pasaba por
+    // carpeta() con dos esEnlace, el mensaje
+    // con fileExists+resourceValues y un
+    // createDirectory aunque ya existiera.
+    // La carpeta de la app no cambia en el
+    // proceso; el juicio de enlace/archivo
+    // se sigue haciendo en cada llamada, con
+    // un lstat.
+    private static let carpetaModKitsURL: URL? =
+        FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask).first?
+            .appendingPathComponent(
+                "modkits", isDirectory: true)
+
+    private static func mensajeCarpetaComoArchivo()
+        -> String? {
+        guard let carpeta = carpetaModKitsURL
         else { return nil }
-        let carpeta = base.appendingPathComponent("modkits",
-                                                  isDirectory: true)
+        var estado = Darwin.stat()
+        guard Darwin.lstat(carpeta.path,
+                           &estado) == 0
+        else { return nil }
+        let tipo = estado.st_mode & S_IFMT
+        guard tipo != S_IFLNK, tipo != S_IFDIR
+        else { return nil }
+        return "Hay un archivo donde va la carpeta "
+            + "modkits de la app: quítalo y vuelve "
+            + "a intentarlo."
+    }
+
+    /// Espacio libre donde va modkits
+    /// (r117-08.17), gemelo del chequeo del
+    /// feed: guardar un kit/lista sin mirarlo
+    /// moría al escribir tras bajarlo, y la
+    /// escritura atómica duplica un momento.
+    private static func espacioLibreModKits()
+        -> Int64? {
+        guard var candidata = carpetaModKitsURL
+        else { return nil }
+        while true {
+            if let libre = (try? candidata
+                    .resourceValues(forKeys: [
+                        .volumeAvailableCapacityForImportantUsageKey]))?
+                    .volumeAvailableCapacityForImportantUsage {
+                return libre
+            }
+            let padre = candidata
+                .deletingLastPathComponent()
+            if padre.path == candidata.path {
+                return nil
+            }
+            candidata = padre
+        }
+    }
+
+    private static func carpeta() -> URL? {
+        guard let carpeta = carpetaModKitsURL
+        else { return nil }
         // Como enlace, la lista firmada y los kits se
         // leían/escribían en la carpeta apuntada; y crear
         // antes de mirar hacía nacer el destino de un
-        // enlace colgante fuera de su sitio.
-        guard !PartidasJuegoView.esEnlace(carpeta) else { return nil }
+        // enlace colgante fuera de su sitio. Un lstat
+        // (r153-08.5) dice lo mismo que esEnlace +
+        // mensajeCarpetaComoArchivo: enlace o
+        // archivo donde va la carpeta, nil;
+        // carpeta de verdad, tal cual sin
+        // createDirectory de adorno.
+        var estado = Darwin.stat()
+        if Darwin.lstat(carpeta.path, &estado) == 0 {
+            return (estado.st_mode & S_IFMT) == S_IFDIR
+                ? carpeta : nil
+        }
         try? FileManager.default.createDirectory(
             at: carpeta, withIntermediateDirectories: true)
-        guard !PartidasJuegoView.esEnlace(carpeta) else { return nil }
+        // Solo si quedó carpeta de verdad (r217-08.4):
+        // crearla fallaba (disco, permiso) y se
+        // devolvía la URL ausente igual, así que
+        // guardar moría con el Cocoa crudo en vez del
+        // «no hay dónde guardar» de los llamadores.
+        var estadoCreada = Darwin.stat()
+        guard Darwin.lstat(carpeta.path,
+                           &estadoCreada) == 0,
+              (estadoCreada.st_mode & S_IFMT) == S_IFDIR
+        else { return nil }
         return carpeta
     }
 
@@ -811,6 +1496,30 @@ enum ModKits {
     private static let cerrojoLibro = NSLock()
     private static var cacheLibro:
         (sello: String, libro: Libro?)?
+
+    /// Presión de memoria (r243, 05-2): las cachés
+    /// puras de mods (libro analizado de hasta
+    /// 5.000 kits/mods, índice por juego, «está
+    /// aquí» y plegados APFS) quedaban residentes
+    /// en el aviso de iOS, que solo soltaba el
+    /// asignador y las cachés de búsqueda/Ajustes.
+    /// Todo se reconstruye del disco al pedirlo;
+    /// ningún veredicto cambia.
+    static func soltarCachesPresion() {
+        cerrojoLibro.lock()
+        cacheLibro = nil
+        cerrojoLibro.unlock()
+        cerrojoModConKit.lock()
+        cacheModConKit.removeAll()
+        cerrojoModConKit.unlock()
+        cerrojoKitAqui.lock()
+        cacheKitAqui.removeAll()
+        cerrojoKitAqui.unlock()
+        cerrojoPlegadoAPFS.lock()
+        cachePlegadoAPFS.removeAll()
+        cacheClaveAPFS.removeAll()
+        cerrojoPlegadoAPFS.unlock()
+    }
 
     /// La lista guardada de la última descarga verificada, sin red.
     static func libroGuardado() -> Libro? {
@@ -842,8 +1551,17 @@ enum ModKits {
         }
         // El sello lleva también la firma: cambiar solo el
         // .sig no dejaba la caché sirviendo la lista vieja.
+        // Enlace en el sello (r118-08.18),
+        // como el de la firma guardada
+        // del feed: plantar un enlace a
+        // un archivo con el mismo tamaño
+        // y fechas reutilizaba la lista
+        // verificada de la caché.
         let sello = selloDe(urlFirmado) + "\u{1}" + selloDe(url)
             + "\u{1}" + selloDe(urlFirma)
+            + "\u{1}\((PartidasJuegoView.esEnlace(urlFirmado)))"
+            + "\u{1}\((PartidasJuegoView.esEnlace(url)))"
+            + "\u{1}\((PartidasJuegoView.esEnlace(urlFirma)))"
         cerrojoLibro.lock()
         if let guardado = cacheLibro, guardado.sello == sello {
             cerrojoLibro.unlock()
@@ -900,7 +1618,9 @@ enum ModKits {
                     else { return nil }
                     return analizarLista(textoJavaUTF8(datos))
                 }
-        } else if let datos = url.datosSiNoPasaDe(maxLista),
+        } else if !PartidasJuegoView.esEnlace(url),
+           !PartidasJuegoView.esEnlace(urlFirma),
+           let datos = url.datosSiNoPasaDe(maxLista),
            let firma = urlFirma.datosSiNoPasaDe(4096),
            firmado(datos, firma: firma) {
             libro = analizarLista(textoJavaUTF8(datos))
@@ -959,6 +1679,46 @@ enum ModKits {
             throw ErrorKits.mensaje(
                 "Las descargas de mod kits están apagadas.")
         }
+        // modkits como archivo, antes de bajar la
+        // lista (r116-08.13).
+        if let mensaje = mensajeCarpetaComoArchivo() {
+            throw ErrorKits.mensaje(mensaje)
+        }
+        // modkits.firmado como carpeta/enlace
+        // (r117-08.18): la lista guardada se
+        // leía muda como ausente y guardar la
+        // nueva moría con «no se pudo guardar»
+        // tras bajarla, sin decir qué quitar.
+        if let carpeta = carpetaModKitsURL {
+            let firmado = carpeta
+                .appendingPathComponent(
+                    "modkits.firmado")
+            let esCarpeta = (try? firmado
+                .resourceValues(forKeys: [
+                    .isDirectoryKey,
+                    .isSymbolicLinkKey]))
+                .map({ $0.isDirectory == true
+                    && $0.isSymbolicLink != true })
+                == true
+            if esCarpeta
+                || PartidasJuegoView.esEnlace(firmado) {
+                throw ErrorKits.mensaje(
+                    "Hay "
+                    + (esCarpeta ? "una carpeta"
+                       : "un enlace simbólico")
+                    + " donde va la lista de mod "
+                    + "kits (modkits.firmado): "
+                    + "quítalo y vuelve a comprobar.")
+            }
+        }
+        // Sin exigir el máximo antes de
+        // bajarla (r119-08.16), gemelo de
+        // r118-08.16 en el feed: una
+        // lista de KiB se bloqueaba
+        // pidiendo el doble del máximo;
+        // el espacio real se juzga con
+        // el paquete ya bajado, antes
+        // de guardar, abajo.
         let (datos, firma) = try await bajarFirmado(
             "modkits.tsv", maximo: maxLista)
         guard let nuevo = analizarLista(
@@ -996,6 +1756,23 @@ enum ModKits {
                 UInt8(firma.count & 0xFF)])
             paquete.append(firma)
             paquete.append(datos)
+            // Espacio con el tamaño real
+            // (r119-08.16): solo el
+            // temporal atómico, el
+            // paquete viejo ya ocupa su
+            // sitio (r119-08.14).
+            if let libre = espacioLibreModKits(),
+               libre < Int64(paquete.count) {
+                throw ErrorKits.mensaje(
+                    "No hay espacio para guardar la "
+                    + "lista de mod kits: "
+                    + textoEspacioInsuficiente(
+                        libre: libre,
+                        necesario: Int64(paquete.count))
+                    + ". "
+                    + "Libera espacio y vuelve a "
+                    + "intentarlo.")
+            }
             try paquete.write(
                 to: carpeta.appendingPathComponent("modkits.firmado"),
                 options: .atomic)
@@ -1015,6 +1792,11 @@ enum ModKits {
                     try? FileManager.default.removeItem(at: viejo)
                 }
             }
+        } catch let error as ErrorKits {
+            // El motivo concreto (r217-08.3): el de
+            // espacio de arriba salía tapado por el
+            // genérico y no se sabía qué liberar.
+            throw error
         } catch {
             throw ErrorKits.mensaje(
                 "La lista se comprobó pero no se pudo guardar: "
@@ -1029,46 +1811,190 @@ enum ModKits {
         // que lo no nombrado no es un kit en uso ni el
         // traído de otro dispositivo, que también tiene
         // que estar en la lista para entrar.
-        let huellasVivas = Set(nuevo.kits.map(\.sha256))
+        // Directo (r156-08.7): map asignaba
+        // el array de huellas antes del
+        // conjunto, por comprobación.
+        var huellasVivas: Set<String> = []
+        huellasVivas.reserveCapacity(nuevo.kits.count)
+        // Por índices (r197-08.4): el for
+        // copiaba cada Kit (hasta 5 000)
+        // para leer su huella, y el
+        // enumerated de abajo otro tanto
+        // para titleID/port/version.
+        for indice in nuevo.kits.indices {
+            huellasVivas.insert(
+                nuevo.kits[indice].sha256)
+        }
+        // r240 (05-4): la lista admite 5.000 kits y la
+        // poda solo examinaba 4.096 hijos: con la carpeta
+        // legítima llena, un zip ya no nombrado tras el
+        // corte se quedaba para siempre (cada comprobación
+        // cortaba en el mismo sitio). 20.000 cubre los
+        // nombrados y el recambio de versiones entre
+        // comprobaciones; pasado eso, parcial declarado.
         if let hijos = hijosSuperficiales(
-            carpeta, maximo: 4096)?.hijos {
-            for hijo in hijos
-            where hijo.pathExtension.lowercased() == "zip" {
-                let huella = hijo.deletingPathExtension()
-                    .lastPathComponent.lowercased()
+            carpeta, maximo: 20_000)?.hijos {
+            // Por índices (r204-08.6): el
+            // for copiaba cada URL hija
+            // (hasta 4 096) para leer su
+            // nombre; la copia solo entra
+            // si hay que borrarla. Mismo
+            // barrido.
+            for indiceHijo in hijos.indices {
+                // Extensión por bytes del
+                // nombre (r197-08.5):
+                // pathExtension y
+                // deletingPathExtension
+                // reconstruían la URL y su
+                // nombre por hijo (hasta
+                // 4 096). «.zip» sin caso ASCII
+                // con algo antes del punto es
+                // la misma extensión (un
+                // «.zip» a secas no la tiene) y
+                // la huella es el nombre sin
+                // esos cuatro bytes.
+                let nombreHijo = hijos[indiceHijo]
+                    .lastPathComponent
+                // Largo por prefijo y cola
+                // directa (r198-08.5):
+                // utf8.count recorría el
+                // nombre entero y el zip
+                // asignaba el literal de
+                // bytes por hijo (hasta
+                // 4 096). Misma extensión.
+                var esZip = nombreHijo.utf8
+                    .prefix(5).count > 4
+                if esZip {
+                    var posicion = 0
+                    for byte in nombreHijo.utf8.suffix(4) {
+                        let esperado: UInt8 =
+                            posicion == 0 ? 46
+                            : posicion == 1 ? 122
+                            : posicion == 2 ? 105 : 112
+                        if byte != esperado,
+                           posicion == 0
+                            || byte != esperado - 32 {
+                            esZip = false
+                            break
+                        }
+                        posicion += 1
+                    }
+                    esZip = esZip && posicion == 4
+                }
+                guard esZip else { continue }
+                // Huella por bytes y disco al
+                // final (r152-08.8): lowercased()
+                // copiaba extensión y nombre
+                // enteros por hijo (hasta 4 096),
+                // count contaba grafemas y
+                // resourceValues se pagaba también
+                // para nombres que no son huella.
+                // Un carácter que lowercased()
+                // bajara a letra no es hex ASCII,
+                // mismo veredicto.
+                let huella = minusculasASCII(
+                    String(decoding: nombreHijo.utf8
+                        .dropLast(4), as: UTF8.self))
+                // Tope por prefijo (r178-08.6):
+                // count recorría entero el nombre
+                // por hijo (hasta 4 096) para
+                // exigir los 64 de la huella.
+                guard huella.utf8.prefix(65).count == 64,
+                      huella.utf8.allSatisfy({
+                          (48...57).contains($0)
+                              || (97...102).contains($0)
+                      }),
+                      !huellasVivas.contains(huella)
+                else { continue }
                 // Solo el archivo regular: una carpeta
                 // «<huella>.zip» se borraba recursiva.
-                let valoresHijo = try? hijo.resourceValues(
+                let valoresHijo = try? hijos[indiceHijo]
+                    .resourceValues(
                     forKeys: [.isRegularFileKey,
                               .isSymbolicLinkKey])
-                if huella.count == 64,
-                   huella.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-                   !huellasVivas.contains(huella),
-                   valoresHijo?.isRegularFile == true,
+                if valoresHijo?.isRegularFile == true,
                    valoresHijo?.isSymbolicLink != true {
-                    try? FileManager.default.removeItem(at: hijo)
+                    try? FileManager.default.removeItem(
+                        at: hijos[indiceHijo])
                 }
             }
         }
         // El más nuevo por puerto en una pasada: preguntar
         // por cada kit contra toda la lista era cuadrático
         // con las miles de filas que caben en 1 MiB.
-        var masNuevos: [String: Kit] = [:]
-        var ordenPuertos: [String] = []
-        for kit in nuevo.kits where kit.corre {
-            let clave = kit.titleID + "\u{1}" + kit.port
+        // Por índices y clave par
+        // (r156-08.6): la clave concatenada
+        // asignaba una cadena por kit y el
+        // diccionario copiaba cada Kit
+        // elegido; ordenPuertos guardaba
+        // las claves otra vez. Mismo orden
+        // de primera aparición y mismo
+        // ganador por versión.
+        struct ClavePuerto: Hashable {
+            let titleID: String
+            let port: String
+        }
+        var masNuevos: [ClavePuerto: Int] = [:]
+        var ordenPuertos: [Int] = []
+        for indice in nuevo.kits.indices
+        where nuevo.kits[indice].corre {
+            let clave = ClavePuerto(
+                titleID: nuevo.kits[indice].titleID,
+                port: nuevo.kits[indice].port)
             if let actual = masNuevos[clave] {
-                if compararVersionesKit(kit.version,
-                                        actual.version) > 0 {
-                    masNuevos[clave] = kit
+                if compararVersionesKit(
+                    nuevo.kits[indice].version,
+                    nuevo.kits[actual].version) > 0 {
+                    masNuevos[clave] = indice
                 }
             } else {
-                masNuevos[clave] = kit
-                ordenPuertos.append(clave)
+                masNuevos[clave] = indice
+                ordenPuertos.append(indice)
             }
         }
-        var descargados = 0
-        for clave in ordenPuertos {
+        // Conteo al terminar (r116-08.19): el
+        // bucle rompía por tope, permiso apagado
+        // o cancelación y actualizar devolvía el
+        // libro como éxito sin decir que quedan
+        // kits por bajar; y los fallos contaban
+        // para el tope, así que 256 kits que
+        // fallan siempre ocupaban cada
+        // comprobación y el resto nunca se
+        // intentaba. El tope cuenta bajados.
+        // Una pasada (r154-08.5): compactMap
+        // retenía todos los kits del libro y
+        // filter volvía a copiar los que
+        // faltan, en cada comprobación.
+        // Agrupados por huella (r234, 05-1): dos
+        // puertos ganadores con el mismo SHA son el
+        // mismo <sha>.zip y se bajaba dos veces en
+        // la misma comprobación, contando dos para
+        // el tope. Un grupo baja una vez; si su
+        // primera fila falla, la siguiente del grupo
+        // (otro archivo) sigue siendo el reintento.
+        var faltan: [[Kit]] = []
+        var grupoPorHuella: [String: Int] = [:]
+        for indice in ordenPuertos {
+            // El ganador puede haber cambiado
+            // tras la primera aparición: se
+            // lee de masNuevos por su clave.
+            let primero = nuevo.kits[indice]
+            let ganador = masNuevos[ClavePuerto(
+                titleID: primero.titleID,
+                port: primero.port)] ?? indice
+            let kit = nuevo.kits[ganador]
+            if !estaAqui(kit) {
+                if let grupo = grupoPorHuella[kit.sha256] {
+                    faltan[grupo].append(kit)
+                } else {
+                    grupoPorHuella[kit.sha256] = faltan.count
+                    faltan.append([kit])
+                }
+            }
+        }
+        var bajados = 0
+        var fallidos = 0
+        for grupo in faltan {
             // Apagar el permiso detiene las descargas que
             // quedan; y un tope por comprobación evita
             // bajar miles de kits de una lista enorme.
@@ -1077,11 +2003,44 @@ enum ModKits {
             // hasta 255 kits restantes, una petición
             // creada y cancelada al arrancar por kit (r72).
             guard permitido, !Task.isCancelled,
-                  descargados < 256 else { break }
-            guard let kit = masNuevos[clave],
-                  !estaAqui(kit) else { continue }
-            descargados += 1
-            try? await descargar(kit)
+                  bajados < 256 else { break }
+            var bajo = false
+            for kit in grupo {
+                do {
+                    try await descargar(kit)
+                    bajo = true
+                    break
+                } catch {
+                    continue
+                }
+            }
+            if bajo {
+                bajados += 1
+            } else {
+                fallidos += 1
+            }
+        }
+        let pendientes = faltan.count
+            - bajados - fallidos
+        if fallidos > 0 || pendientes > 0 {
+            var mensaje = "Lista de kits de mods "
+                + "comprobada y verificada. Kits "
+                + "bajados: \(bajados); fallidos: "
+                + "\(fallidos); pendientes: "
+                + "\(pendientes)."
+            if Task.isCancelled {
+                mensaje += " Comprobación cancelada: "
+                    + "vuelve a comprobar para seguir "
+                    + "bajándolos."
+            } else if !permitido {
+                mensaje += " Las descargas de mod "
+                    + "kits están apagadas: enciéndelas "
+                    + "y vuelve a comprobar."
+            } else {
+                mensaje += " Vuelve a comprobar para "
+                    + "seguir bajándolos."
+            }
+            throw ErrorKits.mensaje(mensaje)
         }
         return nuevo
     }
@@ -1118,54 +2077,181 @@ enum ModKits {
         // guardaba todas para preguntar pertenencia.
         // Mismos campos con su longitud, hasheados
         // por partes; solo se retienen las huellas.
-        func fila(_ campos: [String]) -> String {
+        // Nuevas en streaming (r154-08.2):
+        // se materializaban las huellas de
+        // los dos libros enteros (miles de
+        // cadenas de 64) por clase, y cada
+        // campo pagaba Data([0x01]) y la
+        // cadena «largo:» con su Data. Solo
+        // se retienen las viejas; las nuevas
+        // se hashean y se juzgan al pasar,
+        // parando en cuanto la subsecuencia
+        // se completa. Misma huella: mismos
+        // campos con su longitud y el mismo
+        // separador 0x01 entre campos.
+        let separador: [UInt8] = [0x01]
+        // Campos sin array (r198-08.1):
+        // cada fila nueva y vieja
+        // asignaba su [String] de campos
+        // —y el mod concatenaba su
+        // coincide entero, hasta 128
+        // referencias— solo para
+        // hashearlos en orden. Cuenta y
+        // campo por índice dicen lo
+        // mismo; mismos bytes hasheados.
+        func fila(_ cuenta: Int,
+                  _ campo: (Int) -> String) -> String {
             var hash = SHA256()
-            for (i, campo) in campos.enumerated() {
-                if i > 0 {
-                    hash.update(data: Data([0x01]))
+            // Sin Data por campo (r179-08.8):
+            // separador y «largo:» se copiaban a
+            // Data por campo de cada fila (miles)
+            // y el largo se contaba recorriendo
+            // el campo antes de hashearlo; el
+            // buffer contiguo ya trae su cuenta.
+            // Mismos bytes hasheados.
+            func prefijo(_ largoInicial: Int) {
+                var largo = largoInicial
+                var digitos: [UInt8] = []
+                if largo == 0 {
+                    digitos.append(48)
                 }
-                hash.update(data: Data(
-                    "\(campo.utf8.count):".utf8))
-                hash.update(data: Data(campo.utf8))
+                while largo > 0 {
+                    digitos.append(
+                        UInt8(48 + largo % 10))
+                    largo /= 10
+                }
+                digitos.reverse()
+                digitos.append(58)  // «:»
+                digitos.withUnsafeBufferPointer {
+                    hash.update(bufferPointer:
+                        UnsafeRawBufferPointer($0))
+                }
+            }
+            // Por índices (r197-08.6):
+            // enumerated copiaba cada campo
+            // de cada fila hasheada (miles).
+            for i in 0..<cuenta {
+                let campoI = campo(i)
+                if i > 0 {
+                    separador.withUnsafeBufferPointer {
+                        hash.update(bufferPointer:
+                            UnsafeRawBufferPointer($0))
+                    }
+                }
+                // Sin copiar el campo ni insertar
+                // al principio (r156-08.1):
+                // Data(campo.utf8) copiaba cada
+                // campo (notas/coincide de la
+                // lista firmada) y el prefijo se
+                // construía insertando en 0.
+                // Mismos bytes: «largo:» y campo.
+                if campoI.utf8
+                    .withContiguousStorageIfAvailable({
+                        prefijo($0.count)
+                        hash.update(bufferPointer:
+                            UnsafeRawBufferPointer($0))
+                    }) == nil {
+                    prefijo(campoI.utf8.count)
+                    hash.update(
+                        data: Data(campoI.utf8))
+                }
             }
             return hexMinusculas(hash.finalize())
         }
-        func filasKit(_ kits: [Kit]) -> [String] {
-            kits.map {
-                fila([$0.titleID, $0.port, $0.version,
-                      $0.fecha, String($0.necesita),
-                      $0.archivo, String($0.tamano),
-                      $0.sha256])
-            }
-        }
-        func filasMod(_ mods: [ModConKit]) -> [String] {
-            mods.map {
-                fila([$0.titleID, $0.port, $0.nombre]
-                     + $0.coincide)
-            }
-        }
-        func filasNota(_ notas: [Nota]) -> [String] {
-            notas.map {
-                fila([$0.titleID, $0.port, $0.version,
-                      $0.tipo, $0.texto])
-            }
-        }
-        func cubreFilas(_ nuevas: [String],
-                        _ viejas: [String]) -> Bool {
+        // Campos por lista e índice
+        // (r197-08.6): el cierre recibía
+        // la fila copiada (Kit/Mod/Nota)
+        // por fila nueva y vieja juzgada.
+        func cubreFilas<T>(_ nuevas: [T],
+                           _ viejas: [T],
+                           _ cuenta: ([T], Int) -> Int,
+                           _ campo: ([T], Int, Int)
+                               -> String)
+            -> Bool {
+            // Más cortas no cubren
+            // (r156-08.1): una lista replay
+            // con menos filas hasheaba todas
+            // las viejas (miles) antes de
+            // descubrir que la subsecuencia
+            // no puede completarse.
+            guard nuevas.count >= viejas.count
+            else { return false }
+            // Huella vieja perezosa
+            // (r157-08.1): se hasheaban
+            // todas las viejas (miles de
+            // filas con textos) antes de
+            // mirar la primera nueva; si
+            // la primera vieja nunca casa
+            // —el replay típico— bastaba
+            // una. Solo se hashea la que
+            // se está buscando y la
+            // siguiente al casar. Mismo
+            // veredicto de subsecuencia.
             var i = 0
-            for nueva in nuevas where i < viejas.count {
-                if nueva == viejas[i] { i += 1 }
+            var buscada: String? = viejas.isEmpty
+                ? nil : fila(cuenta(viejas, 0)) {
+                    campo(viejas, 0, $0)
+                }
+            for indiceNueva in nuevas.indices {
+                guard let huella = buscada
+                else { break }
+                if fila(cuenta(nuevas, indiceNueva), {
+                        campo(nuevas, indiceNueva, $0)
+                    }) == huella {
+                    i += 1
+                    buscada = i < viejas.count
+                        ? fila(cuenta(viejas, i)) {
+                            campo(viejas, i, $0)
+                        }
+                        : nil
+                }
             }
             return i == viejas.count
         }
-        return cubreFilas(filasKit(nuevo.kits),
-                          filasKit(guardado.kits))
-            && cubreFilas(filasMod(nuevo.mods),
-                          filasMod(guardado.mods))
-            && cubreFilas(filasNota(nuevo.notas),
-                          filasNota(guardado.notas))
-            && cubreFilas(nuevo.entradas.map { fila($0) },
-                          guardado.entradas.map { fila($0) })
+        return cubreFilas(
+                nuevo.kits, guardado.kits,
+                { _, _ in 8 }) { lista, i, j in
+                switch j {
+                case 0: return lista[i].titleID
+                case 1: return lista[i].port
+                case 2: return lista[i].version
+                case 3: return lista[i].fecha
+                case 4: return String(lista[i].necesita)
+                case 5: return lista[i].archivo
+                case 6: return String(lista[i].tamano)
+                default: return lista[i].sha256
+                }
+            }
+            && cubreFilas(
+                nuevo.mods, guardado.mods,
+                { lista, i in
+                    3 + lista[i].coincide.count
+                }) { lista, i, j in
+                switch j {
+                case 0: return lista[i].titleID
+                case 1: return lista[i].port
+                case 2: return lista[i].nombre
+                default:
+                    return lista[i].coincide[j - 3]
+                }
+            }
+            && cubreFilas(
+                nuevo.notas, guardado.notas,
+                { _, _ in 5 }) { lista, i, j in
+                switch j {
+                case 0: return lista[i].titleID
+                case 1: return lista[i].port
+                case 2: return lista[i].version
+                case 3: return lista[i].tipo
+                default: return lista[i].texto
+                }
+            }
+            && cubreFilas(
+                nuevo.entradas, guardado.entradas,
+                { lista, i in lista[i].count }
+            ) { lista, i, j in
+                lista[i][j]
+            }
     }
 
     /// Números de una versión Companion, para
@@ -1178,32 +2264,60 @@ enum ModKits {
         // punto y guión, número inicial de cada trozo. Antes
         // «1.0-beta» valía 1.0 y «2a» valía 0: bajar de
         // versión podía pasar por subir.
-        func trozos(_ texto: String) -> [Int] {
-            // Sin omitir vacíos, como el split("[.-]")
-            // de Java: «1..2» es [1,0,2] allí y con el
-            // split de Swift era [1,2], empatado con
-            // «1.2» en vez de más viejo. Los vacíos de
-            // cola que Java tira valen 0, como el
-            // trozo que falta.
-            texto.split(whereSeparator: { $0 == "." || $0 == "-" },
-                        omittingEmptySubsequences: false)
-                .map { trozo in
-                    // Un número enorme desbordaba Int y valía
-                    // 0: «99999999999999999999.0» pasaba por
-                    // más vieja que cualquier versión real.
-                    // El tope cuenta dígitos significativos,
-                    // no ceros a la izquierda: el parseInt
-                    // del original lee «0000000001» como 1
-                    // y aquí valía 999999999, así que una
-                    // versión vieja con ceros pasaba por
-                    // nueva frente a la instalada (r53).
-                    let digitos = trozo.prefix(while: { $0.isASCII && $0.isNumber })
-                        .drop(while: { $0 == "0" })
-                    if digitos.count > 9 { return 999_999_999 }
-                    return Int(digitos) ?? 0
+        // Por bytes en una pasada
+        // (r155-08.6): split + map + prefix
+        // + dropWhile asignaban el array de
+        // trozos y dos vistas por trozo.
+        // Sin omitir vacíos, como el
+        // split("[.-]") de Java: «1..2» es
+        // [1,0,2] allí y con el split de
+        // Swift era [1,2], empatado con
+        // «1.2» en vez de más viejo. Los
+        // vacíos de cola que Java tira
+        // valen 0, como el trozo que falta.
+        // Solo manda el número inicial de
+        // cada trozo: dígitos ASCII hasta
+        // el primer no dígito, y el resto
+        // del trozo se salta hasta el
+        // separador (los bytes «.»/«-» no
+        // aparecen dentro de un escalar
+        // multibyte). El tope cuenta
+        // dígitos significativos, no ceros
+        // a la izquierda: el parseInt del
+        // original lee «0000000001» como 1
+        // y aquí valía 999999999, así que
+        // una versión vieja con ceros
+        // pasaba por nueva frente a la
+        // instalada (r53); más de 9
+        // significativos vale 999999999,
+        // como antes con el desborde.
+        var salida: [Int] = []
+        var valor = 0
+        var significativos = 0
+        var enDigitos = true
+        for byte in texto.utf8 {
+            if byte == 46 || byte == 45 {  // . -
+                salida.append(significativos > 9
+                    ? 999_999_999 : valor)
+                valor = 0
+                significativos = 0
+                enDigitos = true
+            } else if enDigitos,
+                      byte >= 48, byte <= 57 {
+                if byte != 48 || significativos > 0 {
+                    significativos += 1
+                    if significativos <= 9 {
+                        valor = valor * 10
+                            + Int(byte - 48)
+                    }
                 }
+            } else {
+                enDigitos = false
+            }
         }
-        return trozos(texto)
+        salida.append(significativos > 9
+            ? 999_999_999 : valor)
+        return salida
     }
 
     static func compararClavesVersion(
@@ -1255,7 +2369,7 @@ enum ModKits {
         // megas se copiaba entero en cada consulta
         // para no casar nunca (r90 solo quitó la
         // copia por kit).
-        guard titleID.utf8.count == 16 else { return nil }
+        guard titleID.utf8.prefix(17).count == 16 else { return nil }
         let titulo = mayusculasASCII(titleID)
         // Una pasada sin copiar el filtro ni
         // reparsear la versión del mejor en cada
@@ -1263,20 +2377,27 @@ enum ModKits {
         // primero, como el max de antes.
         var mejor: Kit?
         var mejorNumeros: [Int] = []
-        for kit in libro.kits
-        where kit.titleID == titulo
-            && kit.port == port && kit.corre {
+        // Por índices (r197-08.3): el for
+        // copiaba cada Kit del libro
+        // (hasta 5 000) por consulta para
+        // leer titleID/port/corre; la
+        // copia solo al quedarse el mejor.
+        for indice in libro.kits.indices
+        where libro.kits[indice].titleID == titulo
+            && libro.kits[indice].port == port
+            && libro.kits[indice].corre {
             // ASCII: la fila ya es hex16 en mayúsculas
             // (analizarLista) y un titleID con ligadura
             // fabricaba el de otro juego con uppercased()
             // y ofrecía su kit aquí (r54).
-            let numeros = numerosVersionKit(kit.version)
+            let numeros = numerosVersionKit(
+                libro.kits[indice].version)
                 ?? [-1, -1, -1]
             if mejor == nil
                 || numeros.lexicographicallyPrecedes(
                     mejorNumeros) == false
                     && numeros != mejorNumeros {
-                mejor = kit
+                mejor = libro.kits[indice]
                 mejorNumeros = numeros
             }
         }
@@ -1289,8 +2410,18 @@ enum ModKits {
     // por kit, miles en la lista) en cada aparición de
     // la pantalla. Guardar un kit invalida su entrada.
     private static let cerrojoKitAqui = NSLock()
+    // r191 (06-9): el sello era una String con tres
+    // Double interpolados por kit y refresco; por
+    // valores, misma igualdad.
+    private struct SelloKitAqui: Equatable {
+        var tamanoArchivo: Int
+        var modificado: Double
+        var creado: Double
+        var tamanoKit: Int
+        var enlace: Bool
+    }
     private static var cacheKitAqui:
-        [String: (sello: String, aqui: Bool)] = [:]
+        [String: (sello: SelloKitAqui, aqui: Bool)] = [:]
 
     static func estaAqui(_ kit: Kit) -> Bool {
         guard let url = archivoCache(kit) else { return false }
@@ -1300,10 +2431,16 @@ enum ModKits {
         // Creación en el sello (r83, como el libro):
         // sustituir el kit conservando tamaño/mtime
         // decía «aquí» y se saltaba su descarga.
-        let sello = "\(valores?.fileSize ?? -1)\u{1}"
-            + "\(valores?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
-            + "\u{1}\((valores?.creationDate?.timeIntervalSince1970) ?? 0)"
-            + "\u{1}\(kit.tamano)"
+        let sello = SelloKitAqui(
+            tamanoArchivo: valores?.fileSize ?? -1,
+            modificado: valores?.contentModificationDate?
+                .timeIntervalSince1970 ?? 0,
+            creado: valores?.creationDate?
+                .timeIntervalSince1970 ?? 0,
+            tamanoKit: kit.tamano,
+            // Enlace en el sello
+            // (r118-08.18), como el libro.
+            enlace: PartidasJuegoView.esEnlace(url))
         cerrojoKitAqui.lock()
         if let guardado = cacheKitAqui[kit.sha256],
            guardado.sello == sello {
@@ -1325,7 +2462,15 @@ enum ModKits {
 
     /// Los bytes del kit si están aquí y son los que nombra la lista.
     static func bytes(_ kit: Kit) -> Data? {
+        // Como enlace se leía de fuera
+        // (r118-08.18), gemelo del
+        // firmado enlace: «está aquí»
+        // con el kit viviendo en la
+        // carpeta apuntada, y guardar
+        // ese mismo sitio sí se
+        // rechazaba por enlace.
         guard let url = archivoCache(kit),
+              !PartidasJuegoView.esEnlace(url),
               let datos = url.datosSiNoPasaDe(maxKit),
               sha256Hex(datos) == kit.sha256 else { return nil }
         return datos
@@ -1344,13 +2489,28 @@ enum ModKits {
     static func sha256HexLineas(
         _ lineas: [String]) -> String {
         var hash = SHA256()
-        for (i, linea) in lineas.enumerated() {
-            if i > 0 { hash.update(data: Data([0x0A])) }
-            if linea.utf8.withContiguousStorageIfAvailable({
-                hash.update(bufferPointer:
-                    UnsafeRawBufferPointer($0))
-            }) == nil {
-                hash.update(data: Data(linea.utf8))
+        // Salto una vez (r175-08.6): Data([0x0A])
+        // se asignaba por línea (200 000) en
+        // cada sincronización.
+        // Por índices y salto por buffer
+        // (r197-08.2): enumerated copiaba
+        // cada línea (200 000) y el salto
+        // viajaba como Data por línea.
+        // Mismos bytes hasheados.
+        let salto: [UInt8] = [0x0A]
+        for i in lineas.indices {
+            if i > 0 {
+                salto.withUnsafeBufferPointer {
+                    hash.update(bufferPointer:
+                        UnsafeRawBufferPointer($0))
+                }
+            }
+            if lineas[i].utf8
+                .withContiguousStorageIfAvailable({
+                    hash.update(bufferPointer:
+                        UnsafeRawBufferPointer($0))
+                }) == nil {
+                hash.update(data: Data(lineas[i].utf8))
             }
         }
         return hexMinusculas(hash.finalize())
@@ -1374,6 +2534,56 @@ enum ModKits {
             cerrojoActualizar.lock()
             kitsDescargando.remove(kit.sha256)
             cerrojoActualizar.unlock()
+        }
+        // modkits como archivo, antes de bajar
+        // (r116-08.13).
+        if let mensaje = mensajeCarpetaComoArchivo() {
+            throw ErrorKits.mensaje(mensaje)
+        }
+        // Espacio antes de bajar (r117-08.17).
+        // Solo el temporal atómico
+        // (r119-08.14), como el kit del
+        // feed: el viejo ya ocupa su
+        // sitio en disco.
+        if let libre = espacioLibreModKits(),
+           libre < Int64(kit.tamano) {
+            throw ErrorKits.mensaje(
+                "No hay espacio para descargar este "
+                + "kit de mods: "
+                + textoEspacioInsuficiente(
+                    libre: libre,
+                    necesario: Int64(kit.tamano)) + ". "
+                + "Libera espacio y vuelve a "
+                + "intentarlo.")
+        }
+        // Destino como carpeta/enlace
+        // antes de bajar (r118-08.19),
+        // gemelo de r117-08.18 en
+        // guardar: se bajaba el kit
+        // entero para morir en la
+        // escritura con el nombre a
+        // quitar ya conocido.
+        if let destino = archivoCache(kit) {
+            let destinoCarpeta = (try? destino
+                .resourceValues(forKeys: [
+                    .isDirectoryKey,
+                    .isSymbolicLinkKey]))
+                .map({ $0.isDirectory == true
+                    && $0.isSymbolicLink != true })
+                == true
+            if destinoCarpeta
+                || PartidasJuegoView.esEnlace(
+                    destino) {
+                throw ErrorKits.mensaje(
+                    "Hay "
+                    + (destinoCarpeta
+                       ? "una carpeta"
+                       : "un enlace simbólico")
+                    + " donde va el kit de mods "
+                    + "(\(kit.sha256).zip): "
+                    + "quítalo y vuelve a "
+                    + "intentarlo.")
+            }
         }
         let datos = try await bajar(kit.archivo, maximo: kit.tamano)
         try Task.checkCancellation()
@@ -1400,9 +2610,28 @@ enum ModKits {
         // app corra, no la primera que aparezca. Quedarse
         // con la primera rechazaba por «necesita una app
         // más nueva» un archivo que otra fila sí corre.
-        let candidatos = libro.kits.filter { $0.sha256 == huella }
-        guard let kit = candidatos.first(where: { $0.corre })
-            ?? candidatos.first
+        // Una pasada (r154-08.6): filter
+        // retenía todos los candidatos con
+        // esa huella para quedarse con el
+        // primero que corre o el primero.
+        var primero: Kit?
+        var primeroCorre: Kit?
+        // Por índices (r202-08.2): el for
+        // copiaba cada Kit del libro
+        // (hasta 5 000) para leer su
+        // huella; la copia solo entra si
+        // casa. Mismo primero que corre.
+        for indice in libro.kits.indices
+        where libro.kits[indice].sha256 == huella {
+            if primero == nil {
+                primero = libro.kits[indice]
+            }
+            if libro.kits[indice].corre {
+                primeroCorre = libro.kits[indice]
+                break
+            }
+        }
+        guard let kit = primeroCorre ?? primero
         else {
             throw ErrorKits.mensaje(
                 "Ese archivo no es un mod kit de la lista.")
@@ -1417,14 +2646,70 @@ enum ModKits {
     }
 
     private static func guardar(_ datos: Data, de kit: Kit) throws {
-        guard datos.count == kit.tamano, sha256Hex(datos) == kit.sha256
-        else {
+        // Tamaño y huella separados (r206-08.3): un
+        // tamaño que no casa salía como huella mala.
+        guard datos.count == kit.tamano else {
+            throw ErrorKits.mensaje(
+                "\(kit.archivo) no coincide con su "
+                + "tamaño; se ha descartado.")
+        }
+        guard sha256Hex(datos) == kit.sha256 else {
             throw ErrorKits.mensaje(
                 "\(kit.archivo) no coincide con su huella; se ha descartado.")
         }
         _ = try receta(de: datos, kit: kit)
+        // modkits como archivo con su nombre
+        // (r116-08.13), no el Cocoa crudo.
+        if let mensaje = mensajeCarpetaComoArchivo() {
+            throw ErrorKits.mensaje(mensaje)
+        }
         guard let url = archivoCache(kit) else {
             throw ErrorKits.mensaje("No hay dónde guardar el kit.")
+        }
+        // Destino como carpeta/enlace
+        // (r117-08.18): la escritura atómica
+        // moría con el Cocoa crudo en cada
+        // comprobación, sin nombrar el archivo.
+        let destinoCarpeta = (try? url
+            .resourceValues(forKeys: [
+                .isDirectoryKey, .isSymbolicLinkKey]))
+            .map({ $0.isDirectory == true
+                && $0.isSymbolicLink != true })
+            == true
+        if destinoCarpeta
+            || PartidasJuegoView.esEnlace(url) {
+            throw ErrorKits.mensaje(
+                "Hay "
+                + (destinoCarpeta ? "una carpeta"
+                   : "un enlace simbólico")
+                + " donde va el kit de mods "
+                + "(\(kit.sha256).zip): quítalo y "
+                + "vuelve a intentarlo.")
+        }
+        // Ya guardado idéntico (r234, 05-2):
+        // reimportar el kit que ya está aquí no
+        // necesita espacio para su temporal ni
+        // reescribe nada; sin esto, con el disco
+        // justo la reimportación fallaba por
+        // espacio aunque el kit ya estaba. La
+        // huella de lo guardado manda (bytes ya
+        // juzga enlace y SHA) y la receta de los
+        // datos ya se comprobó arriba.
+        if bytes(kit) != nil {
+            return
+        }
+        // Espacio antes de guardar (r117-08.17),
+        // también al importar de otro dispositivo.
+        if let libre = espacioLibreModKits(),
+           libre < Int64(datos.count) {
+            throw ErrorKits.mensaje(
+                "No hay espacio para guardar este "
+                + "kit de mods: "
+                + textoEspacioInsuficiente(
+                    libre: libre,
+                    necesario: Int64(datos.count)) + ". "
+                + "Libera espacio y vuelve a "
+                + "intentarlo.")
         }
         try datos.write(to: url, options: .atomic)
         cerrojoKitAqui.lock()
@@ -1457,20 +2742,40 @@ enum ModKits {
         // es su servidor, no cualquier servicio del
         // mismo aparato (ver urlValida, r87).
         private let puertoDelJugador: Int?
+        // Lo automático sin datos móviles permitidos
+        // (r115-08.17): la sesión no puede pasar a
+        // red cara/reducida a mitad de descarga.
+        private let soloRedSinCosteNiReducida: Bool
         private var datos = Data()
         private var respuesta: URLResponse?
         private var continuacion:
             CheckedContinuation<(Data, URLResponse), Error>?
         private var terminada = false
 
+        /// Host en minúsculas sin copiar el que ya
+        /// lo está (r177-08.7): lowercased() copiaba
+        /// el host entero en cada puerta/redirección
+        /// también en minúsculas ASCII, lo normal.
+        /// Sin mayúsculas ASCII ni no ASCII,
+        /// lowercased es la identidad.
+        private static func hostEnMinusculas(
+            _ host: String) -> String {
+            host.utf8.allSatisfy({
+                $0 < 128 && !(65...90).contains($0)
+            }) ? host : host.lowercased()
+        }
+
         init(maximo: Int, anfitriones: [String]?,
              anfitrionDelJugador: String? = nil,
-             puertoDelJugador: Int? = nil) {
+             puertoDelJugador: Int? = nil,
+             soloRedSinCosteNiReducida: Bool = false) {
             self.maximo = maximo
             self.anfitriones = anfitriones
-            self.anfitrionDelJugador = anfitrionDelJugador?
-                .lowercased()
+            self.anfitrionDelJugador = anfitrionDelJugador
+                .map(Self.hostEnMinusculas)
             self.puertoDelJugador = puertoDelJugador
+            self.soloRedSinCosteNiReducida =
+                soloRedSinCosteNiReducida
         }
 
         private var tarea: URLSessionDataTask?
@@ -1486,6 +2791,47 @@ enum ModKits {
         /// a la LAN también entraba sin lista. Un nombre
         /// público que resuelva a la LAN (rebinding) no se
         /// puede fijar con URLSession: eso queda declarado.
+        // Sufijos que no son TLD públicos, por
+        // etiqueta final (r147-08.2): la lista se
+        // construía y se recorría con hasSuffix
+        // (172 sufijos) en cada urlValida —por
+        // entrada del feed y tecla en el buscador
+        // y dos veces por fila visible—. Con
+        // etiquetas no vacías y ≥2 (guarda de
+        // arriba), host.hasSuffix(".lan") es
+        // exactamente última etiqueta == "lan";
+        // ".home.arpa" ya lo cubría ".arpa".
+        static let sufijosNoPublicos: Set<String> = [
+            "localhost", "local", "internal", "arpa", "lan",
+            "home", "corp", "intranet", "private", "localdomain",
+            "alt", "example", "invalid", "test", "onion", "exit",
+            "i2p", "bit", "gnu", "zkey", "bazar", "coin", "emc",
+            "lib", "nmc", "eth", "crypto", "nft", "x", "wallet",
+            "dao", "zil", "bitcoin", "888", "blockchain", "sol",
+            "ipfs", "ipns", "tor", "mesh", "dn42", "uucp",
+            "bitnet", "fidonet", "chaos", "root", "localnet",
+            "bbs", "chan", "cyb", "dyn", "free", "fur", "geek",
+            "glue", "gopher", "indy", "libre", "micro", "neo",
+            "null", "oss", "oz", "parody", "pirate", "polygon",
+            "unstoppable", "sats", "btc", "kred", "hns", "p2p",
+            "ku", "te", "ti", "uu", "anime", "manga", "anon",
+            "ygg", "cjdns", "hyper", "dweb", "bzz", "pudgy",
+            "austin", "benji", "kresus", "metropolis", "mumu",
+            "pog", "propy", "raiin", "smobler", "stepn", "tball",
+            "ubu", "witg", "wrkx", "yam", "farms", "clay", "dream",
+            "emir", "kingdom", "kryptic", "lif3", "secret",
+            "prime", "go", "hi", "web3", "metaverse", "vr", "limo",
+            "arweave", "dcl", "sandbox", "ape", "shib", "base",
+            "linea", "xrp", "bnb", "arb", "avax", "near", "dot",
+            "atom", "zksync", "scroll", "mantle", "blast",
+            "ordinals", "lens", "ton", "sui", "aptos", "sei",
+            "inj", "klay", "canto", "trx", "eos", "algo", "hbar",
+            "fil", "icp", "zora", "degen", "farcaster", "taiko",
+            "berachain", "monad", "starknet", "celestia", "tezos",
+            "cardano", "polkadot", "kusama", "cosmos", "terra",
+            "fantom", "harmony", "celo", "kava", "oasis",
+            "algorand", "ronin", "soneium", "unichain"]
+
         static func urlValida(_ url: URL?,
                               anfitriones: [String]?,
                               anfitrionDelJugador: String? = nil,
@@ -1501,10 +2847,30 @@ enum ModKits {
                   // decodifica el % en el host lo lee
                   // como el literal privado (r86). Un
                   // host real nunca lleva %.
-                  !hostCrudo.contains("%")
+                  // % por byte (r194-08.2):
+                  // contains por grafemas sobre
+                  // el host (hasta ~2 000) por
+                  // entrada del feed y tecla.
+                  !hostCrudo.utf8.contains(37)
             else { return false }
-            var host = hostCrudo.lowercased()
-            if host.hasSuffix(".") { host.removeLast() }
+            var host = Self.hostEnMinusculas(hostCrudo)
+            // Todos los puntos finales (r110-08.12),
+            // como el anfitrión del jugador de abajo:
+            // «nas.local..» se rechazaba aquí y el
+            // resto del código lo leía como el mismo.
+            // Puntos finales por corte
+            // (r194-08.2), como en Ajustes.
+            var finHost = host.endIndex
+            while finHost > host.startIndex {
+                let anterior = host.index(
+                    before: finHost)
+                guard host.utf8[anterior] == 46
+                else { break }
+                finHost = anterior
+            }
+            if finHost != host.endIndex {
+                host = String(host[..<finHost])
+            }
             // El puerto no se miraba (r87): la puerta
             // juzgaba el anfitrión y una URL de feed o
             // catálogo a https://público:2375/ (o a
@@ -1518,17 +2884,46 @@ enum ModKits {
                 return puerto == 443
                     && anfitriones.contains(host)
             }
-            if let anfitrionDelJugador,
-               host == anfitrionDelJugador
-                    || host + "." == anfitrionDelJugador {
-                return puerto == (puertoDelJugador ?? 443)
+            // Normalizado aquí (r109-07.6): la puerta
+            // UI pasaba «NAS.local» tal cual y comparaba
+            // contra el host en minúsculas, mientras la
+            // descarga lo bajaba en el init; el botón
+            // moría para el servidor del propio jugador.
+            if let anfitrionDelJugador {
+                var jugador = Self.hostEnMinusculas(
+                    anfitrionDelJugador)
+                var finJugador = jugador.endIndex
+                while finJugador > jugador.startIndex {
+                    let anterior = jugador.index(
+                        before: finJugador)
+                    guard jugador.utf8[anterior] == 46
+                    else { break }
+                    finJugador = anterior
+                }
+                if finJugador != jugador.endIndex {
+                    jugador = String(
+                        jugador[..<finJugador])
+                }
+                if host == jugador {
+                    return puerto == (puertoDelJugador ?? 443)
+                }
             }
             return puerto == 443 && esAnfitrionPublico(host)
         }
 
         private static func esAnfitrionPublico(
             _ host: String) -> Bool {
-            if host.contains(":") {
+            if host.utf8.contains(58) {
+                // Tope antes de partir (r149-08.5):
+                // un IPv6 textual válido mide como
+                // mucho 45 caracteres (seis grupos
+                // hex, seis «:» y la IPv4 final de
+                // 15); más largo ya era inválido en
+                // esta rama, pero components/split
+                // materializaban todas sus partes.
+                guard host.utf8.prefix(46).count <= 45 else {
+                    return false
+                }
                 // Literal IPv6 parseado a sus 8 grupos y
                 // clasificado por rangos: juzgar el texto
                 // dejaba pasar las formas expandidas
@@ -1536,16 +2931,31 @@ enum ModKits {
                 // 0:0:0:0:0:ffff:7f00:1 es 127.0.0.1
                 // mapeada) y cualquier rango no global que
                 // no empezara por los prefijos mirados.
-                guard !host.contains("%") else { return false }
-                func grupos(_ texto: String,
+                guard !host.utf8.contains(37)
+                else { return false }
+                // Por trozos (r180-08.4): split
+                // con map(String.init) copiaba
+                // cada grupo y cada octeto, y
+                // components(separatedBy:) los
+                // dos lados, por host juzgado
+                // (20.000 filas site/source).
+                // Mismos grupos y veredicto.
+                func grupos(_ texto: Substring,
                             ipv4Final: Bool) -> [Int]? {
                     if texto.isEmpty { return [] }
                     let partes = texto.split(
-                        separator: ":", omittingEmptySubsequences: false)
-                        .map(String.init)
+                        separator: ":",
+                        omittingEmptySubsequences: false)
                     var salida: [Int] = []
                     for (i, parte) in partes.enumerated() {
-                        if parte.contains(".") {
+                        // Juicios por bytes
+                        // (r194-08.7): contains y
+                        // allSatisfy por grafemas y
+                        // utf8.count dos veces por
+                        // grupo, por host juzgado
+                        // (20 000 filas). Lo válido
+                        // es ASCII.
+                        if parte.utf8.contains(46) {
                             guard ipv4Final,
                                   i == partes.count - 1 else {
                                 return nil
@@ -1553,17 +2963,19 @@ enum ModKits {
                             let octetos = parte.split(
                                 separator: ".",
                                 omittingEmptySubsequences: false)
-                                .map(String.init)
                             guard octetos.count == 4 else {
                                 return nil
                             }
                             var valores: [Int] = []
                             for octeto in octetos {
-                                guard octeto.count <= 3,
+                                guard octeto.utf8
+                                        .prefix(4).count <= 3,
                                       octeto == "0"
-                                        || !octeto.hasPrefix("0"),
-                                      octeto.allSatisfy({
-                                          $0.isNumber && $0.isASCII
+                                        || octeto.utf8.first
+                                            != 48,
+                                      octeto.utf8.allSatisfy({
+                                          (48...57)
+                                              .contains($0)
                                       }),
                                       let n = Int(octeto), n <= 255
                                 else { return nil }
@@ -1572,8 +2984,15 @@ enum ModKits {
                             salida.append(valores[0] << 8 | valores[1])
                             salida.append(valores[2] << 8 | valores[3])
                         } else {
-                            guard parte.count >= 1, parte.count <= 4,
-                                  parte.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                            guard (1...4).contains(
+                                      parte.utf8.count),
+                                  parte.utf8.allSatisfy({
+                                      (48...57).contains($0)
+                                          || (65...70)
+                                              .contains($0)
+                                          || (97...102)
+                                              .contains($0)
+                                  }),
                                   let n = Int(parte, radix: 16)
                             else { return nil }
                             salida.append(n)
@@ -1581,14 +3000,17 @@ enum ModKits {
                     }
                     return salida
                 }
-                let lados = host.components(separatedBy: "::")
-                guard lados.count <= 2 else { return false }
                 let g: [Int]
-                if lados.count == 2 {
-                    guard let izquierda = grupos(
-                            lados[0], ipv4Final: false),
+                if let corte = host.range(of: "::") {
+                    let ladoDerecho =
+                        host[corte.upperBound...]
+                    guard ladoDerecho.range(of: "::")
+                            == nil,
+                          let izquierda = grupos(
+                            host[..<corte.lowerBound],
+                            ipv4Final: false),
                           let derecha = grupos(
-                            lados[1], ipv4Final: true),
+                            ladoDerecho, ipv4Final: true),
                           izquierda.count + derecha.count < 8
                     else { return false }
                     g = izquierda
@@ -1598,7 +3020,7 @@ enum ModKits {
                         + derecha
                 } else {
                     guard let todos = grupos(
-                            host, ipv4Final: true),
+                            host[...], ipv4Final: true),
                           todos.count == 8
                     else { return false }
                     g = todos
@@ -1614,6 +3036,18 @@ enum ModKits {
                 guard (0x2000...0x3FFF).contains(g[0]) else {
                     return false
                 }
+                // Todo 2001::/23 es de
+                // asignaciones de protocolo
+                // (r120-08.18), gemelo del
+                // 192.0.0.0/24 de
+                // r119-08.18: fuera de las
+                // excepciones de abajo,
+                // 2001:6::1 o 2001:100::1
+                // pasaban por unicast
+                // global sin serlo.
+                if g[0] == 0x2001, g[1] <= 0x01FF {
+                    return false
+                }
                 if g[0] == 0x2001,
                    g[1] == 0 || g[1] == 2 || g[1] == 3
                     || g[1] == 0xDB8
@@ -1622,7 +3056,29 @@ enum ModKits {
                     // como unicast global.
                     || (0x10...0x1F).contains(g[1])
                     || (0x20...0x2F).contains(g[1])
+                    // Drone Remote ID 2001:30::/28
+                    // (r108-08.15), gemelo de ORCHIDv2.
+                    || (0x30...0x3F).contains(g[1])
                     || (g[1] == 4 && g[2] == 0x112) {
+                    return false
+                }
+                // Anycast especiales 2001:1::1, ::2 y ::3
+                // (PCP/TURN/DNS-SD, r108-08.15): no son un
+                // anfitrión público al que bajar un feed.
+                if g[0] == 0x2001, g[1] == 1,
+                   g[2] == 0, g[3] == 0, g[4] == 0,
+                   g[5] == 0, g[6] == 0,
+                   (1...3).contains(g[7]) {
+                    return false
+                }
+                // EID LISP 2001:5::/32 y delegación
+                // directa AS112 2620:4f:8000::/48
+                // (r109-08.13), gemelos de los de arriba.
+                if g[0] == 0x2001, g[1] == 5 {
+                    return false
+                }
+                if g[0] == 0x2620, g[1] == 0x4F,
+                   g[2] == 0x8000 {
                     return false
                 }
                 if g[0] == 0x2002 { return false }
@@ -1631,38 +3087,105 @@ enum ModKits {
                 }
                 return true
             }
-            let partes = host.split(separator: ".",
-                                    omittingEmptySubsequences: false)
-                .map(String.init)
-            // Nombre público con punto y etiquetas no
-            // vacías; localhost y los sufijos de red local
-            // no son destino de una descarga.
-            // Sufijos que no son TLD públicos (r85):
-            // «router.lan»/«nas.home»/«server.corp» los
-            // resuelve el DNS local a un aparato de la
-            // LAN y pasaban la puerta de anfitrión
-            // público que sí cerraba el literal privado.
-            guard partes.count >= 2,
-                  partes.allSatisfy({ !$0.isEmpty }),
-                  host != "localhost",
-                  ![".localhost", ".local", ".internal",
-                    ".home.arpa", ".arpa", ".lan", ".home",
-                    ".corp", ".intranet", ".private",
-                    ".localdomain", ".alt", ".example",
-                    ".invalid", ".test", ".onion"]
-                    .contains(where: { host.hasSuffix($0) })
-            else { return false }
-            // Etiqueta hexadecimal (0x7f.0.0.1): algunos
-            // resolvedores la leen como literal IP.
-            if partes.contains(where: {
-                $0.hasPrefix("0x")
-                    && $0.dropFirst(2).allSatisfy { $0.isHexDigit }
-            }) {
+            // Tope antes de partir (r148-08.1): un
+            // host artesanal de ~2 000 caracteres
+            // con ~1 000 etiquetas materializaba
+            // mil cadenas antes de que el guard de
+            // abajo lo rechazara por pasar de 253.
+            guard host.utf8.prefix(254).count <= 253 else {
                 return false
             }
-            let numerico = partes.allSatisfy {
-                $0.allSatisfy { $0.isNumber }
+            // Una pasada sin copiar etiquetas
+            // (r152-08.5): map(String.init)
+            // copiaba cada etiqueta y seis
+            // allSatisfy la recorrían entera
+            // (vacía, longitud, alfabeto,
+            // numérica dos veces, xn-- con
+            // lowercased por etiqueta y 0x),
+            // por entrada del feed en la
+            // primera tecla. Mismos veredictos:
+            // nombre público con punto y
+            // etiquetas no vacías de ≤63
+            // (r115-08.19), letras/números/guion
+            // sin guion en los extremos
+            // (r112-08.20), TLD de ≥2 letras o
+            // xn-- decodificable (r113-08.18,
+            // r115-08.19, r116-08.15) salvo
+            // anfitrión todo numérico, que juzga
+            // la rama IPv4, ni localhost ni
+            // sufijo no público (r85, r147-08.2),
+            // xn-- fuera del TLD decodificable
+            // (r116-08.15) y sin etiqueta 0x.
+            // El host ya viene en minúsculas de
+            // urlValida, así que el lowercased
+            // por etiqueta no cambiaba nada.
+            let partes = host.split(separator: ".",
+                                    omittingEmptySubsequences: false)
+            guard partes.count >= 2,
+                  host != "localhost"
+            else { return false }
+            var todoNumerico = true
+            // Última etiqueta juzgada en la
+            // pasada (r191-08.7): su largo
+            // en grafemas y su allSatisfy de
+            // letras reescaneaban la
+            // etiqueta tras el bucle, y el
+            // punycode se pedía (copiando la
+            // etiqueta) aunque no llevara
+            // xn--. Mismo veredicto.
+            var ultimaEsLetras = false
+            var ultimaLargo = 0
+            for (indice, parte) in partes.enumerated() {
+                guard !parte.isEmpty,
+                      parte.utf8.prefix(64).count <= 63,
+                      !parte.hasPrefix("-"),
+                      !parte.hasSuffix("-")
+                else { return false }
+                var numerica = true
+                var esLetras = true
+                var largo = 0
+                for caracter in parte {
+                    guard caracter.isLetter
+                        || caracter.isNumber
+                        || caracter == "-"
+                    else { return false }
+                    if !caracter.isNumber {
+                        numerica = false
+                    }
+                    if !caracter.isLetter {
+                        esLetras = false
+                    }
+                    largo += 1
+                }
+                if indice == partes.count - 1 {
+                    ultimaEsLetras = esLetras
+                    ultimaLargo = largo
+                }
+                if !numerica { todoNumerico = false }
+                if indice < partes.count - 1,
+                   parte.hasPrefix("xn--"),
+                   !tldPunycodeValido(
+                       String(parte), esTLD: false) {
+                    return false
+                }
+                if parte.hasPrefix("0x"),
+                   parte.dropFirst(2).allSatisfy({
+                       $0.isHexDigit
+                   }) {
+                    return false
+                }
             }
+            let ultima = partes[partes.count - 1]
+            guard todoNumerico
+                    || (ultimaLargo >= 2
+                        && ultimaEsLetras)
+                    || (ultima.hasPrefix("xn--")
+                        && tldPunycodeValido(
+                            String(ultima))),
+                  !Self.sufijosNoPublicos.contains(
+                      String(ultima))
+            else { return false }
+            let numerico = todoNumerico
             if numerico {
                 // Literal IPv4 de verdad o nada: las formas
                 // cortas/hexadecimales que algunos
@@ -1672,7 +3195,7 @@ enum ModKits {
                 for parte in partes {
                     guard parte.count <= 3,
                           parte == "0" || !parte.hasPrefix("0"),
-                          let n = Int(parte), n <= 255
+                          let n = Int(String(parte)), n <= 255
                     else { return false }
                     octetos.append(n)
                 }
@@ -1683,6 +3206,14 @@ enum ModKits {
                     || (a == 192 && b == 168)
                     || (a == 100 && (64...127).contains(b))
                     || (a == 198 && (b == 18 || b == 19))
+                    // Todo 192.0.0.0/24 es de
+                    // asignaciones de protocolo
+                    // (r119-08.18): solo .8/
+                    // .9/.10/.170/.171 tienen
+                    // uso y el resto pasaba por
+                    // público sin serlo.
+                    || (a == 192 && b == 0
+                        && octetos[2] == 0)
                     || (a == 192 && b == 0 && octetos[2] <= 2)
                     // 192.88.99.0/24, relay 6to4 retirado
                     // (r83): llevaba otra IPv4 dentro.
@@ -1697,11 +3228,157 @@ enum ModKits {
                     || (a == 192 && b == 12
                         && octetos[2] == 109)
                     || (a == 192 && b == 175
-                        && octetos[2] == 48) {
+                        && octetos[2] == 48)
+                    // PCP anycast 192.0.0.9/.10 y NAT64
+                    // 192.0.0.170/.171 (r109-08.13): el
+                    // corte 192.0.x solo cubría c ≤ 2.
+                    // Y la dummy 192.0.0.8 (r110-08.11).
+                    || (a == 192 && b == 0 && octetos[2] == 0
+                        && [8, 9, 10, 170, 171].contains(
+                            octetos[3])) {
                     return false
                 }
             }
             return true
+        }
+
+        /// ¿Un TLD xn-- decodifica a letras de
+        /// verdad (r115-08.19)? Punycode (RFC 3492)
+        /// como el decodificador de Ajustes, pero
+        /// solo el juicio: lo decodificado tiene que
+        /// traer algún carácter no ASCII y ser todo
+        /// letras/guion, sin guion en los extremos;
+        /// «xn--a» da U+0080 y fuera.
+        // Sin private (r147-08.7): httpsValida, en
+        // ModKits fuera de esta clase, lo llamaba
+        // sin cualificar y no compilaba: los
+        // miembros de un tipo anidado no están en
+        // el ámbito del tipo exterior.
+        static func tldPunycodeValido(
+            _ etiqueta: String,
+            esTLD: Bool = true) -> Bool {
+            guard etiqueta.hasPrefix("xn--")
+            else { return false }
+            // Tope antes de copiar/bajar
+            // (r178-08.5): el cuerpo se copiaba
+            // y bajaba entero para rechazarlo
+            // por pasar de 59; bajar no borra
+            // escalares, así que un cuerpo
+            // válido trae ≤59 escalares y
+            // ≤236 bytes, 240 con el prefijo.
+            guard etiqueta.utf8.prefix(241).count <= 240
+            else { return false }
+            let cuerpo = String(etiqueta.dropFirst(4))
+                .lowercased()
+            guard !cuerpo.isEmpty, cuerpo.utf8.count <= 59,
+                  cuerpo.allSatisfy({
+                      $0.isASCII
+                          && ($0.isLetter || $0.isNumber
+                              || $0 == "-")
+                  })
+            else { return false }
+            let base: String
+            let resto: String
+            if let guion = cuerpo.lastIndex(of: "-") {
+                base = String(cuerpo[..<guion])
+                resto = String(
+                    cuerpo[cuerpo.index(after: guion)...])
+            } else {
+                base = ""
+                resto = cuerpo
+            }
+            guard !resto.isEmpty else { return false }
+            var salida = Array(base.unicodeScalars)
+            var n = 128
+            var i = 0
+            var sesgo = 72
+            let digitos = Array(resto)
+            var indice = 0
+            func adaptar(_ delta: Int, _ puntos: Int,
+                         _ primero: Bool) -> Int {
+                var delta = primero ? delta / 700 : delta / 2
+                delta += delta / puntos
+                var k = 0
+                while delta > 455 {
+                    delta /= 35
+                    k += 36
+                }
+                return k + 36 * delta / (delta + 38)
+            }
+            while indice < digitos.count {
+                let iAnterior = i
+                var peso = 1
+                var k = 36
+                while true {
+                    guard indice < digitos.count
+                    else { return false }
+                    let caracter = digitos[indice]
+                    indice += 1
+                    let digito: Int
+                    if caracter.isLetter {
+                        digito = Int(
+                            caracter.asciiValue! - 97)
+                    } else if caracter.isNumber {
+                        digito = Int(
+                            caracter.asciiValue! - 48) + 26
+                    } else {
+                        return false
+                    }
+                    guard digito <= (Int.max - i) / peso
+                    else { return false }
+                    i += digito * peso
+                    let umbral = k <= sesgo ? 1
+                        : k >= sesgo + 26 ? 26 : k - sesgo
+                    if digito < umbral { break }
+                    guard peso <= Int.max / (36 - umbral)
+                    else { return false }
+                    peso *= 36 - umbral
+                    k += 36
+                }
+                let puntos = salida.count + 1
+                sesgo = adaptar(i - iAnterior, puntos,
+                                iAnterior == 0)
+                // Gemelo de r141 en AjustesGlobales
+                // (r143-08.11): i puede acercarse a
+                // Int.max con una etiqueta artesanal
+                // («xn--nx767205604493046e») y sumar
+                // i/puntos a n desbordaba Int antes de
+                // la guarda de rango escalar, cerrando
+                // la app al juzgar la URL. Un incremento
+                // mayor que el mayor escalar ya no
+                // puede decodificar a una letra.
+                let incremento = i / puntos
+                guard incremento <= 0x10FFFF
+                else { return false }
+                n += incremento
+                i %= puntos
+                guard n >= 128, n <= 0x10FFFF,
+                      let escalar = Unicode.Scalar(
+                          UInt32(n))
+                else { return false }
+                salida.insert(escalar, at: i)
+                i += 1
+            }
+            let decodificado = String(
+                String.UnicodeScalarView(salida))
+            // En el TLD, al menos dos letras
+            // decodificadas (r117-08.16), gemelo
+            // de r116-08.15: «example.xn--9ca»
+            // decodifica a «é» y no hay TLD de
+            // una letra, como «example.x».
+            return (!esTLD
+                    || decodificado.count >= 2)
+                && decodificado.unicodeScalars
+                    .contains(where: { !$0.isASCII })
+                && !decodificado.hasPrefix("-")
+                && !decodificado.hasSuffix("-")
+                && decodificado.allSatisfy({
+                    // Fuera del TLD una etiqueta
+                    // puede traer dígitos
+                    // (r116-08.15); en el TLD, no.
+                    $0.isLetter || $0 == "-"
+                        || (!esTLD && $0.isNumber)
+                })
         }
 
         func bajar(_ peticion: URLRequest)
@@ -1723,6 +3400,56 @@ enum ModKits {
             // la descarga y su bandera para siempre
             // (r71). Media mínima de 64 KiB/s, suelo 5 min.
             let configuracion = URLSessionConfiguration.ephemeral
+            // Sin cookies (r114-08.13): la sesión
+            // efímera las aceptaba y las devolvía en
+            // la cadena de redirecciones, así que el
+            // servidor del feed/kit podía seguir la
+            // descarga con una cookie que nadie le
+            // pidió; el original no las usa.
+            configuracion.httpShouldSetCookies = false
+            configuracion.httpCookieAcceptPolicy = .never
+            // Sin caché ni credenciales
+            // guardadas (r119-08.19),
+            // gemelo de las cookies: la
+            // efímera cacheaba en memoria
+            // y un feed/lista cacheado
+            // podía servirse viejo en el
+            // mismo proceso.
+            // Y sin almacén de cookies
+            // (r120-08.19), gemelo de
+            // r119-08.19: la efímera lo
+            // traía aunque no aceptara
+            // ni pusiera cookies.
+            configuracion.httpCookieStorage = nil
+            // TLS 1.2 como suelo
+            // (r121-08.18), gemelo de
+            // r120-08.19: la efímera
+            // aceptaba TLS 1.0/1.1 de un
+            // servidor que lo pidiera.
+            configuracion
+                .tlsMinimumSupportedProtocolVersion
+                = .TLSv12
+            configuracion.urlCache = nil
+            configuracion.requestCachePolicy =
+                .reloadIgnoringLocalCacheData
+            configuracion.urlCredentialStorage = nil
+            // Sin red cara/reducida si lo automático
+            // no la permite (r115-08.17): juzgarlo
+            // solo antes de empezar dejaba pasar a
+            // datos/hotspot si el Wi-Fi caía a mitad.
+            // Sin datos móviles tampoco
+            // (r122-08.18), gemelo de
+            // r121-08.18 en la sesión: lo
+            // automático sin coste no
+            // debe salir por celular
+            // aunque iOS no lo marque
+            // caro en ese momento.
+            configuracion.allowsCellularAccess =
+                !soloRedSinCosteNiReducida
+            configuracion.allowsExpensiveNetworkAccess =
+                !soloRedSinCosteNiReducida
+            configuracion.allowsConstrainedNetworkAccess =
+                !soloRedSinCosteNiReducida
             configuracion.timeoutIntervalForResource =
                 max(300, Double(maximo) / 65536)
             let sesion = URLSession(configuration: configuracion,
@@ -1752,6 +3479,16 @@ enum ModKits {
             guard !terminada else { return }
             terminada = true
             sesion.invalidateAndCancel()
+            // Soltar el buffer al terminar
+            // (r243-08.4): en fallo/cancelación
+            // lo bajado (hasta el tope) quedaba
+            // retenido por el delegado hasta que
+            // la sesión invalidada lo soltara,
+            // justo bajo presión de memoria. En
+            // éxito el resultado ya trae su
+            // referencia (COW) y no se toca.
+            datos = Data()
+            respuesta = nil
             continuacion?.resume(with: resultado)
             continuacion = nil
         }
@@ -1779,14 +3516,210 @@ enum ModKits {
             var siguiente = request
             // Al cambiar de anfitrión no viajan las
             // cabeceras sensibles de la petición original.
-            if request.url?.host?.lowercased()
-                != response.url?.host?.lowercased() {
+            // Ni al cambiar de puerto en el mismo
+            // anfitrión (r123-08.20): es otro
+            // servicio y Authorization/Cookie
+            // viajaban a él tal cual.
+            if request.url?.host.map(Self.hostEnMinusculas)
+                != response.url?.host
+                    .map(Self.hostEnMinusculas)
+                || (request.url?.port ?? 443)
+                    != (response.url?.port ?? 443) {
                 siguiente.setValue(nil,
                                    forHTTPHeaderField: "Authorization")
                 siguiente.setValue(nil,
                                    forHTTPHeaderField: "Cookie")
                 siguiente.setValue(
                     nil, forHTTPHeaderField: "Proxy-Authorization")
+                // Referer/Origin tampoco
+                // (r119-08.19): la URL del
+                // feed/kit de origen viajaba
+                // al anfitrión nuevo.
+                siguiente.setValue(nil,
+                                   forHTTPHeaderField: "Referer")
+                siguiente.setValue(nil,
+                                   forHTTPHeaderField: "Origin")
+                // Validadores tampoco
+                // (r120-08.19), gemelo de
+                // Referer/Origin: el ETag/
+                // fecha del anfitrión de
+                // origen viajaba al nuevo
+                // y un 304 suyo dejaba la
+                // descarga sin cuerpo.
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "If-None-Match")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "If-Modified-Since")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "If-Match")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "If-Unmodified-Since")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "If-Range")
+                // Rango y claves de API
+                // tampoco (r121-08.19),
+                // gemelo de r120-08.19: el
+                // Range del origen pedía un
+                // trozo al anfitrión nuevo
+                // y una clave viajaba con
+                // la redirección.
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "Range")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "X-Api-Key")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "Api-Key")
+                siguiente.setValue(
+                    nil, forHTTPHeaderField:
+                        "X-Auth-Token")
+                // Tokens de sesión/CSRF y
+                // reenviados tampoco
+                // (r122-08.19), gemelo de
+                // r121-08.19: viajaban al
+                // anfitrión nuevo.
+                for cabecera in [
+                    "X-CSRF-Token",
+                    "X-CSRFToken",
+                    "X-XSRF-TOKEN",
+                    "X-Session-Id",
+                    "X-Session-Token",
+                    "X-Access-Token",
+                    "X-Refresh-Token",
+                    "X-Client-Secret",
+                    "X-Forwarded-For",
+                    "X-Forwarded-Host",
+                    "X-Forwarded-Proto",
+                    "Forwarded", "X-Real-IP",
+                    // Firmas y cliente de origen
+                    // tampoco (r123-08.13), gemelo
+                    // de r122-08.19: tokens de
+                    // nube, firma y la IP/host
+                    // originales viajaban al
+                    // anfitrión nuevo.
+                    "X-Amz-Security-Token",
+                    "X-Goog-Api-Key",
+                    "Signature", "X-Signature",
+                    "X-HMAC-Signature", "Cookie2",
+                    "X-Client-IP", "True-Client-IP",
+                    "CF-Connecting-IP", "Via",
+                    "X-Original-Host",
+                    "X-Original-URL",
+                    "X-Rewrite-URL",
+                    // Reenviados/trazado que
+                    // faltaban (r124-08.12),
+                    // gemelo de r123-08.13.
+                    "X-Forwarded-Port",
+                    "X-Forwarded-Server",
+                    "X-Forwarded-SSL",
+                    "X-Cluster-Client-IP",
+                    "Fastly-Client-IP",
+                    "traceparent", "tracestate",
+                    "baggage", "Sentry-Trace",
+                    "X-B3-TraceId", "X-B3-SpanId",
+                    "X-B3-ParentSpanId",
+                    "X-B3-Sampled", "X-B3-Flags",
+                    "X-Request-ID",
+                    "X-Correlation-ID",
+                    "Cache-Control", "Pragma",
+                    "Digest", "X-Amz-Date",
+                    "X-Amz-Content-Sha256",
+                    // Reenviados/trazado que
+                    // faltaban (r125-08.11),
+                    // gemelo de r124-08.12.
+                    "X-Forwarded-Prefix",
+                    "X-Forwarded-Path",
+                    "X-Original-Forwarded-For",
+                    "X-Amzn-Trace-Id",
+                    "X-Cloud-Trace-Context",
+                    "X-Envoy-External-Address",
+                    "X-Azure-ClientIP",
+                    "CF-Ray", "CF-IPCountry",
+                    "X-Goog-Authenticated-User-Email",
+                    "X-Goog-Authenticated-User-ID",
+                    "X-Auth-Request-User",
+                    "X-Auth-Request-Email",
+                    "X-Remote-User",
+                    "X-Remote-Addr",
+                    // Identidad/aparato que faltaban
+                    // (r126-08.11), gemelo de
+                    // r125-08.11.
+                    "X-Forwarded-User",
+                    "X-Forwarded-Email",
+                    "X-Authenticated-User",
+                    "X-User-Email", "X-ID-Token",
+                    "X-JWT-Assertion",
+                    "X-Amz-Credential",
+                    "X-Device-Id",
+                    "X-Installation-Id",
+                    "X-ATT-DeviceId", "X-UIDH",
+                    "X-MSISDN", "X-WAP-Profile",
+                    "X-Sucuri-ClientIP",
+                    "X-ProxyUser-Ip",
+                    // Reenviadas/de cliente que
+                    // faltaban (r127-08.11), gemelo
+                    // de r126-08.11: esquema, método,
+                    // URI y certificado/identidad de
+                    // origen viajaban al anfitrión
+                    // nuevo.
+                    "X-Forwarded-Protocol",
+                    "X-Forwarded-Scheme",
+                    "X-Forwarded-Method",
+                    "X-Forwarded-Uri",
+                    "X-Forwarded-Client-Cert",
+                    "X-Client-Cert",
+                    "X-SSL-Client-Verify",
+                    "X-SSL-Client-DN",
+                    "X-Goog-IAP-JWT-Assertion",
+                    "X-AppEngine-User-IP",
+                    // Autenticación delegada que
+                    // faltaba (r128-08.11), gemelo
+                    // de r127-08.11: token, grupos,
+                    // identidad y certificado de
+                    // origen viajaban al anfitrión
+                    // nuevo.
+                    "X-Forwarded-Access-Token",
+                    "X-Forwarded-Groups",
+                    "X-Auth-Request-Access-Token",
+                    "X-Auth-Request-Groups",
+                    "X-Remote-Email", "X-Remote-Name",
+                    "X-Remote-Groups",
+                    "X-SSL-Client-S-DN",
+                    "X-SSL-Client-I-DN",
+                    "X-SSL-Client-Serial",
+                    "X-Amzn-Oidc-Identity",
+                    "X-Amzn-Oidc-Data",
+                    // Delegada/de cliente que
+                    // faltaba (r129-08.20),
+                    // gemelo de r128-08.11:
+                    // usuario preferido, token
+                    // OIDC, certificado y la IP
+                    // de origen viajaban al
+                    // anfitrión nuevo.
+                    "X-Auth-Request-Preferred-Username",
+                    "X-Amzn-Oidc-Accesstoken",
+                    "X-SSL-Client-Cert",
+                    "X-SSL-Client-Fingerprint",
+                    "X-Forwarded-Client-IP",
+                    "X-Original-Remote-Addr",
+                    "X-Proxy-Client-IP",
+                    "X-Real-Client-IP",
+                    "X-Client-Forwarded-For",
+                    "X-Forwarded-Original-Host",
+                    "X-Envoy-Original-Path",
+                    "X-Forwarded-Authorization"] {
+                    siguiente.setValue(
+                        nil,
+                        forHTTPHeaderField:
+                            cabecera)
+                }
             }
             completionHandler(siguiente)
         }
@@ -1815,6 +3748,29 @@ enum ModKits {
                 terminar(session, con: .failure(ErrorKits.mensaje(
                     "La descarga salió a un anfitrión no "
                     + "permitido: rechazada.")))
+                return
+            }
+            // Estado que no es 200: se corta
+            // sin bajar el cuerpo
+            // (r107-08.12, y el resto de
+            // 2xx en r118-08.15: un 204/206
+            // con cuerpo enorme moría como
+            // «demasiado grande» en vez de
+            // juzgarse por su código, y
+            // todos los llamantes exigen
+            // 200) y se devuelve la
+            // respuesta con datos vacíos para que el
+            // llamante juzgue el código (todos lo miran:
+            // feed, kits de mods, amiibo, companion).
+            // Antes un 404 con cuerpo mayor que el tope
+            // moría como «demasiado grande» en vez de
+            // «no hay», y un 500 enorme se bajaba entero
+            // en cada reintento.
+            if let http = response as? HTTPURLResponse,
+               http.statusCode != 200 {
+                completionHandler(.cancel)
+                terminar(session,
+                         con: .success((Data(), response)))
                 return
             }
             self.respuesta = response
@@ -1879,12 +3835,15 @@ enum ModKits {
     static func descargarAcotado(_ peticion: URLRequest, maximo: Int,
                                  anfitriones: [String]? = nil,
                                  anfitrionDelJugador: String? = nil,
-                                 puertoDelJugador: Int? = nil)
+                                 puertoDelJugador: Int? = nil,
+                                 soloRedSinCosteNiReducida: Bool = false)
         async throws -> (Data, URLResponse) {
         try await DescargaAcotada(
             maximo: maximo, anfitriones: anfitriones,
             anfitrionDelJugador: anfitrionDelJugador,
-            puertoDelJugador: puertoDelJugador)
+            puertoDelJugador: puertoDelJugador,
+            soloRedSinCosteNiReducida:
+                soloRedSinCosteNiReducida)
             .bajar(peticion)
     }
 
@@ -1897,19 +3856,30 @@ enum ModKits {
         let (datos, respuesta) = try await descargarAcotado(
             peticion, maximo: maximo, anfitriones: anfitriones)
         if let http = respuesta as? HTTPURLResponse {
-            guard (200...299).contains(http.statusCode) else {
+            // Solo 200 es la lista/el kit
+            // (r117-08.15), como en el feed: un
+            // 204/206 se leía como documento y
+            // moría por firma/huella.
+            guard http.statusCode == 200 else {
                 throw ErrorKits.mensaje(
-                    "El servidor respondió \(http.statusCode).")
+                    FeedKits.ErrorFeed.textoHTTP(http.statusCode))
             }
             // Mismo host normalizado que la puerta de
             // redirecciones (r59): «GITHUB.COM.» pasaba
             // allí y esta comprobación final lo rechazaba.
-            let hostFinal = (http.url?.host ?? "").lowercased()
-            guard http.url?.scheme == "https",
-                  anfitriones.contains(
-                      hostFinal.hasSuffix(".")
-                          ? String(hostFinal.dropLast())
-                          : hostFinal) else {
+            var hostFinal = Self.hostEnMinusculas(
+                http.url?.host ?? "")
+            while hostFinal.hasSuffix(".") {
+                hostFinal.removeLast()
+            }
+            // Causa nombrada (r206-08.6): salir de
+            // HTTPS en el propio GitHub salía como
+            // «salió de GitHub».
+            guard http.url?.scheme == "https" else {
+                throw ErrorKits.mensaje(
+                    "La descarga salió de HTTPS: rechazada.")
+            }
+            guard anfitriones.contains(hostFinal) else {
                 throw ErrorKits.mensaje(
                     "La descarga salió de GitHub: rechazada.")
             }
@@ -1958,17 +3928,24 @@ enum ModKits {
         }
         let esperada = "dm/games/\(kit.titleID)/mod_ports/\(kit.port).tsv"
         var archivos: [String: Data] = [:]
-        for entrada in entradas {
-            guard entrada.nombre == "kit.tsv"
-                    || entrada.nombre == esperada else {
+        // Por índices (r202-08.3): el for
+        // copiaba cada entrada (nombre y
+        // Data retenidos) para juzgarla;
+        // los datos salen del sitio.
+        for indice in entradas.indices {
+            guard entradas[indice].nombre == "kit.tsv"
+                    || entradas[indice].nombre == esperada
+            else {
                 throw ErrorKits.mensaje(
-                    "El kit trae más que su receta (\(entrada.nombre)).")
+                    "El kit trae más que su receta (\(entradas[indice].nombre)).")
             }
-            guard entrada.datos.count <= maxKit,
-                  archivos[entrada.nombre] == nil else {
+            guard entradas[indice].datos.count <= maxKit,
+                  archivos[entradas[indice].nombre] == nil
+            else {
                 throw ErrorKits.mensaje("El kit está dañado.")
             }
-            archivos[entrada.nombre] = entrada.datos
+            archivos[entradas[indice].nombre] =
+                entradas[indice].datos
         }
         guard let kitTsv = archivos["kit.tsv"],
               let recetaDatos = archivos[esperada]
@@ -1994,13 +3971,41 @@ enum ModKits {
         // ModPort.data: archivo del RomFS del juego,
         // nunca código (los plugins Skyline van en romfs/).
         guard ruta.hasPrefix("romfs/"),
-              !ruta.contains("\\") else { return false }
-        let sinBarra = ruta.hasSuffix("/")
-            ? String(ruta.dropLast()) : ruta
-        guard sinBarra.split(separator: "/",
-                             omittingEmptySubsequences: false)
-            .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
-        else { return false }
+              !ruta.utf8.contains(92) else { return false }
+        // Trozo por byte 47 (r202-08.4):
+        // hasSuffix buscaba la barra por
+        // grafemas y dropLast copiaba la
+        // ruta entera (casi 1 MiB por fila
+        // move/gamefile); el byte 47 final
+        // solo es «/» y el resto se juzga
+        // en el sitio, como antes.
+        let sinBarra: Substring =
+            ruta.utf8.last == 47
+            ? ruta[..<ruta.utf8.index(
+                before: ruta.utf8.endIndex)]
+            : ruta[...]
+        // Componentes por índices, sin partir
+        // (r149-08.5): una ruta de receta llena
+        // de barras materializaba cientos de
+        // miles de componentes para exigir que
+        // ninguno fuera vacío, «.» o «..». Misma
+        // semántica que el split sin omitir
+        // vacíos sobre sinBarra.
+        var inicioComponente = sinBarra.startIndex
+        while true {
+            let barra = sinBarra[inicioComponente...]
+                .firstIndex(of: "/")
+            let componente = sinBarra[
+                inicioComponente..<(barra
+                    ?? sinBarra.endIndex)]
+            guard !componente.isEmpty,
+                  componente != ".",
+                  componente != ".."
+            else { return false }
+            guard let barra else { break }
+            inicioComponente =
+                sinBarra.index(after: barra)
+        }
         // Sin barra final también al juzgar el sufijo
         // (r93): «romfs/evil.nro/» pasaba por datos
         // porque hasSuffix miraba la barra, y el plan
@@ -2008,26 +4013,44 @@ enum ModKits {
         // la ruta (URL/File normalizan la barra final)
         // el destino es el plugin .nro en romfs/.
         // Los componentes ya se juzgaban sin barra.
-        let bajo = plegadoAPFS(sinBarra)
+        // Sin plegar la ruta entera (r150-08.4):
+        // un destino de casi 1 MiB se plegaba
+        // con ICU por fila move/gamefile para
+        // mirar prefijo, sufijo y terminadores.
+        // Prefijo/sufijo plegan solo la cabeza/
+        // cola que puede formarlos (r94/r95) y
+        // la igualdad con «romfs/skyline» solo
+        // puede darse si la ruta cabe en
+        // 4 bytes por carácter plegado.
         // El «.*» de ModPort.data no cruza terminadores
         // de línea (U+0085/U+2028/U+2029 en una fila
         // de receta; \n no llega y \r se quita): un
         // destino «romfs/a\u{2028}b.nro» es datos
         // allí y aquí se rechazaba la receta entera
-        // por hasSuffix (r52).
-        let conTerminador = bajo.unicodeScalars.contains {
-            $0.value == 0x85 || $0.value == 0x2028
-                || $0.value == 0x2029
-        }
-        return bajo != "romfs/skyline"
-            && !bajo.hasPrefix("romfs/skyline/")
-            && (conTerminador
-                || ![".nro", ".nso", ".npdm", ".nsp",
+        // por hasSuffix (r52). El plegado no crea
+        // ni quita esos terminadores.
+        // Terminador perezoso y tope por
+        // prefijo (r176-08.7): se escaneaba
+        // el destino de casi 1 MiB entero
+        // buscando terminadores y se contaba
+        // entero para el tope de 52, también
+        // en filas que el prefijo skyline ya
+        // rechazaba o sin sufijo de código.
+        let esSkyline = sinBarra.utf8.prefix(53).count <= 52
+            && plegadoAPFS(String(sinBarra))
+                == "romfs/skyline"
+        return !esSkyline
+            && !prefijoPlegadoAPFS(
+                sinBarra, "romfs/skyline/")
+            && (!algunSufijoPlegadoAPFS(
+                    sinBarra,
+                    [".nro", ".nso", ".npdm", ".nsp",
                      ".so", ".py", ".ips", ".elf",
-                     ".dll"]
-                    .contains(where: {
-                        bajo.hasSuffix($0)
-                    }))
+                     ".dll"])
+                || sinBarra.unicodeScalars.contains {
+                    $0.value == 0x85 || $0.value == 0x2028
+                        || $0.value == 0x2029
+                })
     }
 
     /// Como `ModPort.parse` del original, entero: comentario
@@ -2088,21 +4111,80 @@ enum ModKits {
             // U+0001 delante de la clase el original la
             // lee y aquí era fila desconocida; con NBSP
             // delante, al revés.
-            // maxSplits (r66): la fila más ancha es
-            // textpane con 11; con más, c.count da 12 y
-            // se rechaza igual sin materializarlos.
-            let c = linea.split(separator: "\t", maxSplits: 11,
-                                omittingEmptySubsequences: false)
-                .map { String(recortarJavaTrozo($0)) }
-            guard let clase = c.first,
-                  filasNivel1.contains(clase)
-                    || filasNivel2.contains(clase)
+            // Clase antes de partir (r150-08.3):
+            // una fila desconocida de casi 1 MiB
+            // se partía y copiaba campo a campo
+            // para rechazarla por su clase. La
+            // clase conocida más larga tiene 10
+            // caracteres («newtexture»); el primer
+            // campo recortado en trozo dice lo
+            // mismo sin copiar el resto.
+            let primeraClase = recortarJavaTrozo(linea[
+                ..<(linea.firstIndex(of: "\t")
+                    ?? linea.endIndex)])
+            // Tope por prefijo antes de copiar
+            // (r176-08.5): la clase de una fila
+            // de casi 1 MiB se copiaba a String
+            // y se contaba entera para
+            // rechazarla por pasar de 10.
+            guard primeraClase.utf8.prefix(11).count <= 10
             else {
                 throw ErrorKits.mensaje(
                     "Fila de receta que esta app no conoce: "
                     + textoSeguroAcotado(
-                        String(recortarJavaTrozo(linea)), maximo: 128))
+                        // Prefijo suficiente
+                        // (r182-08.4, como el
+                        // nombre de mod de
+                        // r181): la fila de casi
+                        // 1 MiB se copiaba entera
+                        // para enseñar 128.
+                        String(decoding:
+                            recortarJavaTrozo(linea)
+                                .utf8.prefix(256),
+                               as: UTF8.self),
+                        maximo: 128))
             }
+            // Clase copiada una vez
+            // (r162-08.4): se copiaba a String
+            // para cada conjunto por fila de
+            // receta (hasta 20 000).
+            let claseTexto = String(primeraClase)
+            // Nivel una vez (r196-08.10):
+            // filasNivel2 se hasheaba al
+            // juzgar la clase y otra vez al
+            // cerrar la fila (20 000).
+            let esNivel2 =
+                filasNivel2.contains(claseTexto)
+            guard esNivel2
+                    || filasNivel1.contains(claseTexto)
+            else {
+                throw ErrorKits.mensaje(
+                    "Fila de receta que esta app no conoce: "
+                    + textoSeguroAcotado(
+                        // Prefijo suficiente
+                        // (r182-08.4, como el
+                        // nombre de mod de
+                        // r181): la fila de casi
+                        // 1 MiB se copiaba entera
+                        // para enseñar 128.
+                        String(decoding:
+                            recortarJavaTrozo(linea)
+                                .utf8.prefix(256),
+                               as: UTF8.self),
+                        maximo: 128))
+            }
+            // maxSplits (r66): la fila más ancha es
+            // textpane con 11; con más, c.count da 12 y
+            // se rechaza igual sin materializarlos.
+            // Cuenta antes de copiar (r178-08.3):
+            // los campos se copiaban recortados a
+            // String (hasta 1 MiB de fila) también
+            // en la fila que luego se rechazaba
+            // por traer campos de más o de menos.
+            let trozos = linea.split(
+                separator: "\t", maxSplits: 11,
+                omittingEmptySubsequences: false)
+            let clase = claseTexto
             let quiere: Int
             switch clase {
             case "move", "gamefile", "member", "menutext":
@@ -2116,9 +4198,30 @@ enum ModKits {
             case "cup":
                 quiere = 7
             case "textpane":
-                quiere = c.count == 11 && c[10] == "left" ? 11 : 10
+                quiere = trozos.count == 11
+                    && recortarJavaTrozo(trozos[10])
+                        == "left" ? 11 : 10
             default:
                 quiere = 2
+            }
+            guard trozos.count == quiere else {
+                throw ErrorKits.mensaje(
+                    "Fila de receta imposible: "
+                    + textoSeguroAcotado(
+                        // Prefijo suficiente
+                        // (r182-08.4, como el
+                        // nombre de mod de
+                        // r181): la fila de casi
+                        // 1 MiB se copiaba entera
+                        // para enseñar 128.
+                        String(decoding:
+                            recortarJavaTrozo(linea)
+                                .utf8.prefix(256),
+                               as: UTF8.self),
+                        maximo: 128))
+            }
+            let c = trozos.map {
+                String(recortarJavaTrozo($0))
             }
             guard c.count == quiere, !c[1].isEmpty,
                   !c[1].contains(".."),
@@ -2151,7 +4254,17 @@ enum ModKits {
                 throw ErrorKits.mensaje(
                     "Fila de receta imposible: "
                     + textoSeguroAcotado(
-                        String(recortarJavaTrozo(linea)), maximo: 128))
+                        // Prefijo suficiente
+                        // (r182-08.4, como el
+                        // nombre de mod de
+                        // r181): la fila de casi
+                        // 1 MiB se copiaba entera
+                        // para enseñar 128.
+                        String(decoding:
+                            recortarJavaTrozo(linea)
+                                .utf8.prefix(256),
+                               as: UTF8.self),
+                        maximo: 128))
             }
             let destino: String? =
                 clase == "move" || clase == "gamefile"
@@ -2164,7 +4277,7 @@ enum ModKits {
                     + textoSeguroAcotado(destino,
                                          maximo: 128))
             }
-            if filasNivel2.contains(clase) { receta.nivelNecesario = 2 }
+            if esNivel2 { receta.nivelNecesario = 2 }
             if clase == "name" { receta.nombre = c[1] }
             if clase == "match" { receta.coincide.append(c[1]) }
             if clase == "menutext" {
@@ -2186,34 +4299,60 @@ enum ModKits {
         // una copa sin su track (o un track en ninguna
         // copa) es una receta que no se puede aplicar.
         var carpetas = Set<String>()
-        let tracks = receta.filas.filter { $0.first == "track" }
-        // Con conjunto: buscar cada hueco de copa en todas
-        // las filas track era cuadrático en una receta de
-        // miles de filas (el tope es 20.000).
-        let nombresTrack = Set(tracks.map { $0[1] })
-        for copa in receta.filas where copa.first == "cup" {
+        // Nombres e índices en una pasada
+        // (r162-08.3): filter copiaba cada
+        // fila track (hasta 20 000 filas) y
+        // map volvía a recorrerlas para el
+        // conjunto. Con conjunto: buscar
+        // cada hueco de copa en todas las
+        // filas track era cuadrático en una
+        // receta de miles de filas (el tope
+        // es 20.000).
+        var nombresTrack = Set<String>()
+        var indicesTrack: [Int] = []
+        // Por índices (r196-08.5):
+        // enumerated/for copiaban cada
+        // fila (array de campos) de la
+        // receta, hasta 20 000, para
+        // leer su clase y un campo.
+        for indice in receta.filas.indices
+        where receta.filas[indice].first == "track" {
+            nombresTrack.insert(
+                receta.filas[indice][1])
+            indicesTrack.append(indice)
+        }
+        for indiceCopa in receta.filas.indices
+        where receta.filas[indiceCopa].first == "cup" {
             for i in 3..<7 {
-                guard carpetas.insert(copa[i]).inserted,
-                      nombresTrack.contains(copa[i])
+                guard carpetas.insert(
+                        receta.filas[indiceCopa][i])
+                        .inserted,
+                      nombresTrack.contains(
+                        receta.filas[indiceCopa][i])
                 else {
                     throw ErrorKits.mensaje(
                         "La copa "
-                        + textoSeguroAcotado(copa[1],
-                                             maximo: 64)
+                        + textoSeguroAcotado(
+                            receta.filas[indiceCopa][1],
+                            maximo: 64)
                         + " no tiene "
                         + "su fila track o la repite.")
                 }
             }
         }
         var tracksVistos = Set<String>()
-        for track in tracks {
-            guard carpetas.contains(track[1]),
-                  tracksVistos.insert(track[1]).inserted
+        for indiceTrack in indicesTrack {
+            guard carpetas.contains(
+                    receta.filas[indiceTrack][1]),
+                  tracksVistos.insert(
+                    receta.filas[indiceTrack][1])
+                    .inserted
             else {
                 throw ErrorKits.mensaje(
                     "El track "
-                    + textoSeguroAcotado(track[1],
-                                         maximo: 64)
+                    + textoSeguroAcotado(
+                        receta.filas[indiceTrack][1],
+                        maximo: 64)
                     + " no está en "
                     + "ninguna copa o tiene dos filas.")
             }
@@ -2234,7 +4373,6 @@ enum ModKits {
     static func plan(receta: Receta, archivosDelMod: [String]) -> Plan {
         var plan = Plan()
         var movidos: Set<String> = []
-        let archivosSet = Set(archivosDelMod)
         // Patrones compilados una vez (r93): cada
         // patronCoincide re-tokenizaba el patrón y
         // re-copiaba la ruta a escalares por pareja
@@ -2242,19 +4380,37 @@ enum ModKits {
         // 200.000 nombres), con dos arrays DP nuevos
         // por pieza y pareja.
         var patronesFuera: [PatronGlob] = []
+        // Clave por escalares, no String: la
+        // igualdad canónica fundiría «é» compuesta
+        // y descompuesta, que el glob distingue.
+        var patronesVistos: Set<[UInt32]> = []
         var literalesFuera: Set<String> = []
-        for fila in receta.filas
-        where fila.first == "drop" && fila.count >= 2 {
+        // Por índices (r203-08.1): el for
+        // copiaba cada fila de la receta
+        // (hasta 20 000) para juzgarla.
+        for indiceFila in receta.filas.indices
+        where receta.filas[indiceFila].first == "drop"
+            && receta.filas[indiceFila].count >= 2 {
             // Literal solo ASCII al conjunto: la
             // igualdad de String es canónica y un
             // patrón «é» casaría en el conjunto con
             // la ruta descompuesta, que el glob por
             // escalares no casa.
-            if fila[1].contains("*")
-                || !fila[1].utf8.allSatisfy({ $0 < 0x80 }) {
-                patronesFuera.append(compilarGlob(fila[1]))
+            if receta.filas[indiceFila][1].contains("*")
+                || !receta.filas[indiceFila][1].utf8.allSatisfy({ $0 < 0x80 }) {
+                // Sin duplicados (r147-08.6): el
+                // mismo patrón repetido en miles de
+                // filas drop se probaba contra cada
+                // archivo; contains(algún patrón)
+                // dice lo mismo con uno.
+                if patronesVistos.insert(
+                    receta.filas[indiceFila][1].unicodeScalars
+                        .map { $0.value }).inserted {
+                    patronesFuera.append(
+                        compilarGlob(receta.filas[indiceFila][1]))
+                }
             } else {
-                literalesFuera.insert(fila[1])
+                literalesFuera.insert(receta.filas[indiceFila][1])
             }
         }
         // Índice por ancestro para move de carpeta
@@ -2268,38 +4424,63 @@ enum ModKits {
         // se vuelve al escaneo, sin retener millones
         // de referencias.
         var movesCarpeta = 0
-        for fila in receta.filas
-        where fila.first == "move" && fila.count >= 3
-            && fila[1].hasSuffix("/") {
-            movesCarpeta += 1
+        var hayMoveLiteral = false
+        // Por índices (r203-08.2): el for
+        // copiaba cada fila de la receta
+        // (hasta 20 000) para contarla.
+        for indiceFila in receta.filas.indices
+        where receta.filas[indiceFila].first == "move"
+            && receta.filas[indiceFila].count >= 3 {
+            if receta.filas[indiceFila][1]
+                .hasSuffix("/") {
+                movesCarpeta += 1
+            } else {
+                hayMoveLiteral = true
+            }
         }
+        // Conjunto solo si hay move
+        // literal (r182-08.3): se
+        // hasheaban hasta 200 000
+        // nombres aunque ningún move lo
+        // usara. Mismo plan.
+        let archivosSet: Set<String> = hayMoveLiteral
+            ? Set(archivosDelMod) : []
         var porAncestro: [Substring: [Int]]? = nil
         if movesCarpeta >= 16 {
             var indice: [Substring: [Int]] = [:]
             var entradas = 0
             var explotado = false
-            for (i, archivo) in archivosDelMod.enumerated() {
-                var desde = archivo.startIndex
-                while let barra = archivo[desde...]
+            // Por índices (r203-08.4):
+            // enumerated copiaba cada nombre
+            // (hasta 200 000) para indexarlo.
+            for i in archivosDelMod.indices {
+                var desde = archivosDelMod[i].startIndex
+                while let barra = archivosDelMod[i][desde...]
                     .firstIndex(of: "/") {
-                    let ancestro = archivo[
-                        ..<archivo.index(after: barra)]
+                    let ancestro = archivosDelMod[i][
+                        ..<archivosDelMod[i].index(after: barra)]
                     indice[ancestro, default: []].append(i)
                     entradas += 1
                     if entradas > 2_000_000 {
                         explotado = true
                         break
                     }
-                    desde = archivo.index(after: barra)
+                    desde = archivosDelMod[i].index(after: barra)
                 }
                 if explotado { break }
             }
             if !explotado { porAncestro = indice }
         }
-        for fila in receta.filas {
-            switch fila.first {
-            case "move" where fila.count >= 3:
-                let de = fila[1], a = fila[2]
+        // Por índices (r203-08.3): el for
+        // copiaba cada fila de la receta
+        // (hasta 20 000) para despacharla;
+        // de/a solo se copian si es move.
+        for indiceFila in receta.filas.indices {
+            switch receta.filas[indiceFila].first {
+            case "move"
+            where receta.filas[indiceFila].count >= 3:
+                let de = receta.filas[indiceFila][1]
+                let a = receta.filas[indiceFila][2]
                 // El destino FINAL también es datos, como
                 // el data(to) de ModPort.plan: mover una
                 // carpeta a «romfs/» colocaba su
@@ -2307,26 +4488,46 @@ enum ModKits {
                 // datos, porque al analizar solo se juzga
                 // «a» a secas (r55).
                 if de.hasSuffix("/") {
-                    let candidatos: [Int]
-                    if let porAncestro {
-                        candidatos = porAncestro[
-                            de[de.startIndex..<de.endIndex]]
-                            ?? []
-                    } else {
-                        candidatos = Array(
-                            archivosDelMod.indices)
-                    }
-                    for i in candidatos {
-                        let archivo = archivosDelMod[i]
-                        guard archivo.hasPrefix(de)
+                    // Candidatos sin
+                    // materializar
+                    // (r182-08.3): con menos
+                    // de 16 moves de carpeta
+                    // cada uno construía el
+                    // array de índices entero
+                    // (200 000). Se recorre
+                    // por posición sobre la
+                    // lista del ancestro o
+                    // sobre los índices.
+                    // Con índice, ausente es
+                    // lista vacía, no escaneo.
+                    let lista: [Int]? = porAncestro
+                        .map {
+                            $0[de[de.startIndex
+                                ..<de.endIndex]] ?? []
+                        }
+                    let cantidad = lista?.count
+                        ?? archivosDelMod.count
+                    // Largo de «de» una vez
+                    // (r183-08.4): de.count
+                    // recontaba sus grafemas por
+                    // candidato (hasta 200 000).
+                    // Mismo destino.
+                    let largoDe = de.count
+                    for posicion in 0..<cantidad {
+                        let i = lista?[posicion]
+                            ?? posicion
+                        guard archivosDelMod[i]
+                                .hasPrefix(de)
                         else { continue }
                         let destino = a + String(
-                            archivo.dropFirst(de.count))
+                            archivosDelMod[i]
+                                .dropFirst(largoDe))
                         if esDatosPort(destino) {
                             plan.movimientos.append(
-                                (archivo, destino))
+                                (archivosDelMod[i],
+                                 destino))
                         }
-                        movidos.insert(archivo)
+                        movidos.insert(archivosDelMod[i])
                     }
                 } else if archivosSet.contains(de) {
                     if esDatosPort(a) {
@@ -2342,17 +4543,41 @@ enum ModKits {
                 break
             }
         }
-        for archivo in archivosDelMod where !movidos.contains(archivo) {
-            if literalesFuera.contains(archivo) {
-                plan.quedanFuera.append(archivo)
+        // Sin hashear si nada se movió
+        // (r183-08.4): movidos vacío
+        // hasheaba cada nombre (hasta
+        // 200 000) para decir que no
+        // está. Mismo quedanFuera.
+        // Por índices (r203-08.4): el for
+        // copiaba cada nombre (hasta
+        // 200 000) para juzgarlo; la copia
+        // solo entra si queda fuera.
+        for indiceArchivo in archivosDelMod.indices
+        where movidos.isEmpty
+            || !movidos.contains(
+                archivosDelMod[indiceArchivo]) {
+            // Sin hashear si no hay
+            // literales (r184-08.5), como
+            // movidos vacío de r183-08.4:
+            // cada nombre (hasta 200 000)
+            // se hasheaba contra el
+            // conjunto vacío. Mismo plan.
+            if !literalesFuera.isEmpty,
+               literalesFuera.contains(
+                   archivosDelMod[indiceArchivo]) {
+                plan.quedanFuera.append(
+                    archivosDelMod[indiceArchivo])
                 continue
             }
             if patronesFuera.isEmpty { continue }
-            let escalares = Array(archivo.unicodeScalars)
+            let escalares = Array(
+                archivosDelMod[indiceArchivo]
+                    .unicodeScalars)
             if patronesFuera.contains(where: {
                 coincideGlob($0, con: escalares)
             }) {
-                plan.quedanFuera.append(archivo)
+                plan.quedanFuera.append(
+                    archivosDelMod[indiceArchivo])
             }
         }
         return plan
@@ -2370,6 +4595,13 @@ enum ModKits {
         enum Pieza { case literal(UnicodeScalar), estrella, doble }
         var piezas: [Pieza] = []
         var literales = 0
+        // Prefijo/sufijo literales obligatorios
+        // (r147-08.6): prefiltro exacto antes de
+        // la DP, que se pagaba por pareja
+        // patrón×archivo aunque el primer literal
+        // ya no casara.
+        var prefijo: [UnicodeScalar] = []
+        var sufijo: [UnicodeScalar] = []
     }
 
     static func compilarGlob(_ patron: String) -> PatronGlob {
@@ -2408,6 +4640,19 @@ enum ModKits {
                 i += 1
             }
         }
+        // Prefijo hasta la primera estrella y
+        // sufijo desde la última (r147-08.6).
+        for pieza in salida.piezas {
+            guard case .literal(let escalar) = pieza
+            else { break }
+            salida.prefijo.append(escalar)
+        }
+        for pieza in salida.piezas.reversed() {
+            guard case .literal(let escalar) = pieza
+            else { break }
+            salida.sufijo.append(escalar)
+        }
+        salida.sufijo.reverse()
         return salida
     }
 
@@ -2417,6 +4662,31 @@ enum ModKits {
         // literales que ruta no casa nunca, y acota la DP
         // de un patrón enorme contra rutas reales.
         guard patron.literales <= r.count else { return false }
+        // Prefijo/sufijo obligatorios (r147-08.6):
+        // el glob casa la ruta entera, así que sin
+        // ellos no casa; probarlos es lineal en su
+        // longitud y ahorra la DP entera en la
+        // mayoría de parejas patrón×archivo.
+        if !patron.prefijo.isEmpty,
+           !r.starts(with: patron.prefijo) {
+            return false
+        }
+        // Sufijo sin array (r183-08.5):
+        // Array(r.suffix) asignaba por
+        // pareja patrón×archivo.
+        // Comparación elemento a
+        // elemento; mismo veredicto.
+        if !patron.sufijo.isEmpty {
+            guard r.count >= patron.sufijo.count
+            else { return false }
+            let desde = r.count - patron.sufijo.count
+            for (desplazamiento, escalar)
+            in patron.sufijo.enumerated()
+            where r[desde + desplazamiento]
+                != escalar {
+                return false
+            }
+        }
         // DP iterativa por piezas y escalares: la
         // recursión con varios «**» era exponencial.
         // Dos filas reutilizadas (r93), no dos arrays
@@ -2501,10 +4771,22 @@ enum ModKits {
             guard let versionJuego else { return nil }
             // KitNotes.compare, como ModCatalog: un
             // «01.0.0» es lo más viejo, no un empate.
-            return estados.filter { $0.juego == versionJuego }
-                .max {
-                    ModKits.compararVersionesKit($0.mod, $1.mod) < 0
+            // Una pasada (r164-08.7): filter
+            // copiaba los estados de la versión
+            // antes del max; reemplazar solo si
+            // el candidato es mayor da el mismo
+            // máximo, empates incluidos.
+            var mejor: EstadoCatalogo?
+            for estado in estados
+            where estado.juego == versionJuego {
+                if let actual = mejor,
+                   ModKits.compararVersionesKit(
+                       actual.mod, estado.mod) >= 0 {
+                    continue
                 }
+                mejor = estado
+            }
+            return mejor
         }
     }
 
@@ -2525,39 +4807,188 @@ enum ModKits {
         // [String] para juzgarlas. Mismo patrón:
         // https://[a-z0-9.-]+\.[a-z]{2,}(/ruta)? con
         // la ruta sin espacios/Zs/@ de arriba.
-        guard texto.utf8.count <= 8192,
+        guard texto.utf8.prefix(8193).count <= 8192,
               texto.hasPrefix("https://") else { return false }
         let resto = texto.dropFirst(8)
-        let host: Substring
+        var host: Substring
         if let barra = resto.firstIndex(of: "/") {
             host = resto[..<barra]
             for escalar in resto[barra...].unicodeScalars {
                 switch escalar.value {
                 case 0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
                      0xA0, 0x1680, 0x2000...0x200A,
-                     0x202F, 0x205F, 0x3000, 0x40:
+                     0x202F, 0x205F, 0x3000, 0x40,
+                     // Controles/bidi/barra invertida
+                     // en la ruta tampoco
+                     // (r124-08.18): el navegador
+                     // los reinterpreta o disfrazan
+                     // la página que se abre.
+                     0x00...0x1F, 0x7F...0x9F, 0x5C,
+                     0x202A...0x202E, 0x2066...0x2069,
+                     0x200E, 0x200F, 0x061C,
+                     // < > " ^ ` { | } tampoco
+                     // (r126-08.13), gemelo de
+                     // r124-08.18: no son válidos en
+                     // una URL y el navegador los
+                     // codifica o reinterpreta al
+                     // abrir «Obtener».
+                     0x3C, 0x3E, 0x22, 0x5E, 0x60,
+                     0x7B, 0x7C, 0x7D,
+                     // [ y ] tampoco (r127-08.13),
+                     // gemelo de r126-08.13: fuera de
+                     // un literal IP en el anfitrión
+                     // no son válidos en la ruta.
+                     0x5B, 0x5D,
+                     // Invisibles tampoco
+                     // (r128-08.13), gemelo de
+                     // r127-08.13: disfrazan la
+                     // página que «Obtener» abre.
+                     0x200B...0x200D, 0x2060, 0xFEFF,
+                     0x00AD, 0xFE00...0xFE0F,
+                     // Los invisibles que faltaban
+                     // (r129-08.17), gemelo de
+                     // r128-08.13: unidor de
+                     // grafemas, rellenos hangul,
+                     // selectores mongoles y de
+                     // variación suplementarios,
+                     // caracteres de etiqueta y
+                     // formato obsoleto disfrazan
+                     // igual la página.
+                     0x034F, 0x115F, 0x1160,
+                     0x17B4, 0x17B5,
+                     0x180B...0x180F,
+                     0x206A...0x206F, 0x3164,
+                     0xFFA0, 0xE0001,
+                     0xE0020...0xE007F,
+                     0xE0100...0xE01EF:
                     return false
                 default:
                     break
                 }
             }
+            // Porcentaje inválido en la ruta
+            // (r125-08.14): «%zz»/«%2» al final
+            // casaba y el navegador lo reinterpretaba
+            // como otra página al abrir «Obtener».
+            // Sin copiar la ruta a [UInt8]
+            // (r149-08.4): máquina de estados
+            // sobre utf8, tras «%» dos hex.
+            var faltanHex = 0
+            for byte in resto[barra...].utf8 {
+                if faltanHex > 0 {
+                    guard (48...57).contains(byte)
+                        || (65...70).contains(byte)
+                        || (97...102).contains(byte)
+                    else { return false }
+                    faltanHex -= 1
+                } else if byte == 0x25 {  // %
+                    faltanHex = 2
+                }
+            }
+            guard faltanHex == 0 else { return false }
         } else {
             host = resto
+        }
+        // Puerto válido (r127-08.20):
+        // «https://example.com:8443/mod» es una
+        // página HTTPS pública y el «:» caía fuera
+        // de la clase del anfitrión, tumbando la
+        // entrada. Un solo «:», dígitos y
+        // 1...65535; el resto se juzga como host.
+        if let dosPuntos = host.firstIndex(of: ":") {
+            // Sin partir por cada «:» (r149-08.4):
+            // miles de dos puntos materializaban
+            // miles de partes antes de exigir dos.
+            // Un segundo «:» en el resto invalida,
+            // como el conteo de partes.
+            let puertoTexto = host[
+                host.index(after: dosPuntos)...]
+            guard !puertoTexto.contains(":"),
+                  !puertoTexto.isEmpty,
+                  puertoTexto.utf8.prefix(6).count <= 5,
+                  puertoTexto.utf8.allSatisfy({
+                      (48...57).contains($0)
+                  }),
+                  let puerto = Int(puertoTexto),
+                  (1...65535).contains(puerto)
+            else { return false }
+            host = host[..<dosPuntos]
+        }
+        // Puntos finales del host (r126-08.16),
+        // como la puerta pública (r110-08.12):
+        // «example.com./mod» es el mismo anfitrión
+        // y aquí la etiqueta vacía final tumbaba
+        // la entrada del catálogo.
+        var hostSinPunto = host
+        while hostSinPunto.hasSuffix(".") {
+            hostSinPunto.removeLast()
+        }
+        host = hostSinPunto
+        // Tope tras quitar los puntos finales y
+        // antes de bajar a minúsculas
+        // (r149-08.4): un host de ~8 000 se
+        // copiaba entero en el map de abajo
+        // antes del guard de 253 de r148-08.1.
+        // Con muchos puntos finales sigue
+        // valiendo si lo que queda cabe.
+        guard host.utf8.prefix(254).count <= 253 else {
+            return false
+        }
+        // Anfitrión en mayúsculas también
+        // (r128-08.16), gemelo del puerto de
+        // r127-08.20: «EXAMPLE.COM» no distingue
+        // caso y la puerta de descargas lo
+        // acepta. Solo ASCII a minúscula, para
+        // no mapear letras Unicode a ASCII.
+        // Sin map si ya va en minúsculas
+        // (r164-08.8): el map y el String
+        // copiaban el host (hasta 253) por
+        // fila site/source del catálogo
+        // (20 000) también sin ninguna
+        // mayúscula ASCII, que es lo normal.
+        if host.utf8.contains(where: {
+            (65...90).contains($0)
+        }) {
+            host = Substring(String(
+                decoding: host.utf8.map {
+                    (65...90).contains($0) ? $0 + 32 : $0
+                }, as: UTF8.self))
         }
         // [a-z0-9.-]+\.[a-z]{2,}: todo el host en la
         // clase, un punto que no sea el primero y la
         // última etiqueta solo letras, de 2 en adelante.
-        guard host.utf8.allSatisfy({ b in
+        // Clase y último punto en una pasada
+        // (r179-08.9): allSatisfy y lastIndex
+        // recorrían el host dos veces, el TLD
+        // se contaba entero para exigir 2 y
+        // las etiquetas se rejuzgaban en
+        // cuatro allSatisfy/contains, por fila
+        // site/source del catálogo (20 000).
+        // Mismos veredictos abajo.
+        var ultimoPunto: String.Index? = nil
+        for indice in host.indices {
+            let caracter = host[indice]
+            guard caracter.isASCII,
+                  let b = caracter.asciiValue,
                   (97...122).contains(b)
                       || (48...57).contains(b)
                       || b == 46 || b == 45
-              }),
-              let ultimoPunto = host.lastIndex(of: "."),
+            else { return false }
+            if b == 46 { ultimoPunto = indice }
+        }
+        guard let ultimoPunto,
               ultimoPunto > host.startIndex
         else { return false }
         let tld = host[host.index(after: ultimoPunto)...]
-        guard tld.utf8.count >= 2,
+        // TLD punycode válido sí, etiqueta xn--
+        // imposible no (r125-08.13), gemelo de la
+        // puerta pública: «example.xn--p1ai»
+        // caía aquí y «xn--a.example.com»
+        // (decodifica a U+0080) pasaba.
+        guard tld.utf8.prefix(2).count >= 2,
               tld.utf8.allSatisfy({ (97...122).contains($0) })
+                  || DescargaAcotada
+                      .tldPunycodeValido(String(tld))
         else { return false }
         // La página se abre en el navegador al tocar
         // «Obtener»: «https://router.lan/» o
@@ -2568,34 +4999,78 @@ enum ModKits {
         // DescargaAcotada (r85/r86). Sufijos que no
         // son TLD públicos y host todo numérico o
         // hexadecimal (literal IP disfrazado), fuera.
+        // Sin repetir el tope de 253
+        // (r176-08.3): ya se juzgó arriba y
+        // bajar a minúsculas ASCII no cambia
+        // el largo; se recontaba el host dos
+        // veces más por fila del catálogo.
         let etiquetas = host.split(
             separator: ".", omittingEmptySubsequences: false)
-        guard etiquetas.count >= 2,
-              etiquetas.allSatisfy({ !$0.isEmpty }),
-              ![".localhost", ".local", ".internal",
-                ".home.arpa", ".arpa", ".lan", ".home",
-                ".corp", ".intranet", ".private",
-                ".localdomain", ".alt", ".example",
-                ".invalid", ".test", ".onion"]
-                .contains(where: { host.hasSuffix($0) }),
-              !etiquetas.allSatisfy({
-                  $0.utf8.allSatisfy { (48...57).contains($0) }
-              }),
-              !etiquetas.contains(where: {
-                  $0.hasPrefix("0x")
-                      && $0.dropFirst(2).utf8.allSatisfy {
-                          (48...57).contains($0)
-                              || (97...102).contains($0)
-                      }
-              })
+        // Raíces alternativas y etiquetas
+        // imposibles como en la puerta pública
+        // (r124-08.16): .eth/.crypto y una etiqueta
+        // de más de 63 o con guion al borde casaban
+        // aquí y no en descargas.
+        guard etiquetas.count >= 2 else { return false }
+        // El mismo conjunto que la puerta
+        // pública (r147-08.2), no otra copia
+        // de 172 sufijos con hasSuffix por
+        // fila del catálogo: última etiqueta
+        // en el conjunto.
+        guard !DescargaAcotada.sufijosNoPublicos
+            .contains(String(tld))
         else { return false }
-        return true
+        var todasNumericas = true
+        for (posicion, etiqueta)
+            in etiquetas.enumerated() {
+            guard !etiqueta.isEmpty,
+                  etiqueta.utf8.prefix(64).count <= 63,
+                  !etiqueta.hasPrefix("-"),
+                  !etiqueta.hasSuffix("-")
+            else { return false }
+            if !etiqueta.utf8.allSatisfy({
+                (48...57).contains($0)
+            }) {
+                todasNumericas = false
+            }
+            // r125-08.13
+            if posicion < etiquetas.count - 1,
+               etiqueta.hasPrefix("xn--"),
+               !DescargaAcotada.tldPunycodeValido(
+                   String(etiqueta), esTLD: false) {
+                return false
+            }
+            if etiqueta.hasPrefix("0x"),
+               etiqueta.dropFirst(2).utf8.allSatisfy({
+                   (48...57).contains($0)
+                       || (97...102).contains($0)
+               }) {
+                return false
+            }
+        }
+        return !todasNumericas
     }
 
     /// «[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}» por bytes.
     private static func esVersionTres(_ texto: String) -> Bool {
+        // Tope antes de partir (r151-08.6):
+        // lo válido más largo son 11 bytes
+        // («999.999.999») y un campo de casi
+        // 1 MiB sin puntos se escaneaba entero
+        // en el split por fila status.
+        guard texto.utf8.prefix(12).count <= 11 else {
+            return false
+        }
+        // maxSplits (r149-08.5): un campo de la
+        // lista de 1 MiB lleno de puntos
+        // materializaba cientos de miles de
+        // trozos antes de exigir tres. Con
+        // maxSplits 3 hay tres trozos solo si
+        // hay exactamente dos puntos, y cuatro
+        // si hay más: mismo veredicto.
         let trozos = texto.split(
-            separator: ".", omittingEmptySubsequences: false)
+            separator: ".", maxSplits: 3,
+            omittingEmptySubsequences: false)
         return trozos.count == 3 && trozos.allSatisfy {
             esDigitosASCII($0, minimo: 1, maximo: 3)
         }
@@ -2615,25 +5090,43 @@ enum ModKits {
     static func catalogo(de libro: Libro,
                          titulo: String? = nil)
         -> [EntradaCatalogo] {
-        var todas: [String: EntradaCatalogo] = [:]
-        var orden: [String] = []
-        var malas: Set<String> = []
+        // Array + índice (r161-08.3): la
+        // clave se hasheaba unas diez veces
+        // por fila entry (hasta 20 000) entre
+        // todas y malasPorCampo; ahora un
+        // hash da el índice y el resto lee el
+        // array. Mismo orden y veredictos.
+        var lista: [EntradaCatalogo] = []
+        var indicePorClave: [String: Int] = [:]
+        // Malas por campo (r127-08.14, r127-08.15,
+        // r127-08.16): una primera fila site/kit/
+        // source inválida tumbaba la entrada aunque
+        // después viniera la válida; con el motivo
+        // por campo, la válida limpia solo el suyo
+        // y otro campo malo sigue tumbándola.
+        var malasPorCampo: [Set<String>] = []
         var vistas: Set<String> = []
         // Sin regex por fila (r93): hasta cinco se
         // compilaban por fila entry (20.000 en la
         // lista de 1 MiB) en cada refresco del
         // catálogo, y Array(c.dropFirst(4)) copiaba
         // los campos de cada fila.
-        for c in libro.entradas {
-            guard c.count >= 5, c[0] == "entry",
-                  esHexASCII(c[1], minimo: 16, maximo: 16,
+        // Por índices (r201-08.9): el for
+        // copiaba cada fila del libro
+        // (array de campos, hasta 20 000
+        // filas en 1 MiB) para leer sus
+        // campos en el sitio.
+        for indiceFila in libro.entradas.indices {
+            guard libro.entradas[indiceFila].count >= 5, libro.entradas[indiceFila][0] == "entry",
+                  esHexASCII(libro.entradas[indiceFila][1], minimo: 16, maximo: 16,
                              soloMayusculas: true),
-                  esClaveLista(c[2], maximo: 32,
+                  esClaveLista(libro.entradas[indiceFila][2], maximo: 32,
                                conDigitosGuion: true)
             else { continue }
-            let clave = "\(c[1])/\(c[2])"
-            if todas[clave] == nil {
-                if let titulo, c[1] != titulo {
+            let clave = "\(libro.entradas[indiceFila][1])/\(libro.entradas[indiceFila][2])"
+            var indice = indicePorClave[clave]
+            if indice == nil {
+                if let titulo, libro.entradas[indiceFila][1] != titulo {
                     vistas.insert(clave)
                     continue
                 }
@@ -2643,87 +5136,222 @@ enum ModKits {
                 // Con título manda el orden global de
                 // claves distintas, como sin filtrar.
                 let previas = titulo == nil
-                    ? todas.count : vistas.count
+                    ? lista.count : vistas.count
                 guard previas < 5000 else {
                     if titulo != nil { vistas.insert(clave) }
                     continue
                 }
-                todas[clave] = EntradaCatalogo(titleID: c[1], id: c[2])
-                orden.append(clave)
+                indice = lista.count
+                indicePorClave[clave] = indice
+                lista.append(EntradaCatalogo(
+                    titleID: libro.entradas[indiceFila][1], id: libro.entradas[indiceFila][2]))
+                malasPorCampo.append([])
                 if titulo != nil { vistas.insert(clave) }
             }
-            switch c[3] {
+            guard let indice else { continue }
+            // Primera fila manda (r124-08.20),
+            // gemelo de source/page: una segunda
+            // name/by/license pisaba la primera.
+            // site/kit (r127-08.14, r127-08.15): la
+            // primera válida manda y las siguientes
+            // se ignoran, pero una inválida no
+            // consume el campo: la válida de después
+            // rescata la entrada.
+            // name/by en blanco no consumen el
+            // campo (r128-08.15): la segunda
+            // válida rescata nombre/autor, como
+            // site/kit/source en r127-08.14/15/16;
+            // abajo solo pisa si lo guardado
+            // sanea a vacío. license en blanco
+            // tampoco consume el campo
+            // (r129-08.16), gemelo de
+            // r128-08.15: la primera no vacía
+            // manda (r124-08.20) y la segunda
+            // válida rescata la licencia.
+            if libro.entradas[indiceFila][3] == "site",
+               lista[indice].sitio != nil {
+                continue
+            }
+            if libro.entradas[indiceFila][3] == "kit",
+               lista[indice].kit != nil {
+                continue
+            }
+            switch libro.entradas[indiceFila][3] {
             case "name":
-                todas[clave]?.nombre =
-                    textoSeguroAcotado(c[4], maximo: 128)
-                todas[clave]?.tieneNombre = true
+                // Primera no vacía manda
+                // (r128-08.15); una en blanco
+                // marca tieneNombre (la fila
+                // existe, como el original)
+                // pero no bloquea la válida.
+                if !(lista[indice].tieneNombre
+                        && !lista[indice].nombre.isEmpty) {
+                    lista[indice].nombre =
+                        textoSeguroAcotado(libro.entradas[indiceFila][4], maximo: 128)
+                }
+                lista[indice].tieneNombre = true
             case "by":
-                todas[clave]?.por =
-                    textoSeguroAcotado(c[4], maximo: 128)
-                todas[clave]?.tienePor = true
+                if !(lista[indice].tienePor
+                        && !lista[indice].por.isEmpty) {
+                    lista[indice].por =
+                        textoSeguroAcotado(libro.entradas[indiceFila][4], maximo: 128)
+                }
+                lista[indice].tienePor = true
             case "site":
-                if httpsValida(c[4]) { todas[clave]?.sitio = c[4] }
-                else { malas.insert(clave) }
+                if httpsValida(libro.entradas[indiceFila][4]) {
+                    lista[indice].sitio = libro.entradas[indiceFila][4]
+                    malasPorCampo[indice].remove("site")
+                } else {
+                    malasPorCampo[indice]
+                        .insert("site")
+                }
             case "license":
-                todas[clave]?.licencia =
-                    textoSeguroAcotado(c[4], maximo: 128)
+                // Primera no vacía manda
+                // (r129-08.16), como name/by
+                // en r128-08.15.
+                if lista[indice].licencia?.isEmpty
+                    ?? true {
+                    lista[indice].licencia =
+                        textoSeguroAcotado(libro.entradas[indiceFila][4],
+                                           maximo: 128)
+                }
             case "kit":
-                if esClaveLista(c[4], maximo: 32,
+                if esClaveLista(libro.entradas[indiceFila][4], maximo: 32,
                                 conDigitosGuion: true) {
-                    todas[clave]?.kit = c[4]
-                } else { malas.insert(clave) }
+                    lista[indice].kit = libro.entradas[indiceFila][4]
+                    malasPorCampo[indice].remove("kit")
+                } else {
+                    malasPorCampo[indice]
+                        .insert("kit")
+                }
             case "source":
                 // Solo se conoce «page»: la página de descarga del
                 // mod, que abre el navegador. Otro tipo se salta.
-                if c[4] == "page" {
-                    if c.count >= 6, httpsValida(c[5]) {
+                // Con página ya puesta, las siguientes
+                // se ignoran (r125-08.15), gemelo de
+                // r124-08.20: una segunda inválida
+                // tumbaba la entrada entera.
+                if libro.entradas[indiceFila][4] == "page",
+                   lista[indice].paginaDescarga == nil {
+                    if libro.entradas[indiceFila].count >= 6, httpsValida(libro.entradas[indiceFila][5]) {
                         // ModCatalog.source() es la primera
                         // fuente conocida; una segunda fila
                         // page pisaba la página que el
                         // original abre.
-                        if todas[clave] != nil,
-                           todas[clave]?.paginaDescarga == nil {
-                            todas[clave]?.paginaDescarga = c[5]
+                        if lista[indice]
+                            .paginaDescarga == nil {
+                            lista[indice].paginaDescarga = libro.entradas[indiceFila][5]
+                            // La página válida limpia
+                            // el motivo de la primera
+                            // inválida (r127-08.16).
+                            malasPorCampo[indice]
+                                .remove("source")
                         }
-                    } else { malas.insert(clave) }
+                    } else {
+                        malasPorCampo[indice]
+                            .insert("source")
+                    }
                 }
             case "status":
-                if c.count >= 10,
-                   esVersionTres(c[4]),
-                   esVersionTres(c[5]),
-                   esFechaLista(c[7]) {
-                    if (todas[clave]?.estados.count ?? 0) < 64 {
-                        todas[clave]?.estados.append(EstadoCatalogo(
-                            mod: c[4], juego: c[5],
-                            estado: textoSeguroAcotado(
-                                c[6], maximo: 32),
-                            fecha: c[7],
-                            dispositivo: textoSeguroAcotado(
-                                c[8], maximo: 64),
-                            dice: textoSeguroAcotado(
-                                c[9], maximo: 512),
-                            por: c.count > 10
-                                ? textoSeguroAcotado(
-                                    c[10], maximo: 128)
-                                : nil))
+                if libro.entradas[indiceFila].count >= 10,
+                   esVersionTres(libro.entradas[indiceFila][4]),
+                   esVersionTres(libro.entradas[indiceFila][5]),
+                   esFechaLista(libro.entradas[indiceFila][7]) {
+                    // El estado válido limpia el
+                    // motivo de un primer status
+                    // inválido (r128-08.14),
+                    // inverso de r126-08.15 y
+                    // gemelo de r127-08.16; otro
+                    // campo malo sigue tumbando
+                    // la entrada.
+                    malasPorCampo[indice].remove("status")
+                    // Con los 64 estados llenos no
+                    // se sanea ni se busca repetido
+                    // (r150-08.6): el estado nuevo no
+                    // entra igual y los campos de la
+                    // fila podían pesar casi 1 MiB.
+                    if lista[indice].estados.count < 64 {
+                    // Estado repetido tal cual no
+                    // cuenta dos veces (r125-08.16):
+                    // 64 copias del mismo llenaban el
+                    // tope y echaban los demás.
+                    // Saneados una vez por fila
+                    // (r148-08.4): la comparación de
+                    // repetido los recalculaba por cada
+                    // estado guardado (hasta 64) y otra
+                    // vez al construir el estado.
+                    let estadoSaneado = textoSeguroAcotado(
+                        libro.entradas[indiceFila][6], maximo: 32)
+                    let dispositivoSaneado =
+                        textoSeguroAcotado(libro.entradas[indiceFila][8], maximo: 64)
+                    let diceSaneado = textoSeguroAcotado(
+                        libro.entradas[indiceFila][9], maximo: 512)
+                    let porSaneado = libro.entradas[indiceFila].count > 10
+                        ? textoSeguroAcotado(
+                            libro.entradas[indiceFila][10], maximo: 128)
+                        : nil
+                    let repetido = lista[indice].estados
+                        .contains(where: {
+                            $0.mod == libro.entradas[indiceFila][4]
+                                && $0.juego == libro.entradas[indiceFila][5]
+                                && $0.estado == estadoSaneado
+                                && $0.fecha == libro.entradas[indiceFila][7]
+                                // La clave completa
+                                // (r126-08.14): mismo
+                                // estado/fecha en otro
+                                // aparato o con otro
+                                // texto/por no es el
+                                // mismo estado y se
+                                // perdía al deduplicar.
+                                && $0.dispositivo
+                                    == dispositivoSaneado
+                                && $0.dice == diceSaneado
+                                && $0.por == porSaneado
+                        })
+                    if !repetido {
+                        lista[indice].estados.append(EstadoCatalogo(
+                            mod: libro.entradas[indiceFila][4], juego: libro.entradas[indiceFila][5],
+                            estado: estadoSaneado,
+                            fecha: libro.entradas[indiceFila][7],
+                            dispositivo: dispositivoSaneado,
+                            dice: diceSaneado,
+                            por: porSaneado))
                     }
-                } else { malas.insert(clave) }
+                    }
+                } else if lista[indice].estados.isEmpty {
+                    // Un estado inválido tras uno
+                    // válido se ignora (r126-08.15),
+                    // gemelo de la segunda página
+                    // source de r125-08.15: tumbaba
+                    // la entrada entera ya buena.
+                    malasPorCampo[indice]
+                        .insert("status")
+                }
             default:
                 break   // un campo de una versión posterior
             }
         }
-        return orden.compactMap { clave in
-            guard let e = todas[clave], !malas.contains(clave),
-                  e.tieneNombre, e.tienePor,
-                  e.paginaDescarga != nil, !e.estados.isEmpty
-            else { return nil }
-            return e
+        // Por índices (r201-08.10):
+        // compactMap copiaba cada entrada
+        // del catálogo (hasta 5 000, con
+        // sus estados) para juzgarla y la
+        // que volvía se copiaba otra vez;
+        // la copia solo entra si vale.
+        var salida: [EntradaCatalogo] = []
+        salida.reserveCapacity(lista.count)
+        for indice in lista.indices
+        where malasPorCampo[indice].isEmpty
+            && lista[indice].tieneNombre
+            && lista[indice].tienePor
+            && lista[indice].paginaDescarga != nil
+            && !lista[indice].estados.isEmpty {
+            salida.append(lista[indice])
         }
+        return salida
     }
 
     static func catalogo(titleID: String) -> [EntradaCatalogo] {
         // Como masNuevo (r91): la entrada es hex16.
-        guard titleID.utf8.count == 16,
+        guard titleID.utf8.prefix(17).count == 16,
               let libro = libroGuardado() else { return [] }
         let titulo = mayusculasASCII(titleID)
         return catalogo(de: libro, titulo: titulo)
@@ -2736,7 +5364,9 @@ enum ModKits {
     // una) aunque la lista no hubiera cambiado.
     private static let cerrojoModConKit = NSLock()
     private static var cacheModConKit:
-        [String: (mods: [ModConKit], buscados: Set<String>)] = [:]
+        [String: (mods: [ModConKit],
+                  buscados: Set<String>,
+                  largos: Set<Int>)] = [:]
 
     /// El mod con kit que un conjunto de nombres de archivo es, si
     /// lo es (ModKits.of): cada fila match tiene que estar.
@@ -2744,7 +5374,7 @@ enum ModKits {
         // Como masNuevo (r91): sin hex16 no hay mod
         // con kit, y la clave de caché retenía el
         // titleID de megas entero.
-        guard titleID.utf8.count == 16 else { return nil }
+        guard titleID.utf8.prefix(17).count == 16 else { return nil }
         let (libro, sello) = libroGuardadoConSello()
         guard let libro else { return nil }
         // Índice por componente: cada «coincide» de cada
@@ -2767,33 +5397,83 @@ enum ModKits {
         cerrojoModConKit.unlock()
         let modsDelJuego: [ModConKit]
         let buscados: Set<String>
+        let largosBuscados: Set<Int>
         if let enCache {
             modsDelJuego = enCache.mods
             buscados = enCache.buscados
+            largosBuscados = enCache.largos
         } else {
             let titulo = mayusculasASCII(titleID)
-            modsDelJuego = libro.mods.filter {
-                $0.titleID == titulo
+            // Por índices (r198-08.4): el
+            // filter copiaba cada
+            // ModConKit del libro (hasta
+            // 5 000) para leer su titleID;
+            // la copia solo al casar.
+            var modsJuego: [ModConKit] = []
+            for indiceMod in libro.mods.indices
+            where libro.mods[indiceMod].titleID
+                    == titulo {
+                modsJuego.append(libro.mods[indiceMod])
             }
+            modsDelJuego = modsJuego
             // Componente buscado de longitud real (r87):
             // una fila match de la lista firmada puede
             // traer un último componente de casi 1 MiB
             // y se copiaba al Set (y a la caché) aunque
             // ningún nombre candidato pasa de 1 KiB.
-            buscados = Set(modsDelJuego
-                .flatMap { $0.coincide }
-                .compactMap { fila -> String? in
-                    guard let ultimo = fila
-                        .split(separator: "/").last,
-                          ultimo.utf8.count <= 1024
-                    else { return nil }
-                    return String(ultimo)
-                })
+            // Directo al conjunto
+            // (r198-08.3): flatMap y
+            // compactMap asignaban dos
+            // arrays con cada fila match
+            // de cada mod (hasta 128 por
+            // mod) y lastIndex buscaba la
+            // barra por grafemas en filas
+            // de casi 1 MiB. Último
+            // componente por byte 47, que
+            // solo es «/», e inserción en
+            // el sitio. Mismo conjunto.
+            var buscadosJuego: Set<String> = []
+            for indiceMod in modsDelJuego.indices {
+                for indiceFila in modsDelJuego[indiceMod]
+                    .coincide.indices {
+                    // Sin ligadura (r204-08.7):
+                    // fila copiaba cada fila
+                    // match (hasta 128 por mod,
+                    // casi 1 MiB) para quedarse
+                    // con su último componente;
+                    // el trozo sale en el sitio.
+                    // Mismo componente.
+                    let ultimo = modsDelJuego[indiceMod]
+                        .coincide[indiceFila][
+                        (modsDelJuego[indiceMod]
+                            .coincide[indiceFila].utf8
+                            .lastIndex(of: 47).map {
+                            modsDelJuego[indiceMod]
+                                .coincide[indiceFila]
+                                .utf8.index(after: $0)
+                        } ?? modsDelJuego[indiceMod]
+                            .coincide[indiceFila]
+                            .startIndex)...]
+                    guard ultimo.utf8.prefix(1025)
+                            .count <= 1024
+                    else { continue }
+                    buscadosJuego.insert(String(ultimo))
+                }
+            }
+            buscados = buscadosJuego
+            // Largos cacheados (r199-08.7):
+            // map+Set recorría cada buscado
+            // (hasta 128 por mod) en cada
+            // llamada aunque la lista no
+            // hubiera cambiado.
+            largosBuscados = Set(
+                buscadosJuego.map { $0.utf8.count })
             cerrojoModConKit.lock()
             if cacheModConKit.count > 8 {
                 cacheModConKit.removeAll()
             }
-            cacheModConKit[claveCache] = (modsDelJuego, buscados)
+            cacheModConKit[claveCache] =
+                (modsDelJuego, buscados, largosBuscados)
             cerrojoModConKit.unlock()
         }
         guard !buscados.isEmpty else { return nil }
@@ -2810,10 +5490,33 @@ enum ModKits {
         // Pasados los topes no se detecta kit: el mod
         // se juzga como normal, sin fingir conversión.
         var indexados = 0
-        for nombre in nombres where nombre.utf8.count <= 1024 {
-            let limpio = nombre.contains("\\")
-                ? nombre.replacingOccurrences(of: "\\", with: "/")
-                : nombre
+        // Longitudes buscadas (r161-08.2):
+        // cada componente de cada nombre
+        // (200 000) se copiaba a String y se
+        // hasheaba contra buscados, y vistos
+        // nacía aunque nada casara.
+        // Por índices (r202-08.6): el for
+        // copiaba cada nombre (hasta
+        // 200 000) para juzgar su largo y
+        // su barra invertida al registrar.
+        for indice in nombres.indices
+        where nombres[indice].utf8.prefix(1025)
+                .count <= 1024 {
+            // Como trozo (r204-08.8): sin
+            // barra invertida, limpio
+            // copiaba el nombre entero
+            // (hasta 200 000) para juzgar
+            // sus componentes; el trozo
+            // comparte el nombre y la copia
+            // a String solo entra si un
+            // componente casa. Mismos
+            // componentes y candidatos.
+            let limpio: Substring =
+                nombres[indice].utf8.contains(92)
+                ? nombres[indice]
+                    .replacingOccurrences(
+                        of: "\\", with: "/")[...]
+                : nombres[indice][...]
             // Solo los componentes buscados ya vistos en
             // esta ruta, no un Set con todos sus
             // componentes: un componente buscado repetido
@@ -2821,31 +5524,106 @@ enum ModKits {
             // metía el nombre entero una vez por
             // repetición y la lista de candidatos
             // explotaba en memoria al registrar.
-            var vistos: Set<String> = []
-            for componente in limpio.split(separator: "/") {
+            var vistos: Set<String>?
+            // Componentes por bytes
+            // (r198-08.2): el barrido por
+            // grafemas y utf8.count por
+            // componente se pagaban en
+            // cada nombre (hasta 200 000)
+            // al registrar; el byte 47
+            // solo es «/» y el largo del
+            // componente es fin-inicio en
+            // bytes. Mismos componentes
+            // que split(separator: "/").
+            var inicio = limpio.utf8.startIndex
+            while inicio < limpio.utf8.endIndex {
+                if limpio.utf8[inicio] == 47 {
+                    inicio = limpio.utf8
+                        .index(after: inicio)
+                    continue
+                }
+                var fin = inicio
+                var largoComponente = 0
+                while fin < limpio.utf8.endIndex,
+                      limpio.utf8[fin] != 47 {
+                    fin = limpio.utf8.index(after: fin)
+                    largoComponente += 1
+                }
+                let componente = limpio[inicio..<fin]
+                inicio = fin
+                guard largosBuscados.contains(
+                    largoComponente)
+                else { continue }
                 let clave = String(componente)
-                guard buscados.contains(clave),
-                      vistos.insert(clave).inserted
+                guard buscados.contains(clave)
+                else { continue }
+                // Inserción en el sitio
+                // (r199-08.1): copiar el
+                // opcional a otra variable y
+                // reasignarlo copiaba el
+                // conjunto entero (COW) en
+                // cada componente buscado de
+                // la ruta, cuadrático en
+                // rutas con muchos buscados.
+                if vistos == nil { vistos = [] }
+                guard vistos!.insert(clave).inserted
                 else { continue }
                 indexados += 1
                 guard indexados <= 2_000_000 else { return nil }
-                porComponente[clave, default: []].append(limpio)
+                porComponente[clave, default: []]
+                    .append(String(limpio))
             }
         }
         var examinados = 0
-        for mod in modsDelJuego where !mod.coincide.isEmpty {
+        // Por índices (r203-08.5): los for
+        // copiaban cada ModConKit (hasta
+        // 5 000) y cada fila match (hasta
+        // 128 por mod, casi 1 MiB) para
+        // juzgarlas; la copia solo entra
+        // si el mod casa.
+        for indiceMod in modsDelJuego.indices
+        where !modsDelJuego[indiceMod]
+                .coincide.isEmpty {
             var casa = true
-            for buscadoCrudo in mod.coincide {
+            for indiceBuscado
+                in modsDelJuego[indiceMod]
+                    .coincide.indices {
                 // Una fila match de carpeta
                 // («romfs/skyline/») nunca casaba: los
                 // nombres son de archivo, sin barra
                 // final, y el kit no se detectaba (la
                 // puerta juzgaba build/32 bits y el
                 // mod se rechazaba sin su receta).
-                var buscado = buscadoCrudo
-                while buscado.hasSuffix("/") {
-                    buscado.removeLast()
+                // Barras finales por índice
+                // (r150-08.5): removeLast en bucle
+                // sobre una fila match de casi
+                // 1 MiB de barras, por mod y llamada,
+                // antes del tope de longitud.
+                // Barras por bytes (r199-08.2):
+                // lastIndex por grafemas
+                // recorría la fila match (casi
+                // 1 MiB) por mod y llamada; el
+                // byte 47 solo es «/» y el fin
+                // es tras el último byte que
+                // no lo es, como el grafema.
+                var finSinBarras =
+                    modsDelJuego[indiceMod]
+                        .coincide[indiceBuscado].utf8.endIndex
+                while finSinBarras
+                        > modsDelJuego[indiceMod]
+                        .coincide[indiceBuscado].utf8.startIndex {
+                    let previo = modsDelJuego[indiceMod]
+                        .coincide[indiceBuscado].utf8
+                        .index(before: finSinBarras)
+                    if modsDelJuego[indiceMod]
+                        .coincide[indiceBuscado].utf8[previo] != 47 {
+                        break
+                    }
+                    finSinBarras = previo
                 }
+                let sinBarras = modsDelJuego[indiceMod]
+                        .coincide[indiceBuscado][
+                    ..<finSinBarras]
                 // Patrón de longitud real y patrones
                 // hechos una vez (r87): una fila match
                 // de casi 1 MiB con último componente
@@ -2855,20 +5633,145 @@ enum ModKits {
                 // cuenta candidatos, no bytes— aunque
                 // ningún nombre pasa de 1 KiB y ese
                 // patrón no puede casar nunca.
-                guard !buscado.isEmpty,
-                      buscado.utf8.count <= 1024,
-                      let ultimo = buscado.split(separator: "/")
-                        .last.map(String.init),
-                      let candidatos = porComponente[ultimo]
+                guard !sinBarras.isEmpty,
+                      sinBarras.utf8.prefix(1025).count <= 1024,
+                      let candidatos = porComponente[
+                          String(sinBarras[
+                              (sinBarras.utf8
+                                  .lastIndex(of: 47).map {
+                                  sinBarras.utf8.index(
+                                      after: $0)
+                              } ?? sinBarras
+                                  .startIndex)...])]
                 else { casa = false; break }
+                let buscado = String(sinBarras)
                 let sufijo = "/" + buscado
                 let prefijo = buscado + "/"
                 let infijo = sufijo + "/"
+                // Candidatos ASCII en una
+                // pasada (r199-08.3): igualdad,
+                // hasSuffix, hasPrefix y
+                // contains buscaban por
+                // grafemas, tres recorridos
+                // por candidato (hasta
+                // 4 000 000 examinados). Con
+                // buscado y nombre ASCII, dos
+                // KMP de bytes (infijo y
+                // sufijo) y el prefijo en la
+                // misma pasada dicen lo mismo;
+                // fuera de ASCII manda lo de
+                // siempre.
+                let buscadoBytes = Array(buscado.utf8)
+                let buscadoASCII = buscadoBytes
+                    .allSatisfy({ $0 < 128 })
+                func falloKMP(_ patron: [UInt8])
+                    -> [Int] {
+                    var fallo = [Int](
+                        repeating: 0,
+                        count: patron.count)
+                    var largo = 0
+                    var i = 1
+                    while i < patron.count {
+                        if patron[i] == patron[largo] {
+                            largo += 1
+                            fallo[i] = largo
+                            i += 1
+                        } else if largo > 0 {
+                            largo = fallo[largo - 1]
+                        } else {
+                            i += 1
+                        }
+                    }
+                    return fallo
+                }
+                let patronInfijo = [47] + buscadoBytes
+                    + [47]
+                let patronSufijo = [47] + buscadoBytes
+                let falloInfijo = falloKMP(patronInfijo)
+                let falloSufijo = falloKMP(patronSufijo)
                 var hallado = false
-                for nombre in candidatos {
+                for indiceCandidato
+                    in candidatos.indices {
                     examinados += 1
                     guard examinados <= 4_000_000
                     else { return nil }
+                    let nombre =
+                        candidatos[indiceCandidato]
+                    if buscadoASCII {
+                        var estadoInfijo = 0
+                        var estadoSufijo = 0
+                        var prefijoCasa = true
+                        var cuenta = 0
+                        var esASCII = true
+                        var casaInfijo = false
+                        for byte in nombre.utf8 {
+                            if byte >= 128 {
+                                esASCII = false
+                                break
+                            }
+                            if cuenta
+                                < buscadoBytes.count + 1 {
+                                let esperado =
+                                    cuenta
+                                        < buscadoBytes
+                                            .count
+                                        ? buscadoBytes[
+                                            cuenta]
+                                        : 47
+                                if byte != esperado {
+                                    prefijoCasa = false
+                                }
+                            }
+                            cuenta += 1
+                            while estadoInfijo > 0,
+                                  estadoInfijo == patronInfijo.count
+                                      || byte != patronInfijo[
+                                          estadoInfijo] {
+                                estadoInfijo =
+                                    falloInfijo[
+                                        estadoInfijo - 1]
+                            }
+                            if byte == patronInfijo[
+                                estadoInfijo] {
+                                estadoInfijo += 1
+                                if estadoInfijo
+                                    == patronInfijo
+                                        .count {
+                                    casaInfijo = true
+                                }
+                            }
+                            while estadoSufijo > 0,
+                                  estadoSufijo == patronSufijo.count
+                                      || byte != patronSufijo[
+                                          estadoSufijo] {
+                                estadoSufijo =
+                                    falloSufijo[
+                                        estadoSufijo - 1]
+                            }
+                            if byte == patronSufijo[
+                                estadoSufijo] {
+                                estadoSufijo += 1
+                            }
+                        }
+                        if esASCII {
+                            if casaInfijo
+                                || (prefijoCasa
+                                    && cuenta
+                                        > buscadoBytes
+                                            .count)
+                                || estadoSufijo
+                                    == patronSufijo
+                                        .count
+                                || (cuenta
+                                        == buscadoBytes
+                                            .count
+                                    && prefijoCasa) {
+                                hallado = true
+                                break
+                            }
+                            continue
+                        }
+                    }
                     if nombre == buscado
                         || nombre.hasSuffix(sufijo)
                         || nombre.hasPrefix(prefijo)
@@ -2879,7 +5782,9 @@ enum ModKits {
                 }
                 if !hallado { casa = false; break }
             }
-            if casa { return mod }
+            if casa {
+                return modsDelJuego[indiceMod]
+            }
         }
         return nil
     }
@@ -2945,8 +5850,23 @@ enum ModKits {
         // de datos que en el original funciona.
         var codigoEnRomfs = false
         var tocaCodigo: Bool {
+            // Por índices (r199-08.8):
+            // contains copiaba cada nombre
+            // SD (hasta 200 000) y
+            // dropFirst(prefijoSD.count)
+            // recontaba los grafemas del
+            // prefijo por nombre; el resto
+            // va por bytes del prefijo.
             tieneExefs || parchesExefs || codigoEnRomfs
-                || archivosSD.contains { nombre in
+                || archivosSD.indices.contains {
+                    indiceSD in
+                    // Sin ligadura (r204-08.9):
+                    // nombre copiaba cada
+                    // archivo SD (hasta
+                    // 200 000) para juzgar su
+                    // sufijo; se lee en el
+                    // sitio. Mismo veredicto.
+                    let nombre = archivosSD[indiceSD][...]
                     // En la SD, switch/ en la raíz son
                     // aplicaciones homebrew que el mod trae
                     // de paso, no plugins del juego:
@@ -2958,7 +5878,10 @@ enum ModKits {
                     // archivo SD del mod.
                     let relativo = !prefijoSD.isEmpty
                             && nombre.hasPrefix(prefijoSD)
-                        ? nombre.dropFirst(prefijoSD.count)
+                        ? nombre[nombre.utf8.index(
+                            nombre.utf8.startIndex,
+                            offsetBy: prefijoSD
+                                .utf8.count)...]
                         : nombre[...]
                     return sufijoPlegadoAPFS(relativo, ".nro")
                         && !prefijoPlegadoAPFS(
@@ -3094,7 +6017,12 @@ enum ModKits {
             // de bytes sigue valiendo: ſ son 2 bytes y
             // «exefſ_patcheſ» 15, así que el tope sube
             // a 15 o la más larga con ſ no cabía.
-            guard parte.utf8.count <= 15 else { return "" }
+            // Tope por prefijo (r177-08.2): count
+            // recorría entero un componente de
+            // megas por nombre (hasta 200 000)
+            // para rechazarlo por pasar de 15.
+            guard parte.utf8.prefix(16).count <= 15
+            else { return "" }
             // ASCII sin mayúsculas ya es su plegado:
             // sin pasar por ICU por componente.
             if parte.utf8.allSatisfy({
@@ -3105,12 +6033,34 @@ enum ModKits {
             return plegadoAPFS(String(parte))
         }
         func esHex16(_ parte: Substring) -> Bool {
-            parte.utf8.count == 16 && parte.utf8.allSatisfy {
-                ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70)
-                    || ($0 >= 97 && $0 <= 102)
+            // Por prefijo (r177-08.2), como bajoDe.
+            parte.utf8.prefix(17).count == 16
+                && parte.utf8.allSatisfy {
+                    ($0 >= 48 && $0 <= 57)
+                        || ($0 >= 65 && $0 <= 70)
+                        || ($0 >= 97 && $0 <= 102)
+                }
+        }
+        // Bajos solo hasta el contenido y
+        // uno más (r155-08.1): map plegaba
+        // cada componente del nombre (hasta
+        // 200 000 nombres por mod) aunque
+        // tras romfs/exefs/cheats todo son
+        // datos que el bucle ni mira; solo
+        // se lee el siguiente al contenido.
+        // Sin contenido, todos, como antes.
+        var bajos: [String] = []
+        bajos.reserveCapacity(min(crudas.count, 8))
+        for (i, parte) in crudas.enumerated() {
+            let bajo = bajoDe(parte)
+            bajos.append(bajo)
+            if esContenido(bajo) {
+                if i + 1 < crudas.count {
+                    bajos.append(bajoDe(crudas[i + 1]))
+                }
+                break
             }
         }
-        let bajos = crudas.map(bajoDe)
         // Dónde empieza el contenido: todo lo anterior
         // nombra la disposición (envoltorios, title ID,
         // carpetas estructurales) y se canonicaliza; lo
@@ -3212,11 +6162,29 @@ enum ModKits {
     /// entre disposición, puerta y cada leer.
     static func canonicosMod(
         _ nombres: [String]) -> [String] {
-        nombres.map {
-            nombreCanonicoMod($0.contains("\\")
-                ? $0.replacingOccurrences(of: "\\", with: "/")
-                : $0)
+        // Barra invertida por byte
+        // (r193-08.3): contains("\\")
+        // buscaba por grafemas en cada
+        // nombre (hasta 200 000 al
+        // registrar/escenificar, y en
+        // disposición y detección de
+        // kit con kit abajo); el byte
+        // 92 solo es la barra invertida.
+        // Por índices con reserva
+        // (r202-08.5): map copiaba cada
+        // nombre (hasta 200 000) para
+        // canonicalizarlo. Mismos canónicos.
+        var salida: [String] = []
+        salida.reserveCapacity(nombres.count)
+        for indice in nombres.indices {
+            salida.append(nombreCanonicoMod(
+                nombres[indice].utf8.contains(92)
+                ? nombres[indice]
+                    .replacingOccurrences(
+                        of: "\\", with: "/")
+                : nombres[indice]))
         }
+        return salida
     }
 
     static func disposicion(nombres: [String],
@@ -3236,19 +6204,36 @@ enum ModKits {
         // disco) y con hex16; un titleID guardado
         // de megas se copiaba entero al registrar
         // cada mod para no casar con ninguno.
-        let titulo: String? = titleID.utf8.count <= 1024
+        // Tope por prefijo (r177-08.1): el count
+        // recorría entero el titleID de megas que
+        // el tope quería evitar copiar.
+        let titulo: String? =
+            titleID.utf8.prefix(1025).count <= 1024
             ? mayusculasASCII(titleID) : nil
         // Una pasada (r94): map+filter copiaba el
         // array de hasta 200.000 nombres dos veces.
         var limpios: [String] = []
         limpios.reserveCapacity(nombres.count)
-        for (indice, crudo) in nombres.enumerated() {
+        // Bajo memoizado por componente
+        // (r160-08.1): cada componente corto de
+        // cada nombre (200 000 rutas, decenas de
+        // componentes) se copiaba a String y se
+        // plegaba, aunque el mismo «romfs»/«a»
+        // se repite en todo el mod. Memoria
+        // acotada; sin ella, el mismo veredicto.
+        var bajosVistos: [Substring: String] = [:]
+        // Por índices (r201-08.1): enumerated
+        // copiaba cada nombre crudo (hasta
+        // 200 000) para juzgarlo; se lee en
+        // el sitio y solo viaja el canónico.
+        for indice in nombres.indices {
             let nombre = canonicos?[indice]
                 ?? nombreCanonicoMod(
-                    crudo.contains("\\")
-                        ? crudo.replacingOccurrences(
-                            of: "\\", with: "/")
-                        : crudo)
+                    nombres[indice].utf8.contains(92)
+                        ? nombres[indice]
+                            .replacingOccurrences(
+                                of: "\\", with: "/")
+                        : nombres[indice])
             let pasa: Bool = {
             // Basura de zip/Mac fuera, pero un oculto bajo
             // romfs/exefs/cheats es contenido del mod: el
@@ -3258,7 +6243,25 @@ enum ModKits {
             // una carpeta oculta en la raíz tampoco es SD
             // (sdcardFolders del original la salta).
             var bajoContenido = false
-            for parte in nombre.split(separator: "/") {
+            // Componentes sin split
+            // (r157-08.2): split asignaba
+            // un substring por tramo de
+            // cada nombre (hasta 200 000
+            // rutas) solo para juzgarlos
+            // en orden. Mismos tramos no
+            // vacíos, mismo orden.
+            var inicioParte = nombre.startIndex
+            while inicioParte < nombre.endIndex {
+                let corteParte = nombre[inicioParte...]
+                    .firstIndex(of: "/")
+                    ?? nombre.endIndex
+                let parte =
+                    nombre[inicioParte..<corteParte]
+                inicioParte = corteParte
+                    < nombre.endIndex
+                    ? nombre.index(after: corteParte)
+                    : nombre.endIndex
+                if parte.isEmpty { continue }
                 // Solo un componente corto puede ser
                 // basura o contenido (r94): plegar
                 // cada componente de cada nombre
@@ -3266,8 +6269,32 @@ enum ModKits {
                 // array literal por componente era
                 // el coste del filtro. «exefſ_patcheſ»
                 // son 15 bytes, el más largo.
-                let bajo = parte.utf8.count <= 15
-                    ? plegadoAPFS(String(parte)) : ""
+                // Ya en minúsculas ASCII es su
+                // propio plegado (r178-08.2): se
+                // copiaba a String, se hasheaba en
+                // la caché y se plegaba por
+                // componente de cada nombre (hasta
+                // 200 000), también «romfs» tal
+                // cual, lo normal. Como bajoDe.
+                let bajo: Substring
+                // Tope por prefijo (r177-08.3): count
+                // recorría entero un componente de
+                // megas por nombre (hasta 200 000).
+                if parte.utf8.prefix(16).count > 15 {
+                    bajo = ""
+                } else if parte.utf8.allSatisfy({
+                    $0 < 128 && !(65...90).contains($0)
+                }) {
+                    bajo = parte
+                } else if let visto = bajosVistos[parte] {
+                    bajo = visto[...]
+                } else {
+                    let plegado = plegadoAPFS(String(parte))
+                    if bajosVistos.count < 16384 {
+                        bajosVistos[parte] = plegado
+                    }
+                    bajo = plegado[...]
+                }
                 if bajo == "__macosx" || bajo == ".ds_store"
                     || parte.hasPrefix("._") {
                     return false
@@ -3276,12 +6303,10 @@ enum ModKits {
                    !bajoContenido {
                     return false
                 }
-                switch bajo {
-                case "romfs", "exefs", "exefs_patches",
-                     "cheats":
+                if bajo == "romfs" || bajo == "exefs"
+                    || bajo == "exefs_patches"
+                    || bajo == "cheats" {
                     bajoContenido = true
-                default:
-                    break
                 }
             }
             return true
@@ -3299,47 +6324,127 @@ enum ModKits {
         // hondo no lo lee ningún constructor, y
         // contarlo anunciaba código que nunca se
         // aplica (y la puerta de build lo juzgaba).
-        func esParcheEnConjunto(_ nombre: String,
+        func esParcheEnConjunto(_ nombre: Substring,
                                 prefijo: String) -> Bool {
             guard nombre.hasPrefix(prefijo) else { return false }
-            let resto = nombre.dropFirst(prefijo.count)
+            // Resto por bytes (r185-08.10):
+            // dropFirst(prefijo.count)
+            // contaba grafemas y una marca
+            // combinante tras la barra del
+            // prefijo se fundía con ella y
+            // se comía el primer grafema
+            // del conjunto. Mismo resto.
+            let resto = nombre[nombre.utf8.index(
+                nombre.utf8.startIndex,
+                offsetBy: prefijo.utf8.count)...]
             // Sufijo por la cola, sin plegar el resto
-            // entero por nombre (r94), y el split
+            // entero por nombre (r94), y los tramos
             // solo si el sufijo ya casa.
-            return algunSufijoPlegadoAPFS(
+            guard algunSufijoPlegadoAPFS(
                     resto, [".ips", ".ips32", ".pchtxt"])
-                && resto.split(separator: "/").count == 2
+            else { return false }
+            // Dos tramos sin split (r147-08.3):
+            // split(separator:) asignaba un
+            // substring por tramo —cientos en una
+            // ruta de 1 KiB llena de barras— por
+            // nombre que casaba el sufijo, hasta
+            // 200.000 en la disposición. Contar
+            // tramos no vacíos por bytes dice lo
+            // mismo que split(...).count == 2 y
+            // para al tercer tramo.
+            var tramos = 0
+            var enTramo = false
+            for byte in resto.utf8 {
+                if byte == 47 {  // /
+                    enTramo = false
+                } else if !enTramo {
+                    enTramo = true
+                    tramos += 1
+                    if tramos > 2 { return false }
+                }
+            }
+            return tramos == 2
         }
-        func rellena(_ d: inout Disposicion, raiz: String) {
-            // Prefijo una vez, no concatenado por
-            // nombre (r94), y «algo tras exefs/» sin
-            // contar grafemas de toda la ruta:
-            // dropFirst vacío dice lo mismo, marca
-            // combinante tras la barra incluida.
-            let prefijoParchesRaiz = raiz + "exefs_patches/"
-            for nombre in limpios where nombre.hasPrefix(raiz) {
-                let r = nombre.dropFirst(raiz.count)
-                if r.hasPrefix("romfs/") { d.tieneRomfs = true }
-                // exefs/cheats vacíos no cuentan: el
-                // original exige hasFiles para copiarlos
-                // y para que nombren la disposición; la
-                // carpeta a secas («exefs/») anunciaba
-                // código que nunca se copia. romfs sí
-                // cuenta vacío (isDirectory a secas).
-                if r.hasPrefix("exefs/"),
-                   !r.dropFirst(6).isEmpty {
-                    d.tieneExefs = true
-                }
-                if r.hasPrefix("cheats/"),
-                   !r.dropFirst(7).isEmpty {
-                    d.tieneTrucos = true
-                }
-                if esParcheEnConjunto(
-                    nombre, prefijo: prefijoParchesRaiz) {
-                    d.parchesExefs = true
+        // juzgarParches false donde el
+        // llamador sobrescribe
+        // parchesExefs al salir
+        // (r184-08.2): se juzgaba el
+        // conjunto por nombre bajo la
+        // raíz (hasta 200 000) y el
+        // veredicto se tiraba, y el
+        // corte temprano esperaba a un
+        // parche que nadie iba a leer.
+        // Mismos romfs/exefs/trucos.
+        func rellena(_ d: inout Disposicion,
+                     raiz: String,
+                     juzgarParches: Bool = true) {
+            // «Algo tras exefs/» por bytes
+            // (r185-08.3, abajo).
+            // Relativo por bytes y despacho por
+            // primer byte (r159-08.6): dropFirst
+            // contaba los grafemas de la raíz por
+            // nombre (hasta 200 000) y los tres
+            // hasPrefix y el de parches se
+            // probaban todos en cada uno; romfs/
+            // exefs/cheats/exefs_patches empiezan
+            // por r/e/c/e y el resto tras la raíz
+            // ya es el tramo de parches.
+            let raizBytes = raiz.utf8.count
+            // Por índices (r200-08.1): el for copiaba
+            // cada nombre (hasta 200 000) para juzgar
+            // su raíz; el resto sale del sitio.
+            for indiceNombre in limpios.indices
+            where limpios[indiceNombre].hasPrefix(raiz) {
+                let r = limpios[indiceNombre][
+                    limpios[indiceNombre].utf8.index(
+                        limpios[indiceNombre]
+                            .utf8.startIndex,
+                        offsetBy: raizBytes)...]
+                switch r.utf8.first {
+                case 114:  // r
+                    if r.hasPrefix("romfs/") {
+                        d.tieneRomfs = true
+                    }
+                case 101:  // e
+                    // exefs/cheats vacíos no cuentan: el
+                    // original exige hasFiles para copiarlos
+                    // y para que nombren la disposición; la
+                    // carpeta a secas («exefs/») anunciaba
+                    // código que nunca se copia. romfs sí
+                    // cuenta vacío (isDirectory a secas).
+                    // Algo tras por bytes
+                    // (r185-08.3), como
+                    // raizConMod: dropFirst(6)
+                    // contaba grafemas y un
+                    // único archivo de marca
+                    // combinante tras la barra
+                    // («exefs/\u{301}») salía
+                    // vacío aquí y con mod en
+                    // raizConMod. Mismo resto.
+                    if r.hasPrefix("exefs/"),
+                       r.utf8.prefix(7).count > 6 {
+                        d.tieneExefs = true
+                    }
+                    // Ya puesto no se rejuzga
+                    // (r157-08.10).
+                    if juzgarParches,
+                       !d.parchesExefs,
+                       esParcheEnConjunto(
+                        r, prefijo: "exefs_patches/") {
+                        d.parchesExefs = true
+                    }
+                case 99:  // c
+                    if r.hasPrefix("cheats/"),
+                       r.utf8.prefix(8).count > 7 {
+                        d.tieneTrucos = true
+                    }
+                default:
+                    break
                 }
                 if d.tieneRomfs, d.tieneExefs, d.tieneTrucos,
-                   d.parchesExefs { break }
+                   d.parchesExefs || !juzgarParches {
+                    break
+                }
             }
         }
         // Atmosphère: atmosphere/contents/<title ID>/…,
@@ -3355,26 +6460,113 @@ enum ModKits {
         // con el resto copiado entero era el coste de
         // registrar un mod grande.
         func esHex16(_ texto: Substring) -> Bool {
-            texto.utf8.count == 16 && texto.utf8.allSatisfy {
-                ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70)
-                    || ($0 >= 97 && $0 <= 102)
-            }
+            // Por prefijo (r177-08.4): count recorría
+            // entera una primera carpeta de megas
+            // por nombre bajo contents/ (200 000).
+            texto.utf8.prefix(17).count == 16
+                && texto.utf8.allSatisfy {
+                    ($0 >= 48 && $0 <= 57)
+                        || ($0 >= 65 && $0 <= 70)
+                        || ($0 >= 97 && $0 <= 102)
+                }
         }
-        func titulosBajo(_ prefijo: String) -> [String] {
-            var titulos: [String] = []
-            var vistos: Set<String> = []
-            for nombre in limpios where nombre.hasPrefix(prefijo) {
-                let resto = nombre.dropFirst(prefijo.count)
-                guard let primero = resto.split(separator: "/",
-                                                maxSplits: 1).first,
-                      esHex16(primero)
+        // Una pasada para los dos prefijos
+        // (r158-08.6): atmosphere/contents/
+        // y, si salía vacío, contents/
+        // escaneaban los 200 000 nombres
+        // dos veces. Y vistos por
+        // Substring (r158-08.1): se copiaba
+        // el título a String por nombre
+        // bajo contents/ antes de saber si
+        // era nuevo; solo se copia el que
+        // entra, en el mismo orden.
+        func titulosBajoAmbos()
+            -> (atmosphere: [String],
+                sueltos: [String]) {
+            var titulosAtmosphere: [String] = []
+            var titulosSueltos: [String] = []
+            var vistosAtmosphere: Set<Substring> = []
+            var vistosSueltos: Set<Substring> = []
+            // Por índices (r199-08.6): el
+            // for copiaba cada nombre
+            // (hasta 200 000) para juzgar
+            // su prefijo.
+            for indiceNombre in limpios.indices {
+                // Como trozo (r204-08.9):
+                // nombre copiaba cada
+                // nombre limpio (hasta
+                // 200 000) para juzgarlo;
+                // el trozo lo comparte y la
+                // copia solo entra si va a
+                // la SD. Mismo juicio.
+                let nombre = limpios[indiceNombre][...]
+                // Despacho por primer byte y resto
+                // por bytes (r160-08.2): los dos
+                // hasPrefix se probaban en cada
+                // nombre (200 000) y dropFirst
+                // contaba los grafemas del prefijo
+                // en cada nombre bajo contents/.
+                let bytesPrefijo: Int
+                let esAtmosphere: Bool
+                switch nombre.utf8.first {
+                case 97:  // a
+                    guard nombre.hasPrefix(
+                        "atmosphere/contents/")
+                    else { continue }
+                    bytesPrefijo = 21
+                    esAtmosphere = true
+                case 99:  // c
+                    guard nombre.hasPrefix("contents/")
+                    else { continue }
+                    bytesPrefijo = 9
+                    esAtmosphere = false
+                default:
+                    continue
+                }
+                let resto = nombre[nombre.utf8.index(
+                    nombre.utf8.startIndex,
+                    offsetBy: bytesPrefijo)...]
+                // Primer tramo sin split
+                // (r157-08.3): split asignaba
+                // el array de tramos por
+                // nombre bajo contents/
+                // (hasta 200 000). Como split,
+                // los tramos vacíos se saltan.
+                var inicioTramo = resto.startIndex
+                var primero = resto[inicioTramo..<inicioTramo]
+                while inicioTramo < resto.endIndex {
+                    // Corte por byte
+                    // (r199-08.6): firstIndex
+                    // buscaba la barra por
+                    // grafemas por nombre bajo
+                    // contents/ (hasta 200 000).
+                    let corteTramo = resto.utf8[
+                        inicioTramo...]
+                        .firstIndex(of: 47)
+                        ?? resto.endIndex
+                    primero =
+                        resto[inicioTramo..<corteTramo]
+                    if !primero.isEmpty { break }
+                    inicioTramo = corteTramo
+                        < resto.endIndex
+                        ? resto.index(after: corteTramo)
+                        : resto.endIndex
+                }
+                guard esHex16(primero)
                 else { continue }
-                let tituloVisto = String(primero)
-                if vistos.insert(tituloVisto).inserted {
-                    titulos.append(tituloVisto)
+                if esAtmosphere {
+                    if vistosAtmosphere
+                        .insert(primero).inserted {
+                        titulosAtmosphere
+                            .append(String(primero))
+                    }
+                } else if vistosSueltos
+                    .insert(primero).inserted {
+                    titulosSueltos
+                        .append(String(primero))
                 }
             }
-            return titulos
+            return (titulosAtmosphere, titulosSueltos)
         }
         // DLC de este juego, como ModStore.addOnIndex:
         // base + 0x1000 + índice (1…0xFFF en los 12 bits
@@ -3383,18 +6575,40 @@ enum ModKits {
         // el que sube: base …11E000, DLC …11F001): un mod
         // solo-DLC se rechazaba como de otro juego y el
         // DLC junto a la base se perdía sin la nota.
-        func esDLC(_ id: String) -> Bool {
+        // Título parseado una vez
+        // (r156-08.2): esDLC revalidaba y
+        // reparseaba el título del juego
+        // por nombre candidato (hasta
+        // 200 000) aunque nunca cambia en
+        // la detección. Nil si no es hex16,
+        // como la guarda de antes.
+        let baseDLC: UInt64? = titulo.flatMap {
+            esHex16(Substring($0))
+                ? UInt64($0, radix: 16) : nil
+        }
+        func esDLC(_ id: some StringProtocol) -> Bool {
             // Hex16 en los dos lados, como addOnIndex del
             // original (matches "[0-9A-Fa-f]{16}" de nombre
             // y título): sin él, una carpeta/nombre con
             // ceros a la izquierda, signo «+» o 15 dígitos
             // valía como DLC y su romfs salía de la SD o
             // dejaba de aplicarse al juego base (r54).
-            guard let titulo, esHex16(Substring(id)),
-                  esHex16(Substring(titulo)),
-                  let v = UInt64(id, radix: 16),
-                  let base = UInt64(titulo, radix: 16)
+            guard let base = baseDLC,
+                  esHex16(Substring(id))
             else { return false }
+            // Parseo por bytes (r159-08.3):
+            // String(id) copiaba el hex16 por
+            // nombre candidato (hasta 200 000
+            // con romfs) solo para parsearlo;
+            // ya validado hex16, el nibble es
+            // directo y da el mismo valor.
+            var v: UInt64 = 0
+            for byte in id.utf8 {
+                v = v << 4 | UInt64(
+                    byte <= 57 ? byte - 48
+                        : byte <= 70 ? byte - 55
+                        : byte - 87)
+            }
             return (v & ~UInt64(0xFFF))
                 == (base & ~UInt64(0xFFF)) &+ 0x1000
                 && (v & 0xFFF) != 0
@@ -3408,17 +6622,45 @@ enum ModKits {
         // tarjeta SD y su romfs se servía desde la SD,
         // sin la nota de DLC.
         var carpetasDLCSueltas: Set<String> = []
-        for nombre in limpios {
-            guard let corte = nombre.firstIndex(of: "/"),
-                  nombre[nombre.index(after: corte)...]
+        // Primera carpeta ya juzgada
+        // (r158-08.3): se copiaba a
+        // String, se parseaba como DLC y
+        // se subía a mayúsculas por
+        // nombre (200 000 con la misma
+        // carpeta DLC) para insertarla en
+        // un conjunto que ya la tenía.
+        var primerasVistas: Set<Substring> = []
+        // Sin título hex16 esDLC es siempre
+        // falso (r159-08.5): la pasada entera
+        // (200 000 nombres, corte y prefijo
+        // romfs/ por nombre) no podía dar
+        // ninguna carpeta suelta.
+        // Por índices y barra por byte 47
+        // (r201-08.2): el for copiaba cada
+        // nombre (hasta 200 000) y
+        // firstIndex buscaba la barra por
+        // grafemas; el resto sale del sitio.
+        for indiceNombre in limpios.indices
+        where baseDLC != nil {
+            guard let corte = limpios[indiceNombre]
+                    .utf8.firstIndex(of: 47),
+                  limpios[indiceNombre][
+                    limpios[indiceNombre].utf8
+                        .index(after: corte)...]
                       .hasPrefix("romfs/")
             else { continue }
             // Solo un hex16 puede ser DLC: copiar y
             // parsear la primera carpeta de cada
             // nombre sobraba (r94).
-            guard nombre[..<corte].utf8.count == 16
+            // Por prefijo (r177-08.4), como esHex16.
+            guard limpios[indiceNombre][..<corte]
+                    .utf8.prefix(17).count == 16,
+                  primerasVistas.insert(
+                    limpios[indiceNombre][..<corte])
+                    .inserted
             else { continue }
-            let primera = String(nombre[..<corte])
+            let primera = String(
+                limpios[indiceNombre][..<corte])
             if esDLC(primera) {
                 // En mayúsculas y sin duplicados: la misma
                 // carpeta DLC en las dos cajas entraba dos
@@ -3430,53 +6672,156 @@ enum ModKits {
                     mayusculasASCII(primera))
             }
         }
-        let dlcSueltos = carpetasDLCSueltas.sorted()
-        func esDeCarpetaDLCSuelta(_ nombre: String) -> Bool {
-            // Sin carpetas DLC no hay nada que mirar,
-            // y solo un hex16 puede estar en el
-            // conjunto (r94): se pregunta por nombre
-            // en cada filtro SD.
-            guard !carpetasDLCSueltas.isEmpty,
-                  let corte = nombre.firstIndex(of: "/"),
-                  nombre[..<corte].utf8.count == 16
-            else { return false }
-            // Solo ASCII antes de subir (r52):
-            // uppercased() expande «\u{FB00}» a «FF» y
-            // una carpeta con ligadura contaba como la
-            // carpeta DLC suelta (sus archivos salían
-            // de la SD) donde el original, que compara
-            // el nombre tal cual, la ve otra carpeta.
-            let primera = nombre[..<corte]
-            return primera.utf8.allSatisfy { $0 < 0x80 }
+        // Ordenado solo si se usa
+        // (r158-08.7): otro juego/rechazo
+        // volvían sin mirarlo.
+        var dlcSueltos: [String] {
+            carpetasDLCSueltas.sorted()
+        }
+        // Unión sin concatenar (r156-08.7):
+        // Array(Set(a + b)) copiaba las dos
+        // listas antes del conjunto en cada
+        // disposición con DLC.
+        func unionDLC(_ a: [String]) -> [String] {
+            // Sin a, dlcSueltos ya va
+            // ordenado y sin duplicados
+            // (r158-08.7).
+            if a.isEmpty { return dlcSueltos }
+            var conjunto = Set(a)
+            conjunto.formUnion(dlcSueltos)
+            return conjunto.sorted()
+        }
+        // Primera carpeta juzgada una vez
+        // (r159-08.1/08.2): envoltorios y los
+        // filtros SD copiaban la primera
+        // carpeta a String, la subían a
+        // mayúsculas y la hasheaban por
+        // nombre (200 000 con la misma
+        // carpeta), también sin ninguna
+        // carpeta DLC suelta, que es lo
+        // normal. El conjunto no cambia
+        // durante la detección; la memoria
+        // va acotada y sin ella el veredicto
+        // es el de siempre. Solo ASCII antes
+        // de subir (r52): uppercased()
+        // expande «\u{FB00}» a «FF» y una
+        // carpeta con ligadura contaba como
+        // la carpeta DLC suelta donde el
+        // original la ve otra carpeta.
+        var juicioCarpetaDLC: [Substring: Bool] = [:]
+        func esCarpetaDLCJuzgada(
+            _ primera: Substring) -> Bool {
+            if carpetasDLCSueltas.isEmpty
+                || primera.utf8.prefix(17).count != 16 {
+                return false
+            }
+            if let juzgado = juicioCarpetaDLC[primera] {
+                return juzgado
+            }
+            let veredicto = primera.utf8
+                .allSatisfy { $0 < 0x80 }
                 && carpetasDLCSueltas.contains(
                     mayusculasASCII(String(primera)))
+            if juicioCarpetaDLC.count < 16384 {
+                juicioCarpetaDLC[primera] = veredicto
+            }
+            return veredicto
+        }
+        func esDeCarpetaDLCSuelta(_ nombre: String) -> Bool {
+            // Sin carpetas DLC no hay corte que
+            // buscar (r160-08.6): firstIndex
+            // escaneaba cada nombre de cada
+            // filtro SD (200 000, varios por
+            // disposición) también sin ninguna
+            // carpeta suelta, que es lo normal.
+            // Corte por byte (r199-08.4):
+            // firstIndex buscaba la barra
+            // por grafemas en cada nombre
+            // de los filtros SD (200 000);
+            // el byte 47 solo es «/».
+            guard !carpetasDLCSueltas.isEmpty,
+                  let corte = nombre.utf8
+                      .firstIndex(of: 47)
+            else { return false }
+            return esCarpetaDLCJuzgada(nombre[..<corte])
         }
         // Las carpetas de la raíz de la SD junto a
         // atmosphere/ (engage/mods/… de Cobalt) son la SD
         // del mod, como sdcardFolders del original: no se
         // registraban y al escenificar se perdían en
         // silencio, con el romfs aplicado y su código sin
-        // los archivos que lee de la tarjeta.
-        func sdJuntoAtmosphere() -> [String] {
-            limpios.filter {
-                $0.contains("/") && !$0.hasSuffix("/")
-                    && !$0.hasPrefix("atmosphere/")
-                    && !$0.hasPrefix(".")
-                    && !esDeCarpetaDLCSuelta($0)
-            }
-        }
+        // los archivos que lee de la tarjeta. Se recogen
+        // en la pasada de solo-parches de abajo
+        // (r185-08.4).
         var prefijoContents = "atmosphere/contents/"
-        var titulosAtmosphere = titulosBajo(prefijoContents)
-        if titulosAtmosphere.isEmpty {
-            let sueltos = titulosBajo("contents/")
-            if !sueltos.isEmpty {
-                prefijoContents = "contents/"
-                titulosAtmosphere = sueltos
-            }
+        let titulosAmbos = titulosBajoAmbos()
+        var titulosAtmosphere = titulosAmbos.atmosphere
+        if titulosAtmosphere.isEmpty,
+           !titulosAmbos.sueltos.isEmpty {
+            prefijoContents = "contents/"
+            titulosAtmosphere = titulosAmbos.sueltos
         }
         let dentroAtmosphere = prefijoContents.hasPrefix("atmosphere/")
         let prefijoParches = dentroAtmosphere
             ? "atmosphere/exefs_patches/" : "exefs_patches/"
+        // Parches y SD en una pasada
+        // (r184-08.3): la rama Atmosphère
+        // buscaba parches con un contains
+        // y la SD con un filter, dos
+        // recorridos de los hasta
+        // 200 000 nombres tras rellena.
+        // Mismo veredicto y misma SD en
+        // orden; sin atmosphere/ no hay
+        // SD que recoger, como antes.
+        func parchesYSD() -> (Bool, [String]) {
+            if !dentroAtmosphere {
+                // Por índices (r199-08.4):
+                // contains copiaba cada
+                // nombre (hasta 200 000).
+                return (limpios.indices.contains {
+                    esParcheEnConjunto(
+                        limpios[$0][...],
+                        prefijo: prefijoParches)
+                }, [])
+            }
+            var parches = false
+            var sd: [String] = []
+            // Por índices y despacho por
+            // byte (r199-08.4): el for
+            // copiaba cada nombre y
+            // hasSuffix/hasPrefix buscaban
+            // por grafemas en los 200 000;
+            // barra/punto son bytes y
+            // atmosphere/ solo puede casar
+            // empezando por «a».
+            for indiceNombre in limpios.indices {
+                // Como trozo (r204-08.9):
+                // nombre copiaba cada
+                // nombre limpio (hasta
+                // 200 000) para juzgarlo;
+                // el trozo lo comparte y la
+                // copia solo entra si va a
+                // la SD. Mismo juicio.
+                let nombre = limpios[indiceNombre][...]
+                if !parches,
+                   esParcheEnConjunto(
+                    nombre[...],
+                    prefijo: prefijoParches) {
+                    parches = true
+                }
+                if nombre.utf8.contains(47)
+                    && nombre.utf8.last != 47
+                    && !(nombre.utf8.first == 97
+                         && nombre.hasPrefix(
+                             "atmosphere/"))
+                    && nombre.utf8.first != 46
+                    && !esDeCarpetaDLCSuelta(
+                        limpios[indiceNombre]) {
+                    sd.append(String(nombre))
+                }
+            }
+            return (parches, sd)
+        }
         if !titulosAtmosphere.isEmpty {
             // Solo DLC con romfs, como addOnFolders del
             // original: una carpeta DLC de solo trucos no
@@ -3486,17 +6831,49 @@ enum ModKits {
             // con miles de carpetas contents/<title ID>/ en
             // un mod de 200.000 archivos.
             var dlcConRomfs: Set<String> = []
-            for nombre in limpios
-            where nombre.hasPrefix(prefijoContents) {
-                let resto = nombre.dropFirst(prefijoContents.count)
-                guard let corte = resto.firstIndex(of: "/"),
-                      resto[..<corte].utf8.count == 16,
-                      resto[resto.index(after: corte)...]
-                          .hasPrefix("romfs/")
+            // Título ya juzgado por Substring
+            // (r159-08.3): el id se copiaba a
+            // String, se parseaba y se subía a
+            // mayúsculas por nombre con romfs
+            // (200 000 del mismo DLC) para un
+            // conjunto que ya lo tenía.
+            var vistosDLCConRomfs: Set<Substring> = []
+            // Resto por bytes (r160-08.3):
+            // dropFirst contaba los grafemas del
+            // prefijo por nombre bajo contents/
+            // (hasta 200 000).
+            let bytesPrefijoContents =
+                prefijoContents.utf8.count
+            // Por índices y barra por byte 47
+            // (r201-08.3): el for copiaba cada
+            // nombre (hasta 200 000) para
+            // juzgar su prefijo y firstIndex
+            // buscaba la barra por grafemas.
+            for indiceNombre in limpios.indices
+            where limpios[indiceNombre]
+                .hasPrefix(prefijoContents) {
+                let resto = limpios[indiceNombre][
+                    limpios[indiceNombre].utf8.index(
+                        limpios[indiceNombre]
+                            .utf8.startIndex,
+                        offsetBy: bytesPrefijoContents)...]
+                guard let corte = resto.utf8
+                        .firstIndex(of: 47),
+                      resto[..<corte].utf8.prefix(17).count
+                          == 16,
+                      resto[resto.utf8
+                          .index(after: corte)...]
+                          .hasPrefix("romfs/"),
+                      vistosDLCConRomfs.insert(
+                          resto[..<corte]).inserted
                 else { continue }
-                let id = String(resto[..<corte])
-                if esDLC(id) {
-                    dlcConRomfs.insert(mayusculasASCII(id))
+                // Copia solo si es DLC
+                // (r160-08.3): el id se copiaba a
+                // String por título nuevo aunque
+                // no fuera DLC de este juego.
+                if esDLC(resto[..<corte]) {
+                    dlcConRomfs.insert(mayusculasASCII(
+                        String(resto[..<corte])))
                 }
             }
             // Mayúsculas una vez por título (r94):
@@ -3505,28 +6882,51 @@ enum ModKits {
             // 195.905 títulos bajo contents/.
             // Son hex16 ASCII: mayusculasASCII da
             // lo mismo.
-            let titulosMayus = titulosAtmosphere.map(
-                mayusculasASCII)
+            // Una pasada (r157-08.4): map
+            // de mayúsculas, filter de DLC
+            // y dos firstIndex recorrían
+            // los títulos (hasta 195 905)
+            // cuatro veces y retenían el
+            // array de mayúsculas entero.
+            // Mismos dlcs en orden, mismo
+            // base/DLC primero y mismo
+            // primer título de otro juego.
             var dlcs: [String] = []
-            for mayus in titulosMayus
-            where dlcConRomfs.contains(mayus) {
-                dlcs.append(mayus)
+            var iBase: Int?
+            var iDlc: Int?
+            var primerMayus = ""
+            // Por índices (r201-08.4):
+            // enumerated copiaba cada título
+            // (hasta 195 905) para subirlo a
+            // mayúsculas; se lee en el sitio.
+            for indice in titulosAtmosphere.indices {
+                let mayus = mayusculasASCII(
+                    titulosAtmosphere[indice])
+                if indice == 0 {
+                    primerMayus = mayus
+                }
+                if dlcConRomfs.contains(mayus) {
+                    dlcs.append(mayus)
+                    if iDlc == nil { iDlc = indice }
+                }
+                if iBase == nil, mayus == titulo {
+                    iBase = indice
+                }
             }
-            if let iBase = titulosMayus.firstIndex(
-                where: { $0 == titulo }) {
+            if let iBase {
                 let base = titulosAtmosphere[iBase]
                 var d = Disposicion(
                     nombre: "Atmosphère",
                     raiz: "\(prefijoContents)\(base)/")
-                d.dlc = Array(Set(dlcs + dlcSueltos)).sorted()
+                d.dlc = unionDLC(dlcs)
                 d.porTitleID = true
-                rellena(&d, raiz: d.raiz)
+                rellena(&d, raiz: d.raiz,
+                        juzgarParches: false)
                 d.prefijoParches = prefijoParches
-                d.parchesExefs = limpios.contains {
-                    esParcheEnConjunto($0, prefijo: prefijoParches)
-                }
+                let parchesSD = parchesYSD()
+                d.parchesExefs = parchesSD.0
                 if dentroAtmosphere {
-                    d.archivosSD = sdJuntoAtmosphere()
+                    d.archivosSD = parchesSD.1
                 }
                 return d
             }
@@ -3534,32 +6934,31 @@ enum ModKits {
             // dlcs: contains por título ajeno era
             // cuadrático (802 M de comparaciones con
             // 195.905 títulos antes de 4.095 DLC, r71).
-            if let iDlc = titulosMayus.firstIndex(
-                where: { dlcConRomfs.contains($0) }) {
+            if let iDlc {
                 let dlc = titulosAtmosphere[iDlc]
                 var d = Disposicion(
                     nombre: "Atmosphère",
                     raiz: "\(prefijoContents)\(dlc)/")
-                d.dlc = Array(Set(dlcs + dlcSueltos)).sorted()
+                d.dlc = unionDLC(dlcs)
                 d.soloDLC = true
                 d.dlcSinExefs = true
-                rellena(&d, raiz: d.raiz)
+                rellena(&d, raiz: d.raiz,
+                        juzgarParches: false)
                 // Su exefs/cheats no son del mod; los
                 // parches que cuentan son los de
                 // atmosphere/exefs_patches/, abajo.
                 d.tieneExefs = false
                 d.tieneTrucos = false
                 d.prefijoParches = prefijoParches
-                d.parchesExefs = limpios.contains {
-                    esParcheEnConjunto($0, prefijo: prefijoParches)
-                }
+                let parchesSD = parchesYSD()
+                d.parchesExefs = parchesSD.0
                 if dentroAtmosphere {
-                    d.archivosSD = sdJuntoAtmosphere()
+                    d.archivosSD = parchesSD.1
                 }
                 return d
             }
             var d = Disposicion(nombre: "Atmosphère", raiz: "")
-            d.otroJuego = titulosMayus[0]
+            d.otroJuego = primerMayus
             return d
         }
         // Solo parches de Atmosphère (sin contents/): la
@@ -3567,16 +6966,48 @@ enum ModKits {
         // Caía en «Tarjeta SD» y el resumen no decía que
         // trae código, aunque al escenificar sí iban a la
         // zona de parches.
-        if limpios.contains(where: {
-            esParcheEnConjunto(
-                $0, prefijo: "atmosphere/exefs_patches/")
-        }) {
+        // Parches y SD en una pasada
+        // (r185-08.4), como la rama con
+        // contents/ (r184-08.3): contains
+        // buscaba parches y sdJuntoAtmosphere
+        // filtraba la SD en dos recorridos
+        // de los hasta 200 000 nombres.
+        // Mismo veredicto y misma SD; sin
+        // parches la SD recogida se tira,
+        // como antes no se recogía.
+        var hayParchesAtmosphere = false
+        var sdAtmosphere: [String] = []
+        // Por índices y despacho por byte
+        // (r199-08.5), como parchesYSD:
+        // copia y grafemas por nombre
+        // (hasta 200 000) en esta pasada.
+        for indiceNombre in limpios.indices {
+            // Como trozo (r204-08.9), como arriba.
+            let nombre = limpios[indiceNombre][...]
+            if !hayParchesAtmosphere,
+               esParcheEnConjunto(
+                   nombre[...],
+                   prefijo: "atmosphere/exefs_patches/") {
+                hayParchesAtmosphere = true
+            }
+            if nombre.utf8.contains(47)
+                && nombre.utf8.last != 47
+                && !(nombre.utf8.first == 97
+                     && nombre.hasPrefix(
+                         "atmosphere/"))
+                && nombre.utf8.first != 46
+                && !esDeCarpetaDLCSuelta(
+                    limpios[indiceNombre]) {
+                sdAtmosphere.append(String(nombre))
+            }
+        }
+        if hayParchesAtmosphere {
             var d = Disposicion(nombre: "Atmosphère",
                                 raiz: "atmosphere/")
             d.parchesExefs = true
             d.prefijoParches = "atmosphere/exefs_patches/"
             d.dlc = dlcSueltos
-            d.archivosSD = sdJuntoAtmosphere()
+            d.archivosSD = sdAtmosphere
             return d
         }
         var variosRyujinx = false
@@ -3588,29 +7019,115 @@ enum ModKits {
         // mod, como el original: con varios, elegir el
         // primero en silencio aplicaba otro mod.
         var ryujinx: [(titulo: String, mod: String)] = []
-        var ryujinxVistos: Set<String> = []
-        var ryujinxDLCConRomfs: Set<String> = []
-        for nombre in limpios where nombre.hasPrefix("mods/contents/") {
-            // Solo los tres primeros componentes, sin copiar
-            // ni partir la ruta entera de cada archivo.
-            let partes = nombre.dropFirst("mods/contents/".count)
-                .split(separator: "/", maxSplits: 3)
+        // Clave par (r157-08.9): la
+        // clave concatenada con \u{1}
+        // asignaba una cadena por
+        // nombre bajo mods/contents/
+        // (hasta 200 000) solo para el
+        // conjunto de vistos.
+        // Clave por Substring
+        // (r158-08.2): titulo/mod se
+        // copiaban a String por nombre
+        // bajo mods/contents/ (200 000)
+        // antes de saber si la pareja era
+        // nueva; solo se copia la que
+        // entra en la lista.
+        struct ClaveRyujinx: Hashable {
+            let titulo: Substring
+            let mod: Substring
+        }
+        var ryujinxVistos: Set<ClaveRyujinx> = []
+        var ryujinxDLCConRomfs: Set<ClaveRyujinx> = []
+        // esDLC memoizado por título
+        // (r160-08.4): se revalidaba y
+        // reparseaba el hex16 por nombre con
+        // romfs (200 000 del mismo DLC).
+        var dlcRyujinxVistos: [Substring: Bool] = [:]
+        func esDLCRyujinx(_ titulo: Substring) -> Bool {
+            if let visto = dlcRyujinxVistos[titulo] {
+                return visto
+            }
+            let veredicto = esDLC(titulo)
+            if dlcRyujinxVistos.count < 16384 {
+                dlcRyujinxVistos[titulo] = veredicto
+            }
+            return veredicto
+        }
+        // Por índices (r200-08.2): el for copiaba cada
+        // nombre (hasta 200 000) para juzgar su
+        // prefijo, y hasSuffix buscaba la barra final
+        // por grafemas; el byte 47 final dice lo mismo.
+        for indiceNombre in limpios.indices
+        where limpios[indiceNombre]
+            .hasPrefix("mods/contents/") {
+            // Primeros tramos sin split
+            // (r159-08.4): split asignaba el
+            // array y sus substrings por
+            // nombre bajo mods/contents/
+            // (hasta 200 000). Mismos tramos
+            // no vacíos que split, parando en
+            // el cuarto: solo mandan cuántos
+            // hay (≥2/≥3/≥4) y los tres
+            // primeros.
+            // Por bytes, como esParche
+            // (r185-08.10).
+            let restoRyujinx = limpios[indiceNombre][
+                limpios[indiceNombre].utf8.index(
+                    limpios[indiceNombre].utf8.startIndex,
+                    offsetBy: "mods/contents/"
+                        .utf8.count)...]
+            var parte0: Substring?
+            var parte1: Substring?
+            var parte2: Substring?
+            var cuentaPartes = 0
+            var inicioTramo = restoRyujinx.startIndex
+            while inicioTramo < restoRyujinx.endIndex,
+                  cuentaPartes < 4 {
+                let corteTramo = restoRyujinx[inicioTramo...]
+                    .firstIndex(of: "/")
+                    ?? restoRyujinx.endIndex
+                let tramo = restoRyujinx[
+                    inicioTramo..<corteTramo]
+                if !tramo.isEmpty {
+                    switch cuentaPartes {
+                    case 0: parte0 = tramo
+                    case 1: parte1 = tramo
+                    case 2: parte2 = tramo
+                    default: break
+                    }
+                    cuentaPartes += 1
+                }
+                if corteTramo == restoRyujinx.endIndex {
+                    break
+                }
+                inicioTramo = restoRyujinx
+                    .index(after: corteTramo)
+            }
             // Solo carpetas de mod: un archivo suelto
             // bajo el title ID (mods/contents/<title
             // ID>/README.txt) no es un segundo mod, y
             // contarlo rechazaba el único mod de verdad
             // (el original lista directorios). Es carpeta
             // si hay algo dentro o el nombre la cierra.
-            guard partes.count >= 2, esHex16(partes[0]),
-                  partes.count >= 3 || nombre.hasSuffix("/")
+            guard cuentaPartes >= 2,
+                  let tituloParte = parte0,
+                  let modParte = parte1,
+                  esHex16(tituloParte),
+                  cuentaPartes >= 3
+                      || limpios[indiceNombre]
+                          .utf8.last == 47
             else { continue }
-            let clave = String(partes[0]) + "\u{1}" + String(partes[1])
+            let clave = ClaveRyujinx(
+                titulo: tituloParte, mod: modParte)
             if ryujinxVistos.insert(clave).inserted {
-                ryujinx.append((String(partes[0]), String(partes[1])))
+                ryujinx.append((String(tituloParte),
+                                String(modParte)))
             }
-            if partes.count >= 3, partes[2] == "romfs",
-               partes.count >= 4 || nombre.hasSuffix("/"),
-               esDLC(String(partes[0])) {
+            if cuentaPartes >= 3, parte2 == "romfs",
+               cuentaPartes >= 4
+                   || limpios[indiceNombre]
+                       .utf8.last == 47,
+               esDLCRyujinx(tituloParte) {
                 ryujinxDLCConRomfs.insert(clave)
             }
         }
@@ -3619,12 +7136,34 @@ enum ModKits {
             // deEste, modsPorTitulo, deDLC y dlcs
             // las recalculaban cada uno. Hex16
             // ASCII, como arriba.
-            let ryujinxMayus = ryujinx.map {
-                mayusculasASCII($0.titulo)
+            // Mayúsculas, cuenta de este y
+            // mods por título en una pasada
+            // (r157-08.9): map, el bucle de
+            // este y el de modsPorTitulo
+            // recorrían las parejas tres
+            // veces. Mismos valores.
+            var ryujinxMayus: [String] = []
+            ryujinxMayus.reserveCapacity(ryujinx.count)
+            var deEsteCuenta = 0
+            var deEstePrimero: (titulo: String, mod: String)?
+            var modsPorTitulo: [String: Int] = [:]
+            // Por índices (r201-08.5): el for
+            // copiaba cada pareja título/mod
+            // (hasta 200 000) para leer su
+            // título; la copia solo entra si
+            // es la primera de este juego.
+            for indice in ryujinx.indices {
+                let mayus = mayusculasASCII(
+                    ryujinx[indice].titulo)
+                ryujinxMayus.append(mayus)
+                modsPorTitulo[mayus, default: 0] += 1
+                if mayus == titulo {
+                    deEsteCuenta += 1
+                    if deEstePrimero == nil {
+                        deEstePrimero = ryujinx[indice]
+                    }
+                }
             }
-            let deEste = ryujinx.indices.filter {
-                ryujinxMayus[$0] == titulo
-            }.map { ryujinx[$0] }
             // Los DLC en forma Ryujinx (mods/contents/
             // <DLC>/<mod>/romfs, addOnFolders del
             // original): solo-DLC se rechazaba como de
@@ -3638,50 +7177,78 @@ enum ModKits {
             // original solo toma el DLC con un solo mod
             // (mods.length == 1 por title ID). Varios
             // title ID de DLC con un mod cada uno sí.
-            var modsPorTitulo: [String: Int] = [:]
-            for mayus in ryujinxMayus {
-                modsPorTitulo[mayus, default: 0] += 1
+            // Sin array de índices ni clave
+            // concatenada (r157-08.9):
+            // filter retenía los índices
+            // DLC y concatenaba la clave
+            // por pareja para preguntar al
+            // conjunto; solo se usan el
+            // conjunto de títulos y el
+            // primer DLC.
+            var conjuntoDLC: Set<String> = []
+            var primeroDLCIndice: Int?
+            // Por índices (r202-08.7):
+            // enumerated copiaba cada pareja
+            // título/mod (hasta 200 000) y
+            // allSatisfy otra vez para leer
+            // su título. Mismo conjunto DLC.
+            for indice in ryujinx.indices
+            where modsPorTitulo[ryujinxMayus[indice]]
+                    == 1
+                && ryujinxDLCConRomfs.contains(
+                    ClaveRyujinx(
+                        titulo: Substring(
+                            ryujinx[indice].titulo),
+                        mod: Substring(
+                            ryujinx[indice].mod))) {
+                conjuntoDLC.insert(ryujinxMayus[indice])
+                if primeroDLCIndice == nil {
+                    primeroDLCIndice = indice
+                }
             }
-            let deDLCIndices = ryujinx.indices.filter {
-                ryujinxDLCConRomfs.contains(
-                    ryujinx[$0].titulo + "\u{1}"
-                        + ryujinx[$0].mod)
-                    && modsPorTitulo[ryujinxMayus[$0]] == 1
-            }
-            let deDLC = deDLCIndices.map { ryujinx[$0] }
-            let dlcsRyujinx = Array(Set(
-                deDLCIndices.map { ryujinxMayus[$0] }))
-                .sorted()
-            if deEste.count == 1, let unico = deEste.first {
+            let dlcsRyujinx = conjuntoDLC.sorted()
+            if deEsteCuenta == 1, let unico = deEstePrimero {
                 var d = Disposicion(
                     nombre: "Ryujinx (\(unico.mod))",
                     raiz: "mods/contents/\(unico.titulo)/\(unico.mod)/")
-                d.dlc = Array(Set(dlcsRyujinx + dlcSueltos)).sorted()
+                d.dlc = unionDLC(dlcsRyujinx)
                 d.porTitleID = true
                 rellena(&d, raiz: d.raiz)
                 return d
             }
-            if deEste.isEmpty, let primeroDLC = deDLC.first {
+            if deEsteCuenta == 0,
+               let primeroDLC = primeroDLCIndice
+                   .map({ ryujinx[$0] }) {
                 var d = Disposicion(
                     nombre: "Ryujinx (\(primeroDLC.mod))",
                     raiz: "mods/contents/\(primeroDLC.titulo)"
                         + "/\(primeroDLC.mod)/")
-                d.dlc = Array(Set(dlcsRyujinx + dlcSueltos)).sorted()
+                d.dlc = unionDLC(dlcsRyujinx)
                 d.soloDLC = true
                 d.dlcSinExefs = true
-                rellena(&d, raiz: d.raiz)
+                rellena(&d, raiz: d.raiz,
+                        juzgarParches: false)
                 d.tieneExefs = false
                 d.tieneTrucos = false
                 d.parchesExefs = false
                 return d
             }
-            if deEste.isEmpty, let primero = ryujinx.first {
+            if deEsteCuenta == 0, let primero = ryujinx.first {
                 // Solo DLC con varios mods por title ID:
                 // no es otro juego, es un paquete del que
                 // hay que elegir; el original sigue a las
                 // demás disposiciones y si no hay otra lo
                 // rechaza. Otro title ID sí es otro juego.
-                if ryujinx.allSatisfy({ esDLC($0.titulo) }) {
+                // Memoizado por título
+                // (r185-08.6): esDLC revalidaba
+                // y reparseaba el hex16 por
+                // pareja, también las ya
+                // juzgadas con romfs arriba.
+                // Mismo veredicto.
+                if !ryujinx.indices.contains(where: {
+                    !esDLCRyujinx(Substring(
+                        ryujinx[$0].titulo))
+                }) {
                     variosRyujinx = true
                 } else {
                     var d = Disposicion(nombre: "Ryujinx", raiz: "")
@@ -3690,7 +7257,7 @@ enum ModKits {
                     return d
                 }
             }
-            if deEste.count > 1 {
+            if deEsteCuenta > 1 {
                 // Varios mods de este juego: no se elige
                 // ninguno, pero una disposición de la raíz
                 // (romfs/ a secas junto a mods/) sigue
@@ -3715,12 +7282,46 @@ enum ModKits {
             let romfs = prefijo + "romfs/"
             let exefs = prefijo + "exefs/"
             let cheats = prefijo + "cheats/"
-            return limpios.contains {
-                $0.hasPrefix(romfs)
-                    || ($0.hasPrefix(exefs)
-                        && !$0.dropFirst(exefs.count).isEmpty)
-                    || ($0.hasPrefix(cheats)
-                        && !$0.dropFirst(cheats.count).isEmpty)
+            // Despacho por el byte tras el
+            // prefijo (r160-08.5): los tres
+            // hasPrefix y los dropFirst por
+            // grafemas se probaban en cada nombre
+            // (200 000) aunque el primer byte ya
+            // descartaba casi todos. «Algo tras»
+            // por bytes: el resto no vacío tras
+            // exefs//cheats/ en bytes dice lo
+            // mismo que dropFirst vacío.
+            let bytesPrefijo = prefijo.utf8.count
+            // Por índices (r200-08.3): contains copiaba
+            // cada nombre (hasta 200 000) para juzgar
+            // su prefijo; el resto sale del sitio.
+            return limpios.indices.contains {
+                indiceNombre in
+                guard limpios[indiceNombre]
+                          .hasPrefix(prefijo)
+                else { return false }
+                let resto = limpios[indiceNombre][
+                    limpios[indiceNombre].utf8.index(
+                        limpios[indiceNombre]
+                            .utf8.startIndex,
+                        offsetBy: bytesPrefijo)...]
+                switch resto.utf8.first {
+                case 114:  // r
+                    return resto.hasPrefix("romfs/")
+                case 101:  // e
+                    // «Algo tras» por prefijo
+                    // (r177-08.5): count recorría el
+                    // resto entero de la ruta por
+                    // nombre (hasta 200 000) para
+                    // mirar si pasaba del prefijo.
+                    return resto.hasPrefix("exefs/")
+                        && resto.utf8.prefix(7).count > 6
+                case 99:  // c
+                    return resto.hasPrefix("cheats/")
+                        && resto.utf8.prefix(8).count > 7
+                default:
+                    return false
+                }
             }
         }
         if raizConMod("") {
@@ -3736,22 +7337,61 @@ enum ModKits {
             // exefs_patches/ no es SD: va a la zona de
             // parches al escenificar y contarlo también
             // como SD inflaba el resumen.
-            d.archivosSD = limpios.filter { nombre in
-                !nombre.hasPrefix("romfs/")
-                    && !nombre.hasPrefix("exefs/")
-                    && !nombre.hasPrefix("cheats/")
-                    && !nombre.hasPrefix("exefs_patches/")
-                    && !nombre.hasPrefix("atmosphere/")
-                    && !esDeCarpetaDLCSuelta(nombre)
-                    // El paquete Ryujinx de varios mods
-                    // junto a la carpeta propia no es SD:
-                    // el original lo ignora al tomar la
-                    // raíz, y aquí entraba entero en la
-                    // tarjeta.
-                    && !(variosRyujinx
-                         && nombre.hasPrefix("mods/contents/"))
-                    && nombre.contains("/")
-                    && !nombre.hasSuffix("/")
+            // Por índices (r200-08.4): filter copiaba
+            // cada nombre (hasta 200 000); la copia
+            // solo entra en la SD, y la barra final
+            // se mira por el byte 47.
+            d.archivosSD = []
+            // En el sitio (r203-08.6):
+            // indices.filter+map montaban el
+            // array de índices entero (hasta
+            // 200 000) antes de la SD; la
+            // copia solo entra si es SD.
+            for indiceNombre in limpios.indices {
+                // Despacho por el primer byte
+                // (r162-08.1): los seis hasPrefix
+                // se probaban en cada nombre
+                // (hasta 200 000) aunque el
+                // primer byte ya descartaba casi
+                // todos, como raizConMod (r160).
+                // El paquete Ryujinx de varios
+                // mods junto a la carpeta propia
+                // no es SD: el original lo ignora
+                // al tomar la raíz, y aquí entraba
+                // entero en la tarjeta.
+                switch limpios[indiceNombre].utf8.first {
+                case 114:  // r
+                    if limpios[indiceNombre].hasPrefix("romfs/") {
+                        continue
+                    }
+                case 101:  // e
+                    if limpios[indiceNombre].hasPrefix("exefs/")
+                        || limpios[indiceNombre].hasPrefix(
+                            "exefs_patches/") {
+                        continue
+                    }
+                case 99:  // c
+                    if limpios[indiceNombre].hasPrefix("cheats/") {
+                        continue
+                    }
+                case 97:  // a
+                    if limpios[indiceNombre].hasPrefix("atmosphere/") {
+                        continue
+                    }
+                case 109:  // m
+                    if variosRyujinx
+                        && limpios[indiceNombre].hasPrefix(
+                            "mods/contents/") {
+                        continue
+                    }
+                default:
+                    break
+                }
+                if !esDeCarpetaDLCSuelta(limpios[indiceNombre])
+                    && limpios[indiceNombre].utf8.contains(47)
+                    && limpios[indiceNombre].utf8.last != 47 {
+                    d.archivosSD.append(limpios[indiceNombre])
+                }
             }
             d.prefijoParches = "exefs_patches/"
             // La carpeta elegida se llama como un DLC del
@@ -3775,74 +7415,163 @@ enum ModKits {
         // mod entero se rechazaba, y a secas su romfs se
         // aplicaba al juego base.
         let carpetasDLC = carpetasDLCSueltas
-        var envoltoriosSet: Set<String> = []
-        for nombre in limpios {
-            guard let corte = nombre.firstIndex(of: "/")
+        // Por Substring (r158-08.4): la
+        // primera carpeta se copiaba a
+        // String por nombre candidato
+        // (200 000 con el mismo
+        // envoltorio) para un conjunto
+        // que ya la tenía.
+        var envoltoriosSet: Set<Substring> = []
+        // Por índices (r200-08.5): el for copiaba cada
+        // nombre (hasta 200 000) para buscar su
+        // primera carpeta; los trozos salen del sitio.
+        for indiceNombre in limpios.indices {
+            guard let corte = limpios[indiceNombre]
+                      .firstIndex(of: "/")
             else { continue }
-            let resto = nombre[nombre.index(after: corte)...]
+            let resto = limpios[indiceNombre][
+                limpios[indiceNombre]
+                    .index(after: corte)...]
             // También el envoltorio de solo parches
             // (<mod>/exefs_patches/<conjunto>/<archivo>,
             // hasIps del original): sin esto, junto a
             // una carpeta SD caía en «Tarjeta SD» y el
             // parche se escenificaba como archivo SD.
-            guard resto.hasPrefix("romfs/")
-                    || (resto.hasPrefix("exefs/")
-                        && !resto.dropFirst(6).isEmpty)
-                    || (resto.hasPrefix("cheats/")
-                        && !resto.dropFirst(7).isEmpty)
+            // Despacho por el primer byte y
+            // «algo tras» por bytes (r162-08.2):
+            // los cuatro hasPrefix y los
+            // dropFirst por grafemas se probaban
+            // en cada nombre con carpeta (hasta
+            // 200 000). Tras un prefijo ASCII,
+            // resto no vacío en bytes dice lo
+            // mismo que dropFirst vacío.
+            let esEnvoltorio: Bool
+            switch resto.utf8.first {
+            case 114:  // r
+                esEnvoltorio = resto.hasPrefix("romfs/")
+            case 101:  // e
+                esEnvoltorio =
+                    (resto.hasPrefix("exefs/")
+                        && resto.utf8.prefix(7).count > 6)
                     // Prefiltro (r94): construir el
                     // prefijo concatenando por nombre
                     // que ni trae exefs_patches/.
+                    // El resto con prefijo fijo
+                    // (r157-08.10): se concatenaba
+                    // la primera carpeta por
+                    // nombre candidato solo para
+                    // recortarla dentro; el resto
+                    // tras la barra da el mismo
+                    // tramo de conjunto/archivo.
                     || (resto.hasPrefix("exefs_patches/")
                         && esParcheEnConjunto(
-                            nombre,
-                            prefijo: String(nombre[..<corte])
-                                + "/exefs_patches/"))
-            else { continue }
-            let primera = nombre[..<corte]
+                            resto,
+                            prefijo: "exefs_patches/"))
+            case 99:  // c
+                esEnvoltorio = resto.hasPrefix("cheats/")
+                    && resto.utf8.prefix(8).count > 7
+            default:
+                esEnvoltorio = false
+            }
+            guard esEnvoltorio else { continue }
+            let primera = limpios[indiceNombre][..<corte]
             guard primera != "atmosphere",
-                  // ASCII antes de subir, como en
-                  // esDeCarpetaDLCSuelta: la ligadura
-                  // «\u{FB00}» no es la carpeta DLC.
-                  !(primera.utf8.count == 16
-                      && primera.utf8.allSatisfy { $0 < 0x80 }
-                      && carpetasDLC.contains(
-                          mayusculasASCII(String(primera))))
+                  // Carpeta DLC juzgada una vez
+                  // (r159-08.1), como en los
+                  // filtros SD.
+                  !esCarpetaDLCJuzgada(primera)
             else { continue }
-            envoltoriosSet.insert(String(primera))
+            envoltoriosSet.insert(primera)
+            // Con dos ya no hay envoltorio
+            // único (r185-08.2): se seguían
+            // juzgando los hasta 200 000
+            // nombres restantes aunque
+            // abajo solo mandan cuenta==1,
+            // cuenta>1 y cuenta==0, como
+            // ya corta desenvolver. Mismo
+            // rechazo/nil.
+            if envoltoriosSet.count > 1 { break }
         }
         // ¿Cuelga de una carpeta DLC? Por el primer
         // componente, no probando cada carpeta DLC contra
         // cada nombre (miles de DLC × 200.000 nombres).
         func esDeCarpetaDLC(_ nombre: String) -> Bool {
-            guard !carpetasDLC.isEmpty,
-                  let corte = nombre.firstIndex(of: "/"),
-                  nombre[..<corte].utf8.count == 16
+            // Mismo conjunto y mismo juicio
+            // memoizado que esDeCarpetaDLCSuelta
+            // (r159-08.2): carpetasDLC es
+            // carpetasDLCSueltas. Y la misma
+            // guarda de vacío (r160-08.6).
+            // Corte por byte (r199-08.4):
+            // firstIndex buscaba la barra
+            // por grafemas en cada nombre
+            // de los filtros SD (200 000);
+            // el byte 47 solo es «/».
+            guard !carpetasDLCSueltas.isEmpty,
+                  let corte = nombre.utf8
+                      .firstIndex(of: 47)
             else { return false }
-            // ASCII antes de subir (r52), como en
-            // esDeCarpetaDLCSuelta.
-            let primera = nombre[..<corte]
-            return primera.utf8.allSatisfy { $0 < 0x80 }
-                && carpetasDLC.contains(
-                    mayusculasASCII(String(primera)))
+            return esCarpetaDLCJuzgada(nombre[..<corte])
         }
         // Exactamente un envoltorio, como el original: con
         // dos, el alfabético no es «el» mod.
-        let envoltorios = envoltoriosSet.sorted()
-        if envoltorios.count == 1, let primera = envoltorios.first {
+        // Sin ordenar (r156-08.8): solo
+        // mandan la cuenta y, si hay uno,
+        // ese; sorted ordenaba todas las
+        // carpetas candidatas por registro.
+        if envoltoriosSet.count == 1,
+           let primeraSub = envoltoriosSet.first {
+            let primera = String(primeraSub)
             var d = Disposicion(nombre: "Yuzu/Eden (\(primera))",
                                 raiz: primera + "/")
             // Lo de fuera del envoltorio con carpeta es SD,
             // como en la carpeta propia (antes se perdía).
-            d.archivosSD = limpios.filter { nombre in
-                !nombre.hasPrefix(d.raiz)
-                    && !esDeCarpetaDLC(nombre)
-                    && nombre.contains("/")
-                    && !nombre.hasSuffix("/")
-                    && !nombre.hasPrefix("exefs_patches/")
-                    && !nombre.hasPrefix("atmosphere/")
-                    && !(variosRyujinx
-                         && nombre.hasPrefix("mods/contents/"))
+            // Por índices (r200-08.6), como la
+            // carpeta propia: filter copiaba cada
+            // nombre (hasta 200 000) y hasSuffix
+            // buscaba la barra por grafemas.
+            d.archivosSD = []
+            // En el sitio (r203-08.7):
+            // indices.filter+map montaban el
+            // array de índices entero (hasta
+            // 200 000) antes de la SD; la
+            // copia solo entra si es SD.
+            for indiceNombre in limpios.indices {
+                // Guardas baratas y despacho por
+                // el primer byte (r186-08.9),
+                // como la carpeta propia
+                // (r162-08.1): los tres hasPrefix
+                // y el juicio DLC (corte y
+                // conjunto) se pagaban por
+                // nombre (hasta 200 000)
+                // también sin barra o en
+                // carpeta. Mismos archivos SD.
+                guard limpios[indiceNombre].utf8.contains(47),
+                      limpios[indiceNombre].utf8.last != 47,
+                      !limpios[indiceNombre].hasPrefix(d.raiz)
+                else { continue }
+                switch limpios[indiceNombre].utf8.first {
+                case 101:  // e
+                    if limpios[indiceNombre].hasPrefix(
+                        "exefs_patches/") {
+                        continue
+                    }
+                case 97:  // a
+                    if limpios[indiceNombre].hasPrefix(
+                        "atmosphere/") {
+                        continue
+                    }
+                case 109:  // m
+                    if variosRyujinx,
+                       limpios[indiceNombre].hasPrefix(
+                        "mods/contents/") {
+                        continue
+                    }
+                default:
+                    break
+                }
+                if !esDeCarpetaDLC(limpios[indiceNombre]) {
+                    d.archivosSD.append(limpios[indiceNombre])
+                }
             }
             d.dlc = dlcSueltos
             // Envoltorio con el title ID: nombra el
@@ -3870,7 +7599,7 @@ enum ModKits {
             }
             return d
         }
-        if envoltorios.count > 1 {
+        if envoltoriosSet.count > 1 {
             if variosRyujinx {
                 var d = Disposicion(nombre: "Ryujinx", raiz: "")
                 d.rechazo = rechazoVariosRyujinx
@@ -3881,7 +7610,7 @@ enum ModKits {
         // min() y no sorted().first (r88): solo se usa
         // la primera carpeta DLC y ordenar el conjunto
         // entero al registrar el mod sobraba.
-        if envoltorios.isEmpty, let carpetaDLC = carpetasDLC
+        if envoltoriosSet.isEmpty, let carpetaDLC = carpetasDLC
             .min() {
             var d = Disposicion(
                 nombre: "Yuzu/Eden (\(carpetaDLC))",
@@ -3889,16 +7618,47 @@ enum ModKits {
             d.dlc = dlcSueltos
             d.soloDLC = true
             d.dlcSinExefs = true
-            d.archivosSD = limpios.filter { nombre in
-                !esDeCarpetaDLC(nombre)
-                    && nombre.contains("/")
-                    && !nombre.hasSuffix("/")
-                    && !nombre.hasPrefix("exefs_patches/")
-                    && !nombre.hasPrefix("atmosphere/")
-                    && !(variosRyujinx
-                         && nombre.hasPrefix("mods/contents/"))
+            // Por índices (r200-08.7), como arriba.
+            d.archivosSD = []
+            // En el sitio (r203-08.8):
+            // indices.filter+map montaban el
+            // array de índices entero (hasta
+            // 200 000) antes de la SD; la
+            // copia solo entra si es SD.
+            for indiceNombre in limpios.indices {
+                // Gemelo de arriba (r186-08.9):
+                // guardas baratas y despacho por
+                // el primer byte, juicio DLC al
+                // final. Mismos archivos SD.
+                guard limpios[indiceNombre].utf8.contains(47),
+                      limpios[indiceNombre].utf8.last != 47
+                else { continue }
+                switch limpios[indiceNombre].utf8.first {
+                case 101:  // e
+                    if limpios[indiceNombre].hasPrefix(
+                        "exefs_patches/") {
+                        continue
+                    }
+                case 97:  // a
+                    if limpios[indiceNombre].hasPrefix(
+                        "atmosphere/") {
+                        continue
+                    }
+                case 109:  // m
+                    if variosRyujinx,
+                       limpios[indiceNombre].hasPrefix(
+                        "mods/contents/") {
+                        continue
+                    }
+                default:
+                    break
+                }
+                if !esDeCarpetaDLC(limpios[indiceNombre]) {
+                    d.archivosSD.append(limpios[indiceNombre])
+                }
             }
-            rellena(&d, raiz: d.raiz)
+            rellena(&d, raiz: d.raiz,
+                    juzgarParches: false)
             d.tieneExefs = false
             d.tieneTrucos = false
             d.parchesExefs = false
@@ -3907,21 +7667,46 @@ enum ModKits {
         // Solo exefs_patches/ en la raíz (parche suelto en
         // su carpeta): caía en «Tarjeta SD» sin decir que
         // trae código.
-        if limpios.contains(where: {
-            esParcheEnConjunto($0, prefijo: "exefs_patches/")
-        }) {
+        // Parches y SD en una pasada
+        // (r185-08.5), como arriba:
+        // contains + filter recorrían
+        // dos veces los hasta 200 000
+        // nombres. Mismo veredicto y
+        // misma SD en orden.
+        var hayParchesRaiz = false
+        var sdParchesRaiz: [String] = []
+        // Por índices (r200-08.8): el for copiaba cada
+        // nombre (hasta 200 000) y hasSuffix buscaba
+        // la barra final por grafemas; la copia solo
+        // entra en la SD y el byte 47 final manda.
+        for indiceNombre in limpios.indices {
+            if !hayParchesRaiz,
+               esParcheEnConjunto(
+                   limpios[indiceNombre][...],
+                   prefijo: "exefs_patches/") {
+                hayParchesRaiz = true
+            }
+            if !limpios[indiceNombre]
+                    .hasPrefix("exefs_patches/")
+                && !limpios[indiceNombre]
+                    .hasPrefix("atmosphere/")
+                && !esDeCarpetaDLCSuelta(
+                    limpios[indiceNombre])
+                && !(variosRyujinx
+                     && limpios[indiceNombre]
+                         .hasPrefix("mods/contents/"))
+                && limpios[indiceNombre].utf8.contains(47)
+                && limpios[indiceNombre]
+                    .utf8.last != 47 {
+                sdParchesRaiz.append(limpios[indiceNombre])
+            }
+        }
+        if hayParchesRaiz {
             var d = Disposicion(nombre: "Parches exefs", raiz: "")
             d.parchesExefs = true
             d.prefijoParches = "exefs_patches/"
             d.dlc = dlcSueltos
-            d.archivosSD = limpios.filter {
-                !$0.hasPrefix("exefs_patches/")
-                    && !$0.hasPrefix("atmosphere/")
-                    && !esDeCarpetaDLCSuelta($0)
-                    && !(variosRyujinx
-                         && $0.hasPrefix("mods/contents/"))
-                    && $0.contains("/") && !$0.hasSuffix("/")
-            }
+            d.archivosSD = sdParchesRaiz
             return d
         }
         if variosRyujinx {
@@ -3934,9 +7719,22 @@ enum ModKits {
         // original la salta): un parche suelto o hondo
         // bajo atmosphere/exefs_patches/ entraba como
         // archivo SD y se servía en la tarjeta.
-        let conCarpeta = limpios.filter {
-            $0.contains("/") && !$0.hasSuffix("/")
-                && !$0.hasPrefix("atmosphere/")
+        // Por índices (r200-08.9): filter copiaba cada
+        // nombre (hasta 200 000) y hasSuffix buscaba
+        // la barra por grafemas; la copia solo entra
+        // en la SD y el byte 47 final manda.
+        // En el sitio (r203-08.9):
+        // indices.filter+map montaban el
+        // array de índices entero (hasta
+        // 200 000) antes de la SD; la
+        // copia solo entra si es SD.
+        var conCarpeta: [String] = []
+        for indiceNombre in limpios.indices
+        where limpios[indiceNombre].utf8.contains(47)
+            && limpios[indiceNombre].utf8.last != 47
+            && !limpios[indiceNombre]
+                .hasPrefix("atmosphere/") {
+            conCarpeta.append(limpios[indiceNombre])
         }
         if !conCarpeta.isEmpty {
             var d = Disposicion(nombre: "Tarjeta SD", raiz: "")
@@ -3948,13 +7746,17 @@ enum ModKits {
         // es un parche suelto: se registraba como
         // «Parche» y al escenificar no entraba en
         // ninguna zona.
-        if limpios.contains(where: {
+        // Por índices (r200-08.9): contains copiaba
+        // cada nombre (hasta 200 000) para juzgar
+        // prefijo y sufijo.
+        if limpios.indices.contains(where: {
             // Sufijo por la cola (r94), no plegar
             // cada nombre entero.
-            !$0.hasPrefix("atmosphere/")
+            !limpios[$0].hasPrefix("atmosphere/")
                 && algunSufijoPlegadoAPFS(
-                    $0, [".ips", ".ips32", ".pchtxt",
-                         ".mncf"])
+                    limpios[$0],
+                    [".ips", ".ips32", ".pchtxt",
+                     ".mncf"])
         }) {
             var d = Disposicion(nombre: "Parche", raiz: "")
             d.parchesExefs = true
@@ -3969,7 +7771,20 @@ enum ModKits {
         // del juego y va por el overlay como datos. Se
         // mira sobre los nombres ya canonicalizados, sin
         // distinguir mayúsculas.
-        let codigoEnRomfs = limpios.contains { nombre in
+        // Perezoso (r157-08.5): se
+        // escaneaban los 200 000 nombres
+        // buscando skyline/.nro antes de
+        // detectar, también cuando la
+        // disposición salía nil y el
+        // desenvolver tampoco daba nada:
+        // nadie miraba el resultado.
+        func codigoEnRomfs() -> Bool {
+        // Por índices y barra por byte 47
+        // (r201-08.6): contains copiaba
+        // cada nombre (hasta 200 000) para
+        // el prefiltro y el corte de tramo
+        // buscaba la barra por grafemas.
+        limpios.indices.contains { indiceNombre in
             // Sin copiar en minúsculas los hasta 200.000
             // nombres de un mod sin plugins: solo se parte
             // el que nombra skyline y un .nro.
@@ -3980,19 +7795,84 @@ enum ModKits {
             // range(caseInsensitive) ICU por nombre.
             // «yline» y no «skyline»: «ſkyline» y
             // «sKyline» lo contienen en crudo.
-            guard contieneASCII(nombre, "yline"),
-                  contieneASCII(nombre, ".nro")
+            guard contieneYlineYNro(limpios[indiceNombre])
             else { return false }
-            let partes = plegadoAPFS(nombre)
-                .split(separator: "/")
-            guard let i = partes.firstIndex(of: "romfs"),
-                  i + 3 < partes.count else { return false }
-            return partes[i + 1] == "skyline"
-                && partes[i + 2] == "plugins"
-                && (partes.last?.hasSuffix(".nro") ?? false)
+            // Sin plegar el nombre entero ni
+            // partirlo (r160-08.7): cada candidato
+            // con «yline» y «.nro» (hasta 200 000
+            // artesanales) pagaba el plegado ICU
+            // de la ruta y el array de tramos.
+            // Mismo veredicto que el split del
+            // plegado: tramos no vacíos, el primer
+            // «romfs» manda, los dos siguientes
+            // skyline/plugins, al menos un tramo
+            // más tras plugins y el último acaba
+            // en «.nro». Solo se pliega el tramo
+            // que puede casar (≤15 bytes, como
+            // «exefs_patches» en limpios; «plugins»
+            // con ſ son 8).
+            var estado = 0  // 0 busca romfs, 1 skyline,
+                            // 2 plugins, 3 tras plugins
+            var trasPlugins = 0
+            var ultimoEsNro = false
+            var inicioParte = limpios[indiceNombre].startIndex
+            while inicioParte
+                < limpios[indiceNombre].endIndex {
+                let corteParte = limpios[indiceNombre]
+                    .utf8[inicioParte...]
+                    .firstIndex(of: 47)
+                    ?? limpios[indiceNombre].endIndex
+                let parte = limpios[indiceNombre][
+                    inicioParte..<corteParte]
+                inicioParte = corteParte
+                    < limpios[indiceNombre].endIndex
+                    ? limpios[indiceNombre].utf8
+                        .index(after: corteParte)
+                    : limpios[indiceNombre].endIndex
+                if parte.isEmpty { continue }
+                ultimoEsNro =
+                    sufijoPlegadoAPFS(parte, ".nro")
+                // Sin copiar/plegar el ya minúscula
+                // ASCII (r178-08.2), como en limpios.
+                func esEstructural(
+                    _ literal: String) -> Bool {
+                    parte.utf8.prefix(16).count <= 15
+                        && (parte.utf8.allSatisfy({
+                                $0 < 128
+                                    && !(65...90).contains($0)
+                            })
+                            ? parte == literal
+                            : plegadoAPFS(String(parte))
+                                == literal)
+                }
+                switch estado {
+                case 0:
+                    // Topes por prefijo (r177-08.3),
+                    // como en limpios.
+                    if esEstructural("romfs") {
+                        estado = 1
+                    }
+                case 1:
+                    estado = esEstructural("skyline")
+                        ? 2 : 4
+                case 2:
+                    estado = esEstructural("plugins")
+                        ? 3 : 4
+                case 3:
+                    trasPlugins += 1
+                default:
+                    break
+                }
+                if estado == 4 { return false }
+            }
+            return estado == 3 && trasPlugins >= 1
+                && ultimoEsNro
+        }
         }
         var exterior = detectar(limpios)
-        exterior?.codigoEnRomfs = codigoEnRomfs
+        if exterior != nil {
+            exterior?.codigoEnRomfs = codigoEnRomfs()
+        }
         if let d = exterior, d.nombre != "Tarjeta SD" {
             return d
         }
@@ -4009,24 +7889,60 @@ enum ModKits {
         // hilo principal. Ocho envoltorios ya es de sobra
         // para una descarga desempaquetada de más.
         guard profundidad < 8 else { return exterior }
-        var carpetas: Set<String> = []
-        for nombre in limpios {
-            guard let corte = nombre.firstIndex(of: "/")
+        // Por Substring (r158-08.4), como
+        // los envoltorios: con una sola
+        // carpeta se copiaba su nombre
+        // por cada uno de los 200 000.
+        var carpetas: Set<Substring> = []
+        // Por índices y barra/punto por
+        // byte (r201-08.7): el for copiaba
+        // cada nombre (hasta 200 000) y
+        // firstIndex/hasPrefix buscaban
+        // por grafemas; la primera carpeta
+        // sale del sitio. Vacía entra,
+        // como con hasPrefix.
+        for indiceNombre in limpios.indices {
+            guard let corte = limpios[indiceNombre]
+                    .utf8.firstIndex(of: 47)
             else { continue }
-            let primera = nombre[..<corte]
-            if !primera.hasPrefix(".") {
-                carpetas.insert(String(primera))
+            let primera = limpios[indiceNombre][..<corte]
+            if primera.utf8.first != 46 {
+                carpetas.insert(primera)
                 // Con dos ya no hay envoltorio único: no
                 // hace falta contar las demás carpetas de
                 // un mod de 200.000 nombres.
                 if carpetas.count > 1 { return exterior }
             }
         }
-        guard carpetas.count == 1, let envoltorio = carpetas.first
+        guard carpetas.count == 1,
+              let envoltorioSub = carpetas.first
         else { return exterior }
+        let envoltorio = String(envoltorioSub)
         let prefijo = envoltorio + "/"
-        let dentro = limpios.filter { $0.hasPrefix(prefijo) }
-            .map { String($0.dropFirst(prefijo.count)) }
+        // Una pasada (r156-08.3): filter
+        // retenía los nombres con prefijo
+        // (hasta 200 000) y map los
+        // recorría otra vez al desenvolver.
+        var dentro: [String] = []
+        dentro.reserveCapacity(limpios.count)
+        // Por índices (r201-08.8): el for
+        // copiaba cada nombre (hasta
+        // 200 000) para juzgar su prefijo;
+        // el resto sale del sitio.
+        for indiceNombre in limpios.indices
+        where limpios[indiceNombre]
+            .hasPrefix(prefijo) {
+            // Por bytes (r185-08.10): una
+            // marca combinante tras la
+            // barra se comía el primer
+            // grafema de dentro.
+            dentro.append(String(
+                limpios[indiceNombre][
+                    limpios[indiceNombre].utf8.index(
+                        limpios[indiceNombre]
+                            .utf8.startIndex,
+                        offsetBy: prefijo.utf8.count)...]))
+        }
         // El nombre elegido viaja al desenvolver: un
         // <DLC>.zip con doble envoltorio
         // (Descarga/MiMod/romfs/…) perdía su nombre en la
@@ -4040,7 +7956,14 @@ enum ModKits {
             // Hex16 en los dos lados, como en detectar
             // (addOnIndex del original, r54).
             func esHex16(_ texto: String) -> Bool {
-                texto.utf8.count == 16 && texto.utf8.allSatisfy {
+                // Tope por prefijo (r178-08.4):
+                // count recorría entero el
+                // envoltorio/título (hasta 1 KiB)
+                // para exigir 16, y el envoltorio
+                // DLC se subía con uppercased()
+                // también ya en mayúsculas.
+                texto.utf8.prefix(17).count == 16
+                    && texto.utf8.allSatisfy {
                     ($0 >= 48 && $0 <= 57)
                         || ($0 >= 65 && $0 <= 70)
                         || ($0 >= 97 && $0 <= 102)
@@ -4055,7 +7978,7 @@ enum ModKits {
                 && (v & 0xFFF) != 0
         }
         let nombreDentro = esDLC(envoltorio)
-            ? envoltorio.uppercased() : nombreElegido
+            ? mayusculasASCII(envoltorio) : nombreElegido
         guard var d = disposicion(nombres: dentro,
                                   titleID: titleID,
                                   nombreElegido: nombreDentro,
@@ -4063,11 +7986,21 @@ enum ModKits {
               d.nombre != "Tarjeta SD" else {
             return exterior
         }
-        d.codigoEnRomfs = d.codigoEnRomfs || codigoEnRomfs
+        d.codigoEnRomfs = d.codigoEnRomfs || codigoEnRomfs()
         d.raiz = prefijo + d.raiz
-        d.archivosSD = d.archivosSD.map { prefijo + $0 }
+        // En el sitio (r202-08.8): map
+        // copiaba cada nombre SD y de
+        // parche (hasta 200 000) y montaba
+        // otro array al desenvolver.
+        for indice in d.archivosSD.indices {
+            d.archivosSD[indice] =
+                prefijo + d.archivosSD[indice]
+        }
         d.prefijoSD = prefijo + d.prefijoSD
-        d.prefijoParches = d.prefijoParches.map { prefijo + $0 }
+        for indice in d.prefijoParches.indices {
+            d.prefijoParches[indice] =
+                prefijo + d.prefijoParches[indice]
+        }
         return d
     }
 
@@ -4272,6 +8205,16 @@ enum ModKits {
             let banderas: Int
         }
         var pedidas: [(nombre: String, pedida: Pedida)] = []
+        // Solo se decodifica lo que puede
+        // casar (r161-08.1): cada nombre del
+        // central (hasta 200 000) se
+        // decodificaba a String y se hasheaba
+        // contra un conjunto de pocos pedidos
+        // (main.npdm/.pchtxt); una longitud en
+        // bytes que ningún pedido tiene no
+        // puede ser ninguno.
+        let largosPedidos = Set(
+            nombres.map { $0.utf8.count })
         var en = 0
         for _ in 0..<entradas {
             guard en + 46 <= central.count,
@@ -4284,7 +8227,8 @@ enum ModKits {
                   en + 46 + largoNombre + largoExtra
                       + largoComentario <= central.count
             else { return ([:], false) }
-            if let nombre = String(
+            if largosPedidos.contains(largoNombre),
+               let nombre = String(
                 bytes: central[(central.startIndex + en + 46)
                     ..<(central.startIndex + en + 46
                         + largoNombre)],
@@ -4309,15 +8253,44 @@ enum ModKits {
         // al tope, porque el contador solo subía al pasar
         // (r62). El zip artesanal pesa unos 12 MiB.
         var bytesIntentados = 0
+        // Y pedidas intentadas (r147-08.1): el
+        // presupuesto cobraba bytes, no entradas,
+        // y 200.000 variantes del nombre pedido
+        // con coste 0/1 hacían tres seek+lectura
+        // cada una (600.000) y retenían 200.000
+        // Data en salida, en el hilo principal al
+        // registrar, sin acercarse al tope de
+        // bytes. 8.192 variantes legibles ya es
+        // de sobra para main.npdm/.pchtxt; pasado
+        // eso, incompleto como con los bytes.
+        var pedidasIntentadas = 0
         var incompleto = false
-        for (nombre, pedida) in pedidas {
+        // Por índices (r204-08.4): el for
+        // copiaba la tupla nombre/pedida
+        // de cada variante (hasta
+        // 200 000) también de las que
+        // pasan del tope y se descartan
+        // sin leer; ese juicio va en el
+        // sitio y la ligadura solo entra
+        // si la pedida sigue. Mismo
+        // orden y mismo incompleto.
+        for indicePedida in pedidas.indices {
             // Cifrada, método que no se lee, o tamaños
             // fuera del tope (el comprimido de un
             // deflate legítimo de ≤1 MiB no pasa del
             // tope más un margen pequeño): no dice nada.
+            // Pedida que pasa del tope de lectura
+            // (r108, 05-9): incompleto, no saltada
+            // como si no existiera.
+            if pedidas[indicePedida].1.descomprimido
+                > maximo {
+                incompleto = true
+                continue
+            }
+            let nombre = pedidas[indicePedida].0
+            let pedida = pedidas[indicePedida].1
             guard pedida.banderas & 0x01 == 0,
                   pedida.metodo == 0 || pedida.metodo == 8,
-                  pedida.descomprimido <= maximo,
                   pedida.comprimido <= maximo + (64 << 10),
                   pedida.desplazamiento + 30 <= centralEn
             else { continue }
@@ -4339,6 +8312,11 @@ enum ModKits {
                 continue
             }
             bytesIntentados += coste
+            pedidasIntentadas += 1
+            guard pedidasIntentadas <= 8192 else {
+                incompleto = true
+                continue
+            }
             guard let local = leer(
                       UInt64(pedida.desplazamiento), 30),
                   u32(local, 0) == 0x0403_4B50,
@@ -4588,61 +8566,140 @@ enum ModKits {
         // tope y mataba la app al leerlo. Cada local tiene
         // que ser la entrada del central que dice, en orden,
         // sin huecos ni entradas de más antes del central.
-        var cursor = 0
+        // r205 (05-3, imprescindible): cursor ya
+        // estaba declarado arriba en el mismo ambito
+        // (busqueda del fin del zip); redeclararlo no
+        // compilaba. Se reutiliza, mismo recorrido.
+        cursor = 0
         // El central no tiene por qué venir en orden de
         // archivo; las locales sí van una tras otra.
         // En sitio, sin copia ordenada (r95).
         centrales.sort {
             $0.desplazamiento < $1.desplazamiento
         }
-        for central in centrales {
-            guard cursor == central.desplazamiento,
+        // Por índices (r204-08.5): el for
+        // copiaba cada Central (hasta
+        // cientos de miles de entradas
+        // mínimas) para leer sus campos;
+        // se leen en el sitio. Mismo
+        // juicio y mismo cursor.
+        for indiceCentral in centrales.indices {
+            guard cursor == centrales[indiceCentral]
+                    .desplazamiento,
                   cursor + 30 <= centralEn,
                   u32(cursor) == 0x0403_4B50,
                   (u16(cursor + 6) & 0x08)
-                      == (central.banderas & 0x08),
+                      == (centrales[indiceCentral].banderas & 0x08),
                   u16(cursor + 6) & 0x01 == 0,
-                  u16(cursor + 8) == central.metodo
+                  u16(cursor + 8) == centrales[indiceCentral].metodo
             else { return false }
             let nombreLargo = u16(cursor + 26)
             let extraLargo = u16(cursor + 28)
             let inicioDatos = cursor + 30 + nombreLargo + extraLargo
             guard inicioDatos <= centralEn,
-                  nombreLargo == central.nombreLargo,
+                  nombreLargo == centrales[indiceCentral].nombreLargo,
                   b[(b.startIndex + cursor + 30)
                     ..<(b.startIndex + cursor + 30
                         + nombreLargo)]
                       == b[(b.startIndex
-                            + central.nombreEn)
+                            + centrales[indiceCentral].nombreEn)
                            ..<(b.startIndex
-                               + central.nombreEn
+                               + centrales[indiceCentral].nombreEn
                                + nombreLargo)]
             else { return false }
             // Con descriptor (bit 3) los tamaños locales van a
             // cero y mandan los del central; sin él tienen que
             // coincidir con el central.
-            if central.banderas & 0x08 == 0 {
-                guard u32(cursor + 14) == central.crc,
-                      u32(cursor + 18) == central.comprimido,
-                      u32(cursor + 22) == central.descomprimido
+            if centrales[indiceCentral].banderas & 0x08 == 0 {
+                guard u32(cursor + 14) == centrales[indiceCentral].crc,
+                      u32(cursor + 18) == centrales[indiceCentral].comprimido,
+                      u32(cursor + 22) == centrales[indiceCentral].descomprimido
                 else { return false }
             }
-            cursor = inicioDatos + central.comprimido
+            cursor = inicioDatos + centrales[indiceCentral].comprimido
             guard cursor <= centralEn else { return false }
-            if central.banderas & 0x08 != 0 {
+            if centrales[indiceCentral].banderas & 0x08 != 0 {
                 if cursor + 4 <= centralEn,
                    u32(cursor) == 0x0807_4B50 {
                     cursor += 4
                 }
                 guard cursor + 12 <= centralEn,
-                      u32(cursor) == central.crc,
-                      u32(cursor + 4) == central.comprimido,
-                      u32(cursor + 8) == central.descomprimido
+                      u32(cursor) == centrales[indiceCentral].crc,
+                      u32(cursor + 4) == centrales[indiceCentral].comprimido,
+                      u32(cursor + 8) == centrales[indiceCentral].descomprimido
                 else { return false }
                 cursor += 12
             }
         }
         guard cursor == centralEn else { return false }
         return true
+    }
+
+    /// Total descomprimido que declara el
+    /// directorio central (r243-08.1), para el
+    /// preflight de disco al instalar: el
+    /// chequeo de r104 exigía el doble del
+    /// .pnk comprimido, pero la expansión
+    /// temporal puede descomprimir hasta
+    /// 256 MiB desde un kit de pocos MiB y el
+    /// disco se llenaba a mitad de desempaquetar
+    /// con el genérico del verificador. Solo
+    /// estima: nil (ZIP64, central ilegible,
+    /// más entradas o total que el tope) deja
+    /// el chequeo de siempre, y el tamaño real
+    /// lo sigue juzgando el instalador.
+    static func totalDescomprimidoDeclaradoEnZip(
+        _ datos: Data, maximo: Int,
+        maximoEntradas: Int = 4096) -> Int? {
+        let b = datos
+        func u16(_ en: Int) -> Int {
+            Int(b[b.startIndex + en])
+                | Int(b[b.startIndex + en + 1]) << 8
+        }
+        func u32(_ en: Int) -> Int {
+            Int(b[b.startIndex + en])
+                | Int(b[b.startIndex + en + 1]) << 8
+                | Int(b[b.startIndex + en + 2]) << 16
+                | Int(b[b.startIndex + en + 3]) << 24
+        }
+        guard b.count >= 22 else { return nil }
+        var fin: Int?
+        var cursor = b.count - 22
+        let desde = max(0, b.count - 22 - 65535)
+        while cursor >= desde {
+            if u32(cursor) == 0x0605_4B50,
+               cursor + 22 + u16(cursor + 20) == b.count {
+                fin = cursor
+                break
+            }
+            cursor -= 1
+        }
+        guard let fin else { return nil }
+        let entradas = u16(fin + 10)
+        guard entradas > 0,
+              entradas <= maximoEntradas,
+              u16(fin + 4) == 0, u16(fin + 6) == 0,
+              u16(fin + 8) == entradas,
+              u32(fin + 12) != 0xFFFF_FFFF,
+              u32(fin + 16) != 0xFFFF_FFFF
+        else { return nil }
+        let centralEn = u32(fin + 16)
+        guard centralEn + u32(fin + 12) == fin
+        else { return nil }
+        var en = centralEn
+        var total = 0
+        for _ in 0..<entradas {
+            guard en + 46 <= fin,
+                  u32(en) == 0x0201_4B50,
+                  u32(en + 24) != 0xFFFF_FFFF
+            else { return nil }
+            total += u32(en + 24)
+            guard total <= maximo else { return nil }
+            en += 46 + u16(en + 28) + u16(en + 30)
+                + u16(en + 32)
+            guard en <= fin else { return nil }
+        }
+        guard en == fin else { return nil }
+        return total
     }
 }

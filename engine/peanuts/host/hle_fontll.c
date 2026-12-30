@@ -17,12 +17,22 @@
 //     engines, on Horizon. The host's core number for a thread that may run on several cores is one core of its mask, so they can still share an engine here.
 #include "hle.h"
 #include <pthread.h>
+#include <stdatomic.h>   /* r156 (04-9) */
 #include <time.h>
 
 #define FONT_ENG_SLOTS 64
-typedef struct { void *self; uint64_t owner; int inside, waiters, dead; } font_eng_t;   // dead: Finalize ran while waiters queued (r85)   // owner: a guest thread's ID (dm_thread_id_self), a host thread's FONT_HOST_ID; 0 = free
-static font_eng_t font_eng[FONT_ENG_SLOTS];
-static int font_eng_n;
+typedef struct { void *self; uint64_t owner; int inside, inside_over, waiters, dead; } font_eng_t;   /* r127 (04-7): inside_over, ver font_enter */   // dead: Finalize ran while waiters queued (r85)   // owner: a guest thread's ID (dm_thread_id_self), a host thread's FONT_HOST_ID; 0 = free
+/* r128 (04-7): la tabla era fija de 64: al pasar de 64 motores vivos
+ * (o tombstones sin liberar) font_enter devolvia NULL y FONT_CALL
+ * ejecutaba el original sin exclusion, en silencio salvo una linea
+ * roja la primera vez: volvia la carrera que el archivo existe para
+ * evitar. Bloques de 64 que crecen sin mover los slots ya dados
+ * (waiters y llamadas dentro guardan el puntero al slot), tombstones
+ * sin waiters/inside/owner reciclables, y techo alto (4096 motores)
+ * pasado el cual FONT_CALL ya no ejecuta sin exclusion. */
+#define FONT_ENG_BLOCKS_MAX 64   // 64 bloques x 64 = 4096 motores
+typedef struct font_block { font_eng_t e[FONT_ENG_SLOTS]; struct font_block *next; } font_block;
+static font_block *font_blocks; static int font_nblocks;
 static pthread_mutex_t font_eng_mu = PTHREAD_MUTEX_INITIALIZER;   // lock order: an HLE call's own mutex, then font_eng_mu, then hle_thread.c's G
 static pthread_cond_t font_eng_cv;     // made in font_attach: on Android for CLOCK_MONOTONIC, as hle_thread.c's waits (Android's wall clock is set while a game runs)
 #define FONT_CLOCK CLOCK_MONOTONIC
@@ -36,8 +46,8 @@ static __thread int font_eng_waiting;    // this thread enters its wait in font_
 // Holding font_eng_mu: the engines me owns and is not inside go back
 static void font_release_locked(uint64_t me) {
     int still = 0, woke = 0;
-    for (int i = 0; i < font_eng_n; i++) {
-        font_eng_t *e = &font_eng[i];
+    for (font_block *b = font_blocks; b; b = b->next) for (int i = 0; i < FONT_ENG_SLOTS; i++) {
+        font_eng_t *e = &b->e[i];
         if (!e->self || e->owner != me) continue;
         if (e->inside) { still = 1; continue; }   // an engine call that itself makes an SVC (an allocator's mutex) keeps its engine
         e->owner = 0; woke |= e->waiters;
@@ -52,15 +62,35 @@ static void font_release_self(void) {
     if (!me) { dm_core_excl_held = 0; return; }
     pthread_mutex_lock(&font_eng_mu); font_release_locked(me); pthread_mutex_unlock(&font_eng_mu);
 }
-static font_eng_t *font_slot(void *self) {   // holding font_eng_mu; NULL when the table is full
+static __thread font_eng_t *font_slot_cache; static __thread void *font_slot_cache_self;   /* r176 (04-4) */
+static font_eng_t *font_slot(void *self) {   // holding font_eng_mu; NULL only past FONT_ENG_BLOCKS_MAX blocks (r128 04-7)
     if (!self) return NULL;   // a NULL engine would match every empty slot
+    /* r176 (04-4): el escaneo lineal de todos los bloques (hasta
+     * 4096 slots) corria bajo font_eng_mu en cada llamada de motor
+     * (por glifo): con muchos motores era cuadratico y serializaba
+     * a los demas hilos tras el escaneo. El ultimo slot de este
+     * hilo, validado bajo el mismo lock (self sigue casando y el
+     * slot no fue reciclado para otro motor: si lo fue, self no
+     * casa y se escanea como antes). */
+    if (font_slot_cache && font_slot_cache_self == self && font_slot_cache->self == self) return font_slot_cache;
     font_eng_t *free_slot = NULL;
-    for (int i = 0; i < font_eng_n; i++) {
-        if (font_eng[i].self == self) return &font_eng[i];
-        if (!font_eng[i].self && !free_slot) free_slot = &font_eng[i];
+    for (font_block *b = font_blocks; b; b = b->next) for (int i = 0; i < FONT_ENG_SLOTS; i++) {
+        font_eng_t *e = &b->e[i];
+        if (e->self == self) { font_slot_cache = e; font_slot_cache_self = self; return e; }   /* tambien dead: serializa con sus waiters (r85); r176 (04-4) */
+        /* r128 (04-7): un tombstone sin waiters, sin llamada dentro y
+         * sin owner se recicla (nadie guarda ya su puntero en uso);
+         * uno vivo con el mismo self manda sobre el reciclaje. */
+        if (!free_slot && (!e->self || (e->dead && !e->waiters && !e->inside && !e->inside_over && !e->owner))) free_slot = e;
     }
-    if (!free_slot && font_eng_n < FONT_ENG_SLOTS) free_slot = &font_eng[font_eng_n++];
-    if (free_slot) *free_slot = (font_eng_t){.self = self};
+    if (!free_slot) {
+        if (font_nblocks >= FONT_ENG_BLOCKS_MAX) return NULL;
+        font_block *b = calloc(1, sizeof *b);
+        if (!b) return NULL;
+        b->next = font_blocks; font_blocks = b; font_nblocks++;
+        free_slot = &b->e[0];
+    }
+    *free_slot = (font_eng_t){.self = self};
+    font_slot_cache = free_slot; font_slot_cache_self = self;   /* r176 (04-4) */
     return free_slot;
 }
 static font_eng_t *font_enter(void *self, const char *what) {
@@ -68,7 +98,10 @@ static font_eng_t *font_enter(void *self, const char *what) {
     pthread_mutex_lock(&font_eng_mu);
     font_eng_t *e = font_slot(self);
     if (!e) {
-        static int said; if (self && !said++) LOG("[RED] more than %d font engines: engine %p is used without the exclusion of a core (hle_fontll.c)", FONT_ENG_SLOTS, self);
+        /* r128 (04-7): pasado el techo se dice por motor y con cuenta,
+         * no una vez; FONT_CALL no ejecuta sin exclusion. */
+        static unsigned full_n; unsigned fn = ++full_n;
+        if (self && fn <= 8) LOG("[RED] more than %d font engines: engine %p gets no core exclusion (hle_fontll.c, %u such calls)", FONT_ENG_SLOTS * FONT_ENG_BLOCKS_MAX, self, fn);   /* r156 (04-9): log por llamada con la tabla llena */
         pthread_mutex_unlock(&font_eng_mu); return NULL;
     }
     while (e->owner && e->owner != me) {
@@ -97,7 +130,11 @@ static font_eng_t *font_enter(void *self, const char *what) {
         pthread_mutex_unlock(&font_eng_mu); dm_thread_native_wait(0); pthread_mutex_lock(&font_eng_mu);
         e->waiters--;
     }
-    e->owner = me; if (e->inside < 1000000) e->inside++;
+    /* r127 (04-7): inside dejaba de contar a 1.000.000 pero leave
+     * decrementaba igual: recursion mas profunda soltaba la exclusion
+     * con llamadas aun dentro. El exceso cuenta en inside_over y leave
+     * lo respeta antes de tocar inside. */
+    e->owner = me; if (e->inside < 1000000) e->inside++; else e->inside_over++;
     if (!(me >> 63)) dm_core_excl_held = 1;
     pthread_mutex_unlock(&font_eng_mu);
     return e;
@@ -105,6 +142,7 @@ static font_eng_t *font_enter(void *self, const char *what) {
 static void font_leave(font_eng_t *e, int finalized) {
     if (!e) return;
     pthread_mutex_lock(&font_eng_mu);
+    if (e->inside_over > 0) { e->inside_over--; pthread_mutex_unlock(&font_eng_mu); return; }   /* r127 (04-7) */
     if (e->inside > 0 && !--e->inside) {
         if (e->waiters) {
             // r85: Finalize with waiters queued kept self/owner forever: the
@@ -126,12 +164,16 @@ __attribute__((constructor)) static void font_attach(void) {
     dm_fontll_enter = font_enter_load; dm_fontll_leave = font_leave_load; dm_core_excl_release = font_release_self;
 }
 
+__attribute__((weak)) void dm_font_work_release(void *self);   // hle_sdk16.c: the engine's host work-buffer slot goes back at Finalize (r104 frente 04 #9)
 typedef uint64_t (*font_fn_t)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static font_fn_t font_orig(font_fn_t *cache, const char *mangled) {
     font_fn_t f = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     if (!f) {
-        if (!(f = (font_fn_t)guest_sym(mangled))) die("%s not found in the guest", mangled);
-        __atomic_store_n(cache, f, __ATOMIC_RELEASE);
+        if (!(f = (font_fn_t)guest_sym(mangled))) { static _Atomic int said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (04-5): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] fontll: %s not found in the guest: call refused", mangled); return NULL; }   /* r156 (04-9): die() alcanzable por llamada guest si el SDK no trae el simbolo */
+        /* r120 (04-5): dos primeros usos a la vez guardaban el mismo
+         * puntero con store pelado; CAS y quedarse con el publicado. */
+        font_fn_t expect = NULL;
+        if (!__atomic_compare_exchange_n(cache, &expect, f, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) f = expect;
     }
     return f;
 }
@@ -141,9 +183,20 @@ static font_fn_t font_orig(font_fn_t *cache, const char *mangled) {
 #define FONT_CALL(mangled, cname, fin) \
     HLE_FORCE(mangled, "one thread at a time in a font engine, as a Horizon core keeps it (hle_fontll.c); the engine itself stays in the SDK", uint64_t, cname, \
               void *self, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) { \
-        static font_fn_t orig; font_fn_t f = font_orig(&orig, mangled); \
+        /* r120 (04-5): self nulo corria el original sin exclusion y
+         * sobre un motor que no existe; se responde 0 sin llamarlo.
+         * r127 (04-7): comprobar self ANTES de resolver el original:
+         * font_orig hace die si el simbolo no esta, y una llamada nula
+         * tumbaba el proceso si el SDK no lo trae. */ \
+        if (!self) return 0; \
+        static font_fn_t orig; font_fn_t f = font_orig(&orig, mangled); if (!f) { if (fin && dm_font_work_release) dm_font_work_release(self); return 0; }   /* r156 (04-9) */ \
         font_eng_t *e = font_enter(self, &#cname[9]);   /* the member's name, past "h_fontll_" */ \
+        /* r128 (04-7): sin slot (techo de motores) no se ejecuta sin \
+         * exclusion en silencio: 0 sin llamar al original (el work \
+         * release de Finalize si corre, es tabla host). */ \
+        if (!e) { if (fin && dm_font_work_release) dm_font_work_release(self); return 0; } \
         uint64_t r = f(self, a1, a2, a3, a4, a5, a6, a7); \
+        if (fin && dm_font_work_release) dm_font_work_release(self);   /* Finalize: still inside the exclusion */ \
         font_leave(e, fin); \
         return r; \
     }

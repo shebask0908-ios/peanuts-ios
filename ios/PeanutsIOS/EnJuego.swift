@@ -1,5 +1,15 @@
+import Combine // r133 (05-9): ObservableObject/@Published abajo, no vía SwiftUI
+import CoreGraphics // r132 (05-2): CGPoint/CGRect/CGFloat abajo, no vía SwiftUI/UIKit
+import Dispatch // r132 (05-2): DispatchQueue abajo, no vía SwiftUI/UIKit
+import Foundation // r132 (05-2): NSLock/DateFormatter abajo, no vía SwiftUI/UIKit
+import QuartzCore // r133 (05-9): CADisplayLink abajo, no vía UIKit
 import SwiftUI
 import UIKit
+
+// r198 (05-6): el velo negro de menus/panel se
+// creaba en cada render de cada menu; una vez,
+// mismo velo.
+private let veloMenuEnJuego = Color.black.opacity(0.35)
 
 /// Área segura real de la ventana. La ventana del juego va a
 /// pantalla completa ignorando el área segura (el juego manda),
@@ -10,10 +20,20 @@ import UIKit
 /// controles, dejándolos inalcanzables.
 enum AreaSeguraVentana {
     static var insets: EdgeInsets {
-        let ventana = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
+        // r193 (05-6): compactMap+flatMap materializaban
+        // dos arrays por acceso (tres por render en varias
+        // vistas, con el medidor repintando); primera
+        // ventana clave en el mismo orden, sin arrays.
+        var ventana: UIWindow?
+        for escena in UIApplication.shared.connectedScenes {
+            guard let escena = escena as? UIWindowScene
+            else { continue }
+            if let clave = escena.windows.first(
+                where: { $0.isKeyWindow }) {
+                ventana = clave
+                break
+            }
+        }
         guard let insets = ventana?.safeAreaInsets else {
             return EdgeInsets()
         }
@@ -50,9 +70,26 @@ final class MedidorFotogramas: ObservableObject {
     @Published private(set) var intervalos: [Double] = []
 
     private var enlace: CADisplayLink?
+    // r207 (05-3): CADisplayLink retiene su target y
+    // el medidor retenía el enlace: un ciclo que solo
+    // rompía parar() (onDisappear/salida de activa).
+    // Si la vista dueña se desmontaba sin ese aviso,
+    // el medidor vivía y tickeaba para siempre. El
+    // target es un proxy débil y deinit invalida.
+    private final class ProxyTick {
+        weak var medidor: MedidorFotogramas?
+        @objc func tick(_ link: CADisplayLink) {
+            medidor?.tick(link)
+        }
+    }
+    private var proxy: ProxyTick?
     private var ultimoConteo: UInt64 = 0
     private var ultimoPresent: CFTimeInterval = 0
     private var muestras: [(CFTimeInterval, UInt64)] = []
+    // r197 (05-3): cabeza de las muestras vivas; las
+    // caducadas se saltan sin desplazar el array en
+    // cada tick y se compacta de vez en cuando.
+    private var muestrasInicio = 0
     private var ventana: [Double] = []
     private var ultimaPublicacion: CFTimeInterval = 0
     private var ultimoAnillo: CFTimeInterval = 0
@@ -73,50 +110,61 @@ final class MedidorFotogramas: ObservableObject {
         // Al volver a abrir el menú, el estado del display link
         // anterior ya no describe la partida en curso.
         muestras.removeAll(keepingCapacity: true)
+        muestrasInicio = 0
         ventana.removeAll(keepingCapacity: true)
         ultimoPresent = 0
         ultimaPublicacion = 0
         ultimoAnillo = 0
-        fps = nil
-        frametimeMs = nil
-        bajo1 = nil
-        objetivoMs = nil
-        intervalos = []
+        limpiarPublicado() // r195 (05-2)
         ultimoConteo = PuenteMotor.fotogramasPresentados
-        let link = CADisplayLink(target: self,
-                                 selector: #selector(tick(_:)))
+        let proxy = ProxyTick() // r207 (05-3)
+        proxy.medidor = self
+        self.proxy = proxy
+        let link = CADisplayLink(
+            target: proxy,
+            selector: #selector(ProxyTick.tick(_:)))
         link.add(to: .main, forMode: .common)
         enlace = link
     }
 
+    deinit { enlace?.invalidate() } // r207 (05-3)
+
     func parar() {
         enlace?.invalidate()
         enlace = nil
+        proxy = nil // r207 (05-3)
         // Sin cifras rancias en la foto del conmutador
         // ni ventana de antes del fondo al volver.
         muestras.removeAll(keepingCapacity: true)
+        muestrasInicio = 0
         ventana.removeAll(keepingCapacity: true)
         ultimoPresent = 0
-        fps = nil
-        frametimeMs = nil
-        bajo1 = nil
-        objetivoMs = nil
-        intervalos = []
+        limpiarPublicado() // r195 (05-2)
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    // r195 (05-2): arrancar/parar/reset reasignaban los
+    // cinco @Published aunque ya estuvieran a nil/vacios
+    // (parar llega en cada salida de activa y al
+    // desaparecer), repintando overlay y menu sin cambio.
+    private func limpiarPublicado() {
+        if fps != nil { fps = nil }
+        if frametimeMs != nil { frametimeMs = nil }
+        if bajo1 != nil { bajo1 = nil }
+        if objetivoMs != nil { objetivoMs = nil }
+        if !intervalos.isEmpty { intervalos = [] }
+    }
+
+    // r207 (05-3): lo llama ProxyTick, no el enlace.
+    func tick(_ link: CADisplayLink) {
         let ahora = link.timestamp
         let conteo = PuenteMotor.fotogramasPresentados
         if conteo < ultimoConteo {
             ultimoConteo = conteo
             ultimoPresent = 0
             muestras.removeAll(keepingCapacity: true)
+            muestrasInicio = 0
             ventana.removeAll(keepingCapacity: true)
-            fps = nil
-            frametimeMs = nil
-            bajo1 = nil
-            objetivoMs = nil
-            intervalos = []
+            limpiarPublicado() // r195 (05-2)
         }
         if conteo > ultimoConteo {
             if ultimoPresent > 0 {
@@ -131,16 +179,39 @@ final class MedidorFotogramas: ObservableObject {
                     for _ in 0..<Int(min(delta, 8)) {
                         ventana.append(intervalo)
                     }
-                    if ventana.count > 512 {
-                        ventana.removeFirst(ventana.count - 512)
-                    }
+                    // r197 (05-4): el recorte a 512
+                    // desplazaba la ventana entera en
+                    // cada tick con presents; la ventana
+                    // solo se lee al publicar (4/s) y
+                    // ahi se recorta una vez, mismos
+                    // valores publicados.
                 }
             }
             ultimoPresent = ahora
             ultimoConteo = conteo
         }
         muestras.append((ahora, conteo))
-        muestras.removeAll { ahora - $0.0 > 1.0 }
+        // r193 (05-3): removeAll escaneaba la ventana de
+        // 1 s entera en cada tick del display link (hasta
+        // 120/s); las muestras van en orden de tiempo y
+        // solo caduca un prefijo, mismo contenido.
+        // r197 (05-3): removeFirst desplazaba las ~120
+        // muestras vivas en cada tick (hasta 120/s)
+        // para caducar una; la cabeza avanza y el
+        // array se compacta solo al pasar de 256.
+        // r202 (05-1): muestras.count se releia en
+        // cada vuelta del caducado por tick del
+        // display link (hasta 120/s); la cuenta no
+        // cambia en el bucle, una vez.
+        let cuentaMuestras = muestras.count
+        while muestrasInicio < cuentaMuestras,
+              ahora - muestras[muestrasInicio].0 > 1.0 {
+            muestrasInicio += 1
+        }
+        if muestrasInicio > 256 {
+            muestras.removeFirst(muestrasInicio)
+            muestrasInicio = 0
+        }
         guard ahora - ultimaPublicacion >= 0.25 else { return }
         ultimaPublicacion = ahora
         // El anillo del host manda en cuanto trae datos.
@@ -151,48 +222,115 @@ final class MedidorFotogramas: ObservableObject {
                 ventana = anillo.map(Double.init)
             }
         }
-        if let primera = muestras.first, ahora > primera.0,
+        // r198 (05-1): muestras[muestrasInicio] se
+        // reindexaba tres veces por publicacion.
+        let primeraMuestra = muestrasInicio < muestras.count
+            ? muestras[muestrasInicio] : nil
+        if let primera = primeraMuestra,
+           ahora > primera.0,
            conteo > primera.1 {
             let nuevoFps = Double(conteo - primera.1)
                 / (ahora - primera.0)
             // Un salto del contador no debe pintar un fps
             // imposible (ni Int(inf) al formatearlo).
-            fps = nuevoFps.isFinite && nuevoFps <= 1000
-                ? nuevoFps : nil
+            // r194 (05-7): publicar el mismo valor 4/s
+            // repintaba overlay y menu sin cambio.
+            let fpsValido = nuevoFps.isFinite
+                && nuevoFps <= 1000 ? nuevoFps : nil
+            if fps != fpsValido { fps = fpsValido }
         } else if ultimoPresent > 0, ahora - ultimoPresent > 1.5 {
             // Pausa o carga sin presents: «—», como el original
             // (Session.java: pausado no da cifras del momento).
-            fps = nil
-            frametimeMs = nil
-            bajo1 = nil
-            objetivoMs = nil
-            intervalos = []
+            // r193 (05-2): los cinco @Published se reasignaban
+            // en cada publicacion (4/s) durante toda la pausa,
+            // repintando overlay y menu sin cambio; solo si
+            // algo quedaba por limpiar, mismas cifras.
+            if fps != nil || frametimeMs != nil
+                || bajo1 != nil || objetivoMs != nil
+                || !intervalos.isEmpty {
+                fps = nil
+                frametimeMs = nil
+                bajo1 = nil
+                objetivoMs = nil
+                intervalos = []
+            }
             return
         }
-        frametimeMs = ventana.last
-        if ventana.count >= 10 {
-            let ordenados = ventana.sorted()
+        // r201 (05-1): ventana.count se releia en el
+        // recorte, su resta y el juicio de 10 por
+        // publicacion (4/s); una vez (tras recortar
+        // quedan 512, que ya pasa el juicio de 10).
+        let cuentaVentana = ventana.count
+        if cuentaVentana > 512 { // r197 (05-4)
+            ventana.removeFirst(cuentaVentana - 512)
+        }
+        // r198 (05-2): ventana.last y suffix(20) se
+        // pedian dos veces por publicacion (4/s).
+        let ultimoIntervalo = ventana.last
+        if frametimeMs != ultimoIntervalo {
+            frametimeMs = ultimoIntervalo
+        }
+        if cuentaVentana >= 10 { // r201 (05-1)
+            // Selección, no ordenación entera
+            // (r163-07.4): sorted() ordenaba las
+            // hasta 512 muestras en cada publicación
+            // (4/s) para leer la mediana y el 99 %;
+            // quickselect sobre la copia da los
+            // mismos dos valores en tiempo lineal.
+            var ordenados = ventana
             let n = ordenados.count
-            objetivoMs = n % 2 == 1 ? ordenados[n / 2]
-                : (ordenados[n / 2 - 1] + ordenados[n / 2]) / 2
+            func kesimo(_ k: Int) -> Double {
+                var lo = 0
+                var hi = n - 1
+                while lo < hi {
+                    let pivote = ordenados[(lo + hi) / 2]
+                    var i = lo
+                    var j = hi
+                    while i <= j {
+                        while ordenados[i] < pivote { i += 1 }
+                        while ordenados[j] > pivote { j -= 1 }
+                        if i <= j {
+                            ordenados.swapAt(i, j)
+                            i += 1
+                            j -= 1
+                        }
+                    }
+                    if k <= j { hi = j }
+                    else if k >= i { lo = i }
+                    else { break }
+                }
+                return ordenados[k]
+            }
+            let nuevoObjetivo = n % 2 == 1 ? kesimo(n / 2)
+                : (kesimo(n / 2 - 1) + kesimo(n / 2)) / 2
+            if objetivoMs != nuevoObjetivo {
+                objetivoMs = nuevoObjetivo
+            }
             // Índice de FrameStats: ceil(0,99n)-1 entero.
             // Int(n*0,99) con n=100/200/… daba el peor
             // fotograma y un solo tirón hundía el 1 %
             // bajo (10 en vez de 59,9) (r60).
             let indice = (99 * n + 99) / 100 - 1
-            let peor = ordenados[indice]
+            let peor = kesimo(indice)
             // Sin cota inferior un intervalo diminuto del
             // anillo (o un salto enorme del contador) daba
             // un 1 % astronómico/infinito e Int(rounded())
             // crasheaba al pintarlo: mismo tope que fps.
             let calculado = peor > 0 ? 1000 / peor : 0
-            bajo1 = calculado.isFinite && calculado <= 1000
-                ? calculado : nil
+            let nuevoBajo = calculado.isFinite
+                && calculado <= 1000 ? calculado : nil
+            if bajo1 != nuevoBajo { bajo1 = nuevoBajo }
         } else {
-            bajo1 = nil
-            objetivoMs = nil
+            if bajo1 != nil { bajo1 = nil }
+            if objetivoMs != nil { objetivoMs = nil }
         }
-        intervalos = Array(ventana.suffix(20))
+        // r196 (05-6): Array(suffix) asignaba los 20
+        // intervalos en cada publicacion (4/s) tambien
+        // sin cambio, solo para compararlos.
+        let colaIntervalos = ventana.suffix(20)
+        if !intervalos.elementsEqual(colaIntervalos) {
+            intervalos = Array(colaIntervalos)
+        }
     }
 }
 
@@ -227,6 +365,11 @@ func anchoMenuEnJuego(_ tamanoMenu: String,
 func textoMenuEnJuego(_ textoMenu: String,
                       sistema: DynamicTypeSize)
     -> DynamicTypeSize {
+    // r198 (05-3): con «Normal» (o cualquier otro
+    // texto) se construia allCases y se buscaba el
+    // paso para devolver el mismo sistema.
+    guard textoMenu == "Pequeño" || textoMenu == "Grande"
+    else { return sistema }
     let pasos = DynamicTypeSize.allCases
     guard let i = pasos.firstIndex(of: sistema) else {
         return sistema
@@ -234,6 +377,29 @@ func textoMenuEnJuego(_ textoMenu: String,
     let j = textoMenu == "Pequeño" ? i - 1
         : textoMenu == "Grande" ? i + 1 : i
     return pasos[min(max(j, 0), pasos.count - 1)]
+}
+
+/// Hz de la pantalla del teléfono (r197, 05-1/2):
+/// compactMap materializaba el array de escenas en
+/// cada render de Rendimiento y en cada aplicación
+/// en vivo de fps; primera escena de aplicación en
+/// el mismo orden, sin array (r131: con TV la
+/// primera puede ser la externa).
+func hzPantallaTelefono() -> Int {
+    for escena in UIApplication.shared.connectedScenes {
+        if let escena = escena as? UIWindowScene,
+           escena.session.role == .windowApplication {
+            let hz = escena.screen.maximumFramesPerSecond
+            // r235 (01-1): con Low Power Mode un ProMotion
+            // va a 60 Hz; el arranque y front_ios ya
+            // capaban y esta vía no, así que cambiar el
+            // límite en vivo emitía 120 y la etiqueta
+            // decía que corría a 120 en esta pantalla.
+            return ProcessInfo.processInfo
+                .isLowPowerModeEnabled && hz > 60 ? 60 : hz
+        }
+    }
+    return 0
 }
 
 /// Píldora del overlay, presets del original (HudSettings):
@@ -251,15 +417,37 @@ func textoMenuEnJuego(_ textoMenu: String,
 /// cambiar el preset (r37 nombrado). Solo se apaga
 /// cuando la última que la encendió se va.
 private enum MonitorBateria {
-    private static var cuentas = 0
+    // r103 (01-3): cuentas con lock; lo tocan la tarea de batería
+    // y la píldora y el tipo no garantizaba main.
+    // r205 (05-8): solo bajo cerrojo.
+    nonisolated(unsafe) private static var cuentas = 0
+    private static let cerrojo = NSLock()
     static func encender() {
-        cuentas += 1
-        UIDevice.current.isBatteryMonitoringEnabled = true
+        cerrojo.lock(); cuentas += 1; cerrojo.unlock()
+        // r104 (01-2): UIDevice es UIKit, solo main.
+        // r105 (01-2): en main, sincrono: el async dejaba la
+        // primera lectura de la tarea en -1 durante 30 s.
+        if Thread.isMainThread {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        } else {
+            DispatchQueue.main.async {
+                UIDevice.current.isBatteryMonitoringEnabled = true
+            }
+        }
     }
     static func apagar() {
+        cerrojo.lock()
         cuentas = max(0, cuentas - 1)
-        if cuentas == 0 {
-            UIDevice.current.isBatteryMonitoringEnabled = false
+        let apagar = cuentas == 0
+        cerrojo.unlock()
+        if apagar {
+            DispatchQueue.main.async {
+                // Recomprobar: otro encender pudo llegar entretanto.
+                cerrojo.lock(); let sigue = cuentas == 0; cerrojo.unlock()
+                if sigue {
+                    UIDevice.current.isBatteryMonitoringEnabled = false
+                }
+            }
         }
     }
 }
@@ -286,8 +474,52 @@ struct PildoraOverlay: View {
         // se dibuja una píldora vacía. La píldora del original
         // (HudSettings.PILL_*) no lleva frametime ni FG: eso va
         // en la tabla de Rendimiento.
-        Group {
-        if preset != "Apagado" && hayAlgo {
+        // Ligado una vez (r161-07.5): hayAlgo
+        // y las dos ramas de ViewThatFits
+        // releían cada línea, y ramTexto
+        // pedía la huella física y formateaba
+        // hasta tres veces por repintado del
+        // overlay. Mismas líneas y textos.
+        // r196 (05-7): cada muestra* recalculaba
+        // completo/preset y linea() por render (cinco
+        // veces, con el medidor repintando); una vez.
+        let esCompleto = completo
+        // r198 (05-4): linea() comparaba el preset con
+        // «Personalizado» cinco veces por repintado.
+        let personalizado = preset == "Personalizado"
+        let grafico = esCompleto && linea(0, personalizado)
+        let bajo = esCompleto && linea(1, personalizado)
+        let termico = preset != "Mínimo"
+            && preset != "Apagado" && linea(2, personalizado)
+            ? textoTermicoOverlay() : nil
+        let bateria = esCompleto && linea(3, personalizado)
+        let ram = esCompleto && linea(4, personalizado)
+            ? ramTexto : nil
+        // r195 (05-3): icono y textos se calculaban tambien
+        // con la linea apagada o la pildora apagada, en
+        // cada repintado del overlay.
+        let icono = bateria ? iconoBateria : ""
+        // r193 (05-5): el texto de fps y el de 1 % bajo se
+        // formateaban en las dos ramas de ViewThatFits por
+        // repintado; una vez, mismos textos.
+        let textoFps = mostrarFps
+            ? (fps.map { "\(Int($0.rounded())) fps" }
+               ?? "— fps") : ""
+        let textoBajo = bajo
+            ? "1 % bajo " + (bajo1.map {
+                "\(Int($0.rounded()))" } ?? "—") : ""
+        // r201 (05-2): grafico && intervalos.count
+        // >= 4 se juzgaba en hay y en las dos ramas
+        // de ViewThatFits por repintado; una vez.
+        let graficoVisible = grafico
+            && intervalos.count >= 4
+        let hay = mostrarFps
+            || graficoVisible
+            || bajo || termico != nil
+            || (bateria && bateriaTexto != nil)
+            || ram != nil
+        return Group {
+        if preset != "Apagado" && hay {
             // Completo son seis datos en fila: en vertical,
             // pantalla pequeña o Dynamic Type enorme la
             // píldora salía por los dos lados y se cortaba;
@@ -295,25 +527,23 @@ struct PildoraOverlay: View {
             ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
                 if mostrarFps {
-                    Label(fps.map { "\(Int($0.rounded())) fps" }
-                            ?? "— fps",
+                    Label(textoFps,
                           systemImage: "gauge.with.dots.needle.33percent")
                 }
-                if muestraGrafico && intervalos.count >= 4 {
+                if graficoVisible { // r201 (05-2)
                     barras
                 }
-                if muestraBajo1 {
-                    Text("1 % bajo " + (bajo1.map {
-                        "\(Int($0.rounded()))" } ?? "—"))
+                if bajo {
+                    Text(textoBajo)
                 }
-                if muestraTermico {
-                    Label(textoTermicoOverlay(),
+                if let termico {
+                    Label(termico,
                           systemImage: "thermometer.medium")
                 }
-                if muestraBateria, let bateria = bateriaTexto {
-                    Label(bateria, systemImage: iconoBateria)
+                if bateria, let bateria = bateriaTexto {
+                    Label(bateria, systemImage: icono)
                 }
-                if muestraRAM, let ram = ramTexto {
+                if let ram {
                     Text("RAM \(ram)")
                 }
             }
@@ -324,25 +554,23 @@ struct PildoraOverlay: View {
             .allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 4) {
                 if mostrarFps {
-                    Label(fps.map { "\(Int($0.rounded())) fps" }
-                            ?? "— fps",
+                    Label(textoFps,
                           systemImage: "gauge.with.dots.needle.33percent")
                 }
-                if muestraGrafico && intervalos.count >= 4 {
+                if graficoVisible { // r201 (05-2)
                     barras
                 }
-                if muestraBajo1 {
-                    Text("1 % bajo " + (bajo1.map {
-                        "\(Int($0.rounded()))" } ?? "—"))
+                if bajo {
+                    Text(textoBajo)
                 }
-                if muestraTermico {
-                    Label(textoTermicoOverlay(),
+                if let termico {
+                    Label(termico,
                           systemImage: "thermometer.medium")
                 }
-                if muestraBateria, let bateria = bateriaTexto {
-                    Label(bateria, systemImage: iconoBateria)
+                if bateria, let bateria = bateriaTexto {
+                    Label(bateria, systemImage: icono)
                 }
-                if muestraRAM, let ram = ramTexto {
+                if let ram {
                     Text("RAM \(ram)")
                 }
             }
@@ -364,14 +592,14 @@ struct PildoraOverlay: View {
         // ponía isBatteryMonitoringEnabled = true en
         // cada render (dos veces, ViewThatFits) y nadie
         // lo apagaba nunca (r34/r35 nombrado).
-        .task(id: muestraBateria) {
-            guard muestraBateria else {
+        .task(id: bateria) { // r196 (05-7)
+            guard bateria else {
                 if bateriaEncendida {
                     MonitorBateria.apagar()
                     bateriaEncendida = false
                 }
-                bateriaTexto = nil
-                bateriaNivel = nil
+                if bateriaTexto != nil { bateriaTexto = nil }
+                if bateriaNivel != nil { bateriaNivel = nil }
                 return
             }
             if !bateriaEncendida {
@@ -379,10 +607,31 @@ struct PildoraOverlay: View {
                 bateriaEncendida = true
             }
             while !Task.isCancelled {
-                let nivel = UIDevice.current.batteryLevel
-                bateriaNivel = nivel >= 0 ? Double(nivel) : nil
-                bateriaTexto = nivel >= 0
-                    ? "\(Int((nivel * 100).rounded()))%" : nil
+                // r104 (01-2): lectura UIDevice en main.
+                let (nivel, cargando) = await MainActor.run {
+                    // r195 (05-8): batteryState se leia dos veces.
+                    let estado = UIDevice.current.batteryState
+                    return (UIDevice.current.batteryLevel,
+                     estado == .charging || estado == .full)
+                }
+                // r194 (05-6): porcentaje una vez y @State
+                // solo si cambia (cada 30 s repintaba la
+                // pildora con el mismo nivel); el empuje al
+                // host sigue cada vez, que caduca a los 60 s.
+                let porcentaje = nivel >= 0
+                    ? Int((nivel * 100).rounded()) : nil
+                let nuevoNivel = nivel >= 0
+                    ? Double(nivel) : nil
+                if bateriaNivel != nuevoNivel {
+                    bateriaNivel = nuevoNivel
+                }
+                let nuevoTexto = porcentaje.map { "\($0) %" }
+                if bateriaTexto != nuevoTexto {
+                    bateriaTexto = nuevoTexto
+                }
+                pn_host_battery_set(
+                    porcentaje.map { Int32($0) } ?? -1,
+                    cargando ? 1 : 0)
                 try? await Task.sleep(for: .seconds(30))
             }
         }
@@ -391,8 +640,9 @@ struct PildoraOverlay: View {
                 MonitorBateria.apagar()
                 bateriaEncendida = false
             }
-            bateriaTexto = nil
-            bateriaNivel = nil
+            // r195 (05-3): sin reasignar nil sobre nil.
+            if bateriaTexto != nil { bateriaTexto = nil }
+            if bateriaNivel != nil { bateriaNivel = nil }
         }
     }
 
@@ -412,51 +662,48 @@ struct PildoraOverlay: View {
         preset == "Completo" || preset == "Personalizado"
     }
 
-    private func linea(_ i: Int) -> Bool {
-        preset != "Personalizado"
+    private func linea(_ i: Int,
+                       _ personalizado: Bool) -> Bool {
+        !personalizado // r198 (05-4)
             || (lineasPersonalizadas.indices.contains(i)
                 && lineasPersonalizadas[i])
     }
-    private var muestraGrafico: Bool {
-        completo && linea(0)
-    }
-    private var muestraBajo1: Bool { completo && linea(1) }
-    private var muestraTermico: Bool {
-        preset != "Mínimo" && preset != "Apagado"
-            && linea(2)
-    }
-    private var muestraBateria: Bool {
-        completo && linea(3)
-    }
-    private var muestraRAM: Bool { completo && linea(4) }
-    private var hayAlgo: Bool {
-        // Solo líneas que de verdad se dibujan (r95):
-        // gráfico sin intervalos, batería sin nivel y
-        // RAM sin huella dejaban una cápsula vacía
-        // sobre el juego en Personalizado.
-        mostrarFps
-            || (muestraGrafico && intervalos.count >= 4)
-            || muestraBajo1 || muestraTermico
-            || (muestraBateria && bateriaTexto != nil)
-            || (muestraRAM && ramTexto != nil)
-    }
-
+    // r196 (05-7): muestra* sin uso tras ligar en body.
+    // r197 (05-5): el blanco con opacidad se creaba
+    // por barra y repintado del overlay; una vez.
+    private static let colorBarraNormal =
+        Color.white.opacity(0.85)
+    // r198 (05-5): amarillo/rojo nacian por barra
+    // alta y repintado, como el blanco de r197.
+    private static let colorBarraAlta = Color.yellow
+    private static let colorBarraCritica = Color.red
     private var barras: some View {
-        HStack(alignment: .bottom, spacing: 1) {
-            ForEach(Array(intervalos.enumerated()), id: \.offset) { _, ms in
+        // r195 (05-4): el objetivo se releia por barra.
+        let objetivo = objetivoMs ?? 16.7
+        // r201 (05-3): objetivo * 2 se calculaba en
+        // el nivel y en el cubo de cada barra y
+        // repintado del overlay; una vez.
+        let dobleObjetivo = objetivo * 2
+        return HStack(alignment: .bottom, spacing: 1) {
+            // Por índices (r160-07.5):
+            // Array(enumerated()) copiaba los
+            // intervalos en cada repintado del
+            // overlay; identidad por posición.
+            ForEach(intervalos.indices, id: \.self) { i in
+                let ms = intervalos[i]
                 // Nivel y altura contra la mediana, como
                 // FrameStats.level/bucket: con umbrales
                 // fijos 17/34 un juego a 30 fps pintaba
                 // todas las barras amarillas y uno a
                 // 120, blancas las de 16 ms (r60).
-                let objetivo = objetivoMs ?? 16.7
                 let nivel = ms <= objetivo * 1.15 ? 0
-                    : ms >= objetivo * 2 ? 2 : 1
+                    : ms >= dobleObjetivo ? 2 : 1
                 let cubo = objetivo > 0 && ms > 0
-                    ? min(7, Int(ms / (objetivo * 2) * 8)) : 0
+                    ? min(7, Int(ms / dobleObjetivo * 8)) : 0
                 Rectangle()
-                    .fill(nivel == 0 ? Color.white.opacity(0.85)
-                          : nivel == 1 ? Color.yellow : Color.red)
+                    .fill(nivel == 0 ? Self.colorBarraNormal
+                          : nivel == 1 ? Self.colorBarraAlta
+                          : Self.colorBarraCritica)
                     .frame(width: 2,
                            height: max(2, CGFloat(cubo + 1) * 14 / 8))
             }
@@ -472,52 +719,435 @@ struct PildoraOverlay: View {
     }
 }
 
-/// Toque en el frame companion, en píxeles del panel:
-/// recortado al rectángulo realmente dibujado. El gesto
+/// Toques del panel companion, multitáctiles de
+/// verdad (r102): el panel solo tenía un DragGesture
+/// de un dedo y mandaba siempre el id 0, así que el
+/// pinch/pan de dos dedos que el runtime saca de los
+/// puntos crudos (UpdateGestures: pan_zoom y on_pinch)
+/// no existía en iOS, a diferencia del original. Cada
+/// dedo lleva su id hasta levantarse, como el mando
+/// táctil (ControlesTactiles.swift). La conversión
+/// recorta al rectángulo realmente dibujado: el dedo
 /// puede salir del frame (arrastrar fuera) y el
 /// scaledToFit deja bandas cuando el alto tiene tope
-/// (panel real en horizontal): sin recortar, el runtime
-/// recibía coordenadas negativas, pasadas del frame o
-/// desplazadas por la banda, y el toque caía en otro
-/// sitio de la página companion (r35 lo nombró).
-@discardableResult
-private func toquePanelCompanion(_ punto: CGPoint,
-                                 en tamano: CGSize,
-                                 frame: UIImage,
-                                 abajo: Bool) -> CGPoint? {
-    guard tamano.width > 0, tamano.height > 0,
-          frame.size.width > 0, frame.size.height > 0
-    else { return nil }
-    let escala = min(tamano.width / frame.size.width,
-                     tamano.height / frame.size.height)
-    let dibujado = CGSize(width: frame.size.width * escala,
-                          height: frame.size.height * escala)
-    let origen = CGPoint(x: (tamano.width - dibujado.width) / 2,
-                         y: (tamano.height - dibujado.height) / 2)
-    let x = min(max(punto.x - origen.x, 0), dibujado.width)
-    let y = min(max(punto.y - origen.y, 0), dibujado.height)
-    CompanionRuntime.panel(ancho: Int(frame.size.width),
-                           alto: Int(frame.size.height))
-    let enFrame = CGPoint(
-        x: x / dibujado.width * frame.size.width,
-        y: y / dibujado.height * frame.size.height)
-    CompanionRuntime.toque(
-        x: Float(enFrame.x), y: Float(enFrame.y),
-        abajo: abajo)
-    return enFrame
+/// (panel real en horizontal); sin recortar, el
+/// runtime recibía coordenadas negativas, pasadas del
+/// frame o desplazadas por la banda, y el toque caía
+/// en otro sitio de la página companion (r35).
+private struct ToquesPanelCompanion: UIViewRepresentable {
+    let tamanoFrame: CGSize
+    /// Tamaño en puntos de la tarjeta del panel (r104):
+    /// es la «page view» cuyo tamaño en píxeles pide el
+    /// host (nxhost_peanuts_panel) para que el runtime
+    /// elija canvas/canvas_alt por la forma del panel,
+    /// como en la segunda pantalla. Anunciar el frame
+    /// (lo de antes) comparaba el lienzo consigo mismo
+    /// y canvas_alt nunca entraba.
+    let tamanoPanel: CGSize
+    /// Sube para soltar todos los dedos puestos sin su
+    /// fin (panel cerrado, frame retirado, app a
+    /// segundo plano): el runtime los seguía viendo
+    /// pulsados, como el botón/stick de r81.
+    let generacionSuelta: Int
+
+    func makeUIView(context: Context) -> VistaToquesPanelCompanion {
+        let vista = VistaToquesPanelCompanion()
+        vista.aplicar(tamanoFrame: tamanoFrame,
+                      tamanoPanel: tamanoPanel,
+                      generacionSuelta: generacionSuelta)
+        return vista
+    }
+
+    func updateUIView(_ vista: VistaToquesPanelCompanion,
+                      context: Context) {
+        vista.aplicar(tamanoFrame: tamanoFrame,
+                      tamanoPanel: tamanoPanel,
+                      generacionSuelta: generacionSuelta)
+    }
+
+    static func dismantleUIView(
+        _ vista: VistaToquesPanelCompanion, coordinator: Void) {
+        // Por generación (r104): los dedos físicamente
+        // puestos quedan en esperandoFin; soltarlos sin
+        // más y restaurar el scroll dejaba que el pan
+        // del ScrollView reconociera esos mismos toques
+        // y desplazara el contenido bajo los dedos.
+        vista.soltarTodos(porGeneracion: true)
+        // r103: el ScrollView ancestro se quedaba con
+        // delays/canCancel alterados para siempre tras
+        // abrir el panel una vez (cabecera, deslizadores
+        // y estadísticas viven en el mismo ScrollView).
+        vista.restaurarDesplazamiento()
+    }
 }
 
-/// Suelta un toque del panel que quedó abajo sin su
-/// onEnded (gesto cancelado, panel cerrado, frame
-/// rancio retirado o app a segundo plano con el dedo
-/// puesto): el runtime lo seguía viendo pulsado, como
-/// el botón/stick de r81; el mando táctil ya soltaba
-/// en todos esos casos y el panel companion no.
-private func soltarToquePanel(_ puesto: inout CGPoint?) {
-    guard let puesto else { return }
-    CompanionRuntime.toque(x: Float(puesto.x),
-                           y: Float(puesto.y), abajo: false)
-    puesto = nil
+private final class VistaToquesPanelCompanion: UIView {
+    private var tamanoFrame: CGSize = .zero
+    private var tamanoPanel: CGSize = .zero
+    private var panelAnunciado: CGSize = .zero
+    private var generacionAplicada = 0
+    /// Dedos puestos: id para el runtime y último
+    /// punto en píxeles del panel (para soltar en su
+    /// sitio aunque el layout ya no dé conversión).
+    private var dedos: [ObjectIdentifier: (id: Int32,
+                                            punto: CGPoint)] = [:]
+    private weak var desplazamiento: UIScrollView?
+    /// Valores del ScrollView antes de tocarlos (r103),
+    /// para devolverlos al desmontar o salir de ventana.
+    private var desplazamientoOriginal:
+        (delays: Bool, canCancel: Bool)?
+    /// Dedos soltados por generación que siguen
+    /// físicamente puestos (r103): su fin aún no ha
+    /// llegado y el scroll no debe re-habilitarse bajo
+    /// ellos, o su pan desplaza el panel.
+    private var esperandoFin: Set<ObjectIdentifier> = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+        isOpaque = false
+        // La etiqueta de VoiceOver la lleva la imagen
+        // de debajo; esta capa solo recoge dedos.
+        isAccessibilityElement = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("sin storyboard") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else {
+            // r103: al salir de ventana se devuelve el
+            // ScrollView como estaba; antes el guard
+            // retornaba sin deshacer nada.
+            restaurarDesplazamiento()
+            return
+        }
+        // El panel vive en un ScrollView: sin esto el
+        // desplazamiento retenía el toque (delay) y su
+        // pan cancelaba los dedos del companion al
+        // arrastrar. Con dedos puestos el desplazamiento
+        // se apaga (abajo) y vuelve al levantarlos; el
+        // resto del panel sigue desplazable desde fuera
+        // del frame.
+        var vista = superview
+        while let actual = vista {
+            if let scroll = actual as? UIScrollView {
+                if desplazamiento !== scroll {
+                    restaurarDesplazamiento()
+                    desplazamiento = scroll
+                }
+                // También si es el mismo ScrollView tras
+                // un desmontaje con dedos puestos (r104):
+                // restaurar ya devolvió delays/canCancel
+                // y sin recapturarlos el próximo
+                // desmontaje no los restauraría.
+                if desplazamientoOriginal == nil {
+                    desplazamientoOriginal =
+                        (scroll.delaysContentTouches,
+                         scroll.canCancelContentTouches)
+                }
+                scroll.delaysContentTouches = false
+                scroll.canCancelContentTouches = false
+                // Nuevo montaje sin dedos pendientes: el
+                // scroll que un desmontaje dejó apagado
+                // (r104) vuelve a habilitarse aquí.
+                if dedos.isEmpty && esperandoFin.isEmpty {
+                    scroll.isScrollEnabled = true
+                }
+                break
+            }
+            vista = actual.superview
+        }
+        anunciarPanel()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        anunciarPanel()
+    }
+
+    // r196 (05-2): compactMap materializaba el array
+    // de escenas en cada anuncio y en cada toque/
+    // movimiento sin ventana; primera escena de
+    // aplicacion en el mismo orden, sin array
+    // (r131: con TV la primera puede ser la externa).
+    private var escalaPantalla: CGFloat {
+        if let escala = window?.screen.scale {
+            return escala
+        }
+        for escena in UIApplication.shared.connectedScenes {
+            if let escena = escena as? UIWindowScene,
+               escena.session.role == .windowApplication {
+                return escena.screen.scale
+            }
+        }
+        return 1 // r130 (01-9): sin UIScreen.main
+    }
+
+    /// Anuncia al host el tamaño real del panel en
+    /// píxeles (r104), al montar y cuando cambia: sin
+    /// esto mandaba el 1240×1080 por defecto hasta el
+    /// primer toque y luego el tamaño del frame, y
+    /// SelectCanvas nunca elegía canvas_alt. Sin
+    /// tamaño de panel (aún sin medir) se anuncia el
+    /// frame, como antes.
+    private func anunciarPanel() {
+        // r195 (05-5): sin tamano no hace falta la escala
+        // (que sin ventana recorre las escenas).
+        // r196 (05-1): la base se juzgaba dos veces
+        // (basePrevia y base, resto de r195).
+        // r201 (05-4): ancho/alto de la base y de
+        // los pixeles se releian en la eleccion, la
+        // guarda, el calculo y el anuncio, en cada
+        // layout del panel; una vez cada par.
+        let anchoPanel = tamanoPanel.width
+        let altoPanel = tamanoPanel.height
+        let base = anchoPanel > 0 && altoPanel > 0
+            ? tamanoPanel : tamanoFrame
+        let anchoBase = base.width
+        let altoBase = base.height
+        guard anchoBase > 0, altoBase > 0
+        else { return }
+        let escala = escalaPantalla
+        guard escala > 0 else { return }
+        let anchoPixeles = (anchoBase * escala).rounded()
+        let altoPixeles = (altoBase * escala).rounded()
+        let pixeles = CGSize(width: anchoPixeles,
+                             height: altoPixeles)
+        guard pixeles != panelAnunciado else { return }
+        panelAnunciado = pixeles
+        CompanionRuntime.panel(ancho: Int(anchoPixeles),
+                               alto: Int(altoPixeles))
+    }
+
+    func aplicar(tamanoFrame: CGSize, tamanoPanel: CGSize,
+                 generacionSuelta: Int) {
+        // r195 (05-5): updateUIView llega en cada render
+        // del panel (frame a 30 fps) y anunciarPanel
+        // recalculaba escala/pixeles aunque nada cambiara;
+        // el layout sigue anunciando si cambia la escala.
+        let cambian = tamanoFrame != self.tamanoFrame
+            || tamanoPanel != self.tamanoPanel
+        // r196 (05-3): los tamanos se reasignaban en
+        // cada updateUIView (frame a 30 fps) sin cambio.
+        if cambian {
+            self.tamanoFrame = tamanoFrame
+            self.tamanoPanel = tamanoPanel
+            anunciarPanel()
+        }
+        if generacionSuelta != generacionAplicada {
+            generacionAplicada = generacionSuelta
+            soltarTodos(porGeneracion: true)
+        }
+    }
+
+    /// Suelta los dedos ante el runtime. Por generación
+    /// (fondo/cierre con los dedos aún puestos, r103)
+    /// el scroll sigue apagado hasta que esos dedos
+    /// terminen de verdad: re-habilitarlo ahí dejaba
+    /// que su pan desplazara el panel bajo los dedos,
+    /// aunque sus movimientos ya se ignoraran.
+    func soltarTodos(porGeneracion: Bool = false) {
+        for dedo in dedos.values {
+            CompanionRuntime.toque(
+                id: dedo.id, x: Float(dedo.punto.x),
+                y: Float(dedo.punto.y), abajo: false)
+        }
+        // r196 (05-5): formUnion/dedos=[:]/scroll se
+        // tocaban tambien sin dedos (cierre/fondo
+        // repetidos); solo si hay algo que soltar.
+        if porGeneracion, !dedos.isEmpty {
+            esperandoFin.formUnion(dedos.keys)
+        }
+        if !dedos.isEmpty { dedos = [:] }
+        if esperandoFin.isEmpty,
+           desplazamiento?.isScrollEnabled == false {
+            desplazamiento?.isScrollEnabled = true
+        }
+    }
+
+    /// Devuelve el ScrollView ancestro a como estaba
+    /// (r103): delays/canCancel originales y scroll
+    /// habilitado, como el resto de la app. Con dedos
+    /// aún puestos (r104) el scroll queda apagado y la
+    /// referencia se conserva: re-habilitarlo en el
+    /// desmontaje dejaba que su pan reconociera esos
+    /// toques y desplazara el contenido bajo los
+    /// dedos, justo lo que esperandoFin evitaba con la
+    /// vista montada. Se re-habilita cuando esos dedos
+    /// terminan (soltar) o en el siguiente montaje.
+    func restaurarDesplazamiento() {
+        // r204 (05-9): dedos/esperandoFin se juzgaban
+        // en las dos ramas del desmontaje; una vez,
+        // mismo veredicto (nada los toca entre medias).
+        let sinDedosNiEspera = dedos.isEmpty
+            && esperandoFin.isEmpty
+        if let desplazamiento, let desplazamientoOriginal {
+            desplazamiento.delaysContentTouches =
+                desplazamientoOriginal.delays
+            desplazamiento.canCancelContentTouches =
+                desplazamientoOriginal.canCancel
+            desplazamientoOriginal = nil
+            if sinDedosNiEspera { // r204 (05-9)
+                desplazamiento.isScrollEnabled = true
+                self.desplazamiento = nil
+            } else {
+                desplazamiento.isScrollEnabled = false
+            }
+        } else if sinDedosNiEspera { // r204 (05-9)
+            desplazamiento = nil
+        }
+    }
+
+    /// Punto del toque en píxeles del panel (r104):
+    /// el host dice que tras anunciar el panel los
+    /// toques van en sus píxeles y el runtime escala
+    /// al lienzo (TouchRect: el lienzo encajado en el
+    /// panel, con bandas). La fracción dentro del
+    /// rectángulo dibujado se lleva a ese mismo
+    /// encaje en píxeles del panel, así el runtime
+    /// deshace la conversión y el toque cae donde se
+    /// ve, también con canvas_alt. Sin tamaño de
+    /// panel se manda en píxeles del frame, como antes.
+    private func enPanel(_ punto: CGPoint) -> CGPoint? {
+        let tamano = bounds.size
+        // r199 (05-1): ancho/alto del frame se releian
+        // en guarda, escala, dibujado, retorno sin
+        // panel, escalaPanel y encajado, por toque.
+        let anchoFrame = tamanoFrame.width
+        let altoFrame = tamanoFrame.height
+        // r200 (05-1): ancho/alto de bounds y del
+        // dibujado se releian en guarda, escala,
+        // origen y fracciones, por toque.
+        let anchoTamano = tamano.width
+        let altoTamano = tamano.height
+        guard anchoTamano > 0, altoTamano > 0,
+              anchoFrame > 0, altoFrame > 0
+        else { return nil }
+        let escala = min(anchoTamano / anchoFrame,
+                         altoTamano / altoFrame)
+        let anchoDibujado = anchoFrame * escala
+        let altoDibujado = altoFrame * escala
+        let origen = CGPoint(
+            x: (anchoTamano - anchoDibujado) / 2,
+            y: (altoTamano - altoDibujado) / 2)
+        let fraccionX = min(max(punto.x - origen.x, 0),
+                            anchoDibujado) / anchoDibujado
+        let fraccionY = min(max(punto.y - origen.y, 0),
+                            altoDibujado) / altoDibujado
+        // r201 (05-5): ancho/alto del panel, del
+        // panel en pixeles y del encajado se releian
+        // en la guarda, la escala y el punto final,
+        // por toque; una vez cada par.
+        let anchoPanel = tamanoPanel.width
+        let altoPanel = tamanoPanel.height
+        guard anchoPanel > 0, altoPanel > 0
+        else {
+            return CGPoint(x: fraccionX * anchoFrame,
+                           y: fraccionY * altoFrame)
+        }
+        let escalaPantalla = escalaPantalla // r196 (05-2)
+        let anchoPanelPx = (anchoPanel * escalaPantalla)
+            .rounded()
+        let altoPanelPx = (altoPanel * escalaPantalla)
+            .rounded()
+        let escalaPanel = min(anchoPanelPx / anchoFrame,
+                              altoPanelPx / altoFrame)
+        let anchoEncajado = anchoFrame * escalaPanel
+        let altoEncajado = altoFrame * escalaPanel
+        return CGPoint(
+            x: (anchoPanelPx - anchoEncajado) / 2
+                + fraccionX * anchoEncajado,
+            y: (altoPanelPx - altoEncajado) / 2
+                + fraccionY * altoEncajado)
+    }
+
+    private func enviar(_ toque: UITouch, nuevo: Bool,
+                        abajo: Bool) {
+        let clave = ObjectIdentifier(toque)
+        if !abajo {
+            guard let dedo = dedos.removeValue(forKey: clave)
+            else { return }
+            let punto = enPanel(toque.location(in: self))
+                ?? dedo.punto
+            CompanionRuntime.toque(
+                id: dedo.id, x: Float(punto.x),
+                y: Float(punto.y), abajo: false)
+            return
+        }
+        guard let punto = enPanel(toque.location(in: self))
+        else { return }
+        let id: Int32
+        if let dedo = dedos[clave] {
+            id = dedo.id
+        } else if nuevo {
+            // Id libre más bajo; el runtime capa su
+            // lista de dedos y iOS no da más de 10.
+            // r195 (05-6): Set+map por dedo nuevo para
+            // buscar entre como mucho 10 ids.
+            guard let libre = (0..<10).first(where: { candidato in
+                !dedos.values.contains { $0.id == Int32(candidato) }
+            })
+            else { return }
+            id = Int32(libre)
+        } else {
+            return   // movimiento de un dedo no registrado
+        }
+        dedos[clave] = (id, punto)
+        // El panel ya va anunciado desde el layout
+        // (r104); aquí solo se asegura antes del toque.
+        // r196 (05-4): se anunciaba en cada movimiento
+        // de dedo; aplicar/layout ya anuncian al
+        // cambiar el tamano, aqui solo si nunca se hizo.
+        if nuevo || panelAnunciado == .zero {
+            anunciarPanel()
+        }
+        CompanionRuntime.toque(
+            id: id, x: Float(punto.x), y: Float(punto.y),
+            abajo: true)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>,
+                               with event: UIEvent?) {
+        desplazamiento?.isScrollEnabled = false
+        for toque in touches {
+            enviar(toque, nuevo: true, abajo: true)
+        }
+        if dedos.isEmpty && esperandoFin.isEmpty {
+            desplazamiento?.isScrollEnabled = true
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>,
+                               with event: UIEvent?) {
+        for toque in touches {
+            enviar(toque, nuevo: false, abajo: true)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>,
+                               with event: UIEvent?) {
+        soltar(touches)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>,
+                                   with event: UIEvent?) {
+        soltar(touches)
+    }
+
+    private func soltar(_ touches: Set<UITouch>) {
+        for toque in touches {
+            // Fin físico de un dedo soltado por
+            // generación (r103): ya no retiene el scroll.
+            esperandoFin.remove(ObjectIdentifier(toque))
+            enviar(toque, nuevo: false, abajo: false)
+        }
+        if dedos.isEmpty && esperandoFin.isEmpty {
+            desplazamiento?.isScrollEnabled = true
+        }
+    }
 }
 
 /// Velo CRT sobre el frame companion (CrtFilter.bottom
@@ -526,23 +1156,50 @@ private func soltarToquePanel(_ puesto: inout CGPoint?) {
 /// principal sigue sin lector Metal; el panel sí puede
 /// pintarlo y el interruptor no lo leía nadie (r72).
 struct VeloCRT: View {
+    // r196 (05-8): colores de la mascara una vez.
+    private static let coloresMascara = [
+        Color.red.opacity(0.16),
+        Color.green.opacity(0.16),
+        Color.blue.opacity(0.16),
+    ]
+    // r197 (05-6): oscuro/mascara/viñeta se creaban
+    // en cada repintado del panel (10 fps); una vez,
+    // mismo velo. La viñeta fuerte/suave, dos juegos.
+    private static let colorOscuro =
+        Color.black.opacity(0.22)
+    private static let colorMascara =
+        Color.black.opacity(0.12)
+    private static let vinetaSuave = Gradient(colors: [
+        .clear, Color.black.opacity(0.3)])
+    private static let vinetaFuerte = Gradient(colors: [
+        .clear, Color.black.opacity(0.45)])
     let modo: Int
     var body: some View {
         Canvas { ctx, tamano in
-            guard modo > 0, tamano.width > 0,
-                  tamano.height > 0 else { return }
+            // r201 (05-6): tamano.width/height se
+            // releian en la guarda y en cada vuelta
+            // de los bucles de puntos/franjas/lineas
+            // (10 fps); una vez, mismo velo.
+            let anchoVelo = tamano.width
+            let altoVelo = tamano.height
+            guard modo > 0, anchoVelo > 0,
+                  altoVelo > 0 else { return }
             // Un Path por color, no un fill por punto/
             // franja: el panel repinta a 10 fps y la
             // matriz de puntos eran miles de fills por
             // frame sobre el juego (r73). Sin solapes
             // dentro de cada color, se pinta igual.
-            let oscuro = Color.black.opacity(0.22)
+            // r196 (05-8): oscuro se calculaba tambien
+            // en el modo 5, que no lo usa, y el array de
+            // colores con su opacidad nacia en cada
+            // repintado del panel (10 fps).
             if modo == 4 {
+                let oscuro = Self.colorOscuro // r197 (05-6)
                 var puntos = Path()
                 var y: CGFloat = 2
-                while y < tamano.height {
+                while y < altoVelo {
                     var x: CGFloat = 2
-                    while x < tamano.width {
+                    while x < anchoVelo {
                         puntos.addEllipse(in: CGRect(
                             x: x, y: y, width: 2, height: 2))
                         x += 4
@@ -553,27 +1210,26 @@ struct VeloCRT: View {
                 return
             }
             if modo == 5 {
-                let colores = [Color.red, Color.green,
-                               Color.blue]
-                for (i, color) in colores.enumerated() {
+                for (i, color) in Self.coloresMascara
+                    .enumerated() {
                     var franjas = Path()
                     var x = CGFloat(i * 3)
-                    while x < tamano.width {
+                    while x < anchoVelo {
                         franjas.addRect(CGRect(
                             x: x, y: 0, width: 1,
-                            height: tamano.height))
+                            height: altoVelo))
                         x += 9
                     }
-                    ctx.fill(franjas, with: .color(
-                        color.opacity(0.16)))
+                    ctx.fill(franjas, with: .color(color))
                 }
                 return
             }
+            let oscuro = Self.colorOscuro // r197 (05-6)
             var lineas = Path()
             var y: CGFloat = 0
-            while y < tamano.height {
+            while y < altoVelo {
                 lineas.addRect(CGRect(
-                    x: 0, y: y, width: tamano.width,
+                    x: 0, y: y, width: anchoVelo,
                     height: 1))
                 y += 3
             }
@@ -581,28 +1237,26 @@ struct VeloCRT: View {
             if modo >= 2 {
                 var mascara = Path()
                 var x: CGFloat = 0
-                while x < tamano.width {
+                while x < anchoVelo {
                     mascara.addRect(CGRect(
                         x: x, y: 0, width: 1,
-                        height: tamano.height))
+                        height: altoVelo))
                     x += 3
                 }
                 ctx.fill(mascara, with: .color(
-                    Color.black.opacity(0.12)))
+                    Self.colorMascara)) // r197 (05-6)
                 // Viñeta (el curvado del modo 3 no se
                 // finge: misma viñeta, más fuerte).
-                let radio = max(tamano.width,
-                                tamano.height) * 0.75
+                let radio = max(anchoVelo,
+                                altoVelo) * 0.75
                 ctx.fill(Path(CGRect(origin: .zero,
                                      size: tamano)),
                          with: .radialGradient(
-                            Gradient(colors: [
-                                .clear,
-                                Color.black.opacity(
-                                    modo >= 3 ? 0.45 : 0.3)]),
+                            modo >= 3 ? Self.vinetaFuerte
+                                : Self.vinetaSuave, // r197 (05-6)
                             center: CGPoint(
-                                x: tamano.width / 2,
-                                y: tamano.height / 2),
+                                x: anchoVelo / 2,
+                                y: altoVelo / 2),
                             startRadius: radio * 0.55,
                             endRadius: radio))
             }
@@ -632,41 +1286,87 @@ struct VistaPreviaEnJuegoView: View {
     @State private var pausado = false
     @State private var pausaInicialDecidida = false
     @State private var frameCompanion: UIImage?
-    @State private var toquePanelPuesto: CGPoint?
+    /// La página companion pasó a espejo del juego
+    /// (r103): el runtime limpió su UI y el panel lo
+    /// dice en vez de enseñar la página anterior.
+    @State private var paginaEspejo = false
+    @State private var generacionSueltaPanel = 0
     @State private var sinFrameCompanion = 0
+    // r191 (05-4): contenidoPanel escaneaba el disco
+    // (hasta 4.096 carpetas y su manifiesto) en cada
+    // render sin frame; se calcula al abrir el panel y
+    // se reusa mientras siga abierto. Mismo texto.
+    @State private var contenidoPanelCache: String?
     @State private var aviso: String?
     @State private var confirmarParar = false
     @State private var exportandoRegistro = false
+    // r207 (05-4): el medidor de la previa lo posee
+    // esta vista; el menú lo recibía por el valor por
+    // defecto de su @ObservedObject, que se recreaba
+    // en cada init de la vista del menú.
+    @StateObject private var medidorPrevia =
+        MedidorFotogramas()
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     private var juego: JuegoBiblioteca? {
-        tienda.biblioteca.first { $0.id == juegoID }
+        tienda.juego(id: juegoID) // r192 (05-3): indice cacheado, sin reescanear 10.000 por render
+    }
+    /// Si el frame que guarda el host es de este juego
+    /// (r103): es un global del proceso sin dueño y la
+    /// previa de otro juego pintaba y tocaba el
+    /// companion del anterior mientras el proceso
+    /// vivía. Sin runtime cargado (o sin símbolo) no
+    /// hay frame ajeno que enseñar.
+    private var frameEsDeEsteJuego: Bool {
+        guard let titulo = CompanionRuntime.tituloRuntime()
+        else { return true }
+        return UInt64(juegoID, radix: 16) == titulo
     }
 
     var body: some View {
-        GeometryReader { geo in
+        // Juego ligado una vez (r163-07.3): cada
+        // acceso a `juego` escaneaba la biblioteca
+        // (hasta 10 000) y el cuerpo lo leía en el
+        // mando, el panel, la clave de tarea y
+        // dentro de la tarea, en cada repintado.
+        let juegoActual = juego
+        // r202 (05-2): el juicio de panel visible se
+        // repetia en el cuerpo, la clave de la tarea,
+        // su visible y el cambio de escena, por
+        // repintado; una vez, mismo panel.
+        let panelVisible = panelAbierto
+            && tienda.ajustes.panelEnJuego
+            && juegoActual?.ajustes.panelCompanion == true
+        // r203 (05-1): textoMenu se releia de tienda
+        // para el menu de sesion y el rapido en cada
+        // repintado; una vez, mismo tamano de texto.
+        let textoMenuGlobal = tienda.ajustes.textoMenu
+        return GeometryReader { geo in
+            // r200 (05-2): geo.size se pedia para el
+            // panel y los dos menus en cada repintado.
+            let tamanoGeo = geo.size
             ZStack {
                 fondoJuego
-                if let juego, juego.ajustes.controlesTactiles {
+                if let juegoActual,
+                   juegoActual.ajustes.controlesTactiles {
                     MandoTactilVista(
                         disposicion: tienda.superficie.disposicion(paraJuego: juegoID),
-                        opacidadJuego: juego.ajustes.opacidadControles)
+                        opacidadJuego: juegoActual.ajustes.opacidadControles)
                         .padding(10)
                 }
                 overlay
                 botonesBorde
-                if panelAbierto && tienda.ajustes.panelEnJuego
-                    && juego?.ajustes.panelCompanion == true { panelCompanion(geo.size) }
+                if panelVisible { panelCompanion(tamanoGeo) } // r202 (05-2)
                 if sesionAbierta {
-                    menuSesion(geo.size)
+                    menuSesion(tamanoGeo)
                         .dynamicTypeSize(textoMenuEnJuego(
-                            tienda.ajustes.textoMenu,
+                            textoMenuGlobal, // r203 (05-1)
                             sistema: textoSistema))
                 }
                 if rapidoAbierto {
-                    menuRapido(geo.size)
+                    menuRapido(tamanoGeo)
                         .dynamicTypeSize(textoMenuEnJuego(
-                            tienda.ajustes.textoMenu,
+                            textoMenuGlobal, // r203 (05-1)
                             sistema: textoSistema))
                 }
                 if pausado {
@@ -691,28 +1391,46 @@ struct VistaPreviaEnJuegoView: View {
             }
             if !tienda.ajustes.panelEnJuego { panelAbierto = false }
         }
-        .task(id: panelAbierto && tienda.ajustes.panelEnJuego
-                    && juego?.ajustes.panelCompanion == true) {
+        .task(id: panelVisible) { // r202 (05-2)
             // El panel lee el frame del runtime mientras está
             // abierto de verdad (con «Panel en el juego»
             // apagado no se presenta nada al runtime); sin
             // paquete cargado no hay frame y quedan estadísticas.
-            let visible = panelAbierto && tienda.ajustes.panelEnJuego
-                    && juego?.ajustes.panelCompanion == true
+            let visible = panelVisible // r202 (05-2)
             // Pulso de antes de abrir (o de cerrado):
             // el host lo guarda hasta que se lee y
             // vibraba rancio al abrir el panel (r66).
-            _ = CompanionRuntime.hapticoPendiente()
-            CompanionRuntime.presente(
-                visible && faseEscena == .active)
+            // Solo si es de este juego (r106, 05-4): la
+            // previa de otro consumía el háptico del
+            // companion en marcha y su presente(false)
+            // apagaba el panel real abierto.
+            if frameEsDeEsteJuego {
+                _ = CompanionRuntime.hapticoPendiente()
+                CompanionRuntime.presente(
+                    visible && faseEscena == .active)
+            }
             guard visible else {
                 // Al cerrar, el frame no queda guardado:
                 // al reabrir se pintaba y tocaba el de
                 // antes de cerrar hasta que llegaba uno
                 // nuevo o pasaban los ~2 s de rancio.
-                frameCompanion = nil
-                sinFrameCompanion = 0
+                // r193 (05-1): solo si cambia (abajo).
+                if frameCompanion != nil {
+                    frameCompanion = nil
+                }
+                if paginaEspejo { paginaEspejo = false }
+                if sinFrameCompanion != 0 {
+                    sinFrameCompanion = 0
+                }
                 return
+            }
+            // Al (re)abrir, el último frame se reentrega
+            // (r102): el runtime solo publica al cambiar
+            // la página y el host consume el frame una
+            // vez; sin esto una página estática quedaba
+            // en blanco tras cerrar/abrir.
+            if frameEsDeEsteJuego {
+                CompanionRuntime.reentregarFrame()
             }
             while !Task.isCancelled {
                 guard UIApplication.shared.applicationState == .active
@@ -720,41 +1438,128 @@ struct VistaPreviaEnJuegoView: View {
                     // En fondo el frame envejece sin que la
                     // cuenta de rancio corra: al volver se
                     // pintaba el de antes de salir.
-                    frameCompanion = nil
-                    sinFrameCompanion = 0
-                    soltarToquePanel(&toquePanelPuesto)
+                    // r193 (05-1): sin reescribir @State
+                    // cada segundo en fondo si ya estaba.
+                    // r194 (05-2): la generacion subia cada
+                    // segundo en fondo aunque ya no hubiera
+                    // frame que soltar, invalidando el panel.
+                    if frameCompanion != nil {
+                        frameCompanion = nil
+                        generacionSueltaPanel += 1
+                    }
+                    if sinFrameCompanion != 0 {
+                        sinFrameCompanion = 0
+                    }
                     try? await Task.sleep(for: .seconds(1))
                     continue
                 }
+                if !frameEsDeEsteJuego {
+                    // r103: el companion en marcha es de
+                    // otro juego; su frame no se pinta ni
+                    // se toca desde esta previa.
+                    if frameCompanion != nil {
+                        frameCompanion = nil
+                        generacionSueltaPanel += 1
+                    }
+                    // r193 (05-1): cada 250 ms se reescribia
+                    // paginaEspejo aunque ya fuera false.
+                    if paginaEspejo { paginaEspejo = false }
+                    try? await Task.sleep(
+                        for: .milliseconds(250))
+                    continue
+                }
+                CompanionRuntime.presente(
+                    faseEscena == .active)
                 if let nuevo = CompanionRuntime.frame() {
                     frameCompanion = nuevo
-                    sinFrameCompanion = 0
+                    // r193 (05-1): por frame (33 ms) se
+                    // reescribian dos @State sin cambio.
+                    if paginaEspejo { paginaEspejo = false }
+                    if sinFrameCompanion != 0 {
+                        sinFrameCompanion = 0
+                    }
                 } else {
-                    // Frame rancio: si el runtime deja de
-                    // dar frame (paquete parado), el último
-                    // se quedaba pintado y tocable como si
-                    // siguiera vivo (r36/r37 nombrado). A
-                    // los ~2 s sin frame, fuera.
-                    sinFrameCompanion += 1
-                    if sinFrameCompanion > 20 {
+                    // r191 (05-6): estadoRuntime se pedia dos
+                    // veces por sondeo sin frame (cada 33 ms)
+                    // en las dos ramas; una, mismo veredicto.
+                    let estado = CompanionRuntime.estadoRuntime()
+                    if estado == 1
+                        && !CompanionRuntime.hayFrameEnHost() {
+                    // r103: página espejo (o runtime
+                    // destruido): el host ya no guarda
+                    // frame; la página anterior se retira
+                    // y deja de tocarse, no se queda eterna.
+                    if frameCompanion != nil {
                         frameCompanion = nil
-                        soltarToquePanel(&toquePanelPuesto)
+                        generacionSueltaPanel += 1
+                        paginaEspejo = true
+                        sinFrameCompanion = 0
+                    } else {
+                        // r104: abrir ya en espejo también
+                        // se dice. Sin frame pintado antes
+                        // el aviso nunca salía y se veían
+                        // estadísticas con «Companion en
+                        // el panel». Estado 1 es cargado;
+                        // tras la reentrega, ~0,5 s de
+                        // sondeos sin frame en el host ya
+                        // no es «todavía carga». Si luego
+                        // llega un frame, arriba se apaga.
+                        // r194 (05-1): pasado el umbral se
+                        // reescribia paginaEspejo y la cuenta
+                        // crecia sin tope cada 33 ms.
+                        if sinFrameCompanion <= 15 {
+                            sinFrameCompanion += 1
+                            if sinFrameCompanion > 15 {
+                                paginaEspejo = true
+                            }
+                        }
+                    }
+                    } else if estado != 1 {
+                    // Ya no es espejo si el runtime dejó de
+                    // estar cargado (r104).
+                    if paginaEspejo { paginaEspejo = false } // r193 (05-1)
+                    // Sin paquete cargado no hay frame que
+                    // conservar: a los ~2 s sin frame nuevo
+                    // el último no se queda pintado ni
+                    // tocable (r36/r37). Con paquete cargado
+                    // (estado 1) una página estática no
+                    // republica y su frame no caduca, como
+                    // en la segunda pantalla del original
+                    // (r102: antes desaparecía a los ~2 s).
+                    // r194 (05-1): a los ~2 s se ponia el
+                    // frame a nil y subia la generacion en
+                    // cada sondeo (33 ms) para siempre.
+                    if sinFrameCompanion <= 60 {
+                        sinFrameCompanion += 1
+                        if sinFrameCompanion > 60,
+                           frameCompanion != nil {
+                            frameCompanion = nil
+                            generacionSueltaPanel += 1
+                        }
+                    }
+                    } else if sinFrameCompanion != 0 {
+                    sinFrameCompanion = 0 // r193 (05-1)
                     }
                 }
                 CompanionRuntime.tocarHaptico(
                     vibracionApp: tienda.ajustes.vibracionApp)
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.sleep(for: .milliseconds(33))
             }
         }
         .onDisappear {
-            soltarToquePanel(&toquePanelPuesto)
-            CompanionRuntime.presente(false)
+            generacionSueltaPanel += 1
+            if frameEsDeEsteJuego {
+                CompanionRuntime.presente(false)
+            }
         }
         .onChange(of: panelAbierto) { _, abierto in
-            if !abierto { soltarToquePanel(&toquePanelPuesto) }
+            if !abierto {
+                generacionSueltaPanel += 1
+                contenidoPanelCache = nil // r191 (05-4)
+            }
         }
         .onChange(of: juegoID) { _, _ in
-            soltarToquePanel(&toquePanelPuesto)
+            generacionSueltaPanel += 1
             // Menús/frame/aviso del juego anterior (r67).
             sesionAbierta = false; rapidoAbierto = false
             panelAbierto = false
@@ -764,12 +1569,14 @@ struct VistaPreviaEnJuegoView: View {
             pausaInicialDecidida = true
             pausado = tienda.ajustes.empezarPausado
             frameCompanion = nil; sinFrameCompanion = 0
+            contenidoPanelCache = nil // r191 (05-4)
+            paginaEspejo = false
             aviso = nil; confirmarParar = false
             exportandoRegistro = false
         }
         .onChange(of: faseEscena) { antes, nueva in
             // Al salir de activa, fuera el frame: el
-            // bucle de 100 ms puede quedar suspendido
+            // bucle de 33 ms puede quedar suspendido
             // en fondo sin iterar y al volver pintaba
             // y tocaba el frame de antes de salir
             // hasta 2 s (la limpieza en fondo del
@@ -777,27 +1584,33 @@ struct VistaPreviaEnJuegoView: View {
             if nueva != .active {
                 frameCompanion = nil
                 sinFrameCompanion = 0
-                soltarToquePanel(&toquePanelPuesto)
+                generacionSueltaPanel += 1
             }
             // El frame se limpiaba pero el runtime
             // seguía con el panel «presente» en fondo
             // (renderizando una página invisible);
             // al volver se repone solo si sigue abierto.
-            CompanionRuntime.presente(
-                nueva == .active && panelAbierto
-                    && tienda.ajustes.panelEnJuego
-                    && juego?.ajustes.panelCompanion == true)
+            if frameEsDeEsteJuego {
+                CompanionRuntime.presente(
+                    nueva == .active && panelVisible) // r202 (05-2)
+            }
+            // Al volver a activa el frame se había
+            // limpiado: reentrega del último (r102).
+            if nueva == .active && panelAbierto
+                && frameEsDeEsteJuego {
+                CompanionRuntime.reentregarFrame()
+            }
             // «Pausa al volver», como en real (r72).
             if antes == .background, nueva == .inactive,
-               juego?.ajustes.pausaAlVolver == true {
+               juegoActual?.ajustes.pausaAlVolver == true {
                 pausado = true
             }
         }
         .sheet(isPresented: $exportandoRegistro) {
             NavigationStack {
                 Form {
-                    if let juego {
-                        ShareLink(item: registro(juego)) {
+                    if let juegoActual {
+                        ShareLink(item: registro(juegoActual)) {
                             Label("Compartir registro",
                                   systemImage: "square.and.arrow.up")
                         }
@@ -838,7 +1651,8 @@ struct VistaPreviaEnJuegoView: View {
     @ViewBuilder private var fondoJuego: some View {
         if let datos = tienda.caratulas[juegoID],
            let imagen = AmiiboBase.imagenAcotada(
-            datos, maximoLado: 1024) {
+            datos, maximoLado: 1024,
+            dueno: "caratula:" + juegoID) {
             Image(uiImage: imagen).resizable().scaledToFill()
                 .overlay(Color.black.opacity(0.45))
                 .clipped()
@@ -861,12 +1675,15 @@ struct VistaPreviaEnJuegoView: View {
     /// La misma píldora que va sobre el juego real; en vista
     /// previa sin motor los datos son «—», no cifras inventadas.
     private var overlay: some View {
-        VStack {
+        // Juego una vez (r163-07.3), como en el
+        // cuerpo: la píldora lo escaneaba por render.
+        let juegoActual = juego
+        return VStack {
             HStack {
                 PildoraOverlay(
                     preset: tienda.ajustes.overlay,
                     mostrarFps: tienda.ajustes.mostrarFps,
-                    generacionFotogramas: juego?.ajustes
+                    generacionFotogramas: juegoActual?.ajustes
                         .generacionFotogramasEleccion
                         ?? tienda.ajustes.generacionFotogramasGlobal,
                     lineasPersonalizadas: tienda.ajustes
@@ -883,7 +1700,10 @@ struct VistaPreviaEnJuegoView: View {
     }
 
     private var botonesBorde: some View {
-        HStack {
+        // Juego una vez (r163-07.3): el botón del
+        // panel escaneaba la biblioteca por render.
+        let juegoActual = juego
+        return HStack {
             Button { sesionAbierta.toggle(); rapidoAbierto = false } label: {
                 Image(systemName: "sidebar.leading")
                     .padding(10).background(.black.opacity(0.5), in: Circle())
@@ -910,7 +1730,7 @@ struct VistaPreviaEnJuegoView: View {
                 // Sin «Panel en el juego» el botón no abría nada
                 // y en el juego real además escondía el mando
                 // táctil (activo = !panelAbierto).
-                if juego?.ajustes.panelCompanion == true,
+                if juegoActual?.ajustes.panelCompanion == true,
                    tienda.ajustes.panelEnJuego {
                     Button { panelAbierto.toggle() } label: {
                         Image(systemName: "rectangle.on.rectangle")
@@ -930,20 +1750,24 @@ struct VistaPreviaEnJuegoView: View {
     // MARK: Menú de sesión (izquierda)
 
     private func menuSesion(_ tamano: CGSize) -> some View {
-        HStack(spacing: 0) {
+        // Juego una vez (r163-07.3): cabecera,
+        // companion y compartir escaneaban la
+        // biblioteca cada uno por render.
+        let juegoActual = juego
+        return HStack(spacing: 0) {
             // Desplazable: en horizontal (o Dynamic Type
             // enorme, o nombre larguísimo) el menú no
             // cabía en el alto y «Parar el juego» quedaba
             // fuera de la pantalla, sin forma de llegar.
             ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let juego {
+                if let juegoActual {
                     HStack(spacing: 12) {
-                        CaratulaJuego(juego: juego).frame(width: 54, height: 54)
+                        CaratulaJuego(juego: juegoActual).frame(width: 54, height: 54)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(juego.catalogo.nombre).font(.headline)
-                            Text("\(juego.textoVersion) · Jugado "
-                                 + textoTiempo(juego.tiempoJugadoSegundos))
+                            Text(juegoActual.catalogo.nombre).font(.headline)
+                            Text("\(juegoActual.textoVersion) · Jugado "
+                                 + textoTiempo(juegoActual.tiempoJugadoSegundos))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -961,7 +1785,7 @@ struct VistaPreviaEnJuegoView: View {
                 // Fila companion también en previa (r67).
                 botonSesion("Pantalla compañera",
                             "rectangle.on.rectangle") {
-                    if juego?.ajustes.panelCompanion == true,
+                    if juegoActual?.ajustes.panelCompanion == true,
                        tienda.ajustes.panelEnJuego {
                         sesionAbierta = false; panelAbierto = true
                     } else {
@@ -974,11 +1798,12 @@ struct VistaPreviaEnJuegoView: View {
                     aviso = ultimaCopiaTexto
                 }
                 botonSesion("Asignación de botones", "gamecontroller") {
-                    aviso = "La asignación botón a botón llega con el mando "
-                        + "conectado y el motor; el editor táctil ya está en "
-                        + "Controles de la página del juego."
+                    aviso = "La asignación botón a botón está en "
+                        + "Controles de la página del juego; en el "
+                        + "juego se abre desde este menú y se aplica "
+                        + "al momento."
                 }
-                if juego != nil {
+                if juegoActual != nil {
                     // Bajo demanda: el registro (hasta 4 MB)
                     // no se copia en cada render del menú.
                     Button {
@@ -1013,7 +1838,7 @@ struct VistaPreviaEnJuegoView: View {
             // Tocar fuera cierra: el fondo oscurecido tapaba
             // los botones de borde que alternan los menús y
             // no dejaba pasar el toque a ninguno.
-            Color.black.opacity(0.35)
+            veloMenuEnJuego
                 .onTapGesture { sesionAbierta = false }
                 .accessibilityHidden(true)
         }
@@ -1037,18 +1862,48 @@ struct VistaPreviaEnJuegoView: View {
         .foregroundStyle(tema.texto)
     }
 
+    // Formateador compartido (r162-07.2),
+    // como fechaPagina/fechaLegible: con
+    // cerrojo y zona releída en cada uso.
+    private static let cerrojoUltimaCopia = NSLock()
+    private static let formatoUltimaCopia: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar =
+            Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "es_ES")
+        f.dateStyle = .medium; f.timeStyle = .short
+        // r196 (05-9): la zona se reasignaba bajo
+        // cerrojo en cada uso; autoactualizable una
+        // vez, como el formateador de Partidas (r195).
+        f.timeZone = TimeZone.autoupdatingCurrent
+        return f
+    }()
+
     private var ultimaCopiaTexto: String {
         let usuario = tienda.superficie.usuarioActivo(paraJuego: juegoID)
-        let ultima = tienda.superficie.copiasPartida
-            .filter { $0.juegoID == juegoID && $0.usuarioID == usuario?.id }
-            .sorted { $0.fecha > $1.fecha }.first
+        // La más reciente en una pasada
+        // (r162-07.2): filter copiaba las
+        // copias del juego (hasta 10 000) y
+        // sorted las ordenaba enteras por
+        // render del menú, y el DateFormatter
+        // nacía en cada uno. En empate de
+        // fecha manda la primera, como el
+        // sorted estable de antes.
+        var ultima: CopiaPartida?
+        for copia in tienda.superficie.copiasPartida
+        where copia.juegoID == juegoID
+            && copia.usuarioID == usuario?.id {
+            if ultima == nil
+                || copia.fecha > ultima!.fecha {
+                ultima = copia
+            }
+        }
         if let ultima {
-            let f = DateFormatter()
-            f.calendar =
-                Calendar(identifier: .gregorian)
-            f.locale = Locale(identifier: "es_ES")
-            f.dateStyle = .medium; f.timeStyle = .short
-            return "Última copia: \(f.string(from: ultima.fecha)). La copia "
+            Self.cerrojoUltimaCopia.lock()
+            let fechaTexto = Self.formatoUltimaCopia
+                .string(from: ultima.fecha)
+            Self.cerrojoUltimaCopia.unlock()
+            return "Última copia: \(fechaTexto). La copia "
                 + "en caliente se hace al jugar con el motor."
         }
         return "Sin copias todavía. La copia en caliente se hace al jugar "
@@ -1072,7 +1927,7 @@ struct VistaPreviaEnJuegoView: View {
 
     private func menuRapido(_ tamano: CGSize) -> some View {
         HStack(spacing: 0) {
-            Color.black.opacity(0.35)
+            veloMenuEnJuego
                 .onTapGesture { rapidoAbierto = false }
                 .accessibilityHidden(true)
             MenuRapidoView(juegoID: juegoID,
@@ -1086,7 +1941,8 @@ struct VistaPreviaEnJuegoView: View {
                                rapidoAbierto = false
                                panelAbierto = true
                            },
-                           cerrar: { rapidoAbierto = false })
+                           cerrar: { rapidoAbierto = false },
+                           medidor: medidorPrevia) // r207 (05-4)
                 .frame(width: anchoMenuEnJuego(
                     tienda.ajustes.tamanoMenu, en: tamano))
                 .frame(maxHeight: .infinity)
@@ -1098,9 +1954,19 @@ struct VistaPreviaEnJuegoView: View {
     // MARK: Panel companion deslizable
 
     private func panelCompanion(_ tamano: CGSize) -> some View {
-        let fraccion: Double = juego?.ajustes.panelTamano ?? 0.38
+        // Juego una vez (r163-07.3): fracción,
+        // transparencia, velo y tiempo escaneaban
+        // la biblioteca cada uno por render.
+        let juegoActual = juego
+        let fraccion: Double = juegoActual?.ajustes.panelTamano ?? 0.38
         let altoPanel: CGFloat = tamano.height * CGFloat(fraccion)
-        let transparencia: Double = juego?.ajustes.panelTransparencia ?? 0.92
+        // La tarjeta del panel (r104): ancho de la
+        // ventana menos su padding horizontal y el
+        // alto fijado abajo; es la vista de la página
+        // cuyo tamaño se anuncia al runtime.
+        let tamanoPanel = CGSize(width: max(tamano.width - 20, 0),
+                                 height: altoPanel)
+        let transparencia: Double = juegoActual?.ajustes.panelTransparencia ?? 0.92
         let fondoPanel: Color = tema.tarjeta.opacity(transparencia)
         return VStack(spacing: 0) {
             Spacer(minLength: 0)
@@ -1124,54 +1990,60 @@ struct VistaPreviaEnJuegoView: View {
                     }
                 }
                 if let frameCompanion {
-                    GeometryReader { geo in
-                        Image(uiImage: frameCompanion)
-                            .resizable().scaledToFit()
-                            // Interactiva y sin etiqueta
-                            // (r94): con VoiceOver era una
-                            // imagen muda que además se
-                            // toca; gemelo en el panel real.
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(
-                                "Pantalla compañera del juego")
-                            .accessibilityHint(
-                                "Tócala para pasar el toque al panel companion")
-                            .gesture(DragGesture(minimumDistance: 0)
-                                .onChanged { gesto in
-                                    tocarPanel(gesto.location, en: geo.size,
-                                               frame: frameCompanion,
-                                               abajo: true)
-                                }
-                                .onEnded { gesto in
-                                    tocarPanel(gesto.location, en: geo.size,
-                                               frame: frameCompanion,
-                                               abajo: false)
-                                })
-                    }
-                    .aspectRatio(frameCompanion.size.width
-                                 / max(frameCompanion.size.height, 1),
-                                 contentMode: .fit)
-                    .overlay {
-                        if tienda.ajustes.filtroCRTCompanion {
-                            VeloCRT(modo: juego?.ajustes
-                                .filtroCRTModo
-                                ?? tienda.ajustes.filtroCRTModo)
+                    Image(uiImage: frameCompanion)
+                        .resizable().scaledToFit()
+                        // Interactiva y sin etiqueta
+                        // (r94): con VoiceOver era una
+                        // imagen muda que además se
+                        // toca; gemelo en el panel real.
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            "Pantalla compañera del juego")
+                        .accessibilityHint(
+                            "Tócala para pasar el toque al panel companion")
+                        .aspectRatio(frameCompanion.size.width
+                                     / max(frameCompanion.size.height, 1),
+                                     contentMode: .fit)
+                        .overlay {
+                            if tienda.ajustes.filtroCRTCompanion {
+                                VeloCRT(modo: juegoActual?.ajustes
+                                    .filtroCRTModo
+                                    ?? tienda.ajustes.filtroCRTModo)
+                                    .allowsHitTesting(false)
+                            }
                         }
-                    }
+                        // Multitáctil de verdad (r102),
+                        // encima del velo: cada dedo con
+                        // su id, como la segunda pantalla.
+                        .overlay {
+                            ToquesPanelCompanion(
+                                tamanoFrame: frameCompanion.size,
+                                tamanoPanel: tamanoPanel,
+                                generacionSuelta:
+                                    generacionSueltaPanel)
+                        }
+                } else if paginaEspejo {
+                    Text("La página companion es un espejo "
+                         + "del juego: en la segunda pantalla "
+                         + "del original se ve el juego, y "
+                         + "este panel no puede pintarlo.")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 } else {
-                    Text(contenidoPanel)
+                    Text(contenidoPanelCache ?? contenidoPanel)
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
-                Text(CompanionRuntime.textoEstadoRuntime())
+                Text(frameEsDeEsteJuego
+                     ? CompanionRuntime.textoEstadoRuntime()
+                     : "El companion en marcha es de otro juego.")
                     .font(.caption2).foregroundStyle(.secondary)
                 // Sin frame manda «Juegos sin companion»
                 // (r72: carátula/nada se guardaban y
                 // siempre salían estadísticas).
-                if frameCompanion == nil {
+                if frameCompanion == nil && !paginaEspejo {
                     switch tienda.ajustes.juegoSinCompanion {
                     case "Carátula":
-                        if let juego {
-                            CaratulaJuego(juego: juego)
+                        if let juegoActual {
+                            CaratulaJuego(juego: juegoActual)
                                 .frame(maxWidth: 180)
                         }
                     case "Nada":
@@ -1180,32 +2052,56 @@ struct VistaPreviaEnJuegoView: View {
                         HStack(spacing: 16) {
                             estadistica("fps", "—")
                             estadistica("Fotograma", "—")
-                            estadistica("Jugado", textoTiempo(juego?.tiempoJugadoSegundos ?? 0))
+                            estadistica("Jugado", textoTiempo(juegoActual?.tiempoJugadoSegundos ?? 0))
+                            // r195 (05-4): replacingOccurrences
+                            // copiaba el texto por render.
                             estadistica("Estado térmico",
-                                        estadoTermico.replacingOccurrences(
-                                            of: "Térmico: ", with: ""))
+                                        textoTermicoOverlay())
                         }
                     }
                 }
                 if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                     HStack {
+                        // r192 (05-10): el porcentaje se
+                        // calculaba dos veces por deslizador
+                        // y render (cada wrappedValue rebusca
+                        // el juego y copia sus ajustes); una
+                        // vez, mismo texto.
+                        // r195 (05-9): wrappedValue rebuscaba el
+                        // juego y copiaba ajustes con el juego ya
+                        // ligado en este render.
+                        let porcentaje = Int(
+                            ((juegoActual?.ajustes.panelTamano
+                              ?? ajustes.wrappedValue.panelTamano)
+                                * 100).rounded())
                         Text("Tamaño del panel").font(.caption)
                         Slider(value: ajustes.panelTamano,
                                in: 0.25...0.7, step: 0.01)
                             .accessibilityLabel("Tamaño del panel")
                             .accessibilityValue(
-                                "\(Int((ajustes.wrappedValue.panelTamano * 100).rounded())) %")
-                        Text("\(Int((ajustes.wrappedValue.panelTamano * 100).rounded())) %")
+                                "\(porcentaje) %")
+                        Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
                     }
                     HStack {
+                        // r192 (05-10): el porcentaje se
+                        // calculaba dos veces por deslizador
+                        // y render (cada wrappedValue rebusca
+                        // el juego y copia sus ajustes); una
+                        // vez, mismo texto.
+                        let porcentaje = Int(
+                            ((juegoActual?.ajustes
+                                .panelTransparencia
+                              ?? ajustes.wrappedValue
+                                .panelTransparencia)
+                                * 100).rounded())
                         Text("Transparencia").font(.caption)
                         Slider(value: ajustes.panelTransparencia,
                                in: 0.4...1.0, step: 0.02)
                             .accessibilityLabel("Transparencia del panel")
                             .accessibilityValue(
-                                "\(Int((ajustes.wrappedValue.panelTransparencia * 100).rounded())) %")
-                        Text("\(Int((ajustes.wrappedValue.panelTransparencia * 100).rounded())) %")
+                                "\(porcentaje) %")
+                        Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
                     }
                 }
@@ -1225,14 +2121,24 @@ struct VistaPreviaEnJuegoView: View {
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
+            // El tamaño del panel se anuncia al abrir y
+            // al cambiar (r104), no al primer toque: el
+            // runtime elige canvas_alt por esta forma.
+            // Solo si el companion en marcha es de este
+            // juego, como el frame y los toques.
+            .onAppear {
+                contenidoPanelCache = contenidoPanel // r191 (05-4)
+                if frameEsDeEsteJuego {
+                    CompanionRuntime.panel(
+                        tamanoPuntos: tamanoPanel)
+                }
+            }
+            .onChange(of: tamanoPanel) { _, nuevo in
+                if frameEsDeEsteJuego {
+                    CompanionRuntime.panel(tamanoPuntos: nuevo)
+                }
+            }
         }
-    }
-
-    private func tocarPanel(_ punto: CGPoint, en tamano: CGSize,
-                            frame: UIImage, abajo: Bool) {
-        let enFrame = toquePanelCompanion(
-            punto, en: tamano, frame: frame, abajo: abajo)
-        toquePanelPuesto = abajo ? enFrame : nil
     }
 
     /// Sin frame del runtime no se inventa contenido (nada de
@@ -1287,6 +2193,7 @@ struct EnJuegoRealView: View {
     @State private var confirmarParar = false
     @State private var aviso: String?
     @State private var exportandoRegistro = false
+    @State private var asignandoBotones = false
     /// «Empezar en pausa» solo al nacer la vista: si
     /// reaparecía (hoja, ventana) con el juego ya en
     /// marcha, volvía a pausar solo (r37 nombrado).
@@ -1301,7 +2208,7 @@ struct EnJuegoRealView: View {
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     private var juego: JuegoBiblioteca? {
-        tienda.biblioteca.first { $0.id == juegoID }
+        tienda.juego(id: juegoID) // r192 (05-3): indice cacheado, sin reescanear 10.000 por render
     }
     /// Panel companion de la partida en curso: manda
     /// el PN_COMPANION efectivo del arranque (r80),
@@ -1324,7 +2231,16 @@ struct EnJuegoRealView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
+        // Juego ligado una vez (r163-07.1): la
+        // píldora, el mando y la hoja de registro
+        // escaneaban la biblioteca (hasta 10 000)
+        // cada uno, y el medidor repinta 4/s.
+        let juegoActual = juego
+        // r195 (05-1): insets recorria las escenas en cada
+        // acceso (cuatro en este cuerpo, con el medidor
+        // repintando 4/s); una vez, mismos margenes.
+        let segura = AreaSeguraVentana.insets
+        return GeometryReader { geo in
             ZStack {
                 // Píldora: no captura toques, el juego los recibe.
                 VStack {
@@ -1338,7 +2254,7 @@ struct EnJuegoRealView: View {
                                 bajo1: medidor.bajo1,
                                 objetivoMs: medidor.objetivoMs,
                                 intervalos: medidor.intervalos,
-                                generacionFotogramas: juego?.ajustes
+                                generacionFotogramas: juegoActual?.ajustes
                                     .generacionFotogramasEleccion
                                     ?? tienda.ajustes
                                         .generacionFotogramasGlobal,
@@ -1351,28 +2267,27 @@ struct EnJuegoRealView: View {
                     Spacer()
                 }
                 .padding(12)
-                .padding(.top, AreaSeguraVentana.insets.top)
-                .padding(.leading, AreaSeguraVentana.insets.leading)
+                .padding(.top, segura.top)
+                .padding(.leading, segura.leading)
                 // La disposición táctil guardada, real sobre el
                 // juego: botones que inyectan en el motor y toques
                 // fuera de los controles a la pantalla táctil del
                 // juego (ControlesTactiles.swift). Con un menú, el
                 // panel o la pausa abiertos se esconde y suelta.
-                if let juego, juego.ajustes.controlesTactiles {
+                if let juegoActual,
+                   juegoActual.ajustes.controlesTactiles {
                     MandoTactilEnJuegoView(
                         disposicion: tienda.superficie
                             .disposicion(paraJuego: juegoID),
-                        opacidadJuego: juego.ajustes.opacidadControles,
+                        opacidadJuego: juegoActual.ajustes.opacidadControles,
                         vibracionApp: tienda.ajustes.vibracionApp,
                         activo: !sesionAbierta && !rapidoAbierto
                             && !panelAbierto && !pausado,
                         abrirSesion: { sesionAbierta = true })
                 }
                 botonesBorde
-                    .padding(.leading, max(
-                        0, AreaSeguraVentana.insets.leading - 10))
-                    .padding(.trailing, max(
-                        0, AreaSeguraVentana.insets.trailing - 10))
+                    .padding(.leading, max(0, segura.leading - 10))
+                    .padding(.trailing, max(0, segura.trailing - 10))
                 if panelAbierto && panelPermitido {
                     PanelCompanionRealView(
                         juegoID: juegoID,
@@ -1430,11 +2345,37 @@ struct EnJuegoRealView: View {
             }
         }
         .task { await vigilarSalaReady() }
+        // Batería del companion siempre en juego real (r102,
+        // 01-3): antes solo la empujaba la píldora cuando el
+        // preset la mostraba, y @device.* leía «sin batería»
+        // con el overlay apagado. Como Bridge.battery en
+        // Android: nivel/carga cada 30 s (la lectura caduca
+        // a los 60 s en peanuts_services.c), sin depender
+        // del preset. La píldora sigue empujando la misma
+        // lectura cuando se muestra; es idempotente.
+        .task {
+            MonitorBateria.encender()
+            while !Task.isCancelled {
+                let nivel = UIDevice.current.batteryLevel
+                // r195 (05-8): batteryState dos veces por lectura.
+                let estadoBateria = UIDevice.current.batteryState
+                pn_host_battery_set(
+                    nivel >= 0
+                        ? Int32((nivel * 100).rounded()) : -1,
+                    (estadoBateria == .charging
+                     || estadoBateria == .full)
+                        ? 1 : 0)
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch { break }
+            }
+            MonitorBateria.apagar()
+        }
         .sheet(isPresented: $exportandoRegistro) {
             NavigationStack {
                 Form {
-                    if let juego {
-                        ShareLink(item: registro(juego)) {
+                    if let juegoActual {
+                        ShareLink(item: registro(juegoActual)) {
                             Label("Compartir registro",
                                   systemImage: "square.and.arrow.up")
                         }
@@ -1455,6 +2396,40 @@ struct EnJuegoRealView: View {
                 }
             }
             .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $asignandoBotones) {
+            NavigationStack {
+                Form {
+                    if let ajustes = tienda.ajustesDeJuego(
+                        id: juegoID) {
+                        // r203 (05-2): wrappedValue
+                        // rebuscaba el juego y copiaba
+                        // sus ajustes dos veces para la
+                        // linea manual; una vez.
+                        let ajustesJuego = ajustes.wrappedValue
+                        AsignacionBotonesJuegoView(
+                            asignacion: ajustes.asignacionBotones,
+                            lineaManual:
+                                ajustesJuego
+                                    .interruptores["DM_PAD_MAP"]
+                                    != nil
+                                || tienda.ajustes
+                                    .interruptoresGlobales[
+                                        "DM_PAD_MAP"] != nil
+                                || ajustesJuego
+                                    .entornoExtra
+                                    .contains("DM_PAD_MAP="))
+                    }
+                }.temaFormulario()
+                .navigationTitle("Asignación de botones")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Cerrar") {
+                            asignandoBotones = false
+                        }
+                    }
+                }
+            }
         }
         .onChange(of: tienda.ajustes.panelEnJuego) { _, encendido in
             if !encendido { panelAbierto = false }
@@ -1498,21 +2473,37 @@ struct EnJuegoRealView: View {
     /// Con DM_COOP manual no-«auto» no hay anuncio
     /// y se para el que quedara del armado, salvo
     /// sala preparada ajena que el ready no consume.
+    // r205 (05-2): async a secas corria fuera del
+    // principal tocando Tienda (@MainActor), los
+    // @State del anuncio y AnuncioSalaLocal.anunciar
+    // (@MainActor) sin await: carrera con la vista.
+    @MainActor
     private func vigilarSalaReady() async {
         while !Task.isCancelled {
             let sala = LocalRed.salaDelMotor()
             let anfitriona = sala?.rol == "host"
                 && sala?.fase != "closed"
                 && sala?.fase != "left"
-            let ofrecido = juego.map {
-                LocalRed.ofreceLocal(
-                    juegoID: juegoID,
-                    localPlay: $0.catalogo.localPlay)
-            } ?? false
             let manualAuto = ArranqueJuego.coopManual?
                 .hasPrefix("auto") == true
-            if anfitriona, let sala, let juego,
-               !ArranqueJuego.coopManualCancelaLocal,
+            // r195 (05-7): juego se buscaba dos veces y
+            // coopManualCancelaLocal se juzgaba tres por
+            // vuelta de 2 s; una vez, mismo anuncio.
+            let cancela = ArranqueJuego.coopManualCancelaLocal
+            let juegoActual = anfitriona ? juego : nil
+            // r194 (05-4): ofreceLocal (stat del pack) se
+            // juzgaba cada 2 s aunque no hubiera sala
+            // anfitriona, cancelara el manual o ya
+            // bastara el auto; solo si puede mandar.
+            let ofrecido = anfitriona && !manualAuto
+                && !cancela
+                ? (juegoActual.map {
+                    LocalRed.ofreceLocal(
+                        juegoID: juegoID,
+                        localPlay: $0.catalogo.localPlay)
+                } ?? false) : false
+            if anfitriona, let sala, let juego = juegoActual,
+               !cancela,
                ofrecido || manualAuto {
                 if !anuncioReadyTratado {
                     anuncioReadyTratado = true
@@ -1544,16 +2535,20 @@ struct EnJuegoRealView: View {
                     _ = AnuncioSalaLocal.anunciar(
                         tienda: tienda, juego: preparada,
                         sala: nil)
-                } else if anuncioReadyPropio
-                    || ArranqueJuego
-                        .coopManualCancelaLocal,
+                } else if anuncioReadyPropio || cancela,
                    !tienda.superficie.local
                         .salaPreparada {
                     RedLocalBonjour.compartida
                         .pararAnuncio()
                 }
-                anuncioReadyTratado = false
-                anuncioReadyPropio = false
+                // r194 (05-3): los dos @State se reescribian
+                // cada 2 s sin cambio, repintando el juego.
+                if anuncioReadyTratado {
+                    anuncioReadyTratado = false
+                }
+                if anuncioReadyPropio {
+                    anuncioReadyPropio = false
+                }
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -1616,20 +2611,23 @@ struct EnJuegoRealView: View {
     }
 
     private func menuSesion(_ tamano: CGSize) -> some View {
-        HStack(spacing: 0) {
+        // Juego una vez (r163-07.1), como en la previa.
+        let juegoActual = juego
+        let seguraMenu = AreaSeguraVentana.insets // r195 (05-1)
+        return HStack(spacing: 0) {
             // Desplazable: en horizontal (o Dynamic Type
             // enorme, o nombre larguísimo) el menú no
             // cabía en el alto y «Parar el juego» quedaba
             // fuera de la pantalla, sin forma de llegar.
             ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let juego {
+                if let juegoActual {
                     HStack(spacing: 12) {
-                        CaratulaJuego(juego: juego)
+                        CaratulaJuego(juego: juegoActual)
                             .frame(width: 54, height: 54)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(juego.catalogo.nombre).font(.headline)
-                            Text("\(juego.textoVersion) · \(ArranqueJuego.estadoTexto)")
+                            Text(juegoActual.catalogo.nombre).font(.headline)
+                            Text("\(juegoActual.textoVersion) · \(ArranqueJuego.estadoTexto)")
                                 .font(.caption).foregroundStyle(.secondary)
                             Text(medidor.fps.map {
                                 "\(Int($0.rounded())) fps" } ?? "— fps")
@@ -1672,12 +2670,10 @@ struct EnJuegoRealView: View {
                 }
                 botonSesion("Asignación de botones",
                             "gamecontroller") {
-                    aviso = "La asignación botón a botón "
-                        + "llega con el mando conectado y el "
-                        + "motor; el editor táctil ya está "
-                        + "en Controles del menú rápido."
+                    sesionAbierta = false
+                    asignandoBotones = true
                 }
-                if juego != nil {
+                if juegoActual != nil {
                     Button {
                         exportandoRegistro = true
                     } label: {
@@ -1700,9 +2696,9 @@ struct EnJuegoRealView: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
             .padding(16)
-            .padding(.leading, AreaSeguraVentana.insets.leading)
-            .padding(.top, AreaSeguraVentana.insets.top)
-            .padding(.bottom, AreaSeguraVentana.insets.bottom)
+            .padding(.leading, seguraMenu.leading)
+            .padding(.top, seguraMenu.top)
+            .padding(.bottom, seguraMenu.bottom)
             .frame(minHeight: max(0, tamano.height - 32),
                    alignment: .topLeading)
             }
@@ -1713,7 +2709,7 @@ struct EnJuegoRealView: View {
             // Tocar fuera cierra: el fondo oscurecido tapaba
             // los botones de borde que alternan los menús y
             // no dejaba pasar el toque a ninguno.
-            Color.black.opacity(0.35)
+            veloMenuEnJuego
                 .onTapGesture { sesionAbierta = false }
                 .accessibilityHidden(true)
         }
@@ -1750,8 +2746,9 @@ struct EnJuegoRealView: View {
     }
 
     private func menuRapido(_ tamano: CGSize) -> some View {
-        HStack(spacing: 0) {
-            Color.black.opacity(0.35)
+        let seguraMenu = AreaSeguraVentana.insets // r195 (05-1)
+        return HStack(spacing: 0) {
+            veloMenuEnJuego
                 .onTapGesture { rapidoAbierto = false }
                 .accessibilityHidden(true)
             MenuRapidoView(juegoID: juegoID,
@@ -1766,9 +2763,9 @@ struct EnJuegoRealView: View {
                            enMarcha: true,
                            cerrar: { rapidoAbierto = false },
                            medidor: medidor)
-                .padding(.trailing, AreaSeguraVentana.insets.trailing)
-                .padding(.top, AreaSeguraVentana.insets.top)
-                .padding(.bottom, AreaSeguraVentana.insets.bottom)
+                .padding(.trailing, seguraMenu.trailing)
+                .padding(.top, seguraMenu.top)
+                .padding(.bottom, seguraMenu.bottom)
                 .frame(width: anchoMenuEnJuego(
                     tienda.ajustes.tamanoMenu, en: tamano))
                 .frame(maxHeight: .infinity)
@@ -1790,14 +2787,35 @@ struct PanelCompanionRealView: View {
     /// El medidor del overlay: sin frame, las
     /// estadísticas en vivo son las reales (r72; el
     /// panel real no enseñaba ninguna).
-    @ObservedObject var medidor = MedidorFotogramas()
+    // r207 (05-4): sin valor por defecto; lo pasa
+    // siempre el dueño (overlay o previa).
+    @ObservedObject var medidor: MedidorFotogramas
     @State private var frame: UIImage?
+    /// Página espejo del juego (r103), como en la
+    /// previa: se dice en español en vez de dejar la
+    /// página anterior pintada y tocable.
+    @State private var paginaEspejo = false
     @State private var sinFrame = 0
-    @State private var toquePuesto: CGPoint?
+    @State private var generacionSuelta = 0
+    /// Tamaño medido de la tarjeta del panel (r104),
+    /// para anunciarlo al runtime y mandar los toques
+    /// en sus píxeles; el alto real depende del
+    /// contenido entre el mínimo y el tope de abajo.
+    @State private var tamanoPanel: CGSize = .zero
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     private var juego: JuegoBiblioteca? {
-        tienda.biblioteca.first { $0.id == juegoID }
+        tienda.juego(id: juegoID) // r192 (05-3): indice cacheado, sin reescanear 10.000 por render
+    }
+    /// Como en la previa (r103): el frame del host es un
+    /// global sin dueño; si la vista se reutiliza para
+    /// otro juego, el panel real pintaba, tocaba y
+    /// consumía el háptico del companion anterior
+    /// (r105, 05-1). Sin runtime no hay frame ajeno.
+    private var frameEsDeEsteJuego: Bool {
+        guard let titulo = CompanionRuntime.tituloRuntime()
+        else { return true }
+        return UInt64(juegoID, radix: 16) == titulo
     }
 
     var body: some View {
@@ -1805,7 +2823,17 @@ struct PanelCompanionRealView: View {
         // LiveContainer la ventana puede no ser la
         // pantalla entera y el panel se dimensionaba
         // contra otra altura (r36/r37 nombrado).
-        GeometryReader { ventana in
+        // Juego ligado una vez (r163-07.2): velo,
+        // carátula, tiempo, alto y fondo escaneaban
+        // la biblioteca (hasta 10 000) cada uno en
+        // cada render del panel.
+        let juegoActual = juego
+        let seguraPanel = AreaSeguraVentana.insets // r195 (05-1)
+        return GeometryReader { ventana in
+        // r203 (05-3): ventana.size.height se pedia
+        // para el tope del frame y los altos minimo
+        // y maximo del panel en cada render; una vez.
+        let altoVentana = ventana.size.height
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             // Desplazable, como la vista previa: en
@@ -1827,26 +2855,15 @@ struct PanelCompanionRealView: View {
                     }
                 }
                 if let frame {
-                    GeometryReader { geo in
-                        Image(uiImage: frame).resizable().scaledToFit()
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(
-                                "Pantalla compañera del juego")
-                            .accessibilityHint(
-                                "Tócala para pasar el toque al panel companion")
-                            .gesture(DragGesture(minimumDistance: 0)
-                                .onChanged { gesto in
-                                    tocar(gesto.location, en: geo.size,
-                                          frame: frame, abajo: true)
-                                }
-                                .onEnded { gesto in
-                                    tocar(gesto.location, en: geo.size,
-                                          frame: frame, abajo: false)
-                                })
-                    }
-                    .aspectRatio(frame.size.width
-                                 / max(frame.size.height, 1),
-                                 contentMode: .fit)
+                    Image(uiImage: frame).resizable().scaledToFit()
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            "Pantalla compañera del juego")
+                        .accessibilityHint(
+                            "Tócala para pasar el toque al panel companion")
+                        .aspectRatio(frame.size.width
+                                     / max(frame.size.height, 1),
+                                     contentMode: .fit)
                     // Tope de alto: el frame manda en el
                     // ancho, así que en horizontal su alto
                     // (ancho/aspecto) pasaba de la pantalla
@@ -1856,21 +2873,37 @@ struct PanelCompanionRealView: View {
                     // Con el tope encoge entero, aspecto y
                     // toque incluidos.
                     .frame(maxHeight: max(
-                        80, ventana.size.height
+                        80, altoVentana // r203 (05-3)
                             * 0.92 - 110))
                     .overlay {
                         if tienda.ajustes.filtroCRTCompanion {
-                            VeloCRT(modo: juego?.ajustes
+                            VeloCRT(modo: juegoActual?.ajustes
                                 .filtroCRTModo
                                 ?? tienda.ajustes.filtroCRTModo)
+                                .allowsHitTesting(false)
                         }
                     }
+                    // Multitáctil de verdad (r102), encima
+                    // del velo: cada dedo con su id.
+                    .overlay {
+                        ToquesPanelCompanion(
+                            tamanoFrame: frame.size,
+                            tamanoPanel: tamanoPanel,
+                            generacionSuelta: generacionSuelta)
+                    }
+                } else if paginaEspejo {
+                    Text("La página companion es un espejo "
+                         + "del juego: en la segunda pantalla "
+                         + "del original se ve el juego, y "
+                         + "este panel no puede pintarlo.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 } else {
                     // «Juegos sin companion» manda (r72).
                     switch tienda.ajustes.juegoSinCompanion {
                     case "Carátula":
-                        if let juego {
-                            CaratulaJuego(juego: juego)
+                        if let juegoActual {
+                            CaratulaJuego(juego: juegoActual)
                                 .frame(maxWidth: 180)
                         }
                     case "Nada":
@@ -1884,7 +2917,7 @@ struct PanelCompanionRealView: View {
                                 formatoJava($0, 1) + " ms"
                             } ?? "— ms")
                             Text(textoTiempo(
-                                juego?.tiempoJugadoSegundos
+                                juegoActual?.tiempoJugadoSegundos
                                     ?? 0))
                             Text(textoTermicoOverlay())
                         }
@@ -1897,23 +2930,46 @@ struct PanelCompanionRealView: View {
                 // como en la previa (r67).
                 if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                     HStack {
+                        // r192 (05-10): el porcentaje se
+                        // calculaba dos veces por deslizador
+                        // y render (cada wrappedValue rebusca
+                        // el juego y copia sus ajustes); una
+                        // vez, mismo texto.
+                        // r195 (05-9): wrappedValue rebuscaba el
+                        // juego y copiaba ajustes con el juego ya
+                        // ligado en este render.
+                        let porcentaje = Int(
+                            ((juegoActual?.ajustes.panelTamano
+                              ?? ajustes.wrappedValue.panelTamano)
+                                * 100).rounded())
                         Text("Tamaño del panel").font(.caption)
                         Slider(value: ajustes.panelTamano,
                                in: 0.25...0.7, step: 0.01)
                             .accessibilityLabel("Tamaño del panel")
                             .accessibilityValue(
-                                "\(Int((ajustes.wrappedValue.panelTamano * 100).rounded())) %")
-                        Text("\(Int((ajustes.wrappedValue.panelTamano * 100).rounded())) %")
+                                "\(porcentaje) %")
+                        Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
                     }
                     HStack {
+                        // r192 (05-10): el porcentaje se
+                        // calculaba dos veces por deslizador
+                        // y render (cada wrappedValue rebusca
+                        // el juego y copia sus ajustes); una
+                        // vez, mismo texto.
+                        let porcentaje = Int(
+                            ((juegoActual?.ajustes
+                                .panelTransparencia
+                              ?? ajustes.wrappedValue
+                                .panelTransparencia)
+                                * 100).rounded())
                         Text("Transparencia").font(.caption)
                         Slider(value: ajustes.panelTransparencia,
                                in: 0.4...1.0, step: 0.02)
                             .accessibilityLabel("Transparencia del panel")
                             .accessibilityValue(
-                                "\(Int((ajustes.wrappedValue.panelTransparencia * 100).rounded())) %")
-                        Text("\(Int((ajustes.wrappedValue.panelTransparencia * 100).rounded())) %")
+                                "\(porcentaje) %")
+                        Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
                     }
                 }
@@ -1923,56 +2979,143 @@ struct PanelCompanionRealView: View {
             // El tamaño del panel de este juego manda también
             // sobre el juego real, no solo en la vista previa.
             .frame(maxWidth: .infinity,
-                   minHeight: ventana.size.height
-                       * CGFloat(juego?.ajustes.panelTamano ?? 0.38),
-                   maxHeight: ventana.size.height * 0.92,
+                   minHeight: altoVentana // r203 (05-3)
+                       * CGFloat(juegoActual?.ajustes.panelTamano ?? 0.38),
+                   maxHeight: altoVentana * 0.92,
                    alignment: .topLeading)
             .background(tema.tarjeta.opacity(
-                juego?.ajustes.panelTransparencia ?? 0.92))
+                juegoActual?.ajustes.panelTransparencia ?? 0.92))
             .clipShape(RoundedRectangle(cornerRadius: 18))
-            .padding(.leading, 10 + AreaSeguraVentana.insets.leading)
-            .padding(.trailing, 10 + AreaSeguraVentana.insets.trailing)
-            .padding(.bottom, 10 + AreaSeguraVentana.insets.bottom)
+            // Medir la tarjeta tal como queda (r104) y
+            // anunciar su tamaño al runtime: por su
+            // forma elige canvas/canvas_alt, y los
+            // toques van en sus píxeles.
+            .background {
+                GeometryReader { tarjeta in
+                    Color.clear
+                        .onAppear { tamanoPanel = tarjeta.size }
+                        .onChange(of: tarjeta.size) { _, nuevo in
+                            tamanoPanel = nuevo
+                        }
+                }
+            }
+            .onChange(of: tamanoPanel) { _, nuevo in
+                if frameEsDeEsteJuego {
+                    CompanionRuntime.panel(tamanoPuntos: nuevo)
+                }
+            }
+            .padding(.leading, 10 + seguraPanel.leading)
+            .padding(.trailing, 10 + seguraPanel.trailing)
+            .padding(.bottom, 10 + seguraPanel.bottom)
         }
         }
         .task {
-            _ = CompanionRuntime.hapticoPendiente()
-            CompanionRuntime.presente(
-                faseEscena == .active)
+            if frameEsDeEsteJuego {
+                _ = CompanionRuntime.hapticoPendiente()
+                CompanionRuntime.presente(
+                    faseEscena == .active)
+                // Reentrega del último frame al abrir
+                // (r102), como en la previa.
+                CompanionRuntime.reentregarFrame()
+            }
             while !Task.isCancelled {
                 guard UIApplication.shared.applicationState == .active
                 else {
-                    frame = nil
-                    sinFrame = 0
-                    soltarToquePanel(&toquePuesto)
+                    // r193 (05-1): sin reescribir @State
+                    // cada segundo en fondo si ya estaba.
+                    // r194 (05-2): idem en el panel real.
+                    if frame != nil {
+                        frame = nil
+                        generacionSuelta += 1
+                    }
+                    if sinFrame != 0 { sinFrame = 0 }
                     try? await Task.sleep(for: .seconds(1))
                     continue
                 }
-                if let nuevo = CompanionRuntime.frame() {
-                    frame = nuevo
-                    sinFrame = 0
-                } else {
-                    // Como en la vista previa: a los ~2 s
-                    // sin frame del runtime, el último no
-                    // se queda pintado ni tocable.
-                    sinFrame += 1
-                    if sinFrame > 20 {
+                // r193 (05-7): frameEsDeEsteJuego se juzgaba
+                // dos veces por sondeo de 33 ms (fn del host
+                // y parseo hex del title ID); una por vuelta,
+                // mismo veredicto para rama y haptico.
+                let esEsteJuego = frameEsDeEsteJuego
+                if !esEsteJuego {
+                    // Frame de otro juego (r105, 05-1):
+                    // ni pintarlo ni tocarlo ni consumir
+                    // su háptico; se espera al propio.
+                    if frame != nil {
                         frame = nil
-                        soltarToquePanel(&toquePuesto)
+                        generacionSuelta += 1
+                    }
+                    // r193 (05-1): cada 33 ms se reescribian
+                    // dos @State aunque no cambiaran.
+                    if paginaEspejo { paginaEspejo = false }
+                    if sinFrame != 0 { sinFrame = 0 }
+                } else if let nuevo = CompanionRuntime.frame() {
+                    frame = nuevo
+                    if paginaEspejo { paginaEspejo = false }
+                    if sinFrame != 0 { sinFrame = 0 }
+                } else {
+                    // r191 (05-6): gemelo de la previa, estado
+                    // una vez por sondeo sin frame.
+                    let estado = CompanionRuntime.estadoRuntime()
+                    if estado == 1
+                        && !CompanionRuntime.hayFrameEnHost() {
+                    // r103: espejo o runtime destruido;
+                    // el host vació el frame (clear_ui) y
+                    // la página anterior se retira.
+                    if frame != nil {
+                        frame = nil
+                        generacionSuelta += 1
+                        paginaEspejo = true
+                        sinFrame = 0
+                    } else {
+                        // r104: abrir ya en espejo también
+                        // se dice, como en la previa: tras
+                        // la reentrega, ~0,5 s de sondeos
+                        // con estado 1 y sin frame en el
+                        // host ya no es «todavía carga».
+                        if sinFrame <= 15 { // r194 (05-1)
+                            sinFrame += 1
+                            if sinFrame > 15 {
+                                paginaEspejo = true
+                            }
+                        }
+                    }
+                    } else if estado != 1 {
+                    if paginaEspejo { paginaEspejo = false } // r104; r193 (05-1)
+                    // Como en la vista previa (r102): sin
+                    // paquete cargado, a los ~2 s sin frame
+                    // nuevo el último no se queda pintado
+                    // ni tocable; con paquete cargado una
+                    // página estática no republica y su
+                    // frame no caduca.
+                    if sinFrame <= 60 { // r194 (05-1)
+                        sinFrame += 1
+                        if sinFrame > 60, frame != nil {
+                            frame = nil
+                            generacionSuelta += 1
+                        }
+                    }
+                    } else if sinFrame != 0 {
+                    sinFrame = 0 // r193 (05-1)
                     }
                 }
-                CompanionRuntime.tocarHaptico(
-                    vibracionApp: tienda.ajustes.vibracionApp)
-                try? await Task.sleep(for: .milliseconds(100))
+                if esEsteJuego { // r193 (05-7)
+                    CompanionRuntime.tocarHaptico(
+                        vibracionApp: tienda.ajustes.vibracionApp)
+                }
+                try? await Task.sleep(for: .milliseconds(33))
             }
         }
         .onDisappear {
-            soltarToquePanel(&toquePuesto)
-            CompanionRuntime.presente(false)
+            generacionSuelta += 1
+            if frameEsDeEsteJuego {
+                CompanionRuntime.presente(false)
+            }
         }
         .onChange(of: juegoID) { _, _ in
-            soltarToquePanel(&toquePuesto)
+            generacionSuelta += 1
             frame = nil; sinFrame = 0 // (r67)
+            paginaEspejo = false
         }
         .onChange(of: faseEscena) { _, nueva in
             // Como en la vista previa: sin esperar a
@@ -1983,18 +3126,17 @@ struct PanelCompanionRealView: View {
             if nueva != .active {
                 frame = nil
                 sinFrame = 0
-                soltarToquePanel(&toquePuesto)
+                generacionSuelta += 1
             }
-            // Como en la previa: presente solo en activa.
-            CompanionRuntime.presente(nueva == .active)
+            // Como en la previa: presente solo en activa
+            // y solo si el runtime es de este juego.
+            if frameEsDeEsteJuego {
+                CompanionRuntime.presente(nueva == .active)
+                if nueva == .active {
+                    CompanionRuntime.reentregarFrame()
+                }
+            }
         }
-    }
-
-    private func tocar(_ punto: CGPoint, en tamano: CGSize,
-                       frame: UIImage, abajo: Bool) {
-        let enFrame = toquePanelCompanion(
-            punto, en: tamano, frame: frame, abajo: abajo)
-        toquePuesto = abajo ? enFrame : nil
     }
 }
 
@@ -2032,7 +3174,9 @@ struct MenuRapidoView: View {
     /// publicando por separado con el menú abierto
     /// (r34; nombrado en r33). En la vista previa es
     /// uno propio que nunca arranca («—»).
-    @ObservedObject var medidor = MedidorFotogramas()
+    // r207 (05-4): sin valor por defecto; lo pasa
+    // siempre el dueño (overlay o previa).
+    @ObservedObject var medidor: MedidorFotogramas
     @ObservedObject private var redLocal = RedLocalBonjour.compartida
     /// Destino abierto en hoja: sobre el juego real no hay
     /// pila de navegación (la ventana es una pantalla
@@ -2042,9 +3186,25 @@ struct MenuRapidoView: View {
     @State private var destinoHoja: DestinoHoja?
 
     enum DestinoHoja: String, Identifiable {
-        case local, editorTactil, coleccionAmiibo
+        case local, editorTactil, coleccionAmiibo, asignacionBotones
         var id: String { rawValue }
     }
+
+    // Listas fijas una vez (r160-07.5):
+    // allCases y los literales de los pickers
+    // se reconstruían en cada render del menú.
+    private static let limitesFpsDefecto =
+        [15, 20, 30, 40, 45, 60]
+    private static let modosConsola =
+        AjustesJuego.ModoConsola.allCases
+    private static let reescaladores =
+        Reescalador.allCases
+    private static let superposiciones =
+        ["Apagado", "Mínimo", "Normal",
+         "Completo", "Personalizado"]
+    private static let formas = ["Ajustar", "Estirar"]
+    private static let posiciones =
+        ["Centro", "Arriba", "Abajo"]
 
     /// Soporte amiibo y sala son del proceso (r68):
     /// desde la previa/segunda ventana de otro juego
@@ -2060,8 +3220,8 @@ struct MenuRapidoView: View {
     /// Puerta exacta (r79): imports nn::ldn y fila
     /// local_play != "0" (LocalRed.ofreceLocal).
     private var ofreceLocal: Bool {
-        guard let juego = tienda.biblioteca.first(
-            where: { $0.id == juegoID }) else {
+        guard let juego = tienda.juego(id: juegoID) // r192 (05-3)
+        else {
             return false
         }
         return LocalRed.ofreceLocal(
@@ -2080,7 +3240,9 @@ struct MenuRapidoView: View {
     }
 
     private var listoLocal: Bool {
-        ofreceLocal && !coopCancela
+        // r194 (05-5): la puerta barata primero; ofreceLocal
+        // hace stat del pack y se pagaba aun cancelado.
+        !coopCancela && ofreceLocal
     }
 
     /// Sala preparada DE ESTE juego (r80): el estado
@@ -2102,9 +3264,27 @@ struct MenuRapidoView: View {
         // eso, apagar el global escondía Mods pero Trucos
         // seguía en el menú rápido y se podía tocar en el
         // juego contra lo apagado.
+        // Juego una vez (r162-07.1): pestanas
+        // escaneaba la biblioteca (10 000)
+        // tres o cuatro veces por render del
+        // menú (mostrar, ofreceLocal, linkPlay
+        // y amiibo), que se repinta con el
+        // medidor. Mismas pestañas.
+        let juego = tienda.juego(id: juegoID) // r192 (05-3)
+        // r195 (05-10): coopCancela se juzgaba dos veces y
+        // otroJuegoEnMarcha otra por render del menu.
+        // r196 (05-10): juegoEnMarchaID se releia en
+        // coopCancela, listoReady y amiiboEncendido por
+        // render (medidor repintando); una vez, mismos
+        // juicios que coopCancela/otroJuegoEnMarcha.
+        let enMarchaID = ArranqueJuego.juegoEnMarchaID
+        let cancela = enMarchaID == juegoID
+            && ArranqueJuego.coopManualCancelaLocal
+        let otroEnMarcha = enMarchaID != nil
+            && enMarchaID != juegoID
         let mostrarTrucosMods = tienda.ajustes.pestanaMods
-            && (tienda.biblioteca.first { $0.id == juegoID }?
-                .ajustes.mostrarTrucosModsEnJuego ?? true)
+            && (juego?.ajustes
+                .mostrarTrucosModsEnJuego ?? true)
         let hayTrucos = mostrarTrucosMods
             && tienda.superficie.trucos.contains {
                 $0.juegoID == juegoID
@@ -2119,20 +3299,31 @@ struct MenuRapidoView: View {
         // sala preparada, como el original; y la
         // cancelación manual la quita entera,
         // también con sala/unión/linkPlay.
-        let listoReady = ArranqueJuego
-                .juegoEnMarchaID == juegoID && ofreceLocal
-        let hayJugadores = !coopCancela
-            && (salaPreparadaDeEsteJuego
+        // r194 (05-5): con cancelacion manual el ready no
+        // entra y ofreceLocal (stat) se pagaba igual.
+        let listoReady = !cancela
+            && enMarchaID == juegoID
+            && (juego.map {
+                LocalRed.ofreceLocal(
+                    juegoID: juegoID,
+                    localPlay: $0.catalogo.localPlay)
+            } ?? false)
+        // r197 (05-10): salaPreparada/union/sala del
+        // motor (lecturas de disco/puente) se juzgaban
+        // antes que listoReady/linkPlay, ya calculados;
+        // con cualquiera de esos dos la pestaña ya
+        // entra y lo demás se pagaba por render igual.
+        let hayJugadores = !cancela
+            && (listoReady
+            || (juego?.ajustes.linkPlay ?? false)
+            || salaPreparadaDeEsteJuego
             || (tienda.superficie.local.rol == "unirse"
                 && LocalRed.hayUnionArmada(
                     titleID: juegoID,
                     endpointTexto:
                         tienda.superficie.local.endpointUnion))
-            || (!otroJuegoEnMarcha
-                && LocalRed.salaDelMotor() != nil)
-            || listoReady
-            || (tienda.biblioteca.first { $0.id == juegoID }?
-                .ajustes.linkPlay ?? false))
+            || (!otroEnMarcha
+                && LocalRed.salaDelMotor() != nil))
         // AmiiboTab.wanted: la pestaña amiibo solo sale con
         // amiibo encendido para este juego (elección o
         // global) y en un juego que lo usa; apagado, la
@@ -2146,14 +3337,15 @@ struct MenuRapidoView: View {
         // «=1»/«=0» manda sobre el toggle. En la
         // previa, la elección guardada.
         let amiiboEncendido = enMarcha
-            && ArranqueJuego.juegoEnMarchaID == juegoID
+            && enMarchaID == juegoID
             ? ArranqueJuego.amiiboEnArranque == "1"
-            : (tienda.biblioteca.first { $0.id == juegoID }?
-                .ajustes.amiiboEfectivo(
+            : (juego?.ajustes.amiiboEfectivo(
                     global: tienda.ajustes.amiiboGlobal)
                 ?? false)
-        let hayAmiibo = AmiiboBase.usaAmiibo(titleID: juegoID)
-            && amiiboEncendido
+        // r194 (05-5): apagado no hace falta el cerrojo ni
+        // la carga de usos de usaAmiibo por render.
+        let hayAmiibo = amiiboEncendido
+            && AmiiboBase.usaAmiibo(titleID: juegoID)
         return PestanasEnJuego.orden(
             trucos: hayTrucos, mods: hayMods,
             amiibo: hayAmiibo,
@@ -2172,7 +3364,12 @@ struct MenuRapidoView: View {
     ]
 
     var body: some View {
-        HStack(spacing: 0) {
+        // r192 (05-2): pestanas se calculaba dos veces por
+        // render (ForEach y onChange), escaneando trucos y
+        // mods (hasta 20.000) en cada publicacion del
+        // medidor; una vez, mismas pestanas.
+        let pestanasActuales = pestanas
+        return HStack(spacing: 0) {
             // Desplazable: con todas las pestañas el raíl
             // mide ~512 pt y en horizontal (el juego va en
             // horizontal) Controles y Ajustes del menú
@@ -2186,7 +3383,11 @@ struct MenuRapidoView: View {
                         .foregroundStyle(.secondary)
                 }
                 .accessibilityLabel("Cerrar menú rápido")
-                ForEach(pestanas, id: \.self) { nombre in
+                ForEach(pestanasActuales, id: \.self) { nombre in
+                    // r198 (05-7): pestana == nombre se
+                    // juzgaba tres veces por pestaña y
+                    // render (color, fondo y rasgos).
+                    let seleccionada = pestana == nombre
                     Button {
                         pestana = nombre
                         // Solo el toque guarda la última
@@ -2206,15 +3407,15 @@ struct MenuRapidoView: View {
                         }
                         .frame(width: 62)
                         .frame(minHeight: 52)
-                        .foregroundStyle(pestana == nombre
+                        .foregroundStyle(seleccionada
                                          ? tema.acento : .secondary)
-                        .background(pestana == nombre
+                        .background(seleccionada
                                     ? tema.acento.opacity(0.15)
                                     : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 10))
                     }
                     .accessibilityAddTraits(
-                        pestana == nombre
+                        seleccionada
                             ? AccessibilityTraits(
                                 [.isButton, .isSelected])
                             : .isButton)
@@ -2232,11 +3433,19 @@ struct MenuRapidoView: View {
             // Abre en la última pestaña mostrada, como el
             // original; si ya no existe (sin trucos/mods…),
             // Peanuts.
-            pestana = pestanas.contains(
-                tienda.ajustes.ultimaPestanaEnJuego)
-                ? tienda.ajustes.ultimaPestanaEnJuego : "Peanuts"
+            // r193 (05-4): pestanas se recalculaba aqui
+            // (escaneo de trucos/mods) con pestanasActuales
+            // ya calculado en este render.
+            // r202 (05-3): la ultima pestana guardada
+            // se leia en el juicio y otra vez en el
+            // valor al aparecer; una vez, misma pestana.
+            let ultimaPestanaGuardada = tienda.ajustes
+                .ultimaPestanaEnJuego
+            pestana = pestanasActuales.contains(
+                ultimaPestanaGuardada)
+                ? ultimaPestanaGuardada : "Peanuts"
         }
-        .onChange(of: pestanas) { _, nuevas in
+        .onChange(of: pestanasActuales) { _, nuevas in
             if !nuevas.contains(pestana) { pestana = "Peanuts" }
         }
         // Sin parar al desaparecer: en marcha el medidor
@@ -2258,6 +3467,31 @@ struct MenuRapidoView: View {
                         EditorTactilView(juegoID: juegoID)
                     case .coleccionAmiibo:
                         AmiiboColeccionView(juegoID: juegoID)
+                    case .asignacionBotones:
+                        Form {
+                            if let ajustes = tienda
+                                .ajustesDeJuego(id: juegoID) {
+                                // r204 (05-2): wrappedValue
+                                // rebuscaba el juego y copiaba
+                                // ajustes dos veces para la
+                                // linea manual de la hoja.
+                                let ajustesHoja =
+                                    ajustes.wrappedValue
+                                AsignacionBotonesJuegoView(
+                                    asignacion: ajustes
+                                        .asignacionBotones,
+                                    lineaManual:
+                                        ajustesHoja
+                                            .interruptores[
+                                                "DM_PAD_MAP"] != nil
+                                        || tienda.ajustes
+                                            .interruptoresGlobales[
+                                                "DM_PAD_MAP"] != nil
+                                        || ajustesHoja
+                                            .entornoExtra.contains(
+                                                "DM_PAD_MAP="))
+                            }
+                        }.temaFormulario()
                     }
                 }
                 // Identidad por juego (r69): la hoja se
@@ -2277,7 +3511,7 @@ struct MenuRapidoView: View {
             }
             .environmentObject(tienda)
         }
-        .onChange(of: tienda.biblioteca.first { $0.id == juegoID }?.ajustes) {
+        .onChange(of: tienda.juego(id: juegoID)?.ajustes) // r192 (05-3) {
             antes, despues in
             guard enMarcha, let antes, let despues else { return }
             aplicarEnVivo(antes: antes, despues: despues)
@@ -2288,8 +3522,7 @@ struct MenuRapidoView: View {
                 || antes.posicionPantalla != despues.posicionPantalla {
                 // El Predeterminado global solo manda si este
                 // juego no fijó su Display.
-                let propio = tienda.biblioteca
-                    .first { $0.id == juegoID }?.ajustes
+                let propio = tienda.juego(id: juegoID)?.ajustes // r192 (05-3)
                 aplicarViewport(
                     tamano: propio?.tamanoPantallaEleccion
                         ?? despues.tamanoPantalla,
@@ -2325,6 +3558,16 @@ struct MenuRapidoView: View {
     /// arranque (la pantalla lo dice en cada sección).
     private func aplicarEnVivo(antes: AjustesJuego,
                                despues: AjustesJuego) {
+        // r194 (05-9): el catalogo se buscaba hasta tres
+        // veces en una misma aplicacion (fps, velocidad y
+        // modo cambiados a la vez); una, mismo catalogo.
+        var catalogoCache: JuegoCatalogo??
+        func catalogo() -> JuegoCatalogo? {
+            if let catalogoCache { return catalogoCache }
+            let nuevo = tienda.juego(id: juegoID)?.catalogo
+            catalogoCache = nuevo
+            return nuevo
+        }
         if antes.limiteFps != despues.limiteFps {
             // Volver a Predeterminado en vivo es el defecto
             // del perfil, no «sin límite»: si no, tocar el
@@ -2338,17 +3581,18 @@ struct MenuRapidoView: View {
             // solo DM_FPS_LIMIT dejaba, p. ej., el present
             // a tick de pantalla sin tope al pasar a «El
             // del juego» en un solo-presenta.
-            let catalogo = tienda.biblioteca
-                .first { $0.id == juegoID }?.catalogo
-            let hz = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .first?.screen.maximumFramesPerSecond ?? 0
+            let catalogo = catalogo()
+            let hz = hzPantallaTelefono() // r197 (05-2)
+            // r203 (05-4): tienda.ajustes se copiaba
+            // para las lineas de antes y de despues;
+            // una vez, mismas lineas.
+            let ajustesGlobales = tienda.ajustes
             let lineasAntes = CatalogoInterruptores.lineasFps(
                 juego: antes, catalogo: catalogo,
-                global: tienda.ajustes, hzPantalla: hz)
+                global: ajustesGlobales, hzPantalla: hz)
             let lineasDespues = CatalogoInterruptores
                 .lineasFps(juego: despues, catalogo: catalogo,
-                           global: tienda.ajustes,
+                           global: ajustesGlobales,
                            hzPantalla: hz)
             var aplicadas: Set<String> = []
             for (clave, valor) in lineasDespues {
@@ -2396,8 +3640,7 @@ struct MenuRapidoView: View {
             // encender velocidad completa en vivo lo
             // deshacía y el juego quedaba desacoplado sin
             // límite hasta el próximo arranque.
-            let catalogo = tienda.biblioteca
-                .first { $0.id == juegoID }?.catalogo
+            let catalogo = catalogo()
             let owned = catalogo.map {
                 $0.limiteFpsEfectivo(
                     eleccion: despues.limiteFps,
@@ -2416,14 +3659,18 @@ struct MenuRapidoView: View {
             // Efectivo con perfil (ScreenMode): volver a
             // Predeterminado aplica global o defecto del
             // juego en vivo, y un fijo no se pisa (r71).
-            let catalogo = tienda.biblioteca
-                .first { $0.id == juegoID }?.catalogo
+            let catalogo = catalogo()
+            // r203 (05-7): la eleccion y el global de
+            // modo consola se releian en el efectivo
+            // y en los dos repliegues; una vez.
+            let eleccionModo = despues.modoConsola
+            let globalModo = tienda.ajustes
+                .modoConsolaGlobalEleccion
             let modo = catalogo?.modoConsolaEfectivo(
-                eleccion: despues.modoConsola,
-                global: tienda.ajustes
-                    .modoConsolaGlobalEleccion)
-                ?? despues.modoConsola
-                ?? tienda.ajustes.modoConsolaGlobalEleccion
+                eleccion: eleccionModo,
+                global: globalModo)
+                ?? eleccionModo
+                ?? globalModo
             if let modo {
                 PuenteMotor.aplicarEnVivo(
                     clave: "DM_OPMODE",
@@ -2468,6 +3715,18 @@ struct MenuRapidoView: View {
     }
 
     @ViewBuilder private var rendimiento: some View {
+        // Juego una vez (r160-07.2): cada picker
+        // escaneaba la biblioteca (10 000) en su
+        // get y en su texto Predeterminado, unas
+        // diez veces por render del menú. Los
+        // ajustes siguen leyéndose del binding
+        // vivo; el catálogo ligado es el mismo.
+        let juego = tienda.juego(id: juegoID) // r192 (05-3)
+        // r198 (05-8): juego?.catalogo se reencadenaba
+        // en cada picker/texto del render (y el
+        // objetivo del perfil dos veces seguidas).
+        let catalogo = juego?.catalogo
+        let hzPantalla = hzPantallaTelefono() // r197 (05-1)
         Section("Rendimiento") {
             if enMarcha {
                 LabeledContent("fps", value: medidor.fps.map {
@@ -2499,22 +3758,23 @@ struct MenuRapidoView: View {
                 // en blanco. Sin elección, o con una ya no
                 // ofrecida, marca Predeterminado.
                 Picker("Límite de fps", selection: Binding<Int>(
-                    get: { tienda.biblioteca
-                            .first { $0.id == juegoID }?.catalogo
+                    // r199 (05-2): dentro de ajustes
+                    // (ajustesDeJuego no nil) el juego
+                    // existe; la rama juego == nil era
+                    // muerta y solo quedaba el -1.
+                    get: { catalogo?
                             .limiteFpsValido(
                                 ajustes.wrappedValue.limiteFps)
-                        ?? (tienda.biblioteca
-                                .first { $0.id == juegoID }
-                                == nil
-                            ? ajustes.wrappedValue.limiteFps
-                            : nil)
                         ?? -1 },
                     set: { ajustes.wrappedValue.limiteFps =
                         $0 < 0 ? nil : $0 })) {
+                    // r204 (05-3): el objetivo del perfil
+                    // se releia en el juicio y en el texto
+                    // Predeterminado por render; una vez.
+                    let objetivoPerfil =
+                        catalogo?.fpsObjetivoPerfil ?? 0
                     Text("Predeterminado ("
-                         + (tienda.biblioteca
-                                .first { $0.id == juegoID }?
-                                .catalogo
+                         + (catalogo?
                                 .limiteFpsEfectivo(
                                     eleccion: nil,
                                     global: tienda.ajustes
@@ -2531,23 +3791,25 @@ struct MenuRapidoView: View {
                             // Con el número, como la página:
                             // «el del juego» a secas escondía
                             // el objetivo del perfil (r65).
-                            ?? ((tienda.biblioteca
-                                    .first { $0.id == juegoID }?
-                                    .catalogo.fpsObjetivoPerfil
-                                    ?? 0) > 0
-                                ? "el del juego (\(tienda.biblioteca.first { $0.id == juegoID }?.catalogo.fpsObjetivoPerfil ?? 0) fps de su perfil)"
+                            ?? (objetivoPerfil > 0 // r204 (05-3)
+                                ? "el del juego (\(objetivoPerfil) fps de su perfil)"
                                 : "60"))
                          + ")").tag(-1)
                     Text("El del juego").tag(0)
-                    ForEach(tienda.biblioteca
-                                .first { $0.id == juegoID }?
-                                .catalogo.limitesFpsOfrecidos
-                            ?? [15, 20, 30, 40, 45, 60],
+                    ForEach(catalogo?
+                                .limitesFpsOfrecidos
+                            ?? Self.limitesFpsDefecto,
                             id: \.self) { limite in
+                        // Hz una vez (r160-07.2): las
+                        // escenas se recorrían por
+                        // límite ofrecido y render.
+                        // r131 (01-1): connectedScenes
+                        // es un conjunto sin orden y
+                        // con TV la primera puede ser
+                        // la externa; la del teléfono
+                        // es windowApplication.
                         Text(JuegoCatalogo.etiquetaLimite(
-                            limite,
-                            hz: UIScreen.main
-                                .maximumFramesPerSecond))
+                            limite, hz: hzPantalla))
                             .tag(limite)
                     }
                 }
@@ -2558,9 +3820,8 @@ struct MenuRapidoView: View {
                 // original: enseñaban el efectivo global
                 // como elección expresa y tocarlo la fijaba
                 // sin vuelta atrás desde el menú.
-                if tienda.biblioteca
-                    .first(where: { $0.id == juegoID })?
-                    .catalogo.modoConsolaFijo == true {
+                if catalogo?.modoConsolaFijo
+                    == true {
                     LabeledContent(
                         "Modo consola",
                         value: "Portátil (lo necesita)")
@@ -2577,15 +3838,12 @@ struct MenuRapidoView: View {
                              + (tienda.ajustes
                                     .modoConsolaGlobalEleccion?
                                     .rawValue
-                                ?? tienda.biblioteca
-                                    .first {
-                                        $0.id == juegoID
-                                    }?.catalogo
+                                ?? catalogo?
                                     .modoConsolaDefecto.rawValue
                                 ?? "el de cada juego")
                              + ")").tag("")
-                        ForEach(AjustesJuego.ModoConsola
-                                    .allCases, id: \.self) {
+                        ForEach(Self.modosConsola,
+                                id: \.self) {
                             Text($0.rawValue).tag($0.rawValue)
                         }
                     }
@@ -2614,7 +3872,8 @@ struct MenuRapidoView: View {
                          + tienda.ajustes.reescaladorGlobal
                              .rawValue
                          + ")").tag("")
-                    ForEach(Reescalador.allCases, id: \.self) {
+                    ForEach(Self.reescaladores,
+                            id: \.self) {
                         Text($0.rawValue).tag($0.rawValue)
                     }
                 }
@@ -2629,9 +3888,14 @@ struct MenuRapidoView: View {
                                     .nitidezGlobal
                             }?.nombre ?? "Predeterminada")
                          + ")").tag(-2.0)
-                    ForEach(Array(Nitidez.pasos.enumerated()),
-                            id: \.offset) { _, paso in
-                        Text(paso.nombre).tag(paso.valor)
+                    ForEach(Nitidez.pasos.indices,
+                            id: \.self) { i in
+                        // r202 (05-4): el paso se
+                        // reindexaba para nombre y valor
+                        // por fila y render; una vez.
+                        let pasoNitidez = Nitidez.pasos[i]
+                        Text(pasoNitidez.nombre)
+                            .tag(pasoNitidez.valor)
                     }
                 }
                 // Por rango, como el original, no un interruptor.
@@ -2646,8 +3910,9 @@ struct MenuRapidoView: View {
                              tienda.ajustes
                                  .resolucionDinamicaIndiceGlobal)
                          + ")").tag(-1)
-                    ForEach(Array(ResolucionDinamica.minimos.enumerated()),
-                            id: \.offset) { indice, _ in
+                    ForEach(ResolucionDinamica
+                                .minimos.indices,
+                            id: \.self) { indice in
                         Text(ResolucionDinamica.texto(indice)).tag(indice)
                     }
                 }
@@ -2659,7 +3924,11 @@ struct MenuRapidoView: View {
                                 .generacionFotogramasGlobal },
                         set: { ajustes.wrappedValue
                             .generacionFotogramasEleccion = $0 }))
-                if ajustes.wrappedValue
+                // r199 (05-3): con ajustes no nil el
+                // juego existe y su eleccion es la del
+                // binding; si es nil, wrappedValue
+                // rebuscaba y copiaba para el mismo nil.
+                if juego?.ajustes
                     .generacionFotogramasEleccion != nil {
                     Button("Generación: Predeterminado ("
                            + (tienda.ajustes
@@ -2678,7 +3947,8 @@ struct MenuRapidoView: View {
                             ?? tienda.ajustes.nucleosRapidosGlobal },
                         set: { ajustes.wrappedValue
                             .nucleosRapidosEleccion = $0 }))
-                if ajustes.wrappedValue
+                // r199 (05-4): idem nucleos (05-3).
+                if juego?.ajustes
                     .nucleosRapidosEleccion != nil {
                     Button("Núcleos rápidos: Predeterminado ("
                            + (tienda.ajustes.nucleosRapidosGlobal
@@ -2697,9 +3967,22 @@ struct MenuRapidoView: View {
     }
 
     @ViewBuilder private var pantalla: some View {
+        // Ajustes del juego una vez
+        // (r160-07.2): Forma, Tamaño, Posición,
+        // CRT y companion escaneaban la
+        // biblioteca (10 000) en cada get y
+        // texto, unas diez veces por render y
+        // arrastre del deslizador. Al cambiar un
+        // valor la tienda publica y se religa.
+        let ajustesJuego = tienda.juego(id: juegoID)?.ajustes // r192 (05-3)
+        let tamanoTextoValor = Int(
+            TamanoImagen.normalizado(
+                ajustesJuego?.tamanoPantallaEleccion
+                    ?? tienda.ajustes.tamanoPantalla)
+                * 100)
         Section("Superposición") {
             Picker("Superposición", selection: $tienda.ajustes.overlay) {
-                ForEach(["Apagado", "Mínimo", "Normal", "Completo", "Personalizado"],
+                ForEach(Self.superposiciones,
                         id: \.self) { Text($0).tag($0) }
             }
             Toggle("Mostrar fps", isOn: $tienda.ajustes.mostrarFps)
@@ -2728,9 +4011,14 @@ struct MenuRapidoView: View {
             // antes esta pestaña cambiaba los globales y el
             // tamaño elegido para un juego encogía todos.
             // Sin elección manda el Predeterminado de Ajustes.
+            // r202 (05-5): la forma global se leia en
+            // el texto Predeterminado y en el repliegue
+            // de Rellenar, por render; una vez (el set
+            // sigue escribiendo en tienda).
+            let formaGlobal = tienda.ajustes.formaPantalla
             Picker("Forma", selection: Binding<String>(
-                get: { tienda.biblioteca.first { $0.id == juegoID }?
-                    .ajustes.formaPantallaEleccion ?? "" },
+                get: { ajustesJuego?
+                    .formaPantallaEleccion ?? "" },
                 set: { nuevo in
                     if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                         ajustes.wrappedValue
@@ -2741,16 +4029,16 @@ struct MenuRapidoView: View {
                     }
                 })) {
                 Text("Predeterminado ("
-                     + tienda.ajustes.formaPantalla
-                     + ")").tag("")
-                ForEach(["Ajustar", "Estirar"], id: \.self) {
+                     + formaGlobal
+                     + ")").tag("") // r202 (05-5)
+                ForEach(Self.formas, id: \.self) {
                     Text($0).tag($0)
                 }
                 // Rellenar solo existe en juegos con plan de
                 // aspecto: no se ofrece, como en Ajustes.
-                if (tienda.biblioteca.first { $0.id == juegoID }?
-                    .ajustes.formaPantallaEleccion
-                    ?? tienda.ajustes.formaPantalla) == "Rellenar" {
+                if (ajustesJuego?.formaPantallaEleccion
+                    ?? formaGlobal) // r202 (05-5)
+                    == "Rellenar" {
                     Text("Rellenar (guardado, sin efecto en iOS)")
                         .tag("Rellenar")
                 }
@@ -2759,9 +4047,10 @@ struct MenuRapidoView: View {
                 Text("Tamaño")
                 Slider(value: Binding<Double>(
                     get: { TamanoImagen.normalizado(
-                        tienda.biblioteca.first { $0.id == juegoID }?
-                            .ajustes.tamanoPantallaEleccion
-                            ?? tienda.ajustes.tamanoPantalla) },
+                        ajustesJuego?
+                            .tamanoPantallaEleccion
+                            ?? tienda.ajustes
+                                .tamanoPantalla) },
                     set: { nuevo in
                         let valor = TamanoImagen.normalizado(nuevo)
                         if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
@@ -2773,14 +4062,14 @@ struct MenuRapidoView: View {
                     }), in: 0.5...1.0, step: 0.05)
                     .accessibilityLabel("Tamaño de la imagen")
                     .accessibilityValue(
-                        "\(Int(TamanoImagen.normalizado(tienda.biblioteca.first { $0.id == juegoID }?.ajustes.tamanoPantallaEleccion ?? tienda.ajustes.tamanoPantalla) * 100))%")
-                Text("\(Int(TamanoImagen.normalizado(tienda.biblioteca.first { $0.id == juegoID }?.ajustes.tamanoPantallaEleccion ?? tienda.ajustes.tamanoPantalla) * 100))%")
+                        "\(tamanoTextoValor) %")
+                Text("\(tamanoTextoValor) %")
                     .monospacedDigit()
             }
-            if tienda.biblioteca.first { $0.id == juegoID }?
-                .ajustes.tamanoPantallaEleccion != nil {
+            if ajustesJuego?.tamanoPantallaEleccion
+                != nil {
                 Button("Predeterminado ("
-                       + "\(Int(TamanoImagen.normalizado(tienda.ajustes.tamanoPantalla) * 100))%)") {
+                       + "\(Int(TamanoImagen.normalizado(tienda.ajustes.tamanoPantalla) * 100)) %)") {
                     if let ajustes = tienda
                         .ajustesDeJuego(id: juegoID) {
                         ajustes.wrappedValue
@@ -2789,8 +4078,8 @@ struct MenuRapidoView: View {
                 }
             }
             Picker("Posición", selection: Binding<String>(
-                get: { tienda.biblioteca.first { $0.id == juegoID }?
-                    .ajustes.posicionPantallaEleccion ?? "" },
+                get: { ajustesJuego?
+                    .posicionPantallaEleccion ?? "" },
                 set: { nuevo in
                     if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                         ajustes.wrappedValue
@@ -2803,13 +4092,13 @@ struct MenuRapidoView: View {
                 Text("Predeterminado ("
                      + tienda.ajustes.posicionPantalla
                      + ")").tag("")
-                ForEach(["Centro", "Arriba", "Abajo"], id: \.self) {
+                ForEach(Self.posiciones, id: \.self) {
                     Text($0).tag($0)
                 }
             }
             Picker("Filtro CRT", selection: Binding<Int>(
-                get: { tienda.biblioteca.first { $0.id == juegoID }?
-                    .ajustes.filtroCRTModo ?? -1 },
+                get: { ajustesJuego?
+                    .filtroCRTModo ?? -1 },
                 set: { nuevo in
                     if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                         ajustes.wrappedValue.filtroCRTModo =
@@ -2822,12 +4111,13 @@ struct MenuRapidoView: View {
                      + FiltroCRT.texto(
                          tienda.ajustes.filtroCRTModo)
                      + ")").tag(-1)
-                ForEach(Array(FiltroCRT.modos.enumerated()),
-                        id: \.offset) { indice, nombre in
-                    Text(nombre).tag(indice)
+                ForEach(FiltroCRT.modos.indices,
+                        id: \.self) { indice in
+                    Text(FiltroCRT.modos[indice])
+                        .tag(indice)
                 }
             }
-            Text("Forma, tamaño, posición y filtro CRT son de este juego; sin elección manda el Predeterminado de Ajustes. Tamaño y posición aplican en vivo (viewport del front, escala 0,6–1). Forma Estirar/Rellenar y filtro CRT son del present Vulkan de Android (DM_VK_CRT): en iOS no tienen lector y no cambian la imagen; rellenar de verdad es «Forma de la pantalla» en Relación de aspecto de su página, en los juegos con plan o cámara.")
+            Text("Forma, tamaño, posición y filtro CRT son de este juego; sin elección manda el Predeterminado de Ajustes. Tamaño y posición aplican en vivo (viewport del front, escala 0,6–1). Forma Estirar/Rellenar y filtro CRT son de la imagen Vulkan de Android: en iOS no tienen lector y no cambian la imagen; rellenar de verdad es «Forma de la pantalla» en Relación de aspecto de su página, en los juegos con plan o cámara.")
                 .font(.caption).foregroundStyle(.secondary)
             // Misma puerta que sesión/borde (r68):
             // incondicional era botón muerto sin
@@ -2837,9 +4127,8 @@ struct MenuRapidoView: View {
                 && (enMarcha
                     ? ArranqueJuego
                         .companionEnArranque != "off"
-                    : tienda.biblioteca.first(where: {
-                        $0.id == juegoID
-                    })?.ajustes.panelCompanion == true) {
+                    : ajustesJuego?.panelCompanion
+                        == true) {
                 Button("Abrir panel companion") {
                     abrirCompanion()
                 }
@@ -2863,17 +4152,53 @@ struct MenuRapidoView: View {
                 Toggle("Trucos activados", isOn: ajustes.trucosActivados)
                     .onChange(of: ajustes.wrappedValue.trucosActivados) {
                         _, _ in
+                        // r206 (05-6): el interruptor se
+                        // vuelca antes de sincronizar la
+                        // pareja: morir a mitad dejaba la
+                        // pareja nueva con el registro viejo.
+                        tienda.guardarEstadoAhora()
                         notaTrucos = ModsYTrucosAplicados
                             .sincronizarTrucos(tienda: tienda,
                                                juegoID: juegoID)
                     }
             }
-            let lista = tienda.superficie.trucos.filter { $0.juegoID == juegoID }
-            if lista.isEmpty {
+            // Por posición global (r106, 05-3): con un id
+            // repetido en el mismo juego, ForEach y el
+            // interruptor tocaban la primera fila.
+            // En una pasada y sin copiar la
+            // lista (r161-07.3): el filter
+            // recorría los hasta 10 000 trucos
+            // y el map copiaba los de este
+            // juego solo para mirar vacío y si
+            // hay no principales, en cada
+            // publicación del medidor (4/s con
+            // el menú abierto).
+            // r204 (05-1): la lista de trucos se releia
+            // en la reserva, el recorrido y cada fila
+            // por render; una vez (CoW), mismos trucos.
+            let trucosSuperficie = tienda.superficie.trucos
+            var indices: [Int] = []
+            // r192 (05-5): sin reserva reasignaba al crecer
+            // en cada render del menu; acotada, mismos indices.
+            indices.reserveCapacity(
+                min(trucosSuperficie.count, 1024))
+            var hayNoPrincipal = false
+            for (indice, truco) in trucosSuperficie
+                .enumerated()
+            where truco.juegoID == juegoID {
+                indices.append(indice)
+                if !hayNoPrincipal,
+                   !ModsYTrucosAplicados
+                       .esMaster(truco) {
+                    hayNoPrincipal = true
+                }
+            }
+            if indices.isEmpty {
                 Text("Sin trucos importados para este juego.")
                     .foregroundStyle(.secondary)
             }
-            ForEach(lista) { truco in
+            ForEach(indices, id: \.self) { indice in
+                let truco = trucosSuperficie[indice] // r204 (05-1)
                 if ModsYTrucosAplicados.esMaster(truco) {
                     HStack {
                         Text(truco.nombre)
@@ -2892,19 +4217,77 @@ struct MenuRapidoView: View {
                     Toggle(truco.nombre, isOn: Binding<Bool>(
                         get: { truco.activado },
                         set: { nuevo in
-                            tocarTruco(truco, activado: nuevo)
+                            tocarTruco(truco, indice: indice,
+                                       activado: nuevo)
                         }))
                 }
             }
-            if lista.contains(where: {
-                !ModsYTrucosAplicados.esMaster($0)
-            }) {
+            if hayNoPrincipal {
                 Button("Apagar todos") {
-                    for truco in lista
-                    where !ModsYTrucosAplicados.esMaster(truco)
-                        && truco.activado {
-                        tocarTruco(truco, activado: false,
-                                   sincronizarAlFinal: false)
+                    // r192 (05-1): tocarTruco por truco
+                    // publicaba la superficie entera y
+                    // rearmaba el guardado por truco (hasta
+                    // 10.000 renders), pedia su clave en
+                    // vivo reescaneando todos los trucos y
+                    // el build del pack por truco, y
+                    // asignaba notaTrucos por truco aunque
+                    // la sincronizacion final la pisa. Se
+                    // apagan en local de una vez y las
+                    // claves vienen en una pasada; mismos
+                    // trucos apagados, mismo puente en el
+                    // mismo orden y misma nota final.
+                    var apagar: [Int] = []
+                    // r197 (05-9): trucos[indice] se
+                    // reindexaba cuatro veces por truco
+                    // al apagar todos; ligado una vez,
+                    // mismos trucos apagados.
+                    // r203 (05-5): la lista de trucos se
+                    // releia en la guarda, cada fila y
+                    // la copia local, y apagar.isEmpty
+                    // dos veces; una vez cada uno (CoW).
+                    let trucosSuperficie =
+                        tienda.superficie.trucos
+                    for indice in indices
+                    where trucosSuperficie.indices
+                        .contains(indice) {
+                        let truco = trucosSuperficie[indice]
+                        if truco.juegoID == juegoID,
+                           truco.activado,
+                           !ModsYTrucosAplicados
+                               .esMaster(truco) {
+                            apagar.append(indice)
+                        }
+                    }
+                    let hayApagar = !apagar.isEmpty // r203 (05-5)
+                    if hayApagar {
+                        var trucosLocales = trucosSuperficie
+                        for indice in apagar {
+                            trucosLocales[indice]
+                                .activado = false
+                        }
+                        tienda.superficie.trucos =
+                            trucosLocales
+                        // r206 (05-5): registro durable
+                        // antes del puente y la pareja.
+                        tienda.guardarEstadoAhora()
+                    }
+                    if hayApagar, enMarcha, // r203 (05-5)
+                       !otroJuegoEnMarcha,
+                       tienda.ajustesDeJuego(id: juegoID)?
+                           .wrappedValue.trucosActivados
+                           != false {
+                        let claves = ModsYTrucosAplicados
+                            .clavesEnVivoPorIndice(
+                                tienda: tienda,
+                                juegoID: juegoID)
+                        for indice in apagar {
+                            if let clave = claves[indice] {
+                                _ = ModsYTrucosAplicados
+                                    .aplicarTrucoEnVivo(
+                                        nombre: clave,
+                                        activado: false)
+                            }
+                        }
                     }
                     notaTrucos = ModsYTrucosAplicados.sincronizarTrucos(
                         tienda: tienda, juegoID: juegoID)
@@ -2927,19 +4310,51 @@ struct MenuRapidoView: View {
         }
     }
 
-    private func tocarTruco(_ truco: TrucoJuego, activado: Bool,
+    @MainActor // r205 (06-9): toca Tienda y sincronizarTrucos
+    private func tocarTruco(_ truco: TrucoJuego, indice: Int,
+                            activado: Bool,
                             sincronizarAlFinal: Bool = true) {
-        if let i = tienda.superficie.trucos
-            .firstIndex(where: { $0.id == truco.id }) {
-            tienda.superficie.trucos[i].activado = activado
+        // Por posición (r106, 05-3; antes id+juego,
+        // r105): con un id repetido en el mismo juego
+        // se tocaba la primera fila, no esta.
+        // r200 (05-3): la lista de trucos se releia
+        // en indices, juego y asignacion por toque;
+        // juicio sobre la copia (CoW) y escritura
+        // por la misma posicion.
+        let trucosActuales = tienda.superficie.trucos
+        if trucosActuales.indices.contains(indice),
+           trucosActuales[indice].juegoID == juegoID {
+            tienda.superficie.trucos[indice].activado = activado
+            // r206 (05-5): el interruptor solo vivía en el
+            // guardado con pausa mientras el puente y la
+            // pareja ya cambiaban; morir en esa ventana lo
+            // revertía al relanzar. Se vuelca antes de
+            // aplicar en vivo y sincronizar.
+            tienda.guardarEstadoAhora()
         }
         var nota: String?
-        if enMarcha {
+        if enMarcha,
+           tienda.ajustesDeJuego(id: juegoID)?
+               .wrappedValue.trucosActivados == false {
+            // Con «Trucos activados» apagado no se llama
+            // al puente (r104): encender un truco suelto
+            // lo aplicaba en vivo y la sincronización de
+            // después lo volvía a apagar, con una nota
+            // contradictoria y una activación momentánea.
+            // Queda guardado para cuando se encienda.
+            nota = "«\(truco.nombre)» guardado; «Trucos "
+                + "activados» está apagado, así que no se "
+                + "aplica en vivo."
+        } else if enMarcha, !otroJuegoEnMarcha {
             // La clave del archivo fusionado, no el nombre
             // crudo: con nombres que se limpian igual, el
-            // puente encendía otro truco en vivo.
+            // puente encendía otro truco en vivo. Y solo
+            // si el que corre es este juego (r106, 05-3):
+            // el puente es global y desde la previa de
+            // otro encendía el truco homónimo del que
+            // está en marcha.
             let codigo = ModsYTrucosAplicados.claveEnVivo(
-                trucoID: truco.id, tienda: tienda,
+                indiceGlobal: indice, tienda: tienda,
                 juegoID: juegoID).map {
                 ModsYTrucosAplicados.aplicarTrucoEnVivo(
                     nombre: $0, activado: activado)
@@ -2965,17 +4380,49 @@ struct MenuRapidoView: View {
     /// arranque; no cambia el juego en marcha y se dice.
     @ViewBuilder private var mods: some View {
         Section("Mods") {
-            let lista = tienda.superficie.mods.filter { $0.juegoID == juegoID }
-            if lista.isEmpty {
+            // r192 (05-4): filter sobre indices reindexaba
+            // la superficie por mod y sin reserva, en cada
+            // publicacion del medidor; una pasada como
+            // trucos (r161), mismos indices y orden.
+            // r202 (05-6): la lista de mods se releia
+            // en la reserva, el recorrido y cada fila
+            // por render; una vez (CoW). El set del
+            // interruptor sigue en vivo en tienda.
+            let modsSuperficie = tienda.superficie.mods
+            var indices: [Int] = []
+            indices.reserveCapacity(
+                min(modsSuperficie.count, 1024))
+            for (indice, mod) in modsSuperficie
+                .enumerated()
+            where mod.juegoID == juegoID {
+                indices.append(indice)
+            }
+            if indices.isEmpty {
                 Text("Sin mods para este juego.").foregroundStyle(.secondary)
             }
-            ForEach(lista) { mod in
+            ForEach(indices, id: \.self) { indice in
+                let mod = modsSuperficie[indice] // r202 (05-6)
                 Toggle("\(mod.nombre) (\(mod.tipo))", isOn: Binding<Bool>(
                     get: { mod.activado },
                     set: { nuevo in
-                        if let i = tienda.superficie.mods
-                            .firstIndex(where: { $0.id == mod.id }) {
-                            tienda.superficie.mods[i].activado = nuevo
+                        // Por posición, como el truco
+                        // (r106, 05-3).
+                        // r203 (05-6): la lista de mods se
+                        // releia en la guarda, el juego y
+                        // la asignacion; local una vez y
+                        // de vuelta solo si casa (CoW).
+                        var modsLocales = tienda.superficie.mods
+                        if modsLocales.indices
+                               .contains(indice),
+                           modsLocales[indice]
+                               .juegoID == juegoID {
+                            modsLocales[indice]
+                                .activado = nuevo
+                            tienda.superficie.mods = modsLocales
+                            // r206 (05-6): como el truco,
+                            // registro durable antes de
+                            // reescenificar/emitir el overlay.
+                            tienda.guardarEstadoAhora()
                         }
                         notaMods = ModsYTrucosAplicados.sincronizarMods(
                             tienda: tienda, juegoID: juegoID)
@@ -2994,18 +4441,28 @@ struct MenuRapidoView: View {
     }
 
     @ViewBuilder private var jugadores: some View {
+        // r193 (05-8): listoLocal (busca el juego y juzga
+        // ofreceLocal) y coopCancela se calculaban dos
+        // veces por render de la seccion; una, mismas filas.
+        let listo = listoLocal
+        let cancela = coopCancela
         Section("Jugadores") {
             let sala = otroJuegoEnMarcha
                 ? nil : LocalRed.salaDelMotor()
             if let sala, !sala.nodos.isEmpty {
                 ForEach(sala.nodos) { nodo in
+                    // r200 (05-4): indice/nombre del nodo
+                    // se releian en etiqueta, icono y
+                    // juicio de propio, por fila y render.
+                    let indiceNodo = nodo.indice
+                    let nombreNodo = nodo.nombre
                     HStack {
-                        Label(nodo.nombre.isEmpty
-                              ? "Jugador \(nodo.indice)" : nodo.nombre,
-                              systemImage: nodo.indice == 0
+                        Label(nombreNodo.isEmpty
+                              ? "Jugador \(indiceNodo)" : nombreNodo,
+                              systemImage: indiceNodo == 0
                                   ? "crown" : "person")
                         Spacer()
-                        if nodo.indice == sala.propio {
+                        if indiceNodo == sala.propio {
                             Text("Este dispositivo").font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if sala.rol == "host" {
@@ -3040,11 +4497,11 @@ struct MenuRapidoView: View {
                      : "Sala preparada, pero aún no anunciada en tu "
                        + "Wi-Fi: entra en Peanuts Local para anunciarla.")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if listoLocal {
+            } else if listo {
                 Text("Listo para juego local: crea o únete a una sala en "
                      + "Peanuts Local, o desde el propio juego.")
                     .foregroundStyle(.secondary)
-            } else if coopCancela {
+            } else if cancela {
                 Text("Peanuts Local está cancelado en este arranque "
                      + "por tu línea DM_COOP manual.")
                     .foregroundStyle(.secondary)
@@ -3052,7 +4509,7 @@ struct MenuRapidoView: View {
                 Text("Este juego no ofrece Peanuts Local.")
                     .foregroundStyle(.secondary)
             }
-            if listoLocal {
+            if listo {
                 Button("Peanuts Local") { destinoHoja = .local }
             }
         }
@@ -3096,10 +4553,20 @@ struct MenuRapidoView: View {
                     }
                 }
                 Toggle("Mando en pantalla", isOn: ajustes.controlesTactiles)
-                if ajustes.wrappedValue.controlesTactiles {
+                // r194 (05-8): wrappedValue (rebusca el juego
+                // y copia ajustes) tres veces por render de
+                // la seccion; una lectura, mismos valores.
+                let ajustesActuales = ajustes.wrappedValue
+                if ajustesActuales.controlesTactiles {
                     let deDisposicion = tienda.superficie
                         .disposicion(paraJuego: juegoID)
                         .opacidadGlobal
+                    // r193 (05-9): el porcentaje se calculaba
+                    // dos veces por render y cada wrappedValue
+                    // rebusca el juego y copia ajustes; una vez.
+                    let porcentajeOpacidad = Int(
+                        ((ajustesActuales.opacidadControles
+                          ?? deDisposicion) * 100).rounded())
                     HStack {
                         Text("Opacidad")
                         Slider(value: Binding<Double>(
@@ -3116,12 +4583,11 @@ struct MenuRapidoView: View {
                                in: 0.1...1.0, step: 0.05)
                             .accessibilityLabel("Opacidad de los controles")
                             .accessibilityValue(
-                                "\(Int(((ajustes.wrappedValue.opacidadControles ?? deDisposicion) * 100).rounded())) %")
-                        Text("\(Int(((ajustes.wrappedValue.opacidadControles ?? deDisposicion) * 100).rounded())) %")
+                                "\(porcentajeOpacidad) %")
+                        Text("\(porcentajeOpacidad) %")
                             .monospacedDigit()
                     }
-                    if ajustes.wrappedValue
-                        .opacidadControles != nil {
+                    if ajustesActuales.opacidadControles != nil {
                         Button("Predeterminado (\(Int((deDisposicion * 100).rounded())) %)") {
                             ajustes.wrappedValue
                                 .opacidadControles = nil
@@ -3134,7 +4600,10 @@ struct MenuRapidoView: View {
             Button("Editar disposición táctil") {
                 destinoHoja = .editorTactil
             }
-            Text("Vibración y sensibilidad de movimiento aplican en vivo. El mando en pantalla es la disposición guardada del editor, aplicada sobre el juego real e inyectando en el motor; apagado, no se dibuja y todo toque va a la pantalla táctil del juego. La opacidad de aquí sustituye a la de la disposición. Con un mando físico conectado el mando en pantalla se esconde y vuelve al desconectarlo, salvo con Mostrar en Siempre en su disposición. Asignación de botones del mando físico: aún no está en iOS; llega con el mando conectado y el motor, como dice el menú de sesión.")
+            Button("Asignación de botones") {
+                destinoHoja = .asignacionBotones
+            }
+            Text("Vibración y sensibilidad de movimiento aplican en vivo. El mando en pantalla es la disposición guardada del editor, aplicada sobre el juego real e inyectando en el motor; apagado, no se dibuja y todo toque va a la pantalla táctil del juego. La opacidad de aquí sustituye a la de la disposición. Con un mando físico conectado el mando en pantalla se esconde y vuelve al desconectarlo, salvo con Mostrar en Siempre en su disposición. La asignación de botones del mando físico se aplica al momento y queda guardada para este juego.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -3195,8 +4664,25 @@ struct MenuRapidoView: View {
                 Text("La elección manda sobre el global y entra en el "
                      + "próximo arranque del juego (PN_AMIIBO).")
                     .font(.caption).foregroundStyle(.secondary)
+                // Atado a la asignación por id
+                // (r224-07.1, gemelo de
+                // r223-07.2 en la página del
+                // juego): `amiiboVirtual` es
+                // solo el nombre guardado al
+                // asignar y un estado
+                // restaurado podía traer el
+                // de otro amiibo —o uno ya
+                // borrado— y el panel lo
+                // enseñaba como asignado.
                 LabeledContent("amiibo virtual",
-                               value: ajustes.wrappedValue.amiiboVirtual ?? "Ninguno")
+                               value: tienda.superficie
+                                   .amiiboPorJuego[juegoID]
+                                   .flatMap { id in
+                                       tienda.superficie
+                                           .amiibos.first {
+                                               $0.id == id
+                                           }?.nombre
+                                   } ?? "Ninguno")
             }
             Button("Colección amiibo") {
                 destinoHoja = .coleccionAmiibo
@@ -3295,13 +4781,27 @@ struct MenuRapidoView: View {
         }
     }
 
+    // Listas de Ajustes del menú una vez
+    // (r161-07.4): cuatro arrays literales
+    // se reconstruían en cada render de la
+    // sección, con el medidor publicando
+    // 4/s. Mismos textos, orden y tags.
+    private static let botonesMenuRapido = [
+        "Inicio del mando", "− y + mantenidos",
+        "Ambos (como el original)", "Apagado"]
+    private static let tamanosMenu = [
+        "Pequeño", "Normal", "Grande"]
+    private static let textosMenu = [
+        "Pequeño", "Normal", "Grande"]
+    private static let aperturasMenu = [
+        "Dos menús", "Un menú a la derecha"]
+
     @ViewBuilder private var ajustesMenu: some View {
         Section("Ajustes del menú") {
             Toggle("Panel en el juego", isOn: $tienda.ajustes.panelEnJuego)
             Toggle("Pestaña de mods", isOn: $tienda.ajustes.pestanaMods)
             Picker("Botón de menú rápido", selection: $tienda.ajustes.botonMenuRapido) {
-                ForEach(["Inicio del mando", "− y + mantenidos",
-                         "Ambos (como el original)", "Apagado"],
+                ForEach(Self.botonesMenuRapido,
                         id: \.self) {
                     Text($0).tag($0)
                 }
@@ -3310,17 +4810,17 @@ struct MenuRapidoView: View {
             Toggle("Sonidos de menú", isOn: $tienda.ajustes.sonidosMenu)
             Toggle("Movimiento reducido", isOn: $tienda.ajustes.movimientoReducido)
             Picker("Tamaño del menú", selection: $tienda.ajustes.tamanoMenu) {
-                ForEach(["Pequeño", "Normal", "Grande"], id: \.self) {
+                ForEach(Self.tamanosMenu, id: \.self) {
                     Text($0).tag($0)
                 }
             }
             Picker("Texto del menú", selection: $tienda.ajustes.textoMenu) {
-                ForEach(["Pequeño", "Normal", "Grande"], id: \.self) {
+                ForEach(Self.textosMenu, id: \.self) {
                     Text($0).tag($0)
                 }
             }
             Picker("Se abre como", selection: $tienda.ajustes.menuAbreComo) {
-                ForEach(["Dos menús", "Un menú a la derecha"], id: \.self) {
+                ForEach(Self.aperturasMenu, id: \.self) {
                     Text($0).tag($0)
                 }
             }

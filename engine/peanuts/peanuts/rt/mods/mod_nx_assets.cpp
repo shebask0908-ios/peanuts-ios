@@ -11,12 +11,38 @@
 #include <deque>
 #include <limits>
 #include <span>
+#include <array> // r128 (05-4): std::array below, not via transitive headers
+#include <cstddef> // r128 (05-4): std::ptrdiff_t below, not via transitive headers
+#include <functional> // r128 (05-4): std::function below, not via transitive headers
+#include <string> // r128 (05-4): std::string/std::to_string below, not via transitive headers
+#include <string_view> // r128 (05-4): std::string_view below, not via transitive headers
+#include <utility> // r128 (05-4): std::move/std::swap/std::pair below, not via transitive headers
+#include <vector> // r128 (05-4): std::vector below, not via transitive headers
+#include <stddef.h> // r131 (05-7): size_t below, not via transitive headers
+#include <new> // r145 (05-3): bad_alloc abajo
+#include <memory> // r132 (05-3): std::unique_ptr below, not via transitive headers
+#include <string.h> // r132 (05-1): strnlen below is POSIX string.h, not <cstring>
 
 #include "bc_decoder.h"
 #include "video_core/textures/astc.h"
 
 namespace Core::Mods::NxAssets {
 namespace {
+
+// r179 (05-10): nombre del paquete entero en el error
+// retenido, como BoundedForLog en el resto de frentes.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 
 constexpr u64 MaxMetadataBytes = 64ull * 1024 * 1024;
 constexpr u32 MaxDimension = 16384;
@@ -178,7 +204,7 @@ const SarcMember* SarcIndex::Find(std::string_view name) const {
     return nullptr;
 }
 
-bool ParseSarc(const ReadAt& read, u64 size, SarcIndex& out, std::string& error) {
+bool ParseSarcInner(const ReadAt& read, u64 size, SarcIndex& out, std::string& error) {
     out = {};
     std::array<u8, 0x14> header{};
     if (size < header.size() || !read(0, header)) {
@@ -197,7 +223,10 @@ bool ParseSarc(const ReadAt& read, u64 size, SarcIndex& out, std::string& error)
         error = "bad SARC header";
         return false;
     }
-    std::vector<u8> meta(data_offset - header_size);
+    // r132 (05-3): sin inicializar; read rellena todo el span o falla,
+    // la puesta a cero de hasta 64 MiB no se leía nunca.
+    auto meta_buf = std::make_unique<u8[]>(data_offset - header_size);
+    const std::span<u8> meta{meta_buf.get(), data_offset - header_size};
     if (!read(header_size, meta)) {
         error = "short SARC file table";
         return false;
@@ -235,11 +264,34 @@ bool ParseSarc(const ReadAt& read, u64 size, SarcIndex& out, std::string& error)
             continue;
         }
         const auto* const first = reinterpret_cast<const char*>(meta.data() + at);
-        const size_t length = strnlen(first, meta.size() - at);
-        out.by_name.emplace(std::string(first, length), member);
+        // r149 (05-9): the name had no length cap -- up to
+        // 65535 nodes could all point at the same megabyte
+        // name with no NUL, and each node strnlen-scanned,
+        // copied and hashed it whole into by_name (nodes x
+        // name length from 64 MiB of metadata). Names past
+        // 1024 bytes are not indexed by name; the member
+        // stays reachable by hash. Defensive bound, not
+        // verified against the largest legitimate SARC: a
+        // real member path should fit in 1024 bytes.
+        const size_t length = strnlen(first, std::min<size_t>(meta.size() - at, 1025));
+        if (length <= 1024) {
+            out.by_name.emplace(std::string(first, length), member);
+        }
     }
     return true;
 }
+
+// r145 (05-3): las reservas de hasta 64 MiB lanzaban bad_alloc sin
+// captura y escapaban del worker; como DecodeDds, se devuelve error.
+bool ParseSarc(const ReadAt& read, u64 size, SarcIndex& out, std::string& error) {
+    try {
+        return ParseSarcInner(read, size, out, error);
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return false;
+    }
+}
+
 
 // ---------------------------------------------------------------------------------------------
 // BNTX
@@ -255,7 +307,7 @@ const BntxTexture* BntxIndex::Find(std::string_view name) const {
     return it == by_name.end() ? nullptr : &textures[it->second];
 }
 
-bool ParseBntx(const ReadAt& read, u64 size, BntxIndex& out, std::string& error) {
+bool ParseBntxInner(const ReadAt& read, u64 size, BntxIndex& out, std::string& error) {
     out = {};
     std::array<u8, 0x40> header{};
     if (size < header.size() || !read(0, header)) {
@@ -276,7 +328,9 @@ bool ParseBntx(const ReadAt& read, u64 size, BntxIndex& out, std::string& error)
         error = "implausible BNTX texture table";
         return false;
     }
-    std::vector<u8> meta(meta_end);
+    // r132 (05-3): como ParseSarc, sin poner a cero hasta 64 MiB.
+    auto meta_buf = std::make_unique<u8[]>(static_cast<size_t>(meta_end));
+    const std::span<u8> meta{meta_buf.get(), static_cast<size_t>(meta_end)};
     if (!read(0, meta)) {
         error = "short BNTX metadata";
         return false;
@@ -303,7 +357,16 @@ bool ParseBntx(const ReadAt& read, u64 size, BntxIndex& out, std::string& error)
         const u64 mips_at = Rd64(m, info + 0x70);
         if (Fits(m.size(), name_at, 2)) { // PNRT: Fits
             const u16 length = Rd16(m, name_at);
-            if (Fits(m.size(), name_at + 2, length)) { // PNRT: Fits
+            // r149 (05-10): the name (u16 length, up to
+            // 65535) was copied and retained per texture and
+            // hashed into by_name -- up to 65536 textures
+            // with overlapping long names retained/copied
+            // far past the 64 MiB metadata. Past 1024 bytes
+            // the texture keeps no name (as a zero-length
+            // name already did) and is not indexed by it.
+            // Defensive bound, not verified against the
+            // largest legitimate BNTX.
+            if (length <= 1024 && Fits(m.size(), name_at + 2, length)) { // PNRT: Fits
                 t.name.assign(reinterpret_cast<const char*>(m.data() + name_at + 2), length);
             }
         }
@@ -323,6 +386,16 @@ bool ParseBntx(const ReadAt& read, u64 size, BntxIndex& out, std::string& error)
     }
     return true;
 }
+
+bool ParseBntx(const ReadAt& read, u64 size, BntxIndex& out, std::string& error) {
+    try {
+        return ParseBntxInner(read, size, out, error);
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return false;
+    }
+}
+
 
 std::string FormatName(u32 format) {
     const FormatInfo info = Describe(format);
@@ -364,7 +437,7 @@ bool FormatSupported(u32 format) {
 namespace {
 
 /// Decodes into `allocate(pixel count)`, which returns w*h*4 writable bytes (zeroed).
-bool DecodeTextureInto(const ReadAt& read, u64 bntx_size, const BntxTexture& t, u32 layer,
+bool DecodeTextureIntoInner(const ReadAt& read, u64 bntx_size, const BntxTexture& t, u32 layer,
                        const std::function<std::span<u8>(u64)>& allocate, std::string& error) {
     const FormatInfo f = Describe(t.format);
     if (f.kind == Kind::Unsupported) {
@@ -409,7 +482,9 @@ bool DecodeTextureInto(const ReadAt& read, u64 bntx_size, const BntxTexture& t, 
         error = "short texture data";
         return false;
     }
-    std::vector<u8> tiled(available);
+    // r132 (05-3): sin inicializar; read rellena o falla.
+    auto tiled_buf = std::make_unique<u8[]>(static_cast<size_t>(available));
+    const std::span<u8> tiled{tiled_buf.get(), static_cast<size_t>(available)};
     if (!read(offset, tiled)) {
         error = "short texture data";
         return false;
@@ -426,7 +501,7 @@ bool DecodeTextureInto(const ReadAt& read, u64 bntx_size, const BntxTexture& t, 
             }
         }
     }
-    tiled = {};
+    tiled_buf.reset(); // r132 (05-3): liberar como el vector vacío de antes
 
     const u64 pixels = u64{w} * h;
     const std::span<u8> rgba = allocate(pixels);
@@ -553,6 +628,17 @@ bool DecodeTextureInto(const ReadAt& read, u64 bntx_size, const BntxTexture& t, 
     return true;
 }
 
+bool DecodeTextureInto(const ReadAt& read, u64 bntx_size, const BntxTexture& t, u32 layer,
+                       const std::function<std::span<u8>(u64)>& allocate, std::string& error) {
+    try {
+        return DecodeTextureIntoInner(read, bntx_size, t, layer, allocate, error);
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return false;
+    }
+}
+
+
 } // namespace
 
 bool DecodeTexture(const ReadAt& read, u64 bntx_size, const BntxTexture& texture, u32 layer,
@@ -595,27 +681,33 @@ void RgbaToImage(std::span<const u8> rgba, u32 width, u32 height, Image& out, bo
         out = {};
         return;
     }
-    out.w = width;
-    out.h = height;
-    out.pixels.resize(u64{width} * height);
+    // r133 (05-1): local con reserva + push_back y publicación al
+    // final; resize ponía a cero lo sobrescrito y w/h iban antes.
+    std::vector<u32> pixels;
+    pixels.reserve(u64{width} * height);
     for (u32 y = 0; y < height; ++y) {
         const u32 sy = flip_y ? height - 1 - y : y;
         const u8* src = rgba.data() + u64{sy} * width * 4;
-        u32* dst = out.pixels.data() + u64{y} * width;
         for (u32 x = 0; x < width; ++x, src += 4) {
-            dst[x] = (u32{src[3]} << 24) | (u32{src[0]} << 16) | (u32{src[1]} << 8) | src[2];
+            pixels.push_back((u32{src[3]} << 24) | (u32{src[0]} << 16) | (u32{src[1]} << 8) |
+                             src[2]);
         }
     }
+    out.pixels = std::move(pixels);
+    out.w = width;
+    out.h = height;
 }
 
 std::vector<u8> ImageToRgba(const Image& image) {
-    std::vector<u8> out(image.pixels.size() * 4);
-    for (size_t i = 0; i < image.pixels.size(); ++i) {
-        const u32 p = image.pixels[i];
-        out[i * 4] = static_cast<u8>(p >> 16);
-        out[i * 4 + 1] = static_cast<u8>(p >> 8);
-        out[i * 4 + 2] = static_cast<u8>(p);
-        out[i * 4 + 3] = static_cast<u8>(p >> 24);
+    // r133 (05-2): reserva + push_back; el vector de tamaño
+    // ponía a cero los 4 bytes por píxel sobrescritos enteros.
+    std::vector<u8> out;
+    out.reserve(image.pixels.size() * 4);
+    for (const u32 p : image.pixels) {
+        out.push_back(static_cast<u8>(p >> 16));
+        out.push_back(static_cast<u8>(p >> 8));
+        out.push_back(static_cast<u8>(p));
+        out.push_back(static_cast<u8>(p >> 24));
     }
     return out;
 }
@@ -629,7 +721,7 @@ bool DecodeBntxImage(std::span<const u8> file, std::string_view name, Image& out
     }
     const BntxTexture* const texture = index.Find(name);
     if (texture == nullptr) {
-        error = "no texture named '" + std::string{name} + "'";
+        error = "no texture named '" + BoundedForLog(name) + "'"; // r179 (05-10)
         return false;
     }
     return DecodeTextureImage(read, file.size(), *texture, 0, out, error);
@@ -638,7 +730,7 @@ bool DecodeBntxImage(std::span<const u8> file, std::string_view name, Image& out
 // ---------------------------------------------------------------------------------------------
 // BFFNT
 
-bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
+bool ParseBffntInner(std::span<const u8> d, BffntInfo& out, std::string& error) {
     out = {};
     if (d.size() < 0x14 || !HasMagic(d, "FFNT")) {
         error = "not a BFFNT";
@@ -680,6 +772,13 @@ bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
         error = "bad TGLP";
         return false;
     }
+    // r145 (05-4): CMAP método 0 genera el rango desde dos enteros
+    // (bloque diminuto, hasta 0x110000 inserciones) y CWDH/CMAP se
+    // encadenan hasta 4096 bloques: sin presupuesto total, una fuente
+    // artesanal pequeña pedía miles de millones de inserciones.
+    // Techo: dos veces el espacio Unicode examinado entre ambos.
+    u64 examined = 0;
+    constexpr u64 kMaxExamined = 2ull * 0x110000;
     u64 block = cwdh_ptr;
     for (u32 guard = 0; block >= 8 && guard < 4096; ++guard) {
         const u64 at = block - 8;
@@ -689,6 +788,10 @@ bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
         const u16 first = Rd16(d, at + 8);
         const u16 last = Rd16(d, at + 10);
         for (u32 g = first, q = 0; g <= last; ++g, ++q) {
+            if (++examined > kMaxExamined) {
+                error = "font character tables too large";
+                return false;
+            }
             const u64 e = at + 16 + u64{q} * 3;
             if (e + 3 > d.size()) {
                 break;
@@ -712,10 +815,18 @@ bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
             if (method == 0) {
                 const u16 base = Rd16(d, q);
                 for (u64 c = begin; c <= end; ++c) { // PNRT: u64, so an end of 0xFFFFFFFF ends the loop instead of wrapping c to 0
+                    if (++examined > kMaxExamined) {
+                        error = "font character tables too large";
+                        return false;
+                    }
                     out.cmap[static_cast<u32>(c)] = static_cast<u16>(base + (c - begin));
                 }
             } else if (method == 1) {
                 for (u32 c = begin; c <= end && q + 2 <= d.size(); ++c, q += 2) {
+                    if (++examined > kMaxExamined) {
+                        error = "font character tables too large";
+                        return false;
+                    }
                     if (const u16 index = Rd16(d, q); index != 0xFFFF) {
                         out.cmap[c] = index;
                     }
@@ -724,6 +835,10 @@ bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
                 const u16 n = Rd16(d, q);
                 q += 4;
                 for (u32 k = 0; k < n && q + 8 <= d.size(); ++k, q += 8) {
+                    if (++examined > kMaxExamined) {
+                        error = "font character tables too large";
+                        return false;
+                    }
                     if (const u16 index = Rd16(d, q + 4); index != 0xFFFF) {
                         out.cmap[Rd32(d, q)] = index;
                     }
@@ -740,7 +855,17 @@ bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
     return true;
 }
 
-bool BuildBffntFont(std::span<const u8> file, FontMetrics& metrics, Image& atlas,
+bool ParseBffnt(std::span<const u8> d, BffntInfo& out, std::string& error) {
+    try {
+        return ParseBffntInner(d, out, error);
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return false;
+    }
+}
+
+
+bool BuildBffntFontInner(std::span<const u8> file, FontMetrics& metrics, Image& atlas,
                     std::string& error, u32 first, u32 last) {
     BffntInfo info;
     if (!ParseBffnt(file, info, error)) {
@@ -767,9 +892,12 @@ bool BuildBffntFont(std::span<const u8> file, FontMetrics& metrics, Image& atlas
                 "x" + std::to_string(sh) + " are too many";
         return false;
     }
-    atlas.w = sw;
-    atlas.h = sh * sheet_count;
-    atlas.pixels.assign(u64{atlas.w} * atlas.h, 0);
+    // r133 (05-4): local con reserva e inserción por hoja y
+    // publicación al final; assign ponía a cero el atlas entero
+    // (hasta 2^28 píxeles) que las hojas sobrescribían, y w/h
+    // quedaban publicados si una hoja fallaba a mitad.
+    std::vector<u32> atlas_pixels;
+    atlas_pixels.reserve(u64{sw} * sh * sheet_count);
     std::vector<u8> rgba;
     Image upright;
     for (u32 s = 0; s < sheet_count; ++s) {
@@ -779,9 +907,11 @@ bool BuildBffntFont(std::span<const u8> file, FontMetrics& metrics, Image& atlas
         }
         // Font sheets are stored bottom-up.
         RgbaToImage(rgba, sw, sh, upright, true);
-        std::copy(upright.pixels.begin(), upright.pixels.end(),
-                  atlas.pixels.begin() + static_cast<std::ptrdiff_t>(u64{s} * sw * sh));
+        atlas_pixels.insert(atlas_pixels.end(), upright.pixels.begin(), upright.pixels.end());
     }
+    atlas.pixels = std::move(atlas_pixels);
+    atlas.w = sw;
+    atlas.h = sh * sheet_count;
 
     const u32 per_sheet = u32{info.cols} * info.rows;
     const auto glyph_for = [&](u16 index) {
@@ -861,6 +991,17 @@ bool BuildBffntFont(std::span<const u8> file, FontMetrics& metrics, Image& atlas
     return true;
 }
 
+bool BuildBffntFont(std::span<const u8> file, FontMetrics& metrics, Image& atlas,
+                    std::string& error, u32 first, u32 last) {
+    try {
+        return BuildBffntFontInner(file, metrics, atlas, error, first, last);
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return false;
+    }
+}
+
+
 // ---------------------------------------------------------------------------------------------
 // Resampling
 
@@ -875,24 +1016,41 @@ struct Tap {
 /// covers and their share, plus how much of the cell the destination interval covers at all.
 void BuildTaps(double s0, double s1, double d0, double d1, s32 first, u32 count, u32 src_limit,
                std::vector<std::vector<Tap>>& taps, std::vector<float>& coverage) {
-    taps.assign(count, {});
-    coverage.assign(count, 0.0f);
+    // r135 (05-6): reserva + hueco nacido por celda; los
+    // assign copiaban el vector vacio y ponian a cero la
+    // cobertura que el bucle sobrescribe o deja a cero.
+    taps.clear();
+    taps.reserve(count);
+    coverage.clear();
+    coverage.reserve(count);
     const double scale = (s1 - s0) / (d1 - d0);
     for (u32 i = 0; i < count; ++i) {
+        taps.emplace_back();
         const double a = std::max(d0, static_cast<double>(first + static_cast<s32>(i)));
         const double b = std::min(d1, static_cast<double>(first + static_cast<s32>(i)) + 1.0);
         if (b <= a) {
+            coverage.push_back(0.0f);
             continue;
         }
-        coverage[i] = static_cast<float>(b - a);
-        double u0 = s0 + (a - d0) * scale;
-        double u1 = s0 + (b - d0) * scale;
-        u0 = std::clamp(u0, 0.0, static_cast<double>(src_limit));
-        u1 = std::clamp(u1, 0.0, static_cast<double>(src_limit));
+        coverage.push_back(static_cast<float>(b - a));
+        // r121 (05-3): scale can overflow to inf (a huge source
+        // span over a tiny destination) and 0 * inf is NaN;
+        // clamp(NaN) is NaN and the u32 casts below were UB.
+        // A NaN footprint lands on the nearest edge cell.
+        const auto clamp_src = [src_limit](double u) {
+            return std::isfinite(u)
+                       ? std::clamp(u, 0.0, static_cast<double>(src_limit))
+                       : (u > 0 ? static_cast<double>(src_limit) : 0.0);
+        };
+        double u0 = clamp_src(s0 + (a - d0) * scale);
+        double u1 = clamp_src(s0 + (b - d0) * scale);
+        if (u1 < u0) {
+            std::swap(u0, u1);
+        }
         if (u1 - u0 < 1e-9) {
             // Degenerate footprint: nearest source cell.
             const u32 k = std::min(src_limit - 1, static_cast<u32>(u0));
-            taps[i].push_back({k, 1.0f});
+            taps.back().push_back({k, 1.0f});
             continue;
         }
         const u32 k0 = static_cast<u32>(std::floor(u0));
@@ -901,7 +1059,7 @@ void BuildTaps(double s0, double s1, double d0, double d1, s32 first, u32 count,
         for (u32 k = k0; k < k1; ++k) {
             const double overlap = std::min(u1, k + 1.0) - std::max(u0, static_cast<double>(k));
             if (overlap > 0.0) {
-                taps[i].push_back({k, static_cast<float>(overlap / span)});
+                taps.back().push_back({k, static_cast<float>(overlap / span)});
             }
         }
     }
@@ -914,14 +1072,30 @@ PlacedRaster ResampleArea(const Image& source, double sx0, double sy0, double sx
                           u32 canvas_h, bool edge_coverage) {
     PlacedRaster out;
     // r89: NaN passed every <= test and the floor/ceil casts to s32 below were UB
-    if (!source.Valid() || !std::isfinite(sx0 + sx1 + sy0 + sy1 + dx0 + dx1 + dy0 + dy1) ||
-        dx1 <= dx0 || dy1 <= dy0 || sx1 <= sx0 || sy1 <= sy0) {
+    // r121 (05-3): judged one by one -- the sum overflowed to
+    // inf for finite huge coordinates (rejecting a valid huge
+    // rect) and, the other way, a finite dx0 of 1e20 passed
+    // and its floor cast to s32 before the max/min was UB.
+    // The destination is clamped to the canvas in double.
+    // r190 (05-1): Valid() solo dice w/h y algun pixel; la
+    // pasada horizontal indexaba la fuente por w/h y una
+    // imagen truncada leia fuera del vector, como en
+    // WholeImage (mod_ui_image.cpp). Y un canvas pasado de
+    // s32 hacia UB el cast de abajo con destino enorme.
+    if (!source.Valid() ||
+        static_cast<u64>(source.pixels.size()) < static_cast<u64>(source.w) * source.h ||
+        canvas_w > static_cast<u32>(std::numeric_limits<s32>::max()) ||
+        canvas_h > static_cast<u32>(std::numeric_limits<s32>::max()) ||
+        !std::isfinite(sx0) || !std::isfinite(sx1) || !std::isfinite(sy0) ||
+        !std::isfinite(sy1) || !std::isfinite(dx0) || !std::isfinite(dx1) ||
+        !std::isfinite(dy0) || !std::isfinite(dy1) || dx1 <= dx0 || dy1 <= dy0 ||
+        sx1 <= sx0 || sy1 <= sy0) {
         return out;
     }
-    const s32 x0 = std::max(0, static_cast<s32>(std::floor(dx0)));
-    const s32 y0 = std::max(0, static_cast<s32>(std::floor(dy0)));
-    const s32 x1 = std::min(static_cast<s32>(canvas_w), static_cast<s32>(std::ceil(dx1)));
-    const s32 y1 = std::min(static_cast<s32>(canvas_h), static_cast<s32>(std::ceil(dy1)));
+    const s32 x0 = static_cast<s32>(std::clamp(std::floor(dx0), 0.0, static_cast<double>(canvas_w)));
+    const s32 y0 = static_cast<s32>(std::clamp(std::floor(dy0), 0.0, static_cast<double>(canvas_h)));
+    const s32 x1 = static_cast<s32>(std::clamp(std::ceil(dx1), 0.0, static_cast<double>(canvas_w)));
+    const s32 y1 = static_cast<s32>(std::clamp(std::ceil(dy1), 0.0, static_cast<double>(canvas_h)));
     if (x1 <= x0 || y1 <= y0) {
         return out;
     }
@@ -939,7 +1113,10 @@ PlacedRaster ResampleArea(const Image& source, double sx0, double sy0, double sx
     // the current output row needs are kept (tap rows only ever move forward), so a 2000-row
     // source needs a handful of float rows rather than a full-height intermediate.
     std::deque<std::pair<u32, std::vector<float>>> rows;
-    std::vector<float> premul_row(u64{source.w} * 4);
+    // r133 (05-3): sin inicializar; solo se lee lo escrito abajo
+    // (col_first..col_last, que es donde apuntan los taps).
+    auto premul_row_buf = std::make_unique<float[]>(u64{source.w} * 4);
+    float* const premul_row = premul_row_buf.get();
     u32 col_first = source.w;
     u32 col_last = 0;
     for (const auto& taps : col_taps) {
@@ -952,7 +1129,10 @@ PlacedRaster ResampleArea(const Image& source, double sx0, double sy0, double sx
         if (!rows.empty() && k >= rows.front().first && k <= rows.back().first) {
             return rows[k - rows.front().first].second.data();
         }
-        std::vector<float> line(u64{out.w} * 4, 0.0f);
+        // r133 (05-3): reserva + push_back; nacía a cero y el
+        // memcpy de cada píxel lo sobrescribía entero.
+        std::vector<float> line;
+        line.reserve(u64{out.w} * 4);
         const u32* const src = source.pixels.data() + u64{k} * source.w;
         for (u32 x = col_first; x < col_last && x < source.w; ++x) {
             const u32 p = src[x];
@@ -965,13 +1145,13 @@ PlacedRaster ResampleArea(const Image& source, double sx0, double sy0, double sx
         for (u32 i = 0; i < out.w; ++i) {
             float acc[4]{};
             for (const Tap& tap : col_taps[i]) {
-                const float* const t = premul_row.data() + u64{tap.index} * 4;
+                const float* const t = premul_row + u64{tap.index} * 4;
                 acc[0] += t[0] * tap.weight;
                 acc[1] += t[1] * tap.weight;
                 acc[2] += t[2] * tap.weight;
                 acc[3] += t[3] * tap.weight;
             }
-            std::memcpy(line.data() + u64{i} * 4, acc, sizeof(acc));
+            line.insert(line.end(), acc, acc + 4);
         }
         if (!rows.empty() && k != rows.back().first + 1) {
             rows.clear();
@@ -990,6 +1170,7 @@ PlacedRaster ResampleArea(const Image& source, double sx0, double sy0, double sx
             rows.pop_front();
         }
         tap_rows.clear();
+        tap_rows.reserve(taps.size()); // r137 (05-6)
         for (const Tap& tap : taps) {
             tap_rows.push_back(horizontal(tap.index));
         }
@@ -1017,36 +1198,60 @@ PlacedRaster ResampleArea(const Image& source, double sx0, double sy0, double sx
 }
 
 void ApplyMask(PlacedRaster& layer, const PlacedRaster& mask) {
+    // r190 (05-4): un premul que no es multiplo de 4 leia
+    // i+3 fuera del vector; y cuatro divisiones /255 por
+    // pixel de la capa entera. Div255(y+127) es exacto
+    // para y = canal*m (verificado en todo el rango).
     if (layer.Empty() || layer.x != mask.x || layer.y != mask.y || layer.w != mask.w ||
-        layer.h != mask.h || mask.premul.size() != layer.premul.size()) {
+        layer.h != mask.h || mask.premul.size() != layer.premul.size() ||
+        layer.premul.size() % 4 != 0) {
         return;
     }
+    const auto div255 = [](u32 x) { return (x + 1 + (x >> 8)) >> 8; };
     for (size_t i = 0; i < layer.premul.size(); i += 4) {
         const u32 m = mask.premul[i + 3];
         if (m == 255) {
             continue;
         }
         for (size_t c = 0; c < 4; ++c) {
-            layer.premul[i + c] = static_cast<u8>((u32{layer.premul[i + c]} * m + 127) / 255);
+            layer.premul[i + c] =
+                static_cast<u8>(div255(u32{layer.premul[i + c]} * m + 127));
         }
     }
 }
 
 void TrimTransparent(PlacedRaster& layer) {
-    if (layer.Empty()) {
+    // r190 (05-3): premul truncado se indexaba por w/h.
+    if (layer.Empty() ||
+        static_cast<u64>(layer.premul.size()) < static_cast<u64>(layer.w) * layer.h * 4) {
         return;
     }
     u32 x0 = layer.w, y0 = layer.h, x1 = 0, y1 = 0;
+    // r188 (05-4): cuatro min/max por pixel opaco; por fila
+    // mandan el primero y el ultimo opacos. Misma caja.
     for (u32 j = 0; j < layer.h; ++j) {
         const u8* const row = layer.premul.data() + u64{j} * layer.w * 4;
+        u32 first = layer.w;
         for (u32 i = 0; i < layer.w; ++i) {
             if (row[u64{i} * 4 + 3] != 0) {
-                x0 = std::min(x0, i);
-                x1 = std::max(x1, i + 1);
-                y0 = std::min(y0, j);
-                y1 = std::max(y1, j + 1);
+                first = i;
+                break;
             }
         }
+        if (first == layer.w) {
+            continue;
+        }
+        u32 last = first + 1;
+        for (u32 i = layer.w; i-- > first + 1;) {
+            if (row[u64{i} * 4 + 3] != 0) {
+                last = i + 1;
+                break;
+            }
+        }
+        x0 = std::min(x0, first);
+        x1 = std::max(x1, last);
+        y0 = std::min(y0, j);
+        y1 = j + 1;
     }
     if (x1 <= x0 || y1 <= y0) {
         layer = {};
@@ -1057,10 +1262,13 @@ void TrimTransparent(PlacedRaster& layer) {
     }
     const u32 w = x1 - x0;
     const u32 h = y1 - y0;
-    std::vector<u8> trimmed(u64{w} * h * 4);
+    // r133 (05-2): filas insertadas sobre reserva; el vector de
+    // tamaño ponía a cero lo que memcpy sobrescribía entero.
+    std::vector<u8> trimmed;
+    trimmed.reserve(u64{w} * h * 4);
     for (u32 j = 0; j < h; ++j) {
-        std::memcpy(trimmed.data() + u64{j} * w * 4,
-                    layer.premul.data() + (u64{y0 + j} * layer.w + x0) * 4, u64{w} * 4);
+        const u8* const row = layer.premul.data() + (u64{y0 + j} * layer.w + x0) * 4;
+        trimmed.insert(trimmed.end(), row, row + u64{w} * 4);
     }
     layer.x += static_cast<s32>(x0);
     layer.y += static_cast<s32>(y0);
@@ -1075,7 +1283,12 @@ void BlendPremul(std::vector<u8>& canvas, u32 canvas_w, u32 canvas_h, const Plac
         std::isfinite(opacity)
             ? static_cast<u32>(std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f))
             : 0;
-    if (op == 0 || layer.Empty()) {
+    // r190 (05-3): ni el canvas ni la capa se juzgaban
+    // contra canvas_w/h y w/h: un buffer truncado se
+    // escribia/leia fuera del vector por todo el rect.
+    if (op == 0 || layer.Empty() ||
+        static_cast<u64>(canvas.size()) < static_cast<u64>(canvas_w) * canvas_h * 4 ||
+        static_cast<u64>(layer.premul.size()) < static_cast<u64>(layer.w) * layer.h * 4) {
         return;
     }
     // x / 255 rounded, exact for x <= 255 * 255.
@@ -1121,19 +1334,46 @@ void BlendPremul(std::vector<u8>& canvas, u32 canvas_w, u32 canvas_h, const Plac
 }
 
 void PremulToImage(std::span<const u8> premul, u32 width, u32 height, Image& out) {
-    out.w = width;
-    out.h = height;
-    out.pixels.resize(u64{width} * height);
-    for (u64 i = 0; i < out.pixels.size(); ++i) {
+    // r133 (05-1): como RgbaToImage (r89), un span corto se leía
+    // pasado su fin; y resize ponía a cero lo sobrescrito con
+    // w/h publicados antes que los píxeles.
+    if (premul.size() < u64{width} * height * 4) {
+        out = {};
+        return;
+    }
+    std::vector<u32> pixels;
+    pixels.reserve(u64{width} * height);
+    // r190 (05-7): tres divisiones por a en cada pixel de
+    // la imagen entera; el alfa se repite en rachas, asi
+    // que en imagen grande una tabla del ultimo alfa
+    // (256 valores) da los mismos canales sin dividir.
+    const bool tabla = u64{width} * height >= 4096;
+    std::array<u32, 256> un_tabla{};
+    u32 a_tabla = 0;
+    for (u64 i = 0, n = u64{width} * height; i < n; ++i) {
         const u8* const p = premul.data() + i * 4;
         const u32 a = p[3];
         if (a == 0) {
-            out.pixels[i] = 0;
+            pixels.push_back(0);
+            continue;
+        }
+        if (tabla) {
+            if (a != a_tabla) {
+                a_tabla = a;
+                for (u32 v = 0; v < 256; ++v) {
+                    un_tabla[v] = std::min<u32>(255, (v * 255 + a / 2) / a);
+                }
+            }
+            pixels.push_back((a << 24) | (un_tabla[p[0]] << 16) | (un_tabla[p[1]] << 8) |
+                             un_tabla[p[2]]);
             continue;
         }
         const auto un = [a](u32 v) { return std::min<u32>(255, (v * 255 + a / 2) / a); };
-        out.pixels[i] = (a << 24) | (un(p[0]) << 16) | (un(p[1]) << 8) | un(p[2]);
+        pixels.push_back((a << 24) | (un(p[0]) << 16) | (un(p[1]) << 8) | un(p[2]));
     }
+    out.pixels = std::move(pixels);
+    out.w = width;
+    out.h = height;
 }
 
 } // namespace Core::Mods::NxAssets

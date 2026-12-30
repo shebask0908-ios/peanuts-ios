@@ -5,10 +5,11 @@
 //! (pnk-format `delegation.rs`), turned into a [`TrustPolicy`] for each kit and active feed signing keys.
 //! Loaded through `nativeSetTrust`; without root keys every call keeps `TrustPolicy::default()` (signed kits stay tier 2).
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pnk::ops::{ProbeKitResult, probe_kit_bytes as pnk_probe_kit_bytes, to_json_string};
@@ -19,14 +20,158 @@ use pnk_format::{
 };
 
 /// Verified trust documents; a kit's policy is cut from them per title and per day ([`TrustStore::policy_for`]).
-#[derive(Debug, Clone)]
+// Sin Debug derivado (r182-08.5): la
+// caché de políticas no debe exigir
+// Debug a TrustPolicy del vendor.
 pub struct TrustStore {
     root_keys: HashMap<String, [u8; 32]>,
     delegations: Vec<DelegationEntry>,
+    // Índice de delegaciones por
+    // title ID y las globales aparte
+    // (r182-08.5), construido al
+    // cargar: delegations_for
+    // recorría hasta 10 000
+    // delegaciones juzgando ventana
+    // y scope (hasta 1 000 title IDs
+    // por delegación, uno a uno) en
+    // cada verificación/instalación.
+    // Índices en orden original; la
+    // fusión de globales y del título
+    // conserva ese orden (el último
+    // con el mismo key_id manda,
+    // como antes).
+    delegaciones_globales: Vec<usize>,
+    delegaciones_por_titulo:
+        HashMap<String, Vec<usize>>,
     delegations_root: String,
     revoked: HashSet<String>,
+    // Políticas ya cortadas por
+    // (title ID, día), compartidas
+    // por Arc (r182-08.5): policy_for
+    // clonaba root_keys y el conjunto
+    // revoked entero (hasta 10 000)
+    // en cada verificación. La
+    // política devuelta es la misma;
+    // acotar revoked a las claves de
+    // la política cambiaría el error
+    // «revoked» de una delegada
+    // revocada, que el vendor juzga
+    // por el firmante. Se limpia si
+    // delegaciones/revocadas se
+    // sustituyen tras cargar.
+    // Por día y dentro por título
+    // (r191-08.5): la clave tupla
+    // obligaba a copiar título y día
+    // para mirar la caché, también en
+    // acierto, en cada verificación.
+    // Mismas políticas cacheadas.
+    cache_politicas: Mutex<
+        HashMap<String,
+                HashMap<String,
+                        Arc<TrustPolicy>>>>,
+    // Claves del feed ya cortadas por
+    // día, compartidas por Arc
+    // (r183-08.1): feed_pubkeys_hex
+    // ordenaba las raíces, montaba el
+    // hex de cada clave y juzgaba la
+    // ventana de cada delegación
+    // global en cada llamada, y la
+    // verificación del feed la pide
+    // dos veces (antes y después, para
+    // detectar un cambio de confianza)
+    // y hasta cuatro si reverifica.
+    // Mismas claves y mismo orden; se
+    // limpia donde se limpia la de
+    // políticas si delegaciones o
+    // revocadas se sustituyen.
+    cache_claves_feed: Mutex<
+        Option<(String, Arc<Vec<String>>)>>,
     pub delegations_serial: u64,
     pub revocations_serial: u64,
+}
+
+impl Clone for TrustStore {
+    fn clone(&self) -> Self {
+        Self {
+            root_keys: self.root_keys.clone(),
+            delegations: self.delegations.clone(),
+            delegaciones_globales:
+                self.delegaciones_globales.clone(),
+            delegaciones_por_titulo: self
+                .delegaciones_por_titulo
+                .clone(),
+            delegations_root:
+                self.delegations_root.clone(),
+            revoked: self.revoked.clone(),
+            // Caché nueva: la copia puede
+            // mutarse por documentos
+            // (memoria) sin que una
+            // política de la original
+            // valga para ella.
+            cache_politicas:
+                Mutex::new(HashMap::new()),
+            cache_claves_feed: Mutex::new(None),
+            delegations_serial:
+                self.delegations_serial,
+            revocations_serial:
+                self.revocations_serial,
+        }
+    }
+}
+
+/// Globales y por title ID (en
+/// minúsculas ASCII, como el
+/// eq_ignore_ascii_case del scope).
+fn indice_delegaciones(
+    delegations: &[DelegationEntry],
+) -> (Vec<usize>, HashMap<String, Vec<usize>>) {
+    let mut globales = Vec::new();
+    let mut por_titulo: HashMap<String, Vec<usize>> =
+        HashMap::new();
+    for (i, e) in delegations.iter().enumerate() {
+        if e.scope_title_ids.is_empty() {
+            globales.push(i);
+        } else {
+            for titulo in &e.scope_title_ids {
+                // Sin copiar el ya en
+                // minúsculas ni el ya indexado
+                // (r186-08.10): entry copiaba
+                // el título en cada scope
+                // (hasta 10 000 delegaciones
+                // por 1 000 títulos), también
+                // en la forma normal y con la
+                // clave ya presente. Mismo
+                // índice y mismo orden.
+                let titulo_bajo;
+                let clave: &str = if titulo
+                    .bytes()
+                    .any(|b| b.is_ascii_uppercase())
+                {
+                    titulo_bajo =
+                        titulo.to_ascii_lowercase();
+                    &titulo_bajo
+                } else {
+                    titulo
+                };
+                // Un hash en acierto
+                // (r195-08.9): contains_key
+                // más get_mut hasheaban el
+                // título dos veces por scope
+                // ya indexado (y tres al
+                // estrenarlo). Mismo índice
+                // y mismo orden.
+                if let Some(indices) =
+                    por_titulo.get_mut(clave)
+                {
+                    indices.push(i);
+                } else {
+                    por_titulo.insert(
+                        clave.to_string(), vec![i]);
+                }
+            }
+        }
+    }
+    (globales, por_titulo)
 }
 
 impl TrustStore {
@@ -119,11 +264,19 @@ impl TrustStore {
             })
             .unwrap_or_default();
 
+        let (delegaciones_globales,
+             delegaciones_por_titulo) =
+            indice_delegaciones(&delegations);
         Ok(Self {
             root_keys,
             delegations,
+            delegaciones_globales,
+            delegaciones_por_titulo,
             delegations_root,
             revoked,
+            cache_politicas:
+                Mutex::new(HashMap::new()),
+            cache_claves_feed: Mutex::new(None),
             delegations_serial,
             revocations_serial,
         })
@@ -131,41 +284,95 @@ impl TrustStore {
 
     /// Root key IDs, sorted.
     pub fn root_key_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.root_keys.keys().cloned().collect();
+        // Ordenar prestados y clonar al
+        // final (r196-08.4): se clonaba
+        // cada id antes de ordenar.
+        let mut ids: Vec<&String> =
+            self.root_keys.keys().collect();
         ids.sort();
-        ids
+        ids.into_iter().cloned().collect()
     }
 
     /// Hex-encoded Ed25519 public keys authorized to sign the global kit feed on `today`:
     /// unrevoked root keys plus unrevoked, unexpired `official_catalog` / `trusted_ci` delegated keys
     /// (unscoped or global scope).
     pub fn feed_pubkeys_hex(&self, today: &str) -> Vec<String> {
+        (*self.claves_feed_hex(today)).clone()
+    }
+
+    /// Las claves del feed compartidas
+    /// y cacheadas por día
+    /// (r183-08.1, arriba): quien solo
+    /// las lee o las compara no clona
+    /// el hex de cada clave.
+    pub fn claves_feed_hex(
+        &self,
+        today: &str,
+    ) -> Arc<Vec<String>> {
+        if let Some((dia, claves)) = self
+            .cache_claves_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            && dia == today
+        {
+            return Arc::clone(claves);
+        }
+        let claves =
+            Arc::new(self.cortar_claves_feed(today));
+        *self
+            .cache_claves_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some((today.to_string(),
+                  Arc::clone(&claves)));
+        claves
+    }
+
+    fn cortar_claves_feed(
+        &self,
+        today: &str,
+    ) -> Vec<String> {
         // Reloj no válido (centinela): ninguna delegación vale,
         // ni siquiera una con valid_from futuro lejano que el
         // centinela pondría en ventana. Quedan las raíces.
         let mut keys = Vec::new();
+        // Vistas por clave, no por hex
+        // (r179-08.6): cada hex se clonaba
+        // para el conjunto y otra vez para la
+        // lista; el hex es inyectivo, así que
+        // deduplicar por los 32 bytes da la
+        // misma lista y el hex solo se monta
+        // para la clave que entra.
         let mut vistas = HashSet::new();
-        let mut root_ids: Vec<&String> = self.root_keys.keys().collect();
-        root_ids.sort();
-        for id in root_ids {
+        // Parejas ordenadas (r196-08.4):
+        // root_keys[id] rehasheaba cada
+        // raíz tras recoger sus ids.
+        let mut raices: Vec<(&String, &[u8; 32])> =
+            self.root_keys.iter().collect();
+        raices.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, clave_ref) in raices {
             if !self.revoked.contains(id) {
-                let hex = bytes_to_hex(&self.root_keys[id]);
-                if vistas.insert(hex.clone()) {
-                    keys.push(hex);
+                let clave = *clave_ref;
+                if vistas.insert(clave) {
+                    keys.push(bytes_to_hex(&clave));
                 }
             }
         }
-        for e in &self.delegations {
-            if today == RELOJ_NO_VALIDO {
-                break;
-            }
+        // Solo las globales del índice
+        // (r182-08.5), en orden original.
+        // Reloj no válido fuera del bucle
+        // (r183-08.1): se juzgaba por
+        // delegación global.
+        if today == RELOJ_NO_VALIDO {
+            return keys;
+        }
+        for &i in &self.delegaciones_globales {
+            let e = &self.delegations[i];
             if !matches!(
                 e.role,
                 DelegationRole::OfficialCatalog | DelegationRole::TrustedCi
             ) {
-                continue;
-            }
-            if !e.scope_title_ids.is_empty() {
                 continue;
             }
             if self.revoked.contains(&e.key_id) {
@@ -181,24 +388,69 @@ impl TrustStore {
             {
                 continue;
             }
-            let hex = bytes_to_hex(&e.pubkey);
-            if !vistas.contains(&hex) {
-                vistas.insert(hex.clone());
-                keys.push(hex);
+            if vistas.insert(e.pubkey) {
+                keys.push(bytes_to_hex(&e.pubkey));
             }
         }
         keys
     }
 
-    /// The delegated keys that may sign `title_id` on `today` (unrevoked, in their date window, in their scope).
-    fn delegations_for<'a>(
+    /// The delegated keys that may sign `title_id` on `today` (unrevoked, in their date window, in their scope),
+    /// recorridas sin materializar la lista (r184-08.1): annotate
+    /// montaba el Vec entero (hasta 10 000) para quedarse con la
+    /// primera que casa, y policy_for otro para insertarlas.
+    /// `cuerpo` devuelve false para parar; mismo orden y mismas
+    /// delegaciones que la lista de antes.
+    fn recorrer_delegaciones<'a>(
         &'a self,
-        title_id: &'a str,
-        today: &'a str,
-    ) -> impl Iterator<Item = &'a DelegationEntry> {
-        self.delegations.iter().filter(move |e| {
-            today != RELOJ_NO_VALIDO
-                && !self.revoked.contains(&e.key_id)
+        title_id: &str,
+        today: &str,
+        cuerpo: &mut dyn FnMut(&'a DelegationEntry) -> bool,
+    ) {
+        if today == RELOJ_NO_VALIDO {
+            return;
+        }
+        let globales = &self.delegaciones_globales;
+        // Título ya en minúsculas ASCII
+        // (r183-08.2): policy_for lo
+        // bajaba para la clave de caché
+        // y aquí se bajaba otra vez por
+        // verificación; annotate lo baja
+        // una vez al llamar. Mismo
+        // índice y mismas delegaciones.
+        let del_titulo = self
+            .delegaciones_por_titulo
+            .get(title_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Fusión en orden original; un
+        // scope con el título repetido
+        // indexa la entrada varias veces
+        // seguidas y se salta el
+        // duplicado, como el filtro de
+        // antes la daba una vez.
+        let (mut a, mut b) = (0usize, 0usize);
+        let mut previo: Option<usize> = None;
+        while a < globales.len() || b < del_titulo.len()
+        {
+            let i = if b >= del_titulo.len()
+                || (a < globales.len()
+                    && globales[a] < del_titulo[b])
+            {
+                let i = globales[a];
+                a += 1;
+                i
+            } else {
+                let i = del_titulo[b];
+                b += 1;
+                i
+            };
+            if previo == Some(i) {
+                continue;
+            }
+            previo = Some(i);
+            let e = &self.delegations[i];
+            if !self.revoked.contains(&e.key_id)
                 && check_date_window(
                     e.valid_from.as_deref(),
                     e.expires_at.as_deref(),
@@ -206,15 +458,50 @@ impl TrustStore {
                     "delegation",
                 )
                 .is_ok()
-                && (e.scope_title_ids.is_empty()
-                    || e.scope_title_ids
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(title_id)))
-        })
+                && !cuerpo(e)
+            {
+                return;
+            }
+        }
     }
 
     /// The policy for one kit: official_catalog / trusted_ci keys as official, maintainer keys as trusted creators.
-    pub fn policy_for(&self, title_id: &str, today: &str) -> TrustPolicy {
+    pub fn policy_for(
+        &self,
+        title_id: &str,
+        today: &str,
+    ) -> Arc<TrustPolicy> {
+        // Compartida por (title ID en
+        // minúsculas ASCII —el scope
+        // casa sin caso—, día)
+        // (r182-08.5). Sin copiar en
+        // acierto (r191-08.5): título ya
+        // en minúsculas se toma prestado
+        // y la caché se mira por día y
+        // título prestados; las copias
+        // solo nacen al guardar.
+        let titulo_bajo;
+        let titulo: &str = if title_id
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+        {
+            titulo_bajo =
+                title_id.to_ascii_lowercase();
+            &titulo_bajo
+        } else {
+            title_id
+        };
+        if let Some(policy) = self
+            .cache_politicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(today)
+            .and_then(|por_titulo| {
+                por_titulo.get(titulo)
+            })
+        {
+            return Arc::clone(policy);
+        }
         let mut policy = TrustPolicy::default();
         // Con el reloj fuera de rango no hay fecha que a la vez
         // caduque lo caducado y no active lo futuro: el
@@ -222,29 +509,168 @@ impl TrustStore {
         // con valid_from lejano. Sin claves, el kit queda
         // tier 2 hasta que el reloj vuelva a ser creíble.
         if today != RELOJ_NO_VALIDO {
-            policy.root_keys = self.root_keys.clone();
+            // Raíces revocadas fuera también aquí
+            // (r139-08.11), como en feed_pubkeys_hex:
+            // la política las llevaba enteras y solo
+            // el revoked_key_ids de abajo las paraba
+            // si el vendor lo mira en cada vía.
+            policy.root_keys = self
+                .root_keys
+                .iter()
+                .filter(|(id, _)| !self.revoked.contains(*id))
+                .map(|(id, clave)| (id.clone(), *clave))
+                .collect();
         }
         policy.revoked_key_ids = self.revoked.clone();
-        policy.now_utc_date = Some(today.to_string());
-        for e in self.delegations_for(title_id, today) {
-            let keys = match e.role.tier() {
-                TrustTier::Official => &mut policy.official_keys,
-                TrustTier::TrustedCreator => &mut policy.trusted_creator_keys,
-                _ => continue, // a role this app does not know trusts nothing
-            };
-            keys.insert(e.key_id.clone(), e.pubkey);
+        policy.now_utc_date =
+            Some(today.to_string());
+        self.recorrer_delegaciones(
+            titulo,
+            today,
+            &mut |e| {
+                let keys = match e.role.tier() {
+                    TrustTier::Official => {
+                        &mut policy.official_keys
+                    }
+                    TrustTier::TrustedCreator => {
+                        &mut policy
+                            .trusted_creator_keys
+                    }
+                    // a role this app does not
+                    // know trusts nothing
+                    _ => return true,
+                };
+                keys.insert(
+                    e.key_id.clone(), e.pubkey);
+                true
+            },
+        );
+        let policy = Arc::new(policy);
+        let mut cache = self
+            .cache_politicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Tope de políticas, no de días
+        // (r191-08.5): se cuentan las de
+        // todos los días, como el len de
+        // la tupla de antes.
+        if cache.values().map(HashMap::len).sum::<usize>()
+            >= 64
+        {
+            cache.clear();
+        }
+        // Sin copiar el día si ya está
+        // (r196-08.3): entry(today
+        // .to_string()) copiaba y
+        // hasheaba el día en cada
+        // política nueva de un día ya
+        // cacheado.
+        match cache.get_mut(today) {
+            Some(por_titulo) => {
+                por_titulo.insert(
+                    titulo.to_string(),
+                    Arc::clone(&policy));
+            }
+            None => {
+                cache.insert(
+                    today.to_string(),
+                    HashMap::from([(
+                        titulo.to_string(),
+                        Arc::clone(&policy),
+                    )]));
+            }
         }
         policy
     }
 
     /// Names the root and role behind a kit verified through `delegations.toml`.
     fn annotate(&self, res: &mut ProbeKitResult, today: &str) {
-        if res.delegated_by_root.is_some() {
+        // Fuera antes de cortar
+        // delegaciones (r183-08.3): sin
+        // raíz nombrada o sin claves
+        // verificadas la búsqueda de
+        // abajo nunca anotaba, pero
+        // delegations_for montaba la
+        // lista entera igual. Mismo
+        // resultado.
+        if res.delegated_by_root.is_some()
+            || self.delegations_root.is_empty()
+            || res.verified_key_ids.is_empty()
+        {
             return;
         }
-        let entry = self
-            .delegations_for(&res.title_id, today)
-            .find(|e| res.verified_key_ids.contains(&e.key_id));
+        // Solo roles que conceden nivel
+        // (r139-08.12): policy_for ignora el rol
+        // desconocido, pero annotate lo nombraba
+        // como la delegación que verificó el kit.
+        // Primera que casa, parando ahí
+        // (r184-08.1): la lista entera se
+        // montaba aunque la primera ya
+        // anotara. Misma entrada.
+        // Verificadas en conjunto si son
+        // muchas (r196-08.2): contains
+        // lineal por delegación recorrida
+        // (hasta 10 000) contra cada id
+        // verificado. Con pocas manda la
+        // lista, como antes; el conjunto
+        // dice lo mismo.
+        let verificadas: Option<HashSet<&str>> =
+            if res.verified_key_ids.len() > 8 {
+                Some(
+                    res.verified_key_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let mut entry = None;
+        // Sin copiar el ya en minúsculas
+        // ASCII (r185-08.8):
+        // to_ascii_lowercase copiaba el
+        // title ID en cada anotación,
+        // también en la forma normal.
+        // Mismo índice.
+        let titulo_bajo;
+        let titulo: &str = if res
+            .title_id
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+        {
+            titulo_bajo =
+                res.title_id.to_ascii_lowercase();
+            &titulo_bajo
+        } else {
+            &res.title_id
+        };
+        self.recorrer_delegaciones(
+            titulo,
+            today,
+            &mut |e| {
+                if matches!(
+                    e.role.tier(),
+                    TrustTier::Official
+                        | TrustTier::TrustedCreator
+                ) && match &verificadas {
+                    Some(conjunto) => {
+                        conjunto.contains(e.key_id.as_str())
+                    }
+                    None => res
+                        .verified_key_ids
+                        .contains(&e.key_id),
+                } {
+                    entry = Some(e);
+                    return false;
+                }
+                true
+            },
+        );
+        // Sin raíz nombrada no se anota (r140-08.12):
+        // delegations_root nace de unwrap_or_default y
+        // un documento sin firmante raíz anotaba
+        // delegated_by_root = "" como si una raíz
+        // hubiera delegado.
         if let Some(e) = entry {
             res.delegated_by_root = Some(self.delegations_root.clone());
             res.delegation_role = Some(e.role.as_str().to_string());
@@ -253,12 +679,19 @@ impl TrustStore {
 }
 
 fn bytes_to_hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
+    // Por tabla (r180-08.9): write! montaba
+    // el formato por byte de cada clave del
+    // feed. Mismo hex.
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Por bytes (r197-08.8): push de
+    // char codificaba cada nibble de
+    // cada clave del feed. Mismo hex.
+    let mut out = Vec::with_capacity(64);
     for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 static ACTIVE: RwLock<Option<TrustStore>> = RwLock::new(None);
@@ -267,16 +700,109 @@ static ACTIVE: RwLock<Option<TrustStore>> = RwLock::new(None);
 /// viejos) saltaba el anti-rollback y el cambio de raíz de R10.
 static MEMORIA: RwLock<Option<TrustStore>> = RwLock::new(None);
 
-/// Installs the process-wide trust (`nativeSetTrust`). Without root keys trust is cleared (every kit tier 2).
-/// A refused update leaves the previously accepted store untouched so a bad remote refresh cannot downgrade trust;
-/// if no store was loaded yet, trust remains empty.
-pub fn set_trust(
+/// Cerrojo de la transacción de confianza (r108-08.12): quien
+/// aplica/juzga en secuencia desde Swift lo toma en escritura
+/// (`pnk_tomar_cerrojo_confianza`) y cada juicio suelto que
+/// entra por la C ABI —incluido el packer por ctypes, que no
+/// pasa por el cerrojo de Swift— toma la lectura, así que
+/// ningún tier se juzga a mitad de una sincronización. Es
+/// recursivo por hilo en escritura: las llamadas de dentro de
+/// la sección lo vuelven a pedir y no se bloquean consigo
+/// mismas. Orden de cerrojos: este, luego ACTIVE, luego
+/// MEMORIA; nadie los toma al revés.
+static CERROJO_CONFIANZA: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    static PROFUNDIDAD_CERROJO: Cell<usize> = Cell::new(0);
+    static GUARDA_CERROJO: RefCell<Option<RwLockWriteGuard<'static, ()>>> =
+        RefCell::new(None);
+}
+
+/// Al salir, también si hay pánico: sin esto la profundidad
+/// quedaba subida y las siguientes llamadas se saltaban el
+/// cerrojo para siempre en ese hilo.
+struct SalidaCerrojo;
+
+impl Drop for SalidaCerrojo {
+    fn drop(&mut self) {
+        PROFUNDIDAD_CERROJO.with(|p| p.set(p.get().saturating_sub(1)));
+    }
+}
+
+/// Toma el cerrojo en escritura para una sección entera
+/// (Swift: aplicar/verificar/guardar). Recursivo por hilo;
+/// cada tomar pide su soltar en el mismo hilo.
+pub fn tomar_cerrojo_confianza() {
+    let profundidad = PROFUNDIDAD_CERROJO.with(|p| {
+        let actual = p.get();
+        p.set(actual + 1);
+        actual
+    });
+    if profundidad == 0 {
+        let guarda = CERROJO_CONFIANZA
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        GUARDA_CERROJO.with(|g| *g.borrow_mut() = Some(guarda));
+    }
+}
+
+/// Suelta una toma de [`tomar_cerrojo_confianza`]. Soltar sin
+/// haber tomado no hace nada.
+pub fn soltar_cerrojo_confianza() {
+    let profundidad = PROFUNDIDAD_CERROJO.with(|p| {
+        let actual = p.get();
+        if actual > 0 {
+            p.set(actual - 1);
+        }
+        actual
+    });
+    if profundidad == 1 {
+        GUARDA_CERROJO.with(|g| {
+            drop(g.borrow_mut().take());
+        });
+    }
+}
+
+/// `cuerpo` con el cerrojo en escritura: si este hilo ya lo
+/// tiene (sección de Swift), no se vuelve a tomar.
+pub fn con_cerrojo_escritura<T>(cuerpo: impl FnOnce() -> T) -> T {
+    if PROFUNDIDAD_CERROJO.with(|p| p.get()) > 0 {
+        PROFUNDIDAD_CERROJO.with(|p| p.set(p.get() + 1));
+        let _salida = SalidaCerrojo;
+        return cuerpo();
+    }
+    let _guarda = CERROJO_CONFIANZA
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    PROFUNDIDAD_CERROJO.with(|p| p.set(1));
+    let _salida = SalidaCerrojo;
+    cuerpo()
+}
+
+/// `cuerpo` con el cerrojo en lectura: un juicio suelto
+/// (verificar/instalar/diferencia/feed) espera a que acabe
+/// la sección en escritura. Si este hilo ya tiene la
+/// escritura, juzga dentro de ella sin tomar la lectura.
+pub fn con_cerrojo_lectura<T>(cuerpo: impl FnOnce() -> T) -> T {
+    if PROFUNDIDAD_CERROJO.with(|p| p.get()) > 0 {
+        return cuerpo();
+    }
+    let _guarda = CERROJO_CONFIANZA
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    cuerpo()
+}
+
+/// Carga los documentos sin juzgarlos contra lo aceptado:
+/// sin claves raíz no hay tienda, y documentos sin raíz se
+/// rechazan en vez de ignorarse en silencio.
+fn preparar_tienda(
     root_keys_toml: Option<&[u8]>,
     delegations: Option<&[u8]>,
     revocations: Option<&[u8]>,
     min_delegations_serial: u64,
     min_revocations_serial: u64,
-) -> Result<String, PnkError> {
+) -> Result<Option<TrustStore>, PnkError> {
     if root_keys_toml.is_none() && (delegations.is_some() || revocations.is_some()) {
         // Sin claves raíz los documentos se ignoraban en silencio
         // y la confianza quedaba limpia fingiendo haber cargado.
@@ -285,7 +811,7 @@ pub fn set_trust(
             "documentos de confianza sin claves raíz: no se cargan",
         ));
     }
-    let mut loaded = root_keys_toml
+    root_keys_toml
         .map(|r| {
             TrustStore::load(
                 r,
@@ -295,8 +821,22 @@ pub fn set_trust(
                 min_revocations_serial,
             )
         })
-        .transpose();
-    let mut slot = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
+        .transpose()
+}
+
+/// Juzga una tienda cargada contra lo ya aceptado en el
+/// proceso (el suelo): raíz distinta, serial menor o mismo
+/// serial con otro contenido es rollback, y omitir
+/// revocaciones no las retira. Lo comparten activar
+/// ([`set_trust`]) y la candidata sin activar
+/// ([`tienda_candidata`]), para que verificar el feed con la
+/// candidata y activarla después juzguen lo mismo.
+fn juzgar_contra_suelo(
+    loaded: &mut Option<TrustStore>,
+    delegations: Option<&[u8]>,
+    revocations: Option<&[u8]>,
+    suelo: Option<&TrustStore>,
+) -> Result<(), PnkError> {
     // Anti-rollback tambien dentro del proceso: cargar documentos
     // mas viejos que los ya aceptados (serial menor) no rebaja la
     // confianza aunque el llamante pase min_serial 0; el suelo es
@@ -306,9 +846,7 @@ pub fn set_trust(
     // sustituia la confianza aceptada sin bajar seriales. Se
     // compara el material, no solo los id (truncados a 64
     // bits). La rotacion de raiz llega con la app.
-    let mut memoria = MEMORIA.write().unwrap_or_else(PoisonError::into_inner);
-    let suelo = memoria.as_ref().or(slot.as_ref());
-    if let (Ok(Some(nuevo)), Some(activo)) = (&loaded, suelo)
+    if let (Some(nuevo), Some(activo)) = (&*loaded, suelo)
         && nuevo.root_keys != activo.root_keys
     {
         return Err(PnkError::new(
@@ -320,7 +858,7 @@ pub fn set_trust(
     // raíz deja las delegaciones fuera (fail-closed). Con
     // documento, un serial menor que el ya aceptado sí es
     // rollback aunque la confianza se hubiera limpiado.
-    if let (Ok(Some(nuevo)), Some(activo)) = (&loaded, suelo)
+    if let (Some(nuevo), Some(activo)) = (&*loaded, suelo)
         && ((delegations.is_some()
              && nuevo.delegations_serial < activo.delegations_serial)
             || (revocations.is_some()
@@ -335,7 +873,7 @@ pub fn set_trust(
     // una revocacion desaparecia o una delegacion cambiaba
     // sin subir el serial, y el anti-rollback no lo veia.
     // Cambiar el contenido exige un serial mayor.
-    if let (Ok(Some(nuevo)), Some(activo)) = (&loaded, suelo)
+    if let (Some(nuevo), Some(activo)) = (&*loaded, suelo)
         && ((delegations.is_some()
              && nuevo.delegations_serial == activo.delegations_serial
              && (nuevo.delegations != activo.delegations
@@ -359,22 +897,18 @@ pub fn set_trust(
         && let Some(bytes) = delegations
         && let Some(activo) = suelo
         && !activo.revoked.is_empty()
-        && let Ok(Some(nuevo)) = &mut loaded
+        && let Some(nuevo) = loaded
     {
-        match parse_and_verify_delegations(
+        let doc = parse_and_verify_delegations(
             bytes,
             &nuevo.root_keys,
             &activo.revoked,
-        ) {
-            Ok(doc) => {
-                nuevo.delegations_root = doc
-                    .signed_by_root_key_ids
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
-            }
-            Err(e) => return Err(e),
-        }
+        )?;
+        nuevo.delegations_root = doc
+            .signed_by_root_key_ids
+            .into_iter()
+            .next()
+            .unwrap_or_default();
     }
     // Omitir revocaciones en una recarga parcial no las retira:
     // cargar solo delegaciones nuevas dejaba el store activo sin
@@ -387,65 +921,163 @@ pub fn set_trust(
     // solo delegaciones tras un clear las perdía igual que la
     // recarga parcial de R14 (clave revocada de confianza).
     if revocations.is_none()
-        && let Ok(Some(nuevo)) = &mut loaded
+        && let Some(nuevo) = loaded
         && let Some(activo) = suelo
         && (activo.revocations_serial > 0 || !activo.revoked.is_empty())
     {
         nuevo.revoked = activo.revoked.clone();
         nuevo.revocations_serial = activo.revocations_serial;
+        nuevo
+            .cache_politicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *nuevo
+            .cache_claves_feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            None;
     }
-    match loaded {
-        Ok(store) => {
-            let json = serde_json::json!({
-                "ok": true,
-                "root_key_ids": store.as_ref().map(TrustStore::root_key_ids).unwrap_or_default(),
-                "delegations_serial": store.as_ref().map_or(0, |s| s.delegations_serial),
-                "revocations_serial": store.as_ref().map_or(0, |s| s.revocations_serial),
-            });
-            // Memoria por documento: cargar solo delegaciones
-            // nuevas (sin revocaciones) no actualizaba la
-            // memoria entera y, tras limpiar, las delegaciones
-            // anteriores volvían como si nunca hubiera habido
-            // unas más nuevas (rollback entre documentos).
-            if let Some(nuevo) = &store {
-                match memoria.as_mut() {
-                    None => *memoria = Some(nuevo.clone()),
-                    Some(m) => {
-                        if delegations.is_some()
-                            && nuevo.delegations_serial
-                                >= m.delegations_serial
-                        {
-                            m.delegations = nuevo.delegations.clone();
-                            m.delegations_root =
-                                nuevo.delegations_root.clone();
-                            m.delegations_serial =
-                                nuevo.delegations_serial;
-                        }
-                        if revocations.is_some()
-                            && nuevo.revocations_serial
-                                >= m.revocations_serial
-                        {
-                            m.revoked = nuevo.revoked.clone();
-                            m.revocations_serial =
-                                nuevo.revocations_serial;
-                        }
-                    }
+    Ok(())
+}
+
+/// La tienda candidata de unos documentos, juzgada contra
+/// los suelos y lo ya aceptado pero SIN activarla
+/// (r108-08.11): verificar el feed con ella no toca ACTIVE
+/// ni MEMORIA, así que un feed rechazado no deja la
+/// confianza nueva vigente ni sube el suelo que haría
+/// imposible volver a la anterior. Solo cuando el feed
+/// pasa, el llamador la activa con [`set_trust`], que la
+/// vuelve a juzgar contra el suelo de ese momento.
+pub fn tienda_candidata(
+    root_keys_toml: Option<&[u8]>,
+    delegations: Option<&[u8]>,
+    revocations: Option<&[u8]>,
+    min_delegations_serial: u64,
+    min_revocations_serial: u64,
+) -> Result<Option<TrustStore>, PnkError> {
+    let mut loaded = preparar_tienda(
+        root_keys_toml,
+        delegations,
+        revocations,
+        min_delegations_serial,
+        min_revocations_serial,
+    )?;
+    let activo = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
+    let memoria = MEMORIA.read().unwrap_or_else(PoisonError::into_inner);
+    let suelo = memoria.as_ref().or(activo.as_ref());
+    juzgar_contra_suelo(&mut loaded, delegations, revocations, suelo)?;
+    Ok(loaded)
+}
+
+/// Installs the process-wide trust (`nativeSetTrust`). Without root keys trust is cleared (every kit tier 2).
+/// A refused update leaves the previously accepted store untouched so a bad remote refresh cannot downgrade trust;
+/// if no store was loaded yet, trust remains empty.
+pub fn set_trust(
+    root_keys_toml: Option<&[u8]>,
+    delegations: Option<&[u8]>,
+    revocations: Option<&[u8]>,
+    min_delegations_serial: u64,
+    min_revocations_serial: u64,
+) -> Result<String, PnkError> {
+    let mut loaded = preparar_tienda(
+        root_keys_toml,
+        delegations,
+        revocations,
+        min_delegations_serial,
+        min_revocations_serial,
+    )?;
+    let mut slot = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
+    let mut memoria = MEMORIA.write().unwrap_or_else(PoisonError::into_inner);
+    let suelo = memoria.as_ref().or(slot.as_ref());
+    juzgar_contra_suelo(&mut loaded, delegations, revocations, suelo)?;
+    let json = serde_json::json!({
+        "ok": true,
+        "root_key_ids": loaded.as_ref().map(TrustStore::root_key_ids).unwrap_or_default(),
+        "delegations_serial": loaded.as_ref().map_or(0, |s| s.delegations_serial),
+        "revocations_serial": loaded.as_ref().map_or(0, |s| s.revocations_serial),
+    });
+    // Memoria por documento: cargar solo delegaciones
+    // nuevas (sin revocaciones) no actualizaba la
+    // memoria entera y, tras limpiar, las delegaciones
+    // anteriores volvían como si nunca hubiera habido
+    // unas más nuevas (rollback entre documentos).
+    if let Some(nuevo) = &loaded {
+        match memoria.as_mut() {
+            None => *memoria = Some(nuevo.clone()),
+            Some(m) => {
+                if delegations.is_some()
+                    && nuevo.delegations_serial
+                        >= m.delegations_serial
+                {
+                    m.delegations = nuevo.delegations.clone();
+                    // Índices clonados, no
+                    // reconstruidos (r184-08.4):
+                    // indice_delegaciones volvía
+                    // a bajar a minúsculas cada
+                    // title ID de cada scope
+                    // (hasta 10 000×1 000) para
+                    // el mismo índice que la
+                    // tienda nueva ya trae.
+                    m.delegaciones_globales = nuevo
+                        .delegaciones_globales
+                        .clone();
+                    m.delegaciones_por_titulo = nuevo
+                        .delegaciones_por_titulo
+                        .clone();
+                    m.cache_politicas
+                        .lock()
+                        .unwrap_or_else(
+                            PoisonError::into_inner)
+                        .clear();
+                    *m.cache_claves_feed
+                        .lock()
+                        .unwrap_or_else(
+                            PoisonError::into_inner) =
+                        None;
+                    m.delegations_root =
+                        nuevo.delegations_root.clone();
+                    m.delegations_serial =
+                        nuevo.delegations_serial;
+                }
+                if revocations.is_some()
+                    && nuevo.revocations_serial
+                        >= m.revocations_serial
+                {
+                    m.revoked = nuevo.revoked.clone();
+                    m.cache_politicas
+                        .lock()
+                        .unwrap_or_else(
+                            PoisonError::into_inner)
+                        .clear();
+                    *m.cache_claves_feed
+                        .lock()
+                        .unwrap_or_else(
+                            PoisonError::into_inner) =
+                        None;
+                    m.revocations_serial =
+                        nuevo.revocations_serial;
                 }
             }
-            *slot = store;
-            Ok(json.to_string())
         }
-        Err(e) => Err(e),
     }
+    *slot = loaded;
+    Ok(json.to_string())
 }
 
 /// Active hex-encoded Ed25519 public keys authorized to verify the global kit feed right now.
-pub fn active_feed_pubkeys_hex() -> Vec<String> {
+/// Compartidas por Arc y cacheadas
+/// por día en la tienda (r183-08.1):
+/// compararlas antes/después de
+/// verificar ya no remonta ni clona
+/// el hex de cada clave.
+pub fn active_feed_pubkeys_hex(
+) -> Arc<Vec<String>> {
     let guard = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
     let today = today_utc();
     guard
         .as_ref()
-        .map(|s| s.feed_pubkeys_hex(&today))
+        .map(|s| s.claves_feed_hex(&today))
         .unwrap_or_default()
 }
 
@@ -494,7 +1126,10 @@ pub(crate) fn read_kit(path: &Path) -> Result<Vec<u8>, PnkError> {
     // Sin la ruta en el error: sale en JSON a Swift y puede
     // enseñarse/compartirse con el contenedor entero.
     let io = |e: std::io::Error| {
-        PnkError::new("io", format!("no se pudo leer el kit: {e}"))
+        PnkError::new(
+            "io",
+            format!("no se pudo leer el kit: {}", crate::motivo_io_es(&e)),
+        )
     };
     // Sin seguir enlaces, como el packer y oldkit: un kit
     // por enlace se verificaba/instalaba como el destino
@@ -576,12 +1211,25 @@ pub(crate) fn read_kit(path: &Path) -> Result<Vec<u8>, PnkError> {
 /// y hasta «profile/evil.py» verificaban e instalaban
 /// y quedaban en el árbol instalado, aunque el packer
 /// ya no los colocara. Corregirlo en vendor rompe el
-/// checksum de cargo vendoring; aquí se miran solo los
-/// nombres del directorio central (sin descomprimir
-/// otra vez el kit entero) con la misma regla por
-/// componente de oldkit/packer. Un contenedor
-/// malformado no se juzga aquí: devuelve Ok y el
-/// vendor da su error, como antes.
+/// checksum de cargo vendoring; aquí se miran los
+/// nombres (sin descomprimir otra vez el kit entero)
+/// con la misma regla por componente de oldkit/packer.
+///
+/// r102-08.4: antes solo se juzgaba el contenedor
+/// canónico (EOCD exacto sin comentario, directorio
+/// central, nombres UTF-8) y cualquier otra forma
+/// devolvía Ok sin juzgar: si el vendor acepta un
+/// EOCD con comentario, un ZIP64, un nombre no UTF-8
+/// o una cabecera local distinta de la central, la
+/// guarda entera quedaba saltada. Ahora esas formas
+/// también se juzgan (central y local, nombre con
+/// pérdida si no es UTF-8: las extensiones prohibidas
+/// son ASCII y sobreviven a la pérdida). No se rechaza
+/// la forma en sí, solo el nombre prohibido, para no
+/// romper un kit benigno que el original acepte. Un
+/// contenedor tan malformado que ni el directorio se
+/// puede recorrer sigue sin juzgarse aquí: devuelve
+/// Ok y el vendor da su error, como antes.
 pub(crate) fn revisar_nombres_kit(bytes: &[u8]) -> Result<(), PnkError> {
     let le16 = |b: &[u8], en: usize| -> Option<usize> {
         b.get(en..en + 2)
@@ -591,27 +1239,98 @@ pub(crate) fn revisar_nombres_kit(bytes: &[u8]) -> Result<(), PnkError> {
         b.get(en..en + 4)
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
     };
-    // EOCD exacto al final y sin comentario, como el
-    // vendor: con otra forma no es un .pnk que él acepte.
-    let Some(eocd) = bytes.len().checked_sub(22) else {
-        return Ok(());
+    let le64 = |b: &[u8], en: usize| -> Option<usize> {
+        b.get(en..en + 8).and_then(|s| {
+            usize::try_from(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+            .ok()
+        })
     };
-    if &bytes[eocd..eocd + 4] != b"PK\x05\x06" || bytes[eocd + 20..] != [0, 0] {
+    fn prohibido(nombre: &[u8]) -> bool {
+        let texto = String::from_utf8_lossy(nombre);
+        crate::oldkit::nombre_prohibido(
+            &crate::oldkit::plegar_caso_apfs(&texto),
+        )
+    }
+    let error = || {
+        PnkError::new(
+            "code",
+            "Este kit trae código o archivos del juego, y un kit no puede traerlos.",
+        )
+    };
+    // EOCD al final, con o sin comentario: el comentario
+    // cierra el archivo (una firma PK\x05\x06 dentro del
+    // comentario no es el EOCD si su longitud no casa).
+    if bytes.len() < 22 {
         return Ok(());
     }
-    let (Some(total), Some(cd_tam), Some(cd_off)) = (
+    let desde = bytes.len().saturating_sub(22 + 65535);
+    let mut pos = bytes.len() - 22;
+    let eocd = loop {
+        if &bytes[pos..pos + 4] == b"PK\x05\x06"
+            && le16(bytes, pos + 20)
+                .is_some_and(|comentario| pos + 22 + comentario == bytes.len())
+        {
+            break pos;
+        }
+        if pos == desde {
+            return Ok(());
+        }
+        pos -= 1;
+    };
+    let (Some(mut total), Some(mut cd_tam), Some(mut cd_off)) = (
         le16(bytes, eocd + 10),
         le32(bytes, eocd + 12),
         le32(bytes, eocd + 16),
     ) else {
         return Ok(());
     };
-    if cd_off.checked_add(cd_tam) != Some(eocd) {
+    // Dónde acaba el directorio central: en el EOCD, o en
+    // el registro ZIP64 que va delante de él.
+    let mut fin_cd = eocd;
+    if total == 0xFFFF || cd_tam == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF {
+        // Localizador ZIP64 (PK\x06\x07) justo antes del
+        // EOCD y registro ZIP64 (PK\x06\x06) donde apunta.
+        let Some(loc) = eocd.checked_sub(20) else {
+            return Ok(());
+        };
+        if &bytes[loc..loc + 4] != b"PK\x06\x07" {
+            return Ok(());
+        }
+        let Some(registro) = le64(bytes, loc + 8) else {
+            return Ok(());
+        };
+        if registro.checked_add(56).is_none_or(|fin| fin > loc)
+            || &bytes[registro..registro + 4] != b"PK\x06\x06"
+        {
+            return Ok(());
+        }
+        let (Some(total64), Some(cd_tam64), Some(cd_off64)) = (
+            le64(bytes, registro + 32),
+            le64(bytes, registro + 40),
+            le64(bytes, registro + 48),
+        ) else {
+            return Ok(());
+        };
+        total = total64;
+        cd_tam = cd_tam64;
+        cd_off = cd_off64;
+        fin_cd = registro;
+    }
+    if cd_off.checked_add(cd_tam) != Some(fin_cd) {
         return Ok(());
     }
+    // Todo el directorio, no solo `total` entradas
+    // (r140-08.13): un EOCD con el total rebajado
+    // dejaba fuera de la guarda las entradas del
+    // central que van detrás, y un lector que recorre
+    // el directorio hasta su fin las aterrizaba.
+    let _ = total;
     let mut pos = cd_off;
-    for _ in 0..total {
-        if pos.checked_add(46).is_none_or(|fin| fin > eocd)
+    let mut entradas = 0usize;
+    while pos < fin_cd {
+        if pos.checked_add(46).is_none_or(|fin| fin > fin_cd)
             || &bytes[pos..pos + 4] != b"PK\x01\x02"
         {
             return Ok(());
@@ -627,24 +1346,108 @@ pub(crate) fn revisar_nombres_kit(bytes: &[u8]) -> Result<(), PnkError> {
         let Some(nombre_fin) = nombre_ini.checked_add(nombre_len) else {
             return Ok(());
         };
-        let Some(siguiente) = nombre_fin
-            .checked_add(extra_len)
-            .and_then(|n| n.checked_add(comentario_len))
-        else {
+        let Some(extra_fin) = nombre_fin.checked_add(extra_len) else {
             return Ok(());
         };
-        if siguiente > eocd {
+        let Some(siguiente) = extra_fin.checked_add(comentario_len) else {
+            return Ok(());
+        };
+        if siguiente > fin_cd {
             return Ok(());
         }
-        if let Ok(nombre) = std::str::from_utf8(&bytes[nombre_ini..nombre_fin])
-            && crate::oldkit::nombre_prohibido(
-                &crate::oldkit::plegar_caso_apfs(nombre),
-            )
-        {
+        // Tope de entradas juzgadas (r143-08.13): el
+        // directorio se recorre entero sin mirar el
+        // total declarado (r140-08.13) y en 64 MiB
+        // caben ~120 000 entradas mínimas con nombre
+        // de 512 bytes; juzgar central y local de
+        // todas retenía la verificación antes de que
+        // el vendor rechazara por MAX_ENTRIES. 4096 es
+        // ese máximo del contenedor .pnk (el
+        // MAX_ENTRADAS_ZIP del packer): un kit con más
+        // ya no es un kit válido que el original
+        // acepte, así que se rechaza aquí con el mismo
+        // veredicto y en español.
+        entradas += 1;
+        if entradas > 4096 {
             return Err(PnkError::new(
-                "code",
-                "Este kit trae código o archivos del juego, y un kit no puede traerlos.",
+                "size",
+                "Este kit trae más de 4096 entradas y no cabe como kit .pnk.",
             ));
+        }
+        // Ruta que no cabe en el formato .pnk (512
+        // bytes, como _revisar_entrada_zip del packer
+        // y walk de oldkit): sin tope, un nombre
+        // central artesanal de 64 KiB lleno de puntos
+        // hacía la guarda de nombres cuadrática
+        // (prefijos por punto × lista de extensiones)
+        // por entrada, y mil entradas así retenían la
+        // verificación minutos antes de que el vendor
+        // pudiera rechazarlo (r142-08.13).
+        if nombre_len > 512 {
+            return Err(PnkError::new(
+                "size",
+                "Este kit trae una ruta demasiado larga y no cabe como kit .pnk.",
+            ));
+        }
+        if prohibido(&bytes[nombre_ini..nombre_fin]) {
+            return Err(error());
+        }
+        // La cabecera local de la misma entrada: si el
+        // vendor lee por locales (o central y local
+        // divergen), el nombre que aterriza puede ser
+        // este y no el del directorio.
+        let mut local_off = le32(bytes, pos + 42);
+        if local_off == Some(0xFFFF_FFFF) {
+            // Desplazamiento real en el extra ZIP64
+            // (0x0001): van, en orden, solo los campos
+            // con centinela (sin comprimir, comprimido,
+            // desplazamiento, disco).
+            local_off = None;
+            let mut extra = nombre_fin;
+            while extra + 4 <= extra_fin {
+                let (Some(id), Some(largo)) =
+                    (le16(bytes, extra), le16(bytes, extra + 2))
+                else {
+                    break;
+                };
+                let datos = extra + 4;
+                if datos.checked_add(largo).is_none_or(|fin| fin > extra_fin) {
+                    break;
+                }
+                if id == 0x0001 {
+                    let mut salto = 0usize;
+                    if le32(bytes, pos + 24) == Some(0xFFFF_FFFF) {
+                        salto += 8;
+                    }
+                    if le32(bytes, pos + 20) == Some(0xFFFF_FFFF) {
+                        salto += 8;
+                    }
+                    local_off = le64(bytes, datos + salto)
+                        .filter(|_| salto + 8 <= largo);
+                    break;
+                }
+                extra = datos + largo;
+            }
+        }
+        if let Some(local) = local_off
+            && local.checked_add(30).is_some_and(|fin| fin <= bytes.len())
+            && &bytes[local..local + 4] == b"PK\x03\x04"
+            && let Some(local_len) = le16(bytes, local + 26)
+            && let Some(local_fin) = (local + 30).checked_add(local_len)
+            && local_fin <= bytes.len()
+        {
+            // El mismo tope en la cabecera local
+            // (r142-08.13): un nombre local de 64 KiB
+            // con el central corto retenía igual.
+            if local_len > 512 {
+                return Err(PnkError::new(
+                    "size",
+                    "Este kit trae una ruta demasiado larga y no cabe como kit .pnk.",
+                ));
+            }
+            if prohibido(&bytes[local + 30..local_fin]) {
+                return Err(error());
+            }
         }
         pos = siguiente;
     }
@@ -659,11 +1462,14 @@ fn kit_title_id(bytes: &[u8]) -> String {
 }
 
 /// The active policy for an in-memory kit (`TrustPolicy::default()` when no trust is loaded).
-pub fn policy_for_kit_bytes(bytes: &[u8]) -> TrustPolicy {
+pub fn policy_for_kit_bytes(
+    bytes: &[u8],
+) -> Arc<TrustPolicy> {
     let guard = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
-    guard.as_ref().map_or_else(TrustPolicy::default, |s| {
-        s.policy_for(&kit_title_id(bytes), &today_utc())
-    })
+    guard.as_ref().map_or_else(
+        || Arc::new(TrustPolicy::default()),
+        |s| s.policy_for(&kit_title_id(bytes), &today_utc()),
+    )
 }
 
 /// Política y ficha de un kit bajo UNA sola foto de la
@@ -673,12 +1479,13 @@ pub fn policy_for_kit_bytes(bytes: &[u8]) -> TrustPolicy {
 /// vieja (clave revocada todavía oficial al instalar).
 pub fn policy_y_probe_kit_bytes(
     bytes: &[u8],
-) -> (TrustPolicy, Result<String, PnkError>) {
+) -> (Arc<TrustPolicy>, Result<String, PnkError>) {
     let guard = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
     let today = today_utc();
-    let policy = guard.as_ref().map_or_else(TrustPolicy::default, |s| {
-        s.policy_for(&kit_title_id(bytes), &today)
-    });
+    let policy = guard.as_ref().map_or_else(
+        || Arc::new(TrustPolicy::default()),
+        |s| s.policy_for(&kit_title_id(bytes), &today),
+    );
     let probe = revisar_nombres_kit(bytes).and_then(|()| {
         pnk_probe_kit_bytes(bytes, &policy, Some(crate::app_baseline_window()))
             .and_then(|mut res| {
@@ -692,10 +1499,12 @@ pub fn policy_y_probe_kit_bytes(
 }
 
 /// [`policy_for_kit_bytes`] for a kit file.
-pub fn policy_for_kit_file(path: &Path) -> Result<TrustPolicy, PnkError> {
+pub fn policy_for_kit_file(
+    path: &Path,
+) -> Result<Arc<TrustPolicy>, PnkError> {
     let guard = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
     let Some(store) = guard.as_ref() else {
-        return Ok(TrustPolicy::default());
+        return Ok(Arc::new(TrustPolicy::default()));
     };
     Ok(store.policy_for(&kit_title_id(&read_kit(path)?), &today_utc()))
 }
@@ -711,9 +1520,10 @@ pub fn probe_kit_bytes_trusted(bytes: &[u8]) -> Result<String, PnkError> {
     revisar_nombres_kit(bytes)?;
     let guard = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
     let today = today_utc();
-    let policy = guard.as_ref().map_or_else(TrustPolicy::default, |s| {
-        s.policy_for(&kit_title_id(bytes), &today)
-    });
+    let policy = guard.as_ref().map_or_else(
+        || Arc::new(TrustPolicy::default()),
+        |s| s.policy_for(&kit_title_id(bytes), &today),
+    );
     let mut res = pnk_probe_kit_bytes(bytes, &policy, Some(crate::app_baseline_window()))?;
     if let Some(s) = guard.as_ref() {
         s.annotate(&mut res, &today);
@@ -1144,6 +1954,60 @@ mod tests {
                 .official_keys
                 .contains_key(&key_id_hex(&pk(&OFFICIAL)))
         );
+        // Candidata sin activar (r108-08.11): delegaciones 6
+        // con revocaciones 3 vacías se juzgan y darían la
+        // clave oficial por buena, pero ni ACTIVE ni la
+        // memoria se mueven: la vigente sigue siendo la
+        // guardada (oficial revocada) y volver a cargar
+        // las delegaciones 5 no es rollback, porque el
+        // serial 6 nunca se aceptó. Una candidata vieja
+        // sí se rechaza como rollback.
+        let candidata = tienda_candidata(
+            Some(&root_keys_toml()),
+            Some(&delegations(6)),
+            Some(&revocations(3, &[])),
+            0,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (candidata.delegations_serial,
+             candidata.revocations_serial),
+            (6, 3)
+        );
+        assert!(
+            candidata
+                .feed_pubkeys_hex(TODAY)
+                .contains(&bytes_to_hex(&pk(&OFFICIAL)))
+        );
+        assert!(
+            !policy_for_kit_bytes(&kit(TITLE, &OFFICIAL, None))
+                .official_keys
+                .contains_key(&key_id_hex(&pk(&OFFICIAL)))
+        );
+        assert_eq!(
+            tienda_candidata(
+                Some(&root_keys_toml()),
+                Some(&delegations(4)),
+                None,
+                0,
+                0,
+            )
+            .unwrap_err()
+            .code,
+            "rollback"
+        );
+        set_trust(Some(&root_keys_toml()), Some(&delegations(5)), None, 0, 0).unwrap();
+        // El cerrojo de transacción es recursivo en el
+        // mismo hilo (r108-08.12): tomar, juzgar dentro y
+        // volver a pedir escritura no se bloquea.
+        tomar_cerrojo_confianza();
+        con_cerrojo_lectura(|| {});
+        con_cerrojo_escritura(|| {});
+        tomar_cerrojo_confianza();
+        soltar_cerrojo_confianza();
+        soltar_cerrojo_confianza();
         set_trust(None, None, None, 0, 0).unwrap();
     }
 
@@ -1318,6 +2182,111 @@ mod tests {
         }
         // Malformado: no se juzga aquí, el vendor da su error.
         assert!(revisar_nombres_kit(b"no es un zip").is_ok());
+
+        // Formas no canónicas (r102-08.4): comentario en el
+        // EOCD, nombre no UTF-8, cabecera local distinta de
+        // la central y ZIP64 también se juzgan; la forma
+        // benigna sigue pasando.
+        fn zip_manual(
+            local: &[u8],
+            central: &[u8],
+            comentario: &[u8],
+            zip64: bool,
+        ) -> Vec<u8> {
+            let mut z = Vec::new();
+            let mut u16le = |z: &mut Vec<u8>, v: u16| {
+                z.extend_from_slice(&v.to_le_bytes())
+            };
+            let mut u32le = |z: &mut Vec<u8>, v: u32| {
+                z.extend_from_slice(&v.to_le_bytes())
+            };
+            // Cabecera local + dato «x».
+            u32le(&mut z, 0x0403_4B50);
+            u16le(&mut z, 20);
+            u16le(&mut z, 0x0800);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0x21);
+            u32le(&mut z, 0);
+            u32le(&mut z, 1);
+            u32le(&mut z, 1);
+            u16le(&mut z, local.len() as u16);
+            u16le(&mut z, 0);
+            z.extend_from_slice(local);
+            z.push(b'x');
+            let cd_off = z.len();
+            // Directorio central, una entrada.
+            u32le(&mut z, 0x0201_4B50);
+            u16le(&mut z, 20);
+            u16le(&mut z, 20);
+            u16le(&mut z, 0x0800);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0x21);
+            u32le(&mut z, 0);
+            u32le(&mut z, 1);
+            u32le(&mut z, 1);
+            u16le(&mut z, central.len() as u16);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0);
+            u32le(&mut z, 0);
+            u32le(&mut z, 0);
+            z.extend_from_slice(central);
+            let cd_tam = z.len() - cd_off;
+            if zip64 {
+                let registro = z.len();
+                u32le(&mut z, 0x0606_4B50);
+                z.extend_from_slice(&44u64.to_le_bytes());
+                u16le(&mut z, 45);
+                u16le(&mut z, 45);
+                u32le(&mut z, 0);
+                u32le(&mut z, 0);
+                z.extend_from_slice(&1u64.to_le_bytes());
+                z.extend_from_slice(&1u64.to_le_bytes());
+                z.extend_from_slice(&(cd_tam as u64).to_le_bytes());
+                z.extend_from_slice(&(cd_off as u64).to_le_bytes());
+                u32le(&mut z, 0x0607_4B50);
+                u32le(&mut z, 0);
+                z.extend_from_slice(&(registro as u64).to_le_bytes());
+                u32le(&mut z, 1);
+            }
+            u32le(&mut z, 0x0605_4B50);
+            u16le(&mut z, 0);
+            u16le(&mut z, 0);
+            if zip64 {
+                u16le(&mut z, 0xFFFF);
+                u16le(&mut z, 0xFFFF);
+                u32le(&mut z, 0xFFFF_FFFF);
+                u32le(&mut z, 0xFFFF_FFFF);
+            } else {
+                u16le(&mut z, 1);
+                u16le(&mut z, 1);
+                u32le(&mut z, cd_tam as u32);
+                u32le(&mut z, cd_off as u32);
+            }
+            u16le(&mut z, comentario.len() as u16);
+            z.extend_from_slice(comentario);
+            z
+        }
+        let bueno = b"profile/game.tsv";
+        let malo = b"profile/evil.py";
+        for (local, central, comentario, zip64, pasa) in [
+            (bueno.as_slice(), bueno.as_slice(), b"hola".as_slice(), false, true),
+            (malo.as_slice(), malo.as_slice(), b"hola".as_slice(), false, false),
+            (bueno.as_slice(), malo.as_slice(), b"".as_slice(), false, false),
+            (malo.as_slice(), bueno.as_slice(), b"".as_slice(), false, false),
+            (bueno.as_slice(), bueno.as_slice(), b"".as_slice(), true, true),
+            (malo.as_slice(), malo.as_slice(), b"".as_slice(), true, false),
+        ] {
+            let z = zip_manual(local, central, comentario, zip64);
+            assert_eq!(revisar_nombres_kit(&z).is_ok(), pasa);
+        }
+        // Nombre no UTF-8 con extensión prohibida ASCII.
+        let no_utf8 = b"profile/\xffevil.py";
+        let z = zip_manual(no_utf8, no_utf8, b"", false);
+        assert!(revisar_nombres_kit(&z).is_err());
     }
 
     #[test]

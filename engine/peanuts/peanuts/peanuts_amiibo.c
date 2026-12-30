@@ -20,12 +20,14 @@
 // on the stand.
 #include "../host/hle.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 // ---------- the switch: the table the loader asks first ----------
 // As hle.h's HLE_FORCE, into the section pnamiibo instead of swforce, so the two tables can hold the same names (the loader dies on a duplicate in one table)
@@ -61,7 +63,7 @@ void *peanuts_amiibo_force(const char *name) {
 enum { R_WRONG_SIZE = 68, R_WRONG_STATE = 73, R_TAG_GONE = 97, R_AREA_NONE = 128, R_AREA_EXISTS = 168 };
 enum { ST_INIT = 0, ST_SEARCH = 1, ST_FOUND = 2, ST_REMOVED = 3, ST_MOUNTED = 4 };
 enum { MOUNT_ROM = 1, MOUNT_RAM = 2 };
-enum { AREA = 0xd8, AREAS = 16, WRITES = 8, FIND_NS = 300000000, LIFT_NS = 1000000000 };
+enum { AREA = 0xd8, AREAS = 16, WRITES = 16, FIND_NS = 300000000, LIFT_NS = 1000000000 };   // r103: WRITES was 8 < AREAS, so one tag flushing every area overflowed the queue
 
 typedef struct { uint32_t id; uint8_t reserved[4]; } NfpDeviceHandle;
 typedef struct __attribute__((packed)) { uint8_t uid[10]; uint8_t uid_len; uint8_t r1[0x15]; uint32_t protocol, type; uint8_t r2[0x30]; } NfpTagInfo;
@@ -84,7 +86,7 @@ typedef struct {
     uint16_t writes;
     area_t area[AREAS]; int nareas;
 } tag_t;
-typedef struct { char dir[512], title[17]; uint32_t access; uint8_t data[AREA]; uint16_t writes; NfpDate written; } write_t;
+typedef struct { char dir[512], title[17]; uint32_t access; uint8_t data[AREA]; uint16_t writes; NfpDate written; int retries; uint64_t retry_at; } write_t;   // r103: retries of the whole trio (do_write); r104: retry_at is this write's own (mono_ns), not the queue's
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv;
@@ -144,7 +146,7 @@ static int parse(const char *desc, tag_t *t) {
             else if (IS("created")) date(v, vl, &t->created);
             else if (IS("written")) date(v, vl, &t->written);
             else if (IS("today")) date(v, vl, &t->today);
-            else if (IS("writes")) { char b[8]; copy(b, sizeof b, v, vl); char *end = NULL; unsigned long w = strtoul(b, &end, 10); if (end && *end == 0 && w <= 65535) t->writes = (uint16_t)w; }   // r35: junk/negative/huge cast silently
+            else if (IS("writes") && vl < 8) { char b[8]; copy(b, sizeof b, v, vl); /* r229 (06-2): copy truncaba a 7 y «00065535» se leia 6553; un writes que no cabe no se lee a medias */ char *end = NULL; unsigned long w = strtoul(b, &end, 10); if (end && *end == 0 && w <= 65535) t->writes = (uint16_t)w; }   // r35: junk/negative/huge cast silently
             else if (IS("area") && vl > 9 && v[8] == ':' && t->nareas < AREAS) {
                 uint8_t a[4]; area_t *ar = &t->area[t->nareas];
                 size_t dl = vl - 9;
@@ -159,6 +161,33 @@ static int parse(const char *desc, tag_t *t) {
         }
         p = end ? end + 1 : NULL;
     }
+    /* r223 (06-2): la clave se copiaba tal cual y es la
+     * identidad que el estado publica (on=/ready=) y que
+     * la app coteja contra id-uid al borrar: una
+     * descripcion con key= de otro amiibo dejaba el
+     * colocado sin quitar y su carpeta se borraba con el
+     * en el soporte. La clave se deriva de id/uid, como
+     * la construye la app; la recibida no manda. */
+    if ((need & 3) == 3)
+        snprintf(t->key, sizeof t->key,
+                 "%02x%02x%02x%02x%02x%02x%02x%02x-"
+                 "%02x%02x%02x%02x%02x%02x%02x",
+                 t->id[0], t->id[1], t->id[2], t->id[3],
+                 t->id[4], t->id[5], t->id[6], t->id[7],
+                 t->uid[0], t->uid[1], t->uid[2], t->uid[3],
+                 t->uid[4], t->uid[5], t->uid[6]);
+    /* r224 (06-2): gemelo de la clave -- dir= se copiaba
+     * tal cual y es donde las areas se escriben: una
+     * descripcion con el dir de otro amiibo escribia
+     * sus areas y su common.txt en la carpeta ajena. La
+     * app deriva la carpeta de id/uid
+     * (amiibo/own/<id>-<uid>, carpetaPropia): el ultimo
+     * componente tiene que ser la clave derivada. */
+    if ((need & 11) == 11) {
+        const char *base = strrchr(t->dir, '/');
+        base = base ? base + 1 : t->dir;
+        if (strcmp(base, t->key)) dup = 1;
+    }
     if (!t->today.year) t->today = t->written.year ? t->written : (NfpDate){2026, 1, 1};
     if (!t->created.year) t->created = t->today;
     if (!t->written.year) t->written = t->created;
@@ -170,8 +199,20 @@ static int area_of(const tag_t *t, uint32_t access) { if (!t) return -1; int n =
 static void queue_write(int idx) {   // under g_mu: the area idx of the tag on the stand, as it is now
     if (idx < 0 || idx >= AREAS || idx >= g_on.nareas) return;   // r35
     if (g_nw < 0 || g_nw > WRITES) g_nw = 0;
+    // r103: a newer write of an area already queued replaces the queued one (moved to the
+    // end, so its writes count/date in common.txt is the last word) instead of taking a
+    // second slot; the queue only drops its oldest when it holds WRITES distinct areas,
+    // which one tag (AREAS of them, merged) no longer reaches on its own.
+    for (int i = 0; i < g_nw; i++) {
+        if (g_w[i].access == g_on.area[idx].access && !strcmp(g_w[i].dir, g_on.dir)) {
+            memmove(g_w + i, g_w + i + 1, sizeof g_w[0] * (size_t)(g_nw - i - 1));
+            g_nw--;
+            break;
+        }
+    }
     if (g_nw == WRITES) { memmove(g_w, g_w + 1, sizeof g_w[0] * (WRITES - 1)); g_nw--; LOG("[RED] amiibo: writes pile up; the oldest is dropped"); }
     write_t *w = &g_w[g_nw++];
+    memset(w, 0, sizeof *w);
     snprintf(w->dir, sizeof w->dir, "%s", g_on.dir); snprintf(w->title, sizeof w->title, "%s", g_on.title);
     w->access = g_on.area[idx].access; memcpy(w->data, g_on.area[idx].data, AREA); w->writes = g_on.writes; w->written = g_on.written;
     pthread_cond_signal(&g_cv);
@@ -179,23 +220,50 @@ static void queue_write(int idx) {   // under g_mu: the area idx of the tag on t
 static int put(const char *dir, const char *name, const void *data, size_t n) {
     char path[600], tmp[620];
     if (!dir || !name || (!data && n)) return 0;   // r35
-    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path || snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) { LOG("[RED] amiibo: path too long, not written"); return 0; }   // r35: truncated path wrote another file
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { LOG("[RED] amiibo: cannot write %s: %s", tmp, strerror(errno)); return 0; }
-    int ok = fwrite(data, 1, n, f) == n; ok &= fclose(f) == 0;
-    if (ok && rename(tmp, path) == 0) return 1;
+    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path || snprintf(tmp, sizeof tmp, "%s.tmpXXXXXX", path) >= (int)sizeof tmp) { LOG("[RED] amiibo: path too long, not written"); return 0; }   // r35: truncated path wrote another file
+    // r103: an exclusive temp (mkstemp), not the predictable "<path>.tmp" another writer
+    // could already hold, and fsync of the file before the rename and of the folder
+    // after it, so a power cut cannot leave the name pointing at unwritten bytes.
+    int fd = mkstemp(tmp);
+    if (fd < 0) { LOG("[RED] amiibo: cannot write %s: %s", tmp, strerror(errno)); return 0; }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { LOG("[RED] amiibo: cannot write %s: %s", tmp, strerror(errno)); close(fd); remove(tmp); return 0; }
+    int ok = fwrite(data, 1, n, f) == n;
+    ok &= fflush(f) == 0;
+    if (ok && fsync(fileno(f))) { LOG("[RED] amiibo: fsync %s: %s", tmp, strerror(errno)); ok = 0; }
+    ok &= fclose(f) == 0;
+    if (ok && rename(tmp, path) == 0) {
+        /* r228 (06-1): el fsync de la carpeta se ignoraba y el
+         * trio se daba por escrito sin reintento: un corte
+         * podia resucitar el archivo anterior. Como
+         * save_sync_apple (fsync_parent en el veredicto), si
+         * no se puede abrir/fsync/cerrar la carpeta es fallo
+         * y la cola reintenta el trio entero (reescribir los
+         * mismos bytes es inocuo). */
+        int dfd = open(dir, O_RDONLY);
+        if (dfd < 0) { LOG("[RED] amiibo: cannot open %s to fsync it: %s", dir, strerror(errno)); return 0; }
+        int durable = fsync(dfd) == 0;
+        if (!durable) LOG("[RED] amiibo: fsync %s: %s", dir, strerror(errno));
+        if (close(dfd) != 0) { LOG("[RED] amiibo: close %s after fsync: %s", dir, strerror(errno)); durable = 0; }
+        return durable;
+    }
     LOG("[RED] amiibo: %s not written: %s", path, strerror(errno)); remove(tmp); return 0;
 }
-static void do_write(const write_t *w) {
-    if (!w) return;   // r35
+// r103: the trio (area, its title, common.txt) is one write: if any part fails the whole
+// thing counts as not written -- before, a .bin that landed with .title/common.txt failing
+// still logged "written" with the writes count and date out of step with the area -- and
+// the caller retries it whole (rewriting the .bin with the same bytes is harmless).
+static int do_write(const write_t *w) {
+    if (!w) return 0;   // r35
     char name[64], text[96];
     snprintf(name, sizeof name, "area-%08x.bin", w->access);
-    if (!put(w->dir, name, w->data, AREA)) return;
+    if (!put(w->dir, name, w->data, AREA)) return 0;
     snprintf(name, sizeof name, "area-%08x.title", w->access);
-    put(w->dir, name, w->title, strnlen(w->title, sizeof w->title));   // r35
+    if (!put(w->dir, name, w->title, strnlen(w->title, sizeof w->title))) return 0;   // r35
     int n = snprintf(text, sizeof text, "writes=%u\nwritten=%04u-%02u-%02u\n", w->writes, w->written.year, w->written.month, w->written.day);
-    put(w->dir, "common.txt", text, (size_t)n);
+    if (n < 0 || !put(w->dir, "common.txt", text, (size_t)n)) return 0;
     LOG("amiibo: area %08x written (%u writes)", w->access, w->writes);
+    return 1;
 }
 static void lift_locked(int *deact) {   // under g_mu: the tag leaves the stand
     if (!g_has_on) return;
@@ -214,9 +282,52 @@ static void *ticker(void *arg) {
         }
         if (g_lift_at && now >= g_lift_at) { g_lift_at = 0; if (g_state == ST_FOUND) lift_locked(&deact); }
         if (g_nw < 0 || g_nw > WRITES) g_nw = 0;   // r35: negative g_nw made memmove huge
-        if (g_nw) {
-            write_t w = g_w[0]; memmove(g_w, g_w + 1, sizeof g_w[0] * (size_t)(g_nw - 1)); g_nw--;
-            pthread_mutex_unlock(&g_mu); do_write(&w); pthread_mutex_lock(&g_mu);
+        // r104: the retry pause is per write, not the queue's. A failed write back at the
+        // head with one global retry time held every later write behind it for 5 s a try
+        // (up to a minute), including another amiibo's that would have landed. The first
+        // write whose own time has come goes; a waiting one is skipped, not a barrier.
+        int due = -1;
+        for (int i = 0; i < g_nw; i++) if (now >= g_w[i].retry_at) { due = i; break; }
+        if (due >= 0) {
+            write_t w = g_w[due]; memmove(g_w + due, g_w + due + 1, sizeof g_w[0] * (size_t)(g_nw - due - 1)); g_nw--;
+            pthread_mutex_unlock(&g_mu); int wrote = do_write(&w); pthread_mutex_lock(&g_mu);
+            if (wrote) {
+                // common.txt is the amiibo's, shared by its areas: a queued older write of
+                // the same folder landing after this one must not put its count/date back.
+                // r226 (06-1): con writes saturado a 65535
+                // (r225) el conteo ya no ordena: una
+                // escritura vieja en cola con la misma
+                // cuenta y fecha anterior reponia la
+                // fecha vieja en common.txt al aterrizar.
+                for (int i = 0; i < g_nw; i++)
+                    if (!strcmp(g_w[i].dir, w.dir) &&
+                        (g_w[i].writes < w.writes ||
+                         (g_w[i].writes == w.writes &&
+                          (g_w[i].written.year < w.written.year ||
+                           (g_w[i].written.year == w.written.year &&
+                            (g_w[i].written.month < w.written.month ||
+                             (g_w[i].written.month == w.written.month &&
+                              g_w[i].written.day < w.written.day))))))) {
+                        g_w[i].writes = w.writes; g_w[i].written = w.written;
+                    }
+            } else {
+                // r103: not written means not written: back in the queue for the next
+                // flush, retried after a pause (no busy spin on a folder that will not
+                // take it), and given up on, said in the log, after a minute.
+                // r104: unless a newer write of the same area queued while this one was
+                // being tried -- that one is the last word, and retrying this older data
+                // after it would write it back over the newer.
+                int superseded = 0;
+                for (int i = 0; i < g_nw; i++)
+                    if (g_w[i].access == w.access && !strcmp(g_w[i].dir, w.dir)) superseded = 1;
+                if (superseded) LOG("[RED] amiibo: area %08x not written whole, but a newer write of it is queued; the older is dropped", w.access);
+                else if (++w.retries > 12) LOG("[RED] amiibo: area %08x could not be written after %d tries; giving up on it", w.access, w.retries);
+                else if (g_nw < WRITES) {
+                    w.retry_at = mono_ns() + 5000000000ull;
+                    g_w[g_nw++] = w;
+                    LOG("[RED] amiibo: area %08x not written whole; it will be retried", w.access);
+                } else LOG("[RED] amiibo: area %08x not written and the queue is full; it is dropped", w.access);
+            }
         }
         uint64_t act_b = g_act, deact_b = g_deact;
         if (act || deact) {
@@ -226,10 +337,15 @@ static void *ticker(void *arg) {
             pthread_mutex_lock(&g_mu);
             continue;
         }
-        if (g_nw) continue;
+        uint64_t now2 = mono_ns();
+        int any_due = 0;
+        for (int i = 0; i < g_nw; i++) if (now2 >= g_w[i].retry_at) any_due = 1;
+        if (any_due) continue;
         uint64_t next = 0;
         if (g_find_at) next = g_find_at;
         if (g_lift_at && (!next || g_lift_at < next)) next = g_lift_at;
+        for (int i = 0; i < g_nw; i++)   // r104: wake for the earliest waiting retry
+            if (g_w[i].retry_at && (!next || g_w[i].retry_at < next)) next = g_w[i].retry_at;
         if (!next) { pthread_cond_wait(&g_cv, &g_mu); continue; }
         struct timespec ts = {(time_t)(next / 1000000000ull), (long)(next % 1000000000ull)};
         plat_cond_timedwait_mono(&g_cv, &g_mu, &ts);
@@ -464,7 +580,7 @@ PN_FORCE("_ZN2nn3nfp5FlushERKNS0_12DeviceHandleE", "write the open area back (th
     Result r = mounted(MOUNT_RAM);
     if (r == RES_OK && g_open >= 0 && g_dirty) {
         memcpy(g_on.area[g_open].data, g_buf, AREA);
-        g_on.writes++; g_on.written = g_on.today; g_dirty = 0;
+        if (g_on.writes < 65535) g_on.writes++; /* r225 (06-3): saturar, no envolver a 0 */ g_on.written = g_on.today; g_dirty = 0;
         queue_write(g_open);
     }
     pthread_mutex_unlock(&g_mu);
@@ -511,13 +627,14 @@ static Result create(const NfpAreaCreateInfo *ci, int again) {
     if (r == RES_OK && ci->size > AREA) r = NFP_RES(R_WRONG_SIZE);
     if (r == RES_OK && i >= 0 && !again) r = NFP_RES(R_AREA_EXISTS);
     if (r == RES_OK && i < 0) {
-        if (g_on.nareas == AREAS) { memmove(g_on.area, g_on.area + 1, sizeof g_on.area[0] * (AREAS - 1)); g_on.nareas--; if (g_open > 0) g_open--; else g_open = -1; }
+        /* r221 (06-1): desalojar el area abierta dejaba g_dirty puesto sin area: Flush devolvia OK sin escribir y el sucio sobrevivía hasta el siguiente Open. Como al levantar la figura, se descarta y se dice. */
+        if (g_on.nareas == AREAS) { memmove(g_on.area, g_on.area + 1, sizeof g_on.area[0] * (AREAS - 1)); g_on.nareas--; if (g_open > 0) g_open--; else if (g_open == 0) { g_open = -1; if (g_dirty) LOG("amiibo: the open area was evicted with unflushed changes; they are dropped, as a real tag's"); g_dirty = 0; } }
         i = g_on.nareas++; g_on.area[i].access = ci->access;
     }
     if (r == RES_OK) {
         memset(g_on.area[i].data, 0, AREA);
         if (ci->data && ci->size) memcpy(g_on.area[i].data, ci->data, ci->size);
-        g_on.writes++; g_on.written = g_on.today; g_last_access = ci->access;
+        if (g_on.writes < 65535) g_on.writes++; /* r225 (06-3): saturar, no envolver a 0 */ g_on.written = g_on.today; g_last_access = ci->access;
         g_open = i; memcpy(g_buf, g_on.area[i].data, AREA); g_dirty = 0;
         queue_write(i);
     }

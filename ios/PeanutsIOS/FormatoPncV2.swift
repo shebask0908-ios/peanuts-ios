@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Formato `.pnc` del original (Peanuts Native 0.2.3,
@@ -197,10 +198,25 @@ enum FormatoPncV2 {
                 paquete.quedaFuera.append(
                     "las disposiciones de " + textoCantidad(juegos.count - 512, "juego", "juegos") + " más (se guardan 512)")
             }
+            var tidsVistos: Set<String> = []
             for clave in juegos.keys.sorted(by: antesUTF16).prefix(512) {
                 guard let valor = juegos[clave] else { continue }
-                let tid = clave.uppercased()
+                // Solo ASCII (r223-07.1): uppercased()
+                // expandía la ligadura «ﬀ» a «FF» y una
+                // clave de 15 caracteres fabricaba el
+                // title ID de otro juego, cuya
+                // disposición/ajustes se le aplicaban.
+                let tid = mayusculasASCII(clave)
                 guard esTitleID(tid), case .objeto(let juego) = valor else { continue }
+                // El mismo juego en dos cajas (r222-07.2):
+                // las dos claves caían en el mismo tid y
+                // la segunda pisaba ajustes/preajustes/
+                // disposición de la primera. En orden
+                // UTF-16 la forma canónica en mayúsculas
+                // va primero: manda ella, como en
+                // r221-07.1, y la gemela no pisa nada.
+                guard tidsVistos.insert(tid).inserted
+                else { continue }
                 var keepJuego: [String: ValorJSON] = [:]
                 for (campo, dato) in juego where !camposJuego.contains(campo) {
                     keepJuego[campo] = dato
@@ -229,6 +245,7 @@ enum FormatoPncV2 {
                             "\(lista.count - 32) disposiciones con nombre más de un juego (se guardan 32)")
                     }
                     var docs: [DocumentoControles] = []
+                    docs.reserveCapacity(min(32, lista.count)) // r137 (06-6)
                     for elemento in lista.prefix(32) {
                         guard case .objeto(let doc) = elemento else {
                             throw ErrorPnc.danado("una disposición con nombre de un juego no es una disposición")
@@ -315,6 +332,15 @@ enum FormatoPncV2 {
                 "lo que esta versión no conoce del archivo (demasiado grande para guardarlo)")
         }
         var skinsVistas: Set<String> = []
+        skinsVistas.reserveCapacity(entradas.count) // r137 (06-7)
+        // Carpeta canónica por clave APFS
+        // (r224-07.4): el dedup era por ruta
+        // entera, así «Foo/a.png» y
+        // «foo/b.png» entraban como dos
+        // skins siendo la misma carpeta en
+        // APFS/al extraer, y el ajuste
+        // «skin» nombraba una u otra.
+        var carpetaSkinPorClave: [String: String] = [:]
         // Orden fijo: la gemela Foo/foo que sobrevive y
         // las que caben bajo maxSkins las decidía el
         // orden del diccionario, no el archivo (r55).
@@ -337,6 +363,19 @@ enum FormatoPncV2 {
             guard skinsVistas.insert(claveSkin).inserted
             else { continue }
             let carpeta = String(partes[0])
+            let claveCarpeta = ModKits.claveAPFS(carpeta)
+            if let canonica =
+                carpetaSkinPorClave[claveCarpeta] {
+                // Gemela de carpeta ya vista:
+                // manda la primera en orden
+                // UTF-16 y esta no entra como
+                // segunda skin (r224-07.4).
+                guard canonica == carpeta
+                else { continue }
+            } else {
+                carpetaSkinPorClave[claveCarpeta] =
+                    carpeta
+            }
             if paquete.skins[carpeta] == nil && paquete.skins.count >= maxSkins {
                 throw ErrorPnc.demasiadoGrande(
                     "Este archivo guarda más de \(maxSkins) skins.")
@@ -902,6 +941,9 @@ struct DocumentoControles: Equatable {
     private static func pulsacionesDe(_ id: String,
                                       _ lista: [ValorJSON]) throws -> [String] {
         var salida: [String] = []
+        // r136 (06-9): sin repetidos y solo botones conocidos.
+        salida.reserveCapacity(
+            min(lista.count, pulsaciones.count))
         for elemento in lista {
             guard let boton = elemento.texto, pulsaciones.contains(boton) else {
                 throw ErrorPnc.danado(
@@ -916,6 +958,8 @@ struct DocumentoControles: Equatable {
                                   lista: [ValorJSON]) throws -> [Control] {
         var salida: [Control] = []
         var vistos: Set<String> = []
+        salida.reserveCapacity(lista.count) // r136 (06-9)
+        vistos.reserveCapacity(lista.count)
         var anfitrion = 0
         for elemento in lista {
             guard case .objeto(let m) = elemento,
@@ -1258,6 +1302,10 @@ enum ZipPnc {
         var central: [Int: (comprimido: Int, descomprimido: Int,
                             crc: UInt32)] = [:]
         if let fin = buscarFin(bytes) {
+            // r137 (06-8): cada registro central ocupa >= 46
+            // bytes; una cabecera mentirosa no reserva de más
+            central.reserveCapacity(
+                min(fin.entradas, bytes.count / 46 + 1))
             var cursor = fin.inicioCentral
             for _ in 0..<fin.entradas {
                 guard cursor + 46 <= bytes.count,
@@ -1273,6 +1321,9 @@ enum ZipPnc {
             }
         }
         var salida: [(String, Data)] = []
+        // r137 (06-8): cada cabecera local ocupa >= 30 bytes
+        salida.reserveCapacity(
+            max(0, min(maximoEntradas, bytes.count / 30 + 1)))
         var totalReal = 0
         var cursor = 0
         while cursor + 30 <= bytes.count, u32(bytes, cursor) == 0x0403_4B50 {
@@ -1288,7 +1339,13 @@ enum ZipPnc {
             guard inicioDatos <= bytes.count else { throw ErrorPnc.zipIlegible }
             let nombre = String(decoding: bytes[inicioNombre..<inicioNombre + nombreLargo],
                                 as: UTF8.self)
-            if banderas & 0x08 != 0 || comprimido == 0 {
+            // Entrada vacía stored sin descriptor es
+            // legítima sin central (r105, 05-4): tamaño y
+            // CRC (0) la juzgan abajo; solo el descriptor
+            // o un descomprimido sin comprimido exigen
+            // el dato del central.
+            if banderas & 0x08 != 0
+                || (comprimido == 0 && descomprimido != 0) {
                 // Descriptor de datos o tamaño solo en el central.
                 guard let dato = central[cursor] else { throw ErrorPnc.zipIlegible }
                 comprimido = dato.comprimido
@@ -1353,6 +1410,258 @@ enum ZipPnc {
         return salida
     }
 
+    /// Extrae un zip de disco entrada a entrada sin
+    /// retenerlo entero (r103, 06-4): restaurar una
+    /// partida cargaba el zip (512 MiB), lo copiaba a
+    /// [UInt8] y retenía todas las entradas
+    /// descomprimidas (~1,5 GiB en el tope) antes de
+    /// escribir el primer archivo. Aquí el directorio
+    /// central se juzga primero —entradas, total
+    /// descomprimido, método, cifrado, ZIP64— y
+    /// `antesDeEscribir` recibe ese total para el
+    /// preflight de espacio; después cada cabecera
+    /// local casa con su central y la entrada se
+    /// vuelca a disco en trozos (stored copiando del
+    /// archivo, deflate inflando a un destino en
+    /// flujo), verificando tamaño real y CRC antes de
+    /// darla por buena. Deflate también se lee en
+    /// flujo desde el archivo (r104, 06-5): antes la
+    /// entrada comprimida entera —hasta ~512 MiB en
+    /// el tope, lo que pesa un archivo incompresible
+    /// guardado como deflate— vivía en memoria,
+    /// asimétrico con stored.
+    /// `entrada` valida el nombre y, si es archivo,
+    /// llama a `escribir` con su destino; no llamarlo
+    /// es zip ilegible, no una entrada saltada.
+    static func extraerEnFlujo(
+        _ url: URL, maximoTotal: Int, maximoEntradas: Int,
+        antesDeEscribir: (Int) throws -> Void,
+        entrada: (_ nombre: String, _ descomprimido: Int,
+                  _ escribir: (URL) throws -> Void) throws -> Void)
+        throws {
+        guard let lector = ModKits.lectorRegular(url),
+              let tamano = try? lector.seekToEnd(), tamano >= 22
+        else { throw ErrorPnc.zipIlegible }
+        defer { try? lector.close() }
+        func leer(_ desde: UInt64, _ cuanto: Int) -> Data? {
+            guard cuanto >= 0,
+                  (try? lector.seek(toOffset: desde)) != nil,
+                  let datos = try? lector.read(upToCount: cuanto),
+                  datos.count == cuanto else { return nil }
+            return datos
+        }
+        func u16(_ b: Data, _ en: Int) -> Int {
+            Int(b[b.startIndex + en])
+                | Int(b[b.startIndex + en + 1]) << 8
+        }
+        func u32(_ b: Data, _ en: Int) -> Int {
+            Int(b[b.startIndex + en])
+                | Int(b[b.startIndex + en + 1]) << 8
+                | Int(b[b.startIndex + en + 2]) << 16
+                | Int(b[b.startIndex + en + 3]) << 24
+        }
+        let cola = Int(min(tamano, UInt64(22 + 65535)))
+        guard let fin = leer(tamano - UInt64(cola), cola)
+        else { throw ErrorPnc.zipIlegible }
+        var eocd: Int?
+        var cursorCola = cola - 22
+        while cursorCola >= 0 {
+            if u32(fin, cursorCola) == 0x0605_4B50,
+               cursorCola + 22 + u16(fin, cursorCola + 20) == cola {
+                eocd = cursorCola
+                break
+            }
+            cursorCola -= 1
+        }
+        guard let eocd else { throw ErrorPnc.zipIlegible }
+        let entradas = u16(fin, eocd + 10)
+        let centralBytes = u32(fin, eocd + 12)
+        let centralEn = u32(fin, eocd + 16)
+        let finAbsoluto = Int(tamano) - cola + eocd
+        guard entradas > 0, u16(fin, eocd + 4) == 0,
+              u16(fin, eocd + 6) == 0,
+              u16(fin, eocd + 8) == entradas,
+              centralBytes <= 16 << 20,
+              centralEn + centralBytes == finAbsoluto,
+              let central = leer(UInt64(centralEn), centralBytes)
+        else { throw ErrorPnc.zipIlegible }
+        guard entradas <= maximoEntradas else {
+            throw ErrorPnc.demasiadosArchivos
+        }
+        struct Central {
+            var nombre: String
+            var banderas: Int
+            var metodo: Int
+            var crc: UInt32
+            var comprimido: Int
+            var descomprimido: Int
+        }
+        var centrales: [Int: Central] = [:]
+        var total = 0
+        var en = 0
+        for _ in 0..<entradas {
+            guard en + 46 <= central.count,
+                  u32(central, en) == 0x0201_4B50
+            else { throw ErrorPnc.zipIlegible }
+            let nombreLargo = u16(central, en + 28)
+            let extraLargo = u16(central, en + 30)
+            let comentarioLargo = u16(central, en + 32)
+            let comprimido = u32(central, en + 20)
+            let descomprimido = u32(central, en + 24)
+            let desplazamiento = u32(central, en + 42)
+            guard en + 46 + nombreLargo + extraLargo
+                      + comentarioLargo <= central.count,
+                  [0, 8].contains(u16(central, en + 10)),
+                  u16(central, en + 8) & 0x01 == 0,
+                  comprimido != 0xFFFF_FFFF,
+                  descomprimido != 0xFFFF_FFFF,
+                  desplazamiento != 0xFFFF_FFFF,
+                  u16(central, en + 34) == 0,
+                  let nombre = String(
+                      bytes: central[
+                          (central.startIndex + en + 46)
+                          ..<(central.startIndex + en + 46
+                              + nombreLargo)],
+                      encoding: .utf8),
+                  centrales[desplazamiento] == nil
+            else { throw ErrorPnc.zipIlegible }
+            total += descomprimido
+            guard total <= maximoTotal else {
+                throw ErrorPnc.demasiadoGrande(
+                    "el total descomprimido pasa del tope")
+            }
+            centrales[desplazamiento] = Central(
+                nombre: nombre,
+                banderas: u16(central, en + 8),
+                metodo: u16(central, en + 10),
+                crc: UInt32(u32(central, en + 16)),
+                comprimido: comprimido,
+                descomprimido: descomprimido)
+            en += 46 + nombreLargo + extraLargo + comentarioLargo
+        }
+        guard en == centralBytes else {
+            throw ErrorPnc.zipIlegible
+        }
+        try antesDeEscribir(total)
+        var cursor = 0
+        var leidas = 0
+        var totalReal = 0
+        while cursor < centralEn {
+            guard cursor + 30 <= centralEn,
+                  let cabecera = leer(UInt64(cursor), 30),
+                  u32(cabecera, 0) == 0x0403_4B50,
+                  let dato = centrales[cursor]
+            else { throw ErrorPnc.zipIlegible }
+            let banderas = u16(cabecera, 6)
+            let metodo = u16(cabecera, 8)
+            let nombreLargo = u16(cabecera, 26)
+            let extraLargo = u16(cabecera, 28)
+            let inicioDatos = cursor + 30 + nombreLargo + extraLargo
+            guard banderas & 0x01 == 0,
+                  (banderas & 0x08) == (dato.banderas & 0x08),
+                  metodo == dato.metodo,
+                  inicioDatos <= centralEn,
+                  nombreLargo == dato.nombre.utf8.count,
+                  let nombreLocal = leer(
+                      UInt64(cursor + 30), nombreLargo),
+                  nombreLocal.elementsEqual(dato.nombre.utf8),
+                  inicioDatos + dato.comprimido <= centralEn
+            else { throw ErrorPnc.zipIlegible }
+            if banderas & 0x08 == 0 {
+                guard UInt32(u32(cabecera, 14)) == dato.crc,
+                      u32(cabecera, 18) == dato.comprimido,
+                      u32(cabecera, 22) == dato.descomprimido
+                else { throw ErrorPnc.zipIlegible }
+            }
+            let queda = maximoTotal - totalReal
+            guard dato.descomprimido <= queda else {
+                throw ErrorPnc.zipIlegible
+            }
+            var escrita = false
+            let escribir: (URL) throws -> Void = { destino in
+                guard !escrita else { throw ErrorPnc.zipIlegible }
+                escrita = true
+                let fd = Darwin.open(
+                    destino.path,
+                    O_WRONLY | O_CREAT | O_EXCL, 0o644)
+                guard fd >= 0 else { throw ErrorPnc.zipIlegible }
+                let salida = FileHandle(
+                    fileDescriptor: fd, closeOnDealloc: true)
+                var crc: UInt32 = 0xFFFF_FFFF
+                var escritos = 0
+                do {
+                    if dato.metodo == 0 {
+                        var desde = inicioDatos
+                        var faltan = dato.comprimido
+                        while faltan > 0 {
+                            let trozo = min(faltan, 1 << 16)
+                            guard let datos = leer(
+                                UInt64(desde), trozo)
+                            else { throw ErrorPnc.zipIlegible }
+                            crc = crc32Actualizando(crc, datos)
+                            try salida.write(contentsOf: datos)
+                            escritos += datos.count
+                            desde += trozo
+                            faltan -= trozo
+                        }
+                    } else {
+                        escritos = try Inflar
+                            .descomprimirEnFlujo(
+                                archivo: lector,
+                                desde: UInt64(inicioDatos),
+                                cuanto: dato.comprimido,
+                                maximo: queda) { trozo in
+                            crc = crc32Actualizando(crc, trozo)
+                            try salida.write(contentsOf: trozo)
+                        }
+                    }
+                    try salida.close()
+                } catch {
+                    try? salida.close()
+                    throw error
+                }
+                guard escritos == dato.descomprimido,
+                      crc ^ 0xFFFF_FFFF == dato.crc
+                else { throw ErrorPnc.zipIlegible }
+            }
+            try entrada(dato.nombre, dato.descomprimido, escribir)
+            // Una carpeta no se escribe; un archivo que
+            // la validación aceptó y no se volcó dejaría
+            // la partida sin él diciendo «restaurada».
+            guard dato.nombre.hasSuffix("/") || escrita else {
+                throw ErrorPnc.zipIlegible
+            }
+            totalReal += dato.descomprimido
+            leidas += 1
+            cursor = inicioDatos + dato.comprimido
+            if banderas & 0x08 != 0 {
+                // Descriptor, como lo juzga
+                // zipConArchivos: firma opcional y
+                // crc/tamaños de 4 bytes que casan con
+                // el central (el de 8, ZIP64, ya se
+                // rechaza allí y aquí igual).
+                if cursor + 4 <= centralEn,
+                   let firma = leer(UInt64(cursor), 4),
+                   u32(firma, 0) == 0x0807_4B50 {
+                    cursor += 4
+                }
+                guard cursor + 12 <= centralEn,
+                      let descriptor = leer(UInt64(cursor), 12),
+                      UInt32(u32(descriptor, 0)) == dato.crc,
+                      u32(descriptor, 4) == dato.comprimido,
+                      u32(descriptor, 8) == dato.descomprimido
+                else { throw ErrorPnc.zipIlegible }
+                cursor += 12
+            }
+            guard cursor <= centralEn else {
+                throw ErrorPnc.zipIlegible
+            }
+        }
+        guard leidas == entradas, cursor == centralEn,
+              totalReal == total
+        else { throw ErrorPnc.zipIlegible }
+    }
+
     private static func buscarFin(_ bytes: [UInt8])
         -> (entradas: Int, inicioCentral: Int)? {
         guard bytes.count >= 22 else { return nil }
@@ -1396,11 +1705,19 @@ enum ZipPnc {
     }
 
     static func crc32(_ datos: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
+        crc32Actualizando(0xFFFF_FFFF, datos) ^ 0xFFFF_FFFF
+    }
+
+    /// CRC en curso, sin el XOR final: la extracción
+    /// en flujo lo lleva trozo a trozo sin retener la
+    /// entrada entera.
+    static func crc32Actualizando(
+        _ crc: UInt32, _ datos: Data) -> UInt32 {
+        var crc = crc
         for byte in datos {
             crc = tablaCRC[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
         }
-        return crc ^ 0xFFFF_FFFF
+        return crc
     }
 }
 
@@ -1422,8 +1739,47 @@ enum Inflar {
     static func descomprimir(
         _ datos: Data,
         maximo: Int = FormatoPncV2.maxDesempaquetado) throws -> Data {
-        var lector = LectorBits(bytes: [UInt8](datos))
-        var salida: [UInt8] = []
+        var salida = Data()
+        _ = try descomprimirEnFlujo(datos, maximo: maximo) {
+            salida.append($0)
+        }
+        return salida
+    }
+
+    /// Infla emitiendo trozos sin retener la salida
+    /// (r103, 06-4): solo la ventana de 32 KiB que
+    /// las distancias deflate pueden mirar atrás y
+    /// un búfer de emisión. Devuelve el total.
+    static func descomprimirEnFlujo(
+        _ datos: Data, maximo: Int,
+        emitir: (Data) throws -> Void) throws -> Int {
+        try descomprimirEnFlujo(
+            lector: LectorBits(bytes: datos),
+            maximo: maximo, emitir: emitir)
+    }
+
+    /// Lo mismo leyendo la entrada comprimida del
+    /// archivo en ventanas (r104, 06-5), sin cargarla
+    /// entera: `cuanto` bytes desde `desde` y ni uno
+    /// más, que tras la entrada viene el descriptor
+    /// o la siguiente cabecera. Mismos topes y
+    /// rechazos que inflando desde memoria.
+    static func descomprimirEnFlujo(
+        archivo: FileHandle, desde: UInt64, cuanto: Int,
+        maximo: Int,
+        emitir: (Data) throws -> Void) throws -> Int {
+        try descomprimirEnFlujo(
+            lector: try LectorBits(archivo: archivo,
+                                   desde: desde,
+                                   cuanto: cuanto),
+            maximo: maximo, emitir: emitir)
+    }
+
+    private static func descomprimirEnFlujo(
+        lector lectorInicial: LectorBits, maximo: Int,
+        emitir: (Data) throws -> Void) throws -> Int {
+        var lector = lectorInicial
+        let salida = Destino(maximo: maximo, emitir: emitir)
         var ultimo = false
         while !ultimo {
             ultimo = try lector.bits(1) == 1
@@ -1435,11 +1791,11 @@ enum Inflar {
                 guard largo == (complemento ^ 0xFFFF) else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
-                guard salida.count + largo <= maximo else {
+                guard salida.total + largo <= maximo else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
                 for _ in 0..<largo {
-                    salida.append(UInt8(try lector.bits(8)))
+                    try salida.byte(UInt8(try lector.bits(8)))
                 }
             case 1:
                 let literales = try Huffman(longitudes:
@@ -1450,7 +1806,7 @@ enum Inflar {
                 let distancias = try Huffman(longitudes:
                     [UInt8](repeating: 5, count: 30))
                 try bloque(lector: &lector, literales: literales,
-                           distancias: distancias, salida: &salida,
+                           distancias: distancias, salida: salida,
                            maximo: maximo)
             case 2:
                 let literalesN = try lector.bits(5) + 257
@@ -1463,6 +1819,7 @@ enum Inflar {
                 }
                 let codigo = try Huffman(longitudes: longitudesCodigo)
                 var longitudes: [UInt8] = []
+                longitudes.reserveCapacity(literalesN + distanciasN) // r136 (06-10)
                 while longitudes.count < literalesN + distanciasN {
                     let simbolo = try codigo.decodificar(&lector)
                     switch simbolo {
@@ -1495,16 +1852,69 @@ enum Inflar {
                 let distancias = try Huffman(longitudes:
                     Array(longitudes[literalesN...]))
                 try bloque(lector: &lector, literales: literales,
-                           distancias: distancias, salida: &salida,
+                           distancias: distancias, salida: salida,
                            maximo: maximo)
             default:
                 throw FormatoPncV2.ErrorPnc.zipIlegible
             }
-            guard salida.count <= maximo else {
+            guard salida.total <= maximo else {
                 throw FormatoPncV2.ErrorPnc.zipIlegible
             }
         }
-        return Data(salida)
+        try salida.vaciar()
+        return salida.total
+    }
+
+    /// Destino en flujo: ventana circular de 32 KiB
+    /// para las copias por distancia y búfer de
+    /// 64 KiB hacia quien emite (disco o memoria).
+    private final class Destino {
+        let maximo: Int
+        let emitir: (Data) throws -> Void
+        private(set) var total = 0
+        // r135 (06-4): sin poner a cero los 32 KiB; copia
+        // solo lee posiciones ya escritas (distancia <=
+        // total), nunca el cero inicial.
+        private var ventana = [UInt8](
+            unsafeUninitializedCapacity: 32_768
+        ) { _, inicializados in
+            inicializados = 32_768
+        }
+        private var bufer: [UInt8] = []
+
+        init(maximo: Int, emitir: @escaping (Data) throws -> Void) {
+            self.maximo = maximo
+            self.emitir = emitir
+            // r133 (06-7): el búfer de 64 KiB crecía duplicando
+            // y copiando en la primera llenada de cada destino.
+            bufer.reserveCapacity(1 << 16)
+        }
+
+        func byte(_ byte: UInt8) throws {
+            guard total < maximo else {
+                throw FormatoPncV2.ErrorPnc.zipIlegible
+            }
+            ventana[total % ventana.count] = byte
+            total += 1
+            bufer.append(byte)
+            if bufer.count >= 1 << 16 { try vaciar() }
+        }
+
+        func copia(distancia: Int, largo: Int) throws {
+            guard distancia >= 1, distancia <= total,
+                  total + largo <= maximo
+            else { throw FormatoPncV2.ErrorPnc.zipIlegible }
+            for _ in 0..<largo {
+                try byte(ventana[
+                    (total - distancia) % ventana.count])
+            }
+        }
+
+        func vaciar() throws {
+            guard !bufer.isEmpty else { return }
+            try emitir(Data(bufer))
+            bufer.removeAll(keepingCapacity: true)
+        }
     }
 
     private static let basesLargo = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17,
@@ -1523,7 +1933,7 @@ enum Inflar {
     private static func bloque(lector: inout LectorBits,
                                literales: Huffman,
                                distancias: Huffman,
-                               salida: inout [UInt8],
+                               salida: Destino,
                                maximo: Int) throws {
         while true {
             let simbolo = try literales.decodificar(&lector)
@@ -1531,10 +1941,10 @@ enum Inflar {
             case 0..<256:
                 // También literal a literal: un bloque sin
                 // coincidencias no miraba el tope hasta el final.
-                guard salida.count < maximo else {
+                guard salida.total < maximo else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
-                salida.append(UInt8(simbolo))
+                try salida.byte(UInt8(simbolo))
             case 256:
                 return
             case 257...285:
@@ -1550,18 +1960,15 @@ enum Inflar {
                 }
                 let distancia = basesDistancia[distanciaSimbolo]
                     + (try lector.bits(extraDistancia[distanciaSimbolo]))
-                guard distancia >= 1, distancia <= salida.count else {
+                guard distancia >= 1, distancia <= salida.total else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
-                guard salida.count + largo <= maximo else {
+                guard salida.total + largo <= maximo else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
-                var desde = salida.count - distancia
-                for _ in 0..<largo {
-                    salida.append(salida[desde])
-                    desde += 1
-                }
-                guard salida.count <= maximo else {
+                try salida.copia(distancia: distancia,
+                                 largo: largo)
+                guard salida.total <= maximo else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
             default:
@@ -1570,26 +1977,71 @@ enum Inflar {
         }
     }
 
-    struct LectorBits {
-        let bytes: [UInt8]
-        var posicion = 0        // en bits
+    /// Bits LSB primero sobre una ventana: la entrada
+    /// en memoria tal cual (r103, 06-4: copiarla a
+    /// [UInt8] la duplicaba solo para leerla bit a
+    /// bit) o el archivo en trozos de 64 KiB (r104,
+    /// 06-5), sin pasar de los bytes de la entrada.
+    final class LectorBits {
+        private var ventana: Data
+        private var enVentana = 0
+        private var archivo: FileHandle?
+        private var quedanArchivo = 0
+        private var byteActual: UInt8 = 0
+        private var bitsEnByte = 0
 
-        mutating func bits(_ cantidad: Int) throws -> Int {
+        init(bytes: Data) {
+            ventana = bytes
+        }
+
+        init(archivo: FileHandle, desde: UInt64,
+             cuanto: Int) throws {
+            ventana = Data()
+            self.archivo = archivo
+            quedanArchivo = cuanto
+            guard cuanto >= 0,
+                  (try? archivo.seek(toOffset: desde)) != nil
+            else {
+                throw FormatoPncV2.ErrorPnc.zipIlegible
+            }
+        }
+
+        private func siguienteByte() throws -> UInt8 {
+            if enVentana < ventana.count {
+                defer { enVentana += 1 }
+                return ventana[ventana.startIndex + enVentana]
+            }
+            guard let archivo, quedanArchivo > 0,
+                  let trozo = try? archivo.read(
+                      upToCount: min(quedanArchivo, 1 << 16)),
+                  !trozo.isEmpty
+            else {
+                throw FormatoPncV2.ErrorPnc.zipIlegible
+            }
+            quedanArchivo -= trozo.count
+            ventana = trozo
+            enVentana = 1
+            return trozo[trozo.startIndex]
+        }
+
+        func bits(_ cantidad: Int) throws -> Int {
             var valor = 0
             for i in 0..<cantidad {
-                let byte = posicion / 8
-                guard byte < bytes.count else {
-                    throw FormatoPncV2.ErrorPnc.zipIlegible
+                if bitsEnByte == 0 {
+                    byteActual = try siguienteByte()
+                    bitsEnByte = 8
                 }
-                let bit = (bytes[byte] >> (posicion % 8)) & 1
-                valor |= Int(bit) << i
-                posicion += 1
+                valor |= Int(byteActual & 1) << i
+                byteActual >>= 1
+                bitsEnByte -= 1
             }
             return valor
         }
 
-        mutating func alinearByte() {
-            posicion = (posicion + 7) / 8 * 8
+        func alinearByte() {
+            // En frontera (bitsEnByte == 0) no se salta
+            // nada; a mitad de byte se tira su resto.
+            bitsEnByte = 0
         }
     }
 
@@ -1608,11 +2060,14 @@ enum Inflar {
                 }
                 cuenta[Int(longitud)] += 1
             }
-            var siguiente = [Int](repeating: 0, count: 16)
+            // r135 (06-5): nace por append; el array a cero se
+            // sobrescribia entero en 1...15 y [0] no se lee.
+            var siguiente = [0]
+            siguiente.reserveCapacity(16)
             var codigo = 0
             for longitud in 1...15 {
                 codigo = (codigo + cuenta[longitud - 1]) << 1
-                siguiente[longitud] = codigo
+                siguiente.append(codigo)
             }
             var tabla: [Int: Int] = [:]
             for (simbolo, longitud) in longitudes.enumerated() where longitud > 0 {
@@ -1639,7 +2094,7 @@ enum Inflar {
 
 /// Conversión entre el documento del original y la disposición que la
 /// app iOS dibuja (`DisposicionTactil`). Lo que la disposición iOS no
-/// tiene (turbo, macros, diseños, skins, otras pantallas…) no se
+/// tiene (diseños, skins, otras pantallas…) no se
 /// pierde en silencio: vuelve nombrado en `quedaFuera`, y el paquete
 /// entero sigue disponible para reexportarlo tal cual.
 extension FormatoPncV2 {
@@ -1682,6 +2137,11 @@ extension FormatoPncV2 {
             }
         }
         aplicarAjustes(paquete.ajustes, a: &disposicion, fuera: &fuera)
+        // A la rejilla del editor (r239-07.1/2): el
+        // .pnc trae continuos y sin esto lo enseñado
+        // redondeaba lo aplicado hasta reabrir, cuando
+        // el decode ya cuantiza.
+        disposicion.normalizarRejillaEditor()
         if !paquete.juegos.isEmpty {
             fuera.append("la disposición propia de " + textoCantidad(paquete.juegos.count, "juego", "juegos"))
         }
@@ -1714,16 +2174,20 @@ extension FormatoPncV2 {
         }
         guard let controles = layout.pantallas[elegida] else { return }
         var elementos: [ElementoTactil] = []
+        // r137 (06-9): controles más los de serie que falten
+        elementos.reserveCapacity(
+            controles.count
+                + DisposicionTactil.elementosPorDefecto.count)
         var combinados: [String] = []
+        combinados.reserveCapacity(controles.count)
         for control in controles {
-            if control.turbo > 0 {
-                fuera.append("el turbo del botón \(control.id.uppercased())")
-            }
-            if control.macro != nil {
-                fuera.append("la macro del botón \(control.id.uppercased())")
-            }
-            if control.interruptor {
-                fuera.append("el interruptor del botón \(control.id.uppercased())")
+            // Turbo, macro e interruptor viajan al elemento
+            // y se ejecutan en juego (ControlesTactiles);
+            // antes quedaban fuera nombrados al importar.
+            let macro = control.macro?.map {
+                PasoMacroTactil(pulsa: $0.pulsa,
+                                mantiene: $0.mantiene,
+                                pausa: $0.pausa)
             }
             if control.id.hasPrefix("extra") {
                 let nombres = (control.pulsa ?? []).map { nombreBoton($0) }
@@ -1734,21 +2198,22 @@ extension FormatoPncV2 {
                     visible: control.mostrado,
                     opacidad: control.opacidad ?? 1,
                     color: nombreColor(control.color),
-                    opacidadPropia: control.opacidad))
+                    opacidadPropia: control.opacidad,
+                    turbo: control.turbo,
+                    turboSegundos: control.turboSegundos,
+                    interruptor: control.interruptor,
+                    macro: macro, pulsa: control.pulsa))
                 continue
             }
             guard let idIOS = idAIOS[control.id] else { continue }
             // Lo que iOS no tiene se nombra, no se pierde
-            // en silencio (r74): reasignación de un botón
-            // normal (aquí pulsa por id), stick oculto y
-            // forma/centro de la cruceta en cruz.
-            if control.tipo == "button",
-               let pulsa = control.pulsa, pulsa != [control.id] {
-                fuera.append("la reasignación del botón "
-                    + control.id.uppercased() + " (pulsa "
-                    + pulsa.map { nombreBoton($0) }
-                        .joined(separator: "+") + ")")
-            }
+            // en silencio (r74): stick oculto y forma/centro
+            // de la cruceta en cruz. La reasignación de un
+            // botón normal viaja en `pulsa` y pulsa eso.
+            let pulsaPropia = control.tipo == "button"
+                && control.pulsa != nil
+                && control.pulsa != [control.id]
+                ? control.pulsa : nil
             if control.tipo == "stick", control.modo == "hidden" {
                 fuera.append("el stick oculto ("
                     + (control.id == "stick_l"
@@ -1774,7 +2239,11 @@ extension FormatoPncV2 {
                 visible: control.mostrado,
                 opacidad: control.opacidad ?? 1,
                 color: nombreColor(control.color),
-                opacidadPropia: control.opacidad))
+                opacidadPropia: control.opacidad,
+                turbo: control.turbo,
+                turboSegundos: control.turboSegundos,
+                interruptor: control.interruptor,
+                macro: macro, pulsa: pulsaPropia))
         }
         // Los que el archivo no trae quedan ocultos en su sitio, como
         // el original hace con los que una conversión no trae.
@@ -1985,6 +2454,22 @@ extension FormatoPncV2 {
          "Azul": "#3380FF", "Rosa": "#FF80CC"][nombre]
     }
 
+    /// Turbo/interruptor/macro del elemento al control que
+    /// sale: sin esto, compartir y reimportar el propio
+    /// `.pnc` los perdía aunque ya se ejecutan en juego.
+    private static func copiarComportamiento(
+        _ elemento: ElementoTactil,
+        a control: inout DocumentoControles.Control) {
+        control.turbo = elemento.turbo
+        control.turboSegundos = elemento.turboSegundos
+        control.interruptor = elemento.interruptor
+        control.macro = elemento.macro?.map {
+            DocumentoControles.PasoMacro(
+                pulsa: $0.pulsa, mantiene: $0.mantiene,
+                pausa: $0.pausa)
+        }
+    }
+
     /// El paquete v2 de la disposición iOS actual, para compartir:
     /// una pantalla apaisada (la forma del iPhone, 20x9 como el
     /// original nombra las suyas en pasos de 40 unidades) y los
@@ -1993,14 +2478,20 @@ extension FormatoPncV2 {
     static func paquete(de disposicion: DisposicionTactil,
                         formaPantalla: String = "20x9") -> Paquete {
         var controles: [DocumentoControles.Control] = []
+        controles.reserveCapacity(disposicion.elementos.count) // r137 (06-10)
         var extras: [DocumentoControles.Control] = []
+        extras.reserveCapacity(disposicion.elementos.count
+                               + disposicion.botonesCombinados.count)
         var numeroExtra = 0
         var idsVistos: Set<String> = []
+        idsVistos.reserveCapacity(disposicion.elementos.count)
         for elemento in disposicion.elementos {
             if elemento.id.hasPrefix("extra") {
                 // Sin pulsación reconocida no sale: antes
-                // salía pulsando A inventado (r73).
-                let pulsa = pulsaciones(
+                // salía pulsando A inventado (r73). La
+                // asignación guardada manda sobre la
+                // etiqueta, que es solo su dibujo.
+                let pulsa = elemento.pulsa ?? pulsaciones(
                     deEtiqueta: elemento.etiqueta)
                 if pulsa.isEmpty { continue }
                 numeroExtra += 1
@@ -2016,6 +2507,7 @@ extension FormatoPncV2 {
                 if let propia = elemento.opacidadPropia {
                     extra.opacidad = max(0.1, propia)
                 }
+                copiarComportamiento(elemento, a: &extra)
                 extras.append(extra)
                 continue
             }
@@ -2025,7 +2517,10 @@ extension FormatoPncV2 {
             var control = DocumentoControles.Control(
                 id: id, tipo: tipo, x: elemento.x, y: elemento.y,
                 tamano: elemento.escala, mostrado: elemento.visible)
-            if tipo == "button" { control.pulsa = [id] }
+            if tipo == "button" {
+                control.pulsa = elemento.pulsa ?? [id]
+                copiarComportamiento(elemento, a: &control)
+            }
             if tipo == "stick" {
                 control.stick = id == "stick_l" ? "left" : "right"
                 control.modo = id == "stick_r" && disposicion.stickDerechoCamara

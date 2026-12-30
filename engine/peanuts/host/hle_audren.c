@@ -15,6 +15,10 @@
 // Command list format (SDK 16): header +0x04 command count, +0x08 mix buffer address, +0x10 buffer count, +0x14 samples per frame, +0x18 sample rate, commands from +0x20;
 //   each command +0x00 magic 0xcafebabe, +0x04 enabled, +0x05 command ID (DeviceSink = 0x13), +0x06 size; DeviceSink +0x128 upsampler buffer, +0x130 input count, +0x134 input indices (s16).
 #include "hle.h"
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r198 (04-2): -std=c11 estricto no la declara sin feature macros */
+#endif
+#include <errno.h>   /* r168 (04-1) */
 #include <math.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -88,11 +92,15 @@ int dm_audren_served(void);
 HLE_FORCE("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE", "renderer work buffer: DSP service budget, with extra local CPU backend storage supplied by the host",
           size_t, h_ar_WorkSize, const uint8_t *param) {
     static size_t (*orig)(const uint8_t *); if (!orig) orig = gsym("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE");
+    if (!param) return 0;   /* r119 (04-1): param guest nulo/en sitio */
+    uint8_t guest_p[P_SIZE];
+    if (plat_mem_read((uint64_t)(uintptr_t)param, guest_p, sizeof guest_p)) return 0;
+    param = guest_p;
     if (dm_audren_served()) return orig(param);   // the SDK asks the host's service (hle_audren_svc.c)
     uint8_t p[P_SIZE]; cpu_manual(p, param); size_t n = orig(p);
     size_t service = *(int32_t *)(param + P_DEVICE) == 0 ? ar_service_work_size(p) : 0;
     size_t guest_n = service ? service : n;
-    { static int once; if (!once++) LOG("audren: work buffer guest %#zx, local CPU/manual renderer %#zx", guest_n, n); }
+    { static _Atomic int once; if (!atomic_exchange_explicit(&once, 1, memory_order_relaxed)) /* r154 (04-8): hilos guest; el resto de once/stats va bajo g_ar_mu/render lock */ LOG("audren: work buffer guest %#zx, local CPU/manual renderer %#zx", guest_n, n); }
     return guest_n;
 }
 // ---------- rendering and output ----------
@@ -103,6 +111,7 @@ enum { CQ = 4, AR_MAX = 4 };   // AR_MAX as g_rev below
 typedef struct { void *next; void *ptr; uint64_t cap, size, offset; } gbuf;   // aout_buf (apple/host/hle.h): the SDK AudioOutBuffer layout the Apple hle_audio.c reads; Peanuts' 24-byte gbuf would put cap where it reads ptr (tanda 28)
 typedef struct {
     void *handle[2];                         // AudioRendererHandle (renderer object, client state); handle[0] NULL: a free slot
+    int closing;                             // r105: a Close claimed this slot (under g_ar_mu); not reusable until it finishes
     uint8_t *sys;                            // its AudioRenderSystem, from its first render or update (ar_of_sys)
     _Atomic int open;
     void *render_tt;                         // the render thread (ThreadType from dm_guest_thread_spawn): Close joins it before the SDK tears the renderer down
@@ -118,6 +127,22 @@ typedef struct {
 } ar_t;
 static ar_t g_ar[AR_MAX];
 static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots' handle and sys fields
+/* r218 (04-7): todo renderer abierto por la via CPU queda
+ * registrado aqui (tambien el que pasa de AR_MAX y no tiene slot):
+ * un Close secuencial repetido ya no encuentra slot ni owned ni
+ * evento, y sin registro llamaba al orig del SDK una segunda vez
+ * sobre el objeto liberado (el Close concurrente ya volvia, r105).
+ * r223 (04-1): el registro era de 64 y el exceso se contaba en
+ * g_ar_unreg; al cerrar, no encontrar la identidad pero ver el
+ * contador > 0 bastaba para dar el objeto por conocido: tras 64
+ * renderers abiertos, un Close sobre una direccion forjada o de
+ * otra interfaz consumia el contador, robaba su entrada objmap
+ * (p. ej. el popus de Opus, gemelo de r220 04-4) y llamaba al
+ * orig del SDK sobre un objeto que no es renderer. Registro
+ * dinamico de identidades, sin contador: solo cierra quien esta.
+ * Sin memoria para registrar, el Close de ese renderer se
+ * rechaza como desconocido (fuga acotada a OOM, sin tocar ajenos). */
+static void **g_ar_open; static int g_ar_open_n, g_ar_open_cap;   // g_ar_mu
 static __thread ar_t *t_ar;                  // the renderer this render thread drives
 static int ar_index(const ar_t *a) { return (int)(a - g_ar); }
 // The effect count of a renderer's AudioRendererParameter: +0x18, after the sample rate, samples per frame, mix buffers, submixes, voices and sinks (the counts ar_service_work_size
@@ -133,10 +158,29 @@ static int ar_effects(const uint8_t *p) {
 // Whether a renderer's updates are held for a rendered frame (h_ars_Update): an effect flagged as new must be rendered once before the next update overwrites the flag, which only a
 // renderer with effects has. Not held, Tomodachi Life: Living the Dream (17 effects) crashed on the render thread at its first frames, a null read in the SDK's command processing.
 // DM_AUDREN_WAIT set (1 or 0, the way a held update gets its frame) holds every renderer, as before this rule. Read once, at the first open or update
+/* r136 (04-1): DM_AUDREN_WAIT se leia de dos maneras: ar_holds con
+ * "esta puesta" ("" y "false" retenian todo) y la espera con
+ * strcmp(e,"0") ("false" esperaba), y every era un int plano entre
+ * hilos. Una sola lectura exacta: -1 sin poner, 0, 1; basura en
+ * rojo y como sin poner. */
+static int ar_wait_env(void) {
+    static _Atomic int v = -2;
+    int cur = atomic_load_explicit(&v, memory_order_acquire);
+    if (cur == -2) {
+        const char *e = getenv("DM_AUDREN_WAIT");
+        if (e && strnlen(e, 257) > 256) e = "largo";   /* r198 (04-2): recorte/strlen escaneaban un env enorme entero por un 0/1; cae al [RED]/as unset como la basura */
+        /* r152 (04-4): sin recorte, "1\r\n" caia a "as unset". */
+        if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+        size_t en = e ? strlen(e) : 0;
+        while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+        int nv = !en ? -1 : (en == 1 && e[0] == '0') ? 0 : (en == 1 && e[0] == '1') ? 1 : -1;
+        if (en && nv < 0) LOG("[RED] DM_AUDREN_WAIT: want 0 or 1; as unset");
+        if (atomic_compare_exchange_strong_explicit(&v, &cur, nv, memory_order_acq_rel, memory_order_acquire)) cur = nv;
+    }
+    return cur;
+}
 static int ar_holds(const ar_t *a) {
-    static int every = -1;
-    if (every < 0) every = getenv("DM_AUDREN_WAIT") != NULL;
-    return every || a->effects != 0;
+    return ar_wait_env() >= 0 || a->effects != 0;
 }
 static void cq_popped(ar_t *a) { pthread_mutex_lock(&a->cq_mu); pthread_cond_broadcast(&a->cq_cv); pthread_mutex_unlock(&a->cq_mu); }
 // The renderer an AudioRenderSystem belongs to, for the SDK's calls that name only that. A system not seen yet belongs to the one open renderer whose system is not known: the render thread
@@ -192,6 +236,7 @@ static void render_main(void *arg) {
     ar_t *a = arg; t_ar = a;   // the thread's renderer (gbuf moved up to ar_t)
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
     void *out = dm_pcmout_open(2);
+    if (!out) { LOG("[RED] audren: no PCM output for renderer %d: render thread ends", ar_index(a)); atomic_store(&a->open, 0); cq_popped(a); return; }   /* r119 (04-2) */
     gbuf *free_list[NBUF]; int nfree = NBUF;   // the renderer's own blocks (a334797d12): in statics, every render thread filled the same ones, and a block queued for one output was rewritten by the other renderer's thread before it played
     for (int i = 0; i < NBUF; i++) { a->bufs[i] = (gbuf){.ptr = a->pcm[i], .cap = sizeof a->pcm[i], .size = 0}; free_list[i] = &a->bufs[i]; }
     dm_pcmout_start(out);
@@ -224,7 +269,14 @@ static void render_main(void *arg) {
         // back four blocks at once every 20 ms, and the thread, behind its clock by the wait, rendered them back to back and stalled again: frames and renderer events in
         // bursts, the game's updates in the gaps (300 catch-up frames per 2000 in Fire Emblem: Three Houses). From the release on it renders one frame per 5 ms again
         else if (held && t > next) next = t;
-        else if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
+        /* r168 (04-1): el sleep de pacing no normalizaba tv_nsec
+         * ni reintentaba EINTR (el gemelo audren_svc ya
+         * normaliza): cada interrupcion acortaba el sleep, next
+         * se adelantaba 5 ms por vuelta y al pasar de 1 s
+         * nanosleep daba EINVAL y no dormia nunca mas: el hilo
+         * de render giraba a plena velocidad. Normalizar y
+         * dormir el resto tras EINTR. */
+        else if (next > t) { struct timespec ts = {(time_t)((next - t) / 1000000000ull), (long)((next - t) % 1000000000ull)}; while (nanosleep(&ts, &ts) && errno == EINTR) {} }
         next += FRAME_NS - FRAME_NS / 200;
         const int16_t *src; int got;
         render_lock();   // render lock (see above)
@@ -235,10 +287,13 @@ static void render_main(void *arg) {
         // render goes into the slot just taken: copied after the unlock, the block played was that newer frame, the frame taken was never played, and the newer one played
         // again in its turn four blocks later. Fire Emblem: Three Houses keeps the queue full (one update in four renders a catch-up frame): 16.6 % of its sounding 5 ms
         // blocks were exact copies of the block four before, heard as crackle; Animal Crossing: New Horizons the same
+        /* r119 (04-2): frame_n/cq_n y el retorno de pn_audio_follow se
+         * fiaban sin cota: un n > FRAME_MAX copiaba fuera del bloque. */
+        if (got < 0) got = 0; if (got > FRAME_MAX) got = FRAME_MAX;
         int n = got ? got : 240;
         gbuf *b = free_list[--nfree];
         if (got) memcpy(b->ptr, src, (size_t)n * 4); else memset(b->ptr, 0, (size_t)n * 4);
-        if (pn_audio_follow) { int f = pn_audio_follow(ar_index(a), b->ptr, n, FRAME_MAX); next += (int64_t)(f - n) * (FRAME_NS - FRAME_NS / 200) / 240; n = f; }   // stretched to the game's pace (engine/peanuts/peanuts_audiosync.h); the clock paces the frames played
+        if (pn_audio_follow) { int f = pn_audio_follow(ar_index(a), b->ptr, n, FRAME_MAX); if (f < 0) f = 0; if (f > FRAME_MAX) f = FRAME_MAX; next += (int64_t)(f - n) * (FRAME_NS - FRAME_NS / 200) / 240; n = f; }   // stretched to the game's pace (engine/peanuts/peanuts_audiosync.h); the clock paces the frames played
         b->size = (uint64_t)n * 4;
         render_unlock();   // render lock (see above)
         if (!n) { free_list[nfree++] = b; continue; }   // nothing to play yet (the stretch fills its look-ahead, peanuts_audiosync.c)
@@ -278,6 +333,10 @@ static void *rev_find(void *obj) {
     pthread_mutex_unlock(&g_rev_mu); return ev;
 }
 static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work, size_t sz, void *ra) {   // ra, the game's call site
+    if (!handle || !param) return RES_FAIL;   /* r119 (04-1) */
+    uint8_t guest_p[P_SIZE];
+    if (plat_mem_read((uint64_t)(uintptr_t)param, guest_p, sizeof guest_p)) return RES_FAIL;
+    param = guest_p;
     static Result (*orig_ev)(void **, void *, const uint8_t *, void *, size_t), (*orig)(void **, const uint8_t *, void *, size_t);
     if (!orig_ev) orig_ev = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm");
     if (!orig) orig = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm");
@@ -306,7 +365,14 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     if (ev && *(int32_t *)(param + P_DEVICE) == 0 && !sev) LOG("[RED] audren: all renderer events in use: the SDK keeps the game's event, which must then outlive the renderer");
     t_in_open = 1; Result r = ev ? orig_ev(handle, sev ? sev : ev, p, work, sz) : orig(handle, p, work, sz); t_in_open = 0;
     if (r) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: SDK OpenAudioRenderer failed %#x", r); return r; }
-    if (owned) objmap_put(handle[0], owned);   // Close releases it only after the render thread and the SDK have finished with it
+    void *hw[2] = {NULL, NULL};   /* r119 (04-1): handle guest leido en sitio */
+    if (plat_mem_read((uint64_t)(uintptr_t)handle, hw, sizeof hw) || !hw[0]) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: OpenAudioRenderer handle is not readable"); return RES_FAIL; }
+    if (owned) objmap_put(hw[0], owned);   // Close releases it only after the render thread and the SDK have finished with it
+    { pthread_mutex_lock(&g_ar_mu);   /* r218 (04-7); r223 (04-1): identidad siempre, crece sin tope fijo */
+      if (g_ar_open_n == g_ar_open_cap) { int nc = g_ar_open_cap ? g_ar_open_cap * 2 : 64; void **nd = realloc(g_ar_open, (size_t)nc * sizeof *nd); if (nd) { g_ar_open = nd; g_ar_open_cap = nc; } }
+      if (g_ar_open_n < g_ar_open_cap) g_ar_open[g_ar_open_n++] = hw[0];
+      else LOG("[RED] audren: no host memory to register the renderer: its Close will be refused");
+      pthread_mutex_unlock(&g_ar_mu); }
     // The renderer event as the service gives it. With the DSP service (device 0, what the game asked for) OpenAudioRenderer attaches the service's kernel event (auto-clear,
     // AttachReadableHandleToSystemEvent); with CPU + manual it creates a local one instead (CreateSystemEvent(ev, AutoClear, false), SDK 4: sdk+0x190b6c). A signal of a local
     // auto-clear event wakes only its highest-priority waiter, a kernel event wakes every waiter (each tries ResetSignal). Donkey Kong Country: Tropical Freeze waits on it from
@@ -319,20 +385,25 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
             static void (*attach)(void *, uint32_t, int, int); static uint32_t (*getr)(const void *);
             if (!attach) { attach = gsym("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");
                            getr = gsym("_ZN2nn2os30GetReadableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
-            destroy(sev); hle_bind_system_event(sev, 1);
-            attach(ev, hle_dup_readable_handle(getr(sev)), 1, 1);   // managed (the game's DestroySystemEvent closes its copy), EventClearMode_AutoClear
-            rev_set(sev, handle[0]);
+            destroy(sev);
+            /* r245 (04-1): sin vinculo, getr(sev) es 0 y attach
+             * recibia un handle nulo; el evento del guest queda
+             * como estaba y no se registra sev. */
+            if (hle_bind_system_event(sev, 1)) {
+                attach(ev, hle_dup_readable_handle(getr(sev)), 1, 1);   // managed (the game's DestroySystemEvent closes its copy), EventClearMode_AutoClear
+                rev_set(sev, hw[0]);
+            }
         } else { destroy(ev); hle_bind_system_event(ev, 1); }   // no free renderer event: the earlier behaviour, which needs the game's object to live
     }
     // a free slot for this renderer, and a render thread of its own (it used to log "[RED] audren: a second renderer (the host drives only one)" and render the first only)
     module_t *m = module_of(ra);
     pthread_mutex_lock(&g_ar_mu);
     ar_t *a = NULL;
-    for (int i = 0; i < AR_MAX && !a; i++) if (!g_ar[i].handle[0]) a = &g_ar[i];
+    for (int i = 0; i < AR_MAX && !a; i++) if (!g_ar[i].handle[0] && !g_ar[i].closing) a = &g_ar[i];   // r105
     if (a) {   // the slot's old contents are of a closed renderer, whose thread has ended; memset leaves no lock held
         memset(a, 0, sizeof *a);
         pthread_mutex_init(&a->cq_mu, NULL); plat_cond_init_mono(&a->cq_cv)   /* r81 */;
-        a->handle[0] = handle[0]; a->handle[1] = handle[1]; atomic_store(&a->open, 1);
+        a->handle[0] = hw[0]; a->handle[1] = hw[1]; atomic_store(&a->open, 1);
         a->effects = ar_effects(p);
     }
     pthread_mutex_unlock(&g_ar_mu);
@@ -351,13 +422,39 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
     // Join the render thread first (it checks open every round and at most every 10 ms while waiting for the output): it may be inside exec(), which uses the renderer the SDK is about to free.
     // A fixed 20 ms sleep used to stand in for this, and a renderer reopened inside that window ran a second thread over the first one's blocks
     // the renderer's own slot and thread; the slot is free again once the SDK has closed the renderer
-    ar_t *a = NULL;
-    for (int i = 0; i < AR_MAX && !a; i++) if (g_ar[i].handle[0] == obj) a = &g_ar[i];
-    if (a && a->render_tt) { atomic_store(&a->open, 0); dm_guest_thread_join(a->render_tt); a->render_tt = NULL; }
-    void *owned = objmap_del(obj), *sev = rev_find(obj);
+    /* r105: el barrido de slots y la lectura de render_tt iban sin
+     * g_ar_mu, mientras ar_open hace memset del slot libre bajo ese mutex
+     * (su comentario: el mutex guarda handle/sys): un Open concurrente de
+     * otro renderer podia dejar a este Close leyendo un slot a medio
+     * limpiar, y dos Close del mismo objeto unian el mismo hilo dos
+     * veces. El slot se reclama bajo el mutex (closing: ar_open no lo
+     * reutiliza hasta el final) y el join va fuera. */
+    if (!obj) return;   /* r119 (04-1): obj nulo casaba con el primer slot libre y lo reclamaba */
+    ar_t *a = NULL; void *tt = NULL; int claimed = 0, conocido = 0;
+    pthread_mutex_lock(&g_ar_mu);
+    for (int i = 0; i < AR_MAX && !a; i++) if (g_ar[i].handle[0] == obj) { if (g_ar[i].closing) claimed = 1; else a = &g_ar[i]; }
+    if (a) { a->closing = 1; tt = a->render_tt; a->render_tt = NULL; }
+    /* r218 (04-7): el Close que es dueno reclama tambien el
+     * registro de abierto; el concurrente (claimed) no lo toca. */
+    if (!claimed) {   /* r223 (04-1): solo la identidad registrada es conocida, ningun contador */
+        for (int i = 0; i < g_ar_open_n && !conocido; i++) if (g_ar_open[i] == obj) { g_ar_open[i] = g_ar_open[--g_ar_open_n]; conocido = 1; }
+    }
+    pthread_mutex_unlock(&g_ar_mu);
+    if (claimed) return;   // r105: otro Close en curso ya es el dueno; el orig no corre dos veces
+    /* r218 (04-7): sin slot, sin registro y sin servicio host, es un
+     * Close repetido (o de un objeto ajeno): el orig del SDK no
+     * corre otra vez sobre el renderer ya liberado. Con servicio
+     * (dm_audren_served) el Open no registra y el Close es del SDK. */
+    if (!a && !conocido && !dm_audren_served()) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] audren: CloseAudioRenderer on a renderer the host does not hold open (already closed?): not handed to the SDK again"); return; }
+    if (a && tt) { atomic_store(&a->open, 0); dm_guest_thread_join(tt); }
+    /* r220 (04-4): con servicio host el Open no registra owned, y
+     * este objmap_del incondicional robaba y liberaba la entrada
+     * de otra interfaz (popus) si obj era su direccion. Solo el
+     * renderer que el host abrio tiene owned que soltar. */
+    void *owned = (a || conocido) ? objmap_del(obj) : NULL, *sev = rev_find(obj);
     orig(obj, state);
     free(owned);
-    if (a) { pthread_mutex_lock(&g_ar_mu); a->handle[0] = NULL; a->sys = NULL; pthread_cond_broadcast(&g_ar_cv); pthread_mutex_unlock(&g_ar_mu); }
+    if (a) { pthread_mutex_lock(&g_ar_mu); a->handle[0] = NULL; a->sys = NULL; a->closing = 0; pthread_cond_broadcast(&g_ar_cv); pthread_mutex_unlock(&g_ar_mu); }
     if (sev) {   // the SDK's Close does not touch the event (SDK 3 to 18); destroying it closes the renderer's ends, and the game's copied read end stays the game's
         static void (*destroy)(void *); if (!destroy) destroy = gsym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
         destroy(sev); rev_set(sev, NULL);
@@ -510,7 +607,15 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
             if (!mix) return 0;
             for (uint32_t j = 0; j < k; j++)
                 if (in[j] < 0 || (uint32_t)in[j] >= nbuf) return 0;
-            for (uint32_t j = 0; j < k; j++) ch[j] = mix + (size_t)in[j] * samples;
+            /* r143 (04-6): los canales se leian en sitio desde mix, un
+             * puntero guest: un mix corto/al borde de pagina tumbaba
+             * el host en el downmix. Copia acotada por canal (samples
+             * ya acotado a FRAME_MAX); ilegible = frame silencioso. */
+            static int32_t mix_host[6][FRAME_MAX];   // capture runs under g_render_mu, como st
+            for (uint32_t j = 0; j < k; j++) {
+                if (samples && plat_mem_read((uint64_t)(uintptr_t)(mix + (size_t)in[j] * samples), mix_host[j], (size_t)samples * 4)) return 0;
+                ch[j] = mix_host[j];
+            }
             // Channel order front-left front-right center LFE back-left back-right; 6 → 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
             enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
             static int32_t st[FRAME_MAX * 2];   // the stereo downmix before clamping (capture runs under g_render_mu)
@@ -576,6 +681,7 @@ static int update_lock(const char *fn, size_t *off, int *os_mutex) {   // fn: th
     return 0;
 }
 static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {   // a
+    render_lock();   /* r174 (04-8): la inicializacion de simbolos/mu_off/g_sink_id corria antes del render lock: dos primeros renders concurrentes la pisaban y uno leia process/mode a medias (el lock es recursivo, los llamantes que ya lo tienen no cambian) */
     static int (*mode)(void *), (*device)(void *); static uint8_t *(*cbuf)(void *); static size_t (*cbsz)(void *), (*gen)(void *, void *, size_t);
     static span_t (*gen20)(void *, void *, size_t); static size_t mu_off;
     static void (*tmax)(void *, uint32_t), (*setup)(void *, const void *, size_t), (*process)(void *), (*lock)(void *), (*unlock)(void *);
@@ -599,8 +705,7 @@ static Result render_once(ar_t *a, uint8_t *sys, int16_t *dst, int *nout) {   //
         process = gsym("_ZN2nn5audio3dsp20CommandListProcessor7ProcessEv");
     }
     int md = gen20 ? *(int32_t *)(sys + 0x4c) : mode(sys), dv = gen20 ? *(int32_t *)(sys + 0x48) : device(sys);
-    if (md != 1 || dv != 1) return 0x40299;   // same as the original: manual rendering needs CPU + manual mode
-    render_lock();   // render lock (see above)
+    if (md != 1 || dv != 1) { render_unlock(); return 0x40299; }   // same as the original: manual rendering needs CPU + manual mode   /* r174 (04-8) */
     uint64_t t0 = now_ns();
     // Command generation must exclude the game thread's RequestUpdate (AudioRenderSystem::Update, which holds the mutex at mu_off): the original system thread (SendCommandToDsp) generates under the same lock. Processing (the CPU DSP) stays outside the lock, as in the original.
     uint8_t *cl; size_t n;
@@ -638,6 +743,7 @@ static size_t impl_sys_off(void) {
 }
 // a render from the host's render thread names the thread's renderer and its system; a game that executes its own CPU renderer renders into that renderer's frame, which nothing plays, as before
 static Result ar_exec(uint8_t *sys) {
+    if (!sys) return RES_FAIL;   /* r119 (04-2) */
     ar_t *a = t_ar;
     if (a && !a->sys) { pthread_mutex_lock(&g_ar_mu); a->sys = sys; pthread_cond_broadcast(&g_ar_cv); pthread_mutex_unlock(&g_ar_mu); }   // an update may wait for it (ar_of_sys_wait)
     if (!a) a = ar_of_sys(sys);
@@ -645,7 +751,7 @@ static Result ar_exec(uint8_t *sys) {
     return render_once(a, sys, a->frame, &a->frame_n);
 }
 HLE_FORCE("_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv", "render one frame manually: SDK generates commands + CPU processing, the host takes the DeviceSink output",
-          Result, h_ar_ImplExec, uint8_t *impl) { return ar_exec(impl + impl_sys_off()); }   // ar_exec
+          Result, h_ar_ImplExec, uint8_t *impl) { return impl ? ar_exec(impl + impl_sys_off()) : RES_FAIL; }   // ar_exec
 // SDK 20 (The Legend of Zelda: Breath of the Wild 1.9.0): the public ExecuteAudioRendererRendering (sdk+0x221e90) calls the AudioRendererImpl version through the vtable (sdk+0x22ca88, just x0 += 0x60 and a jump through the PLT to here),
 // so the takeover above is never reached. The original generates commands here without the update lock; with the render thread on the original and the game thread's RequestUpdate rendering catch-up frames ("nothing rendered since the last update"),
 // both sides wrote the same command buffer at once and CommandListProcessor::Process sometimes read a half-written command list and crashed (once at 60 s and once at 134 s in the shrine). Taken over here, so rendering goes through the host's locked render as well
@@ -667,7 +773,9 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRendering
 // frame, up to 5 ms each, and a game that updates under a lock its other threads take stalled them all for that long
 HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer update: for a renderer with effects, if nothing was rendered since the last update, render a catch-up frame first (so effects get initialized), then hand over to the SDK",
           Result, h_ars_Update, uint8_t *sys, void *o, size_t on, void *p, size_t pn, const void *in, size_t inn) {
-    static Result (*orig)(void *, void *, size_t, void *, size_t, const void *, size_t); if (!orig) orig = gsym("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm");
+    if (!sys) return RES_FAIL;   /* r119 (04-2) */
+    static _Atomic uintptr_t orig_p; Result (*orig)(void *, void *, size_t, void *, size_t, const void *, size_t) = (void *)(uintptr_t)atomic_load_explicit(&orig_p, memory_order_acquire);   /* r174 (04-9): orig plano entre updates concurrentes, uno podia llamar a traves de un puntero a medio publicar */
+    if (!orig) { orig = gsym("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm"); atomic_store_explicit(&orig_p, (uintptr_t)(void *)orig, memory_order_release); }
     // the update's own renderer (nxnative 18b435ac38): its counts, queue and render thread, in every a-> below
     ar_t *a = ar_of_sys_wait(sys);
     if (!a) return orig(sys, o, on, p, pn, in, inn);   // two renderers just opened, neither has rendered within 15 ms
@@ -679,8 +787,8 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     // of the sounding blocks were exact copies of the block 20 ms before (crackle); Animal Crossing: New Horizons the same
     int hold = ar_holds(a);
     if (hold && a->updated && r == a->last_r) {   // a->
-        static int wait_on = -1; if (wait_on < 0) { const char *e = getenv("DM_AUDREN_WAIT"); wait_on = !e || atoi(e); }
-        if (wait_on && atomic_load(&a->cq_tail) == atomic_load(&a->cq_head)) {   // (no queued frame: the render thread renders its next one itself)   a->
+        int wait_on_v = ar_wait_env() != 0;   /* r136 (04-1): la misma lectura que ar_holds */
+        if (wait_on_v && atomic_load(&a->cq_tail) == atomic_load(&a->cq_head)) {   // (no queued frame: the render thread renders its next one itself)   a->
             struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_nsec += 15000000;   /* r81 */ if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             pthread_mutex_lock(&a->cq_mu);   // a->, to the end of this wait
             dm_host_work++;   // a wait for the render thread is not a thread running on its core (see render_lock)
@@ -713,11 +821,22 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
             pthread_mutex_unlock(&a->cq_mu);   // a->
         }
         // render lock around the catch-up render too (see above), so it cannot cross a render-thread render
-        if (t - atomic_load(&a->cq_head) < CQ) { render_lock(); render_once(a, sys, a->cq[t % CQ], &a->cq_n[t % CQ]); atomic_store(&a->cq_tail, t + 1); render_unlock(); }
-        else render_once(a, sys, NULL, NULL);   // still full (the output stopped): render anyway, output discarded   (a, in the two lines)
+        /* r204 (04-1): el slot salia de t leido antes del lock: dos
+         * updates concurrentes del mismo renderer renderizaban en
+         * el mismo cq[t % CQ] y ambos ponian tail = t + 1 (un frame
+         * pisado y perdido). El slot se reclama ya bajo el lock. */
+        render_lock();
+        uint32_t t2 = atomic_load(&a->cq_tail);
+        if (t2 - atomic_load(&a->cq_head) < CQ) { render_once(a, sys, a->cq[t2 % CQ], &a->cq_n[t2 % CQ]); atomic_store(&a->cq_tail, t2 + 1); render_unlock(); }
+        else { render_unlock(); render_once(a, sys, NULL, NULL); }   // still full (the output stopped): render anyway, output discarded
     }
-    static int tr = -1; if (tr < 0) { const char *e = getenv("DM_AUDREN_TRACE"); tr = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */
-    if (tr && u < 200) LOG("audren update #%llu t=%.3f ms, %llu frames rendered since the last update", (unsigned long long)u, now_ns() / 1e6, (unsigned long long)(atomic_load(&a->renders) - (a->updated ? a->last_r : 0)));   // a->
+    /* r136 (04-2): "false"/basura encendian la traza. Bool exacto. */
+    static _Atomic int tr = -1; if (atomic_load(&tr) < 0) { const char *e = getenv("DM_AUDREN_TRACE");   /* r153 (04-7): sin recorte, "1\r\n" caia a [RED]/off */
+        if (e && strnlen(e, 257) > 256) e = "largo";   /* r198 (04-2): idem */
+        if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+        size_t en = e ? strlen(e) : 0; while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+        int v = en == 1 && e[0] == '1' ? 1 : !en || (en == 1 && e[0] == '0') ? 0 : -1; if (v < 0) { LOG("[RED] DM_AUDREN_TRACE: want 0 or 1; off"); v = 0; } atomic_store(&tr, v); }   /* r119 (04-2) */
+    if (atomic_load(&tr) > 0 && u < 200) LOG("audren update #%llu t=%.3f ms, %llu frames rendered since the last update", (unsigned long long)u, now_ns() / 1e6, (unsigned long long)(atomic_load(&a->renders) - (a->updated ? a->last_r : 0)));   // a->
     Result res = orig(sys, o, on, p, pn, in, inn);
     a->last_r = atomic_load(&a->renders); a->updated = 1;   // a->
     return res;
@@ -736,37 +855,85 @@ void dm_audren_dump(void) {   // one line per renderer opened so far (a closed o
     if (!n) LOG("audren: closed, no renderer opened yet");
 }
 
-// Output device: one built-in speaker, stereo (the audio device service still goes through IPC; the host answers directly)
+// Output device: one built-in speaker (the audio device service still goes through IPC; the host answers directly).
+// r102 (04-6): the channel count follows the real route where the host
+// reports one (Apple: dm_audio_route, 6 on a 5.1 route, else 2) instead of
+// always answering stereo while the host played six channels; weak, so a
+// build without it keeps the old stereo answer. The device notifications
+// below are signalled on a route change (dm_audio_device_changed, called
+// by the Apple audio host) instead of bound and mute: on iOS the route
+// really changes under the game (headphones, HDMI). Volume/auto-tune stay
+// kept-and-read-back, as before (parity: applying them is not known to be
+// what the original does).
+__attribute__((weak)) int dm_audio_route(void);
+static int ad_channels(void) { return dm_audio_route && dm_audio_route() >= 6 ? 6 : 2; }
 enum { DEVNAME = 0x100 };
-static void out_devname(char *out) { memset(out, 0, DEVNAME); strlcpy(out, "AudioBuiltInSpeakerOutput", DEVNAME); }
-HLE_FORCE("_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi", "output device list: 1 built-in speaker", int, h_ad_List, char *names, int n) { if (n <= 0 || !names) return 0; out_devname(names); return 1; }
-HLE_FORCE("_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE", "active output device: built-in speaker", void, h_ad_Active, char *name) { out_devname(name); }
+static int out_devname(char *out) { if (!out) return 0; char h[DEVNAME] = {0}; strlcpy(h, "AudioBuiltInSpeakerOutput", DEVNAME); if (plat_mem_write((uint64_t)(uintptr_t)out, h, sizeof h)) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8) LOG("[RED] audren: the device name out is not writable"); return 0; } return 1; }   /* r160 (04-1): out mudo y List devolvia 1 sin nombre */   /* r119 (04-1): nombre guest en sitio */   /* r102: Active/Active12 desreferenciaban name sin comprobar NULL, a diferencia de List */
+HLE_FORCE("_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi", "output device list: 1 built-in speaker", int, h_ad_List, char *names, int n) { if (n <= 0 || !names) return 0; return out_devname(names); }   /* r160 (04-1) */
+HLE_FORCE("_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE", "active output device: built-in speaker", void, h_ad_Active, char *name) { if (!name) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8) LOG("[RED] audio GetActiveAudioDeviceName with no out: the device name is not delivered"); } else (void)out_devname(name); } /* r187 (04-10) */
 // The SDK 12 names (Engage): the same service, the same answers
 HLE_FORCE("_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi", "output device list (SDK 12 name): 1 built-in speaker", int, h_ad_List12, char *names, int n) { return h_ad_List(names, n); }
-HLE_FORCE("_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE", "active output device (SDK 12 name): built-in speaker", void, h_ad_Active12, char *name) { out_devname(name); }
-HLE_FORCE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", "output channel count: 2", int, h_ad_Channels, void) { return 2; }
+HLE_FORCE("_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE", "active output device (SDK 12 name): built-in speaker", void, h_ad_Active12, char *name) { if (!name) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8) LOG("[RED] audio GetActiveAudioDeviceName with no out: the device name is not delivered"); } else (void)out_devname(name); } /* r187 (04-10) */
+HLE_FORCE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", "output channel count: the route's (6 on 5.1, else 2)", int, h_ad_Channels, void) { return ad_channels(); }
 // Device volume: kept and read back (DRAGON QUEST VII Reimagined reads it at boot, main+0xee8edc), not applied: the host's output has the system's own volume
 static _Atomic float g_dev_vol = 1.0f;
-HLE_FORCE("_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", "device volume; kept for the getter, not applied by the host", void, h_ad_SetVol, const char *name, float v) { (void)name; atomic_store(&g_dev_vol, v); }
-HLE_FORCE("_ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE", "device volume: what the game last set (1.0 at start)", float, h_ad_GetVol, const char *name) { (void)name; return atomic_load(&g_dev_vol); }
+HLE_FORCE("_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", "device volume; kept for the getter, not applied by the host", void, h_ad_SetVol, const char *name, float v) {
+    (void)name;
+    /* r105: un NaN o un valor fuera de 0..1 se guardaba y el getter lo
+     * devolvia tal cual; el volumen del dispositivo es 0..1. */
+    if (!(v >= 0)) v = 0; else if (v > 1) v = 1;
+    atomic_store(&g_dev_vol, v);
+}
+HLE_FORCE("_ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE", "device volume: what the game last set (1.0 at start)", float, h_ad_GetVol, const char *name) { if (!name) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8) LOG("[RED] audio::GetAudioDeviceOutputVolume with no device name: answering the kept volume anyway"); } return atomic_load(&g_dev_vol); } /* r187 (04-10) */
 // Output volume auto-tune (Switch 2 SDKs, through the audio device service the host does not serve; Donkey Kong Bananza reads it at boot, main+0x57dc7c): kept and read back, off at start
 static atomic_uchar g_dev_autotune;
-HLE_FORCE("_ZN2nn5audio40SetDeviceOutputVolumeAutoTuneModeEnabledEb", "device volume auto-tune; kept for the getter, not applied by the host", void, h_ad_SetAutoTune, unsigned on) { atomic_store(&g_dev_autotune, on & 1); }
+HLE_FORCE("_ZN2nn5audio40SetDeviceOutputVolumeAutoTuneModeEnabledEb", "device volume auto-tune; kept for the getter, not applied by the host", void, h_ad_SetAutoTune, unsigned on) { atomic_store(&g_dev_autotune, (on & 0xff) != 0); }   /* r178 (04-7): &1 leia false un bool 2 */
 HLE_FORCE("_ZN2nn5audio39IsDeviceOutputVolumeAutoTuneModeEnabledEv", "device volume auto-tune: what the game last set (off at start)", unsigned, h_ad_AutoTune, void) { return atomic_load(&g_dev_autotune); }
 // Returns a Result (Metroid Dread's sdk+0x534a0): 0, or 0x499 when the notification is already acquired (a flag the SDK keeps for the process), before which it binds nothing
 static atomic_int g_ad_notify;
-HLE_FORCE("_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", "output device change notification: bound, never signaled", Result, h_ad_Notify, void *ev) {
+static _Atomic(void *) g_ad_ev, g_ad_ev_in, g_ad_ev7;   // bound notification events, signalled on route change (r102)
+HLE_FORCE("_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", "output device change notification: bound, signalled when the route changes", Result, h_ad_Notify, void *ev) {
+    if (!ev) return RES_FAIL;
     if (atomic_exchange(&g_ad_notify, 1)) return 0x499;
-    hle_bind_system_event(ev, 0); return RES_OK;
+    /* r244 (04-1): sin vinculo no hay notificacion: no guardar el
+     * evento ni dejar el adquirido puesto (el reintento recibia
+     * 0x499 sin evento util) y devolver fallo. */
+    if (!hle_bind_system_event(ev, 0)) { atomic_store(&g_ad_notify, 0); return RES_FAIL; }
+    atomic_store(&g_ad_ev, ev); return RES_OK;
 }
 // SDK 21's name of the same call (Splatoon Raiders' main+0x353b4d8; it tests the Result as above)
-HLE_FORCE("_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE", "output device change notification (SDK 21 name): bound, never signaled", Result, h_ad_Notify21, void *ev) { return h_ad_Notify(ev); }
+HLE_FORCE("_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE", "output device change notification (SDK 21 name): bound, signalled when the route changes", Result, h_ad_Notify21, void *ev) { return h_ad_Notify(ev); }
 // The input twin (Portal 2's main+0x19f37c, on its audio thread at start): the same shape with a flag of its own (SDK 13.3.0 sdk+0x56300: +0x851, the output's +0x852)
 static atomic_int g_ad_notify_in;
-HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "input device change notification: bound, never signaled (the host has no microphone)", Result, h_ad_NotifyIn, void *ev) {
+HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "input device change notification: bound, signalled when the input route changes", Result, h_ad_NotifyIn, void *ev) {
+    if (!ev) return RES_FAIL;
     if (atomic_exchange(&g_ad_notify_in, 1)) return 0x499;
-    hle_bind_system_event(ev, 0); return RES_OK;
+    if (!hle_bind_system_event(ev, 0)) { atomic_store(&g_ad_notify_in, 0); return RES_FAIL; }   /* r244 (04-1): idem salida */
+    atomic_store(&g_ad_ev_in, ev); return RES_OK;
 }
 // SDK 7 names of the two above (Super Mario Odyssey): the device-switch event and the active channel count
-HLE_FORCE("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEventE", "output device switch notification (SDK 7 name): bound, never signaled", void, h_ad_Notify7, void *ev) { hle_bind_system_event(ev, 0); }
-HLE_FORCE("_ZN2nn5audio21GetActiveChannelCountEv", "output channel count (SDK 7 name): 2", int, h_ad_Channels7, void) { return 2; }
+static atomic_int g_ad_notify7;
+HLE_FORCE("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEventE", "output device switch notification (SDK 7 name): bound, signalled when the route changes", void, h_ad_Notify7, void *ev) {
+    /* r105: una segunda adquisicion pisaba g_ad_ev7 y el primer evento
+     * dejaba de senalarse sin aviso; las demas adquisiciones de este
+     * archivo son de una sola vez (0x499) y conservan la primera. */
+    if (ev && !atomic_exchange(&g_ad_notify7, 1)) {
+        if (hle_bind_system_event(ev, 0)) atomic_store(&g_ad_ev7, ev);   /* r244 (04-1): sin vinculo, no guardar ni bloquear el reintento */
+        else atomic_store(&g_ad_notify7, 0);
+    }
+}
+HLE_FORCE("_ZN2nn5audio21GetActiveChannelCountEv", "output channel count (SDK 7 name): the route's (6 on 5.1, else 2)", int, h_ad_Channels7, void) { return ad_channels(); }
+#ifdef __APPLE__
+/* r102: the Apple audio host calls these on a route change (hle_audio.c
+ * route_notify / audio_input.c); until now only the adaptor's weak no-op
+ * answered, so the guest never learned of headphones/HDMI. Strong here
+ * (Apple only: another platform's host may define its own), signalling
+ * only bound events, so a destroyed event is skipped, not rebound. */
+void dm_audio_device_changed(void) {
+    void *ev = atomic_load(&g_ad_ev); if (ev) hle_signal_bound_system_event(ev);
+    ev = atomic_load(&g_ad_ev7); if (ev) hle_signal_bound_system_event(ev);
+}
+void dm_audio_input_device_changed(void) {
+    void *ev = atomic_load(&g_ad_ev_in); if (ev) hle_signal_bound_system_event(ev);
+}
+#endif

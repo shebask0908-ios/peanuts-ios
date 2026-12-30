@@ -6,27 +6,32 @@
 #include <string.h>
 #include "nvn_primitive.h"
 
-static int nvn_geo_topology(int prim) {
+static inline int nvn_geo_topology(int prim) {
     switch (prim) {
         case 0: return 0;
         case 1: case 2: case 3: return 1;
         case 10: case 11: return 2;
-        case 4: case 5: case 6: case 7: case 8: return 3;
-        case 12: return 4;
+        case 4: case 5: case 6: case 7: case 8: case 9: return 3;   /* r116 (03-1): 9 polygon = fan, como en GL (hle_gl.m) */
+        case 12: case 13: return 4;   /* r116 (03-1): 13 triangle strip con adyacencia, pareja de la 12 */
         default: return -1;
     }
 }
-static int nvn_geo_width(int topology) { static const int width[] = {1, 2, 4, 3, 6}; return topology >= 0 && topology < 5 ? width[topology] : 0; }
+static inline int nvn_geo_width(int topology) { static const int width[] = {1, 2, 4, 3, 6}; return topology >= 0 && topology < 5 ? width[topology] : 0; }
 
 // Returns words required/written. SIZE_MAX means unsupported topology or overflow.
 // dst == NULL counts only. A short destination is never partially written.
-static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int restart, uint32_t restart_index, uint32_t *dst, size_t capacity) {
+static inline size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int restart, uint32_t restart_index, uint32_t *dst, size_t capacity) {
     int width = nvn_geo_width(nvn_geo_topology(prim));
     if (!width || (!src && count)) return SIZE_MAX;   // r32: counting/writing from no indices crashed or invented them
+    /* r230 (03-1): dst solapando src: la expansion escribe por delante
+     * de lo leido (fan/strip) y corrompe indices aun sin leer, y en
+     * listas el memcpy solapado es UB. En sitio no es un draw. */
+    if (dst && src && count) { uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+        if ((d >= s && d - s < count * sizeof *src) || (s > d && s - d < capacity * sizeof *dst)) return SIZE_MAX; }
     if (!restart && (prim == 0 || prim == 1 || prim == 4 || prim == 10 || prim == 12)) {   // lists: the map is the indices up to the last whole primitive
         size_t words = count / (size_t)width * (size_t)width;
         if (dst && words > capacity) return SIZE_MAX;
-        if (dst) memcpy(dst, src, words * sizeof *src);
+        if (dst && words) memcpy(dst, src, words * sizeof *src);   /* r233 (02-2): count 0 con src NULL es valido arriba y memcpy(dst, NULL, 0) es UB */
         return words;
     }
     if (dst) {
@@ -41,15 +46,16 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int 
         switch (prim) {
             case 0: np = n; break;
             case 1: np = n / 2; break;
-            case 2: np = n > 1 ? n : 0; break;
+            case 2: np = n > 2 ? n : n > 1 ? 1 : 0; break;   /* r116 (03-10): line loop de 2 vertices = 1 segmento, no (a,b)+(b,a) */
             case 3: np = n > 1 ? n - 1 : 0; break;
             case 4: np = n / 3; break;
-            case 5: case 6: np = n > 2 ? n - 2 : 0; break;
+            case 5: case 6: case 9: np = n > 2 ? n - 2 : 0; break;   /* r116 (03-1): polygon como fan */
             case 7: np = n / 4 * 2; break;
             case 8: np = nvn_quad_strip_triangles(n); break;
             case 10: np = n / 4; break;
             case 11: np = n > 3 ? n - 3 : 0; break;
             case 12: np = n / 6; break;
+            case 13: np = n > 5 ? (n - 4) / 2 : 0; break;   /* r116 (03-1): strip con adyacencia, 2 vertices por triangulo tras los 4 primeros */
         }
         if (np > (SIZE_MAX - words) / (size_t)width) return SIZE_MAX;
         if (dst && words + np * width > capacity) return SIZE_MAX;
@@ -67,11 +73,18 @@ static size_t nvn_geo_assemble(int prim, const uint32_t *src, size_t count, int 
                 case 3: k[0] = i; k[1] = i+1; break;
                 case 4: for (int c=0;c<3;c++) k[c]=3*i+c; break;
                 case 5: k[0]=i+(i&1); k[1]=i+1-(i&1); k[2]=i+2; break;
-                case 6: k[0]=0; k[1]=i+1; k[2]=i+2; break;
+                case 6: case 9: k[0]=0; k[1]=i+1; k[2]=i+2; break;   /* r116 (03-1) */
                 case 7: k[0]=4*(i/2); k[1]=k[0]+1+(i&1); k[2]=k[1]+1; break;
                 case 10: for (int c=0;c<4;c++) k[c]=4*i+c; break;
                 case 11: for (int c=0;c<4;c++) k[c]=i+c; break;
                 case 12: for (int c=0;c<6;c++) k[c]=6*i+c; break;
+                case 13: {   /* r116 (03-1): orden GL del strip con adyacencia: principal, adyacente x3; el primer/ultimo triangulo toma el adyacente del extremo */
+                    size_t last = np - 1;
+                    if (i == 0 && last == 0) { k[0]=0; k[1]=1; k[2]=2; k[3]=5; k[4]=4; k[5]=3; }
+                    else if (i == 0) { k[0]=0; k[1]=1; k[2]=2; k[3]=6; k[4]=4; k[5]=3; }
+                    else if (i & 1) { k[0]=2*i+2; k[1]=2*i-2; k[2]=2*i; k[3]=2*i+3; k[4]=2*i+4; k[5]= i == last ? 2*i+5 : 2*i+6; }
+                    else { k[0]=2*i; k[1]=2*i-2; k[2]=2*i+2; k[3]= i == last ? 2*i+5 : 2*i+6; k[4]=2*i+4; k[5]=2*i+3; }
+                } break;
             }
             for (int c=0;c<width;c++) dst[words+i*width+c]=src[begin+k[c]];
         }
@@ -99,7 +112,7 @@ enum { GEO_CAPTURE_WORDS = 144 };
 // A compact capture: a draw's vertex IDs may be far apart (Kirby Air Riders' ribbons keep a side number in bit 16: 3 vertices, IDs 0..0x10000), and a record per ID in that range took 36 MB for 3 vertices, hundreds of
 // such draws a scene, 15 GB. Records instead go side by side, in the order of the sorted unique IDs: each contiguous run of IDs is captured with a first vertex of its own (its first ID less its position), which is all
 // the capture shader's address needs, and the geometry stage reads through a map of positions. Lean kernels still take the real IDs: they draw the game's vertex shader with them.
-static size_t nvn_geo_capture_runs(const uint32_t *ids, size_t n) {   // contiguous runs in a sorted unique list
+static inline size_t nvn_geo_capture_runs(const uint32_t *ids, size_t n) {   // contiguous runs in a sorted unique list
     if (!ids) return 0;   // r32
     size_t runs = n ? 1 : 0;
     for (size_t i = 1; i < n; i++) {
@@ -109,8 +122,15 @@ static size_t nvn_geo_capture_runs(const uint32_t *ids, size_t n) {   // contigu
     return runs;
 }
 // map[i] + lo → its position in ids; 0 when a value is not in the list
-static int nvn_geo_compact_map(const uint32_t *map, size_t words, uint32_t lo, const uint32_t *ids, size_t n, uint32_t *out) {
-    if ((words && (!map || !out)) || (n && !ids) || n > UINT32_MAX) return 0;   // r32: a position past u32 truncated onto another vertex
+static inline int nvn_geo_compact_map(const uint32_t *map, size_t words, uint32_t lo, const uint32_t *ids, size_t n, uint32_t *out) {
+    if (!words) return 1;   /* r194 (03-2): sin palabras que mapear, una lista ids desordenada/enorme rechazaba un mapa vacio valido */
+    if (!map || !out || (n && !ids) || n > UINT32_MAX) return 0;   // r32: a position past u32 truncated onto another vertex
+    /* r230 (03-2): out==map exacto es seguro (cada palabra se lee
+     * antes de escribirse), pero un solape parcial con map, o
+     * cualquiera con ids, corrompe lo que la busqueda aun lee. */
+    { uintptr_t o = (uintptr_t)out, mp = (uintptr_t)map, id = (uintptr_t)ids;
+      if (o != mp && ((o > mp && o - mp < words * sizeof *map) || (mp > o && mp - o < words * sizeof *out))) return 0;
+      if (n && ((o >= id && o - id < n * sizeof *ids) || (id > o && id - o < words * sizeof *out))) return 0; }
     if (n && !nvn_geo_capture_runs(ids, n)) return 0;   // r79
     for (int pass = 0; pass < 2; pass++)   // r79
     for (size_t i = 0; i < words; i++) {

@@ -67,15 +67,34 @@ const void *plat_table(const char *name, unsigned long *size) {
 uint64_t plat_abs_time(void) { return mach_absolute_time(); }
 void plat_timebase(plat_timebase_t *tb) {
     if (!tb) return;
-    mach_timebase_info_data_t info;
-    mach_timebase_info(&info);
-    tb->numer = info.numer; tb->denom = info.denom;
+    /* r115-19: retorno sin mirar e info sin inicializar:
+     * si mach_timebase_info fallaba se copiaban numer/
+     * denom de pila (incluido un posible denom = 0) y
+     * todo calculo de tiempo/JIT salia con basura. */
+    mach_timebase_info_data_t info = {1, 1};
+    /* r123-17: numer = 0 pasaba (solo se miraba denom)
+     * y todo tiempo/JIT salia congelado a cero. */
+    if (mach_timebase_info(&info) == KERN_SUCCESS
+            && info.numer != 0 && info.denom != 0) {
+        tb->numer = info.numer; tb->denom = info.denom;
+    } else {
+        tb->numer = 1; tb->denom = 1;
+    }
 }
 void plat_wait_until(uint64_t abs) { mach_wait_until(abs); }
 uint64_t plat_clock_ns(clockid_t c) {
     struct timespec ts;
     if (clock_gettime(c, &ts) != 0 || ts.tv_sec < 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    /* r113-16: sec enorme (reloj de pared muy futuro)
+     * envolvia el producto y el tiempo retrocedia;
+     * saturar, y tv_nsec fuera de rango se acota. */
+    uint64_t sec = (uint64_t)ts.tv_sec;
+    uint64_t nsec = ts.tv_nsec < 0 ? 0
+        : ts.tv_nsec > 999999999 ? 999999999
+        : (uint64_t)ts.tv_nsec;
+    if (sec > (UINT64_MAX - nsec) / 1000000000ull)
+        return UINT64_MAX;
+    return sec * 1000000000ull + nsec;
 }
 int64_t plat_process_age_ns(void) {
     struct timeval tv;
@@ -83,7 +102,15 @@ int64_t plat_process_age_ns(void) {
     /* Sin fecha de creación fiable sin sysctl de proceso propio: se usa el
      * arranque de este módulo como cota inferior declarada. */
     static _Atomic int64_t inicio;
-    int64_t ahora = (int64_t)tv.tv_sec * 1000000000ll + tv.tv_usec * 1000ll;
+    /* r113-16: tv_sec muy futuro desbordaba int64 (UB)
+     * en el producto; acotar a un ahora saturado. */
+    int64_t sec = tv.tv_sec > INT64_MAX / 1000000000ll
+        ? INT64_MAX / 1000000000ll
+        : tv.tv_sec < 0 ? 0 : (int64_t)tv.tv_sec;
+    int64_t ahora = sec * 1000000000ll
+        + (tv.tv_usec < 0 ? 0
+           : tv.tv_usec > 999999 ? 999999000ll
+           : tv.tv_usec * 1000ll);
     int64_t ini = atomic_load(&inicio);
     if (!ini) {
         /* CAS: dos hilos a la vez ponían cada uno su inicio y el
@@ -96,12 +123,24 @@ int64_t plat_process_age_ns(void) {
 
 /* ---- Memoria ---- */
 int plat_mem_read(uint64_t addr, void *out, size_t len) {
+    /* r112-18: out NULL con len>0, o addr+len envolviendo
+     * el espacio de direcciones, no son una lectura. */
+    /* r122-19: len 0 llegaba a vm_read_overwrite y podia
+     * decir fallo (addr 0/out NULL) donde plat_mem_write
+     * con len 0 dice exito: leer nada es exito. */
+    if (!len) return 0;
+    if (!out) return -1;
+    if (len > UINT64_MAX - addr) return -1;
     vm_size_t got = 0;
     kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr,
                                          (vm_size_t)len, (vm_address_t)out, &got);
     return (kr == KERN_SUCCESS && got == len) ? 0 : -1;
 }
 int plat_mem_write(uint64_t addr, const void *src, size_t len) {
+    /* r112-18: sin guarda, addr cerca de 2^64 envolvia
+     * al sumar el trozo y el resto se escribia abajo. */
+    if (len && !src) return -1;
+    if (len > UINT64_MAX - addr) return -1;
     /* mach_msg_type_number_t es de 32 bits: un len > 4 GiB se truncaba
      * y escribía solo el resto módulo 2^32 diciendo éxito. Por trozos. */
     const uint8_t *p = src;
@@ -131,6 +170,10 @@ int plat_mem_region(uint64_t addr, uint64_t *start, uint64_t *size, int *prot) {
     return 0;
 }
 void *plat_mem_alias(void *addr, size_t len) {
+    /* r121-20: len 0 o addr NULL llegaban a vm_remap y
+     * el alias vacio podia decir exito sin mapear nada
+     * (el llamante del JIT lo usaria como codigo). */
+    if (!addr || !len) return NULL;
     vm_address_t dst = 0;
     vm_prot_t cur = 0, max = 0;
     kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)len, 0,
@@ -146,6 +189,7 @@ void *plat_mem_alias(void *addr, size_t len) {
     return (void *)dst;
 }
 int plat_mem_alias_at(void *at, void *addr, size_t len) {
+    if (!at || !addr || !len) return -1;   /* r121-20 */
     vm_address_t dst = (vm_address_t)at;
     vm_prot_t cur = 0, max = 0;
     kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)len, 0,
@@ -166,14 +210,22 @@ int plat_mem_alias_at(void *at, void *addr, size_t len) {
     return 0;
 }
 void *plat_mem_reserve_shared(size_t size) {
+    if (!size) return NULL;   /* r122-17: reserva vacia como exito (gemelo r121-20) */
     void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
 void plat_icache_invalidate(void *p, size_t len) {
+    if (!p || !len) return;   /* r121-20 */
     sys_icache_invalidate(p, len);
 }
-size_t plat_page_size(void) { return (size_t)getpagesize(); }
+size_t plat_page_size(void) {
+    /* r122-17: getpagesize() <= 0 se casteaba a un size_t
+     * enorme y todo redondeo a pagina del JIT salia roto. */
+    int ps = getpagesize();
+    return ps > 0 ? (size_t)ps : 16384;
+}
 void *plat_mem_reserve(size_t size) {
+    if (!size) return NULL;   /* r122-17 */
     vm_address_t a = 0;
     if (vm_allocate(mach_task_self(), &a, (vm_size_t)size,
                          VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
@@ -190,37 +242,107 @@ int64_t plat_footprint_bytes(void) {
     task_vm_info_data_t info; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &cnt) != KERN_SUCCESS)
         return -1;
-    return (int64_t)info.phys_footprint;
+    /* r121-20: huella >INT64_MAX se casteaba a negativo
+     * y el llamante la leia como error/sin memoria. */
+    return info.phys_footprint > (uint64_t)INT64_MAX
+        ? INT64_MAX : (int64_t)info.phys_footprint;
 }
 void plat_mem_name_guest(void *p, size_t n) { (void)p; (void)n; }
+/* Tras cargar módulos / aviso de memoria baja: devolver al
+ * sistema las páginas libres del asignador para que el pico
+ * transitorio no quede en la huella física (loader.c lo llama
+ * débil: en Android no existe y no hace falta). */
+void plat_pressure_relief(void) { malloc_zone_pressure_relief(NULL, 0); }
 int plat_maps_count(int *max) { if (max) *max = -1; return -1; }
 
 struct plat_zone { malloc_zone_t *z; };
 plat_zone_t *plat_zone_create(const char *name) {
     plat_zone_t *z = calloc(1, sizeof *z);
     if (z) { z->z = malloc_create_zone(0, 0); if (z->z && name) malloc_set_zone_name(z->z, name); }
+    /* r107-15: sin zona propia todo cae a la zona por
+     * defecto (plat_zone_* lo tolera) pero en silencio el
+     * llamante creia tener aislamiento para el heap guest. */
+    if (!z || !z->z) {
+        /* r121-18: el nombre viajaba crudo y sin tope al
+         * log (salto/ESC inyectaba lineas/ANSI). Copia
+         * saneada acotada, como nombre_log. */
+        char limpio[65]; size_t li = 0;
+        const char *nn = name ? name : "?";
+        for (; nn[li] && li + 1 < sizeof limpio; li++)
+            limpio[li] = (unsigned char)nn[li] < 0x20
+                || (unsigned char)nn[li] == 0x7f
+                ? ' ' : nn[li];
+        /* r122-20: r121-18 limpio controles pero el UTF-8
+         * invalido/overlong/surrogate del nombre viajaba
+         * tal cual y el log quedaba no UTF-8 (gemelo
+         * r121-17 en input_map); byte malo a '?'. */
+        for (size_t k = 0; k < li;) {
+            unsigned char c = (unsigned char)limpio[k];
+            if (c < 0x80) { k++; continue; }
+            size_t want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3
+                        : c >= 0xC2 ? 2 : 0;
+            int ok = want && k + want <= li;
+            for (size_t j = 1; ok && j < want; j++)
+                ok = ((unsigned char)limpio[k + j] & 0xC0) == 0x80;
+            if (ok && want == 3) {
+                unsigned v = ((c & 0x0F) << 12)
+                    | (((unsigned char)limpio[k + 1] & 0x3F) << 6)
+                    | ((unsigned char)limpio[k + 2] & 0x3F);
+                ok = v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF);
+            }
+            if (ok && want == 4) {
+                unsigned v = ((c & 0x07) << 18)
+                    | (((unsigned char)limpio[k + 1] & 0x3F) << 12)
+                    | (((unsigned char)limpio[k + 2] & 0x3F) << 6)
+                    | ((unsigned char)limpio[k + 3] & 0x3F);
+                ok = v >= 0x10000 && v <= 0x10FFFF;
+            }
+            if (!ok) { limpio[k] = '?'; k++; }
+            else k += want;
+        }
+        limpio[li] = 0;
+        fprintf(stderr, "[RED] plat: malloc_create_zone(%s) "
+                "fallo; el heap guest cae a la zona por "
+                "defecto sin aislamiento\n", limpio);
+    }
     return z;
 }
 void *plat_zone_malloc(plat_zone_t *z, size_t n) { return z && z->z ? malloc_zone_malloc(z->z, n) : malloc(n); }
 void *plat_zone_memalign(plat_zone_t *z, size_t align, size_t n) {
-    if (z && z->z) return malloc_zone_memalign(z->z, align, n);
-    /* aligned_alloc exige n múltiplo de align (UB si no, y la zona no
-     * lo exige): redondear el tamaño en la caída a malloc. */
+    /* r114-18: la normalizacion solo corria en la caida a
+     * aligned_alloc; con zona, un align que no es potencia
+     * de dos (o menor que sizeof(void*)) llegaba crudo a
+     * malloc_zone_memalign, cuyo contrato es el de
+     * posix_memalign. Mismo align efectivo con y sin zona. */
     if (align < sizeof(void *)) align = sizeof(void *);
     /* aligned_alloc exige potencia de dos: un align que no lo es
-     * (la zona sí lo tolera) dejaba la máscara de redondeo mal y UB.
+     * dejaba la máscara de redondeo mal y UB.
      * Se sube a la siguiente potencia de dos, con tope. */
     size_t a2 = sizeof(void *);
     while (a2 < align) { if (a2 > SIZE_MAX / 2) return NULL; a2 <<= 1; }
     align = a2;
+    if (z && z->z) return malloc_zone_memalign(z->z, align, n);
+    /* aligned_alloc exige n múltiplo de align (UB si no, y la zona no
+     * lo exige): redondear el tamaño en la caída a malloc. */
     if (n > SIZE_MAX - (align - 1)) return NULL;
     size_t redondo = (n + align - 1) & ~(align - 1);
     return aligned_alloc(align, redondo ? redondo : align);
 }
+/* r108-17: despachar a la zona que asigno el puntero; uno
+ * nacido en la caida a la zona por defecto (r107-15) o en
+ * malloc normal y liberado por la zona guest violaba el
+ * contrato de libmalloc. Sin zona conocida, la de siempre. */
 void *plat_zone_realloc(plat_zone_t *z, void *p, size_t n) {
+    malloc_zone_t *real = p ? malloc_zone_from_ptr(p) : NULL;
+    if (real) return malloc_zone_realloc(real, p, n);
     return z && z->z ? malloc_zone_realloc(z->z, p, n) : realloc(p, n);
 }
-void plat_zone_free(plat_zone_t *z, void *p) { if (z && z->z) malloc_zone_free(z->z, p); else free(p); }
+void plat_zone_free(plat_zone_t *z, void *p) {
+    malloc_zone_t *real = p ? malloc_zone_from_ptr(p) : NULL;
+    if (real) malloc_zone_free(real, p);
+    else if (z && z->z) malloc_zone_free(z->z, p);
+    else free(p);
+}
 size_t plat_malloc_size(const void *p) { return malloc_size(p); }
 size_t plat_malloc_good_size(size_t n) { return malloc_good_size(n); }
 
@@ -421,7 +543,11 @@ void plat_qos_override_end(void *ov) {
 
 struct plat_sem { dispatch_semaphore_t s; };
 plat_sem_t *plat_sem_create(long value) {
-    if (value < 0) return NULL;   /* dispatch_semaphore_create con negativo: comportamiento no definido */
+    /* r123-20: dispatch_semaphore_create con negativo
+     * o por encima de INT_MAX es comportamiento no
+     * definido (su contador interno es de 32 bits);
+     * solo se rechazaba el negativo. */
+    if (value < 0 || value > INT_MAX) return NULL;
     plat_sem_t *s = calloc(1, sizeof *s);
     if (s) {
         s->s = dispatch_semaphore_create(value);
@@ -432,6 +558,9 @@ plat_sem_t *plat_sem_create(long value) {
 void plat_sem_signal(plat_sem_t *s) { if (s) dispatch_semaphore_signal(s->s); }
 int plat_sem_wait_ns(plat_sem_t *s, int64_t ns) {
     if (!s) return -1;
+    /* r109-15: ns cerca de INT64_MAX desbordaba dispatch_time
+     * y la espera salia ya vencida; tope como el cond (~1 ano). */
+    if (ns > 31536000ll * 1000000000ll) ns = 31536000ll * 1000000000ll;
     dispatch_time_t t = ns < 0 ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, ns);
     return dispatch_semaphore_wait(s->s, t) == 0 ? 0 : -1;
 }
@@ -457,12 +586,14 @@ int plat_cond_timedwait_rel(pthread_cond_t *cv, pthread_mutex_t *mu, const struc
      * abstime de reloj de pared dejaba que un salto de hora (NTP,
      * suspensión) acortara o alargara la espera, la clase que r81
      * cerró en los demás temporizadores. */
-    struct timespec rel = {0, 0};
+    /* r109-11: se llamaba rel como el parametro: redeclaracion
+     * en el mismo ambito, plat_apple.c no compilaba. */
+    struct timespec rel_norm = {0, 0};
     if (ns > 0) {
-        rel.tv_sec = (time_t)(ns / 1000000000ll);
-        rel.tv_nsec = (long)(ns % 1000000000ll);
+        rel_norm.tv_sec = (time_t)(ns / 1000000000ll);
+        rel_norm.tv_nsec = (long)(ns % 1000000000ll);
     }
-    return pthread_cond_timedwait_relative_np(cv, mu, &rel);
+    return pthread_cond_timedwait_relative_np(cv, mu, &rel_norm);
 }
 struct plat_queue { dispatch_queue_t q; };
 plat_queue_t *plat_queue_create(const char *name) {
@@ -489,16 +620,38 @@ void plat_queue_drain(plat_queue_t *q) {
 }
 void plat_after_ns(uint64_t ns, void (*fn)(void *), void *ctx) {
     if (!fn) return;
-    if (ns > (uint64_t)INT64_MAX) ns = INT64_MAX;   /* el cast lo volvía pasado */
+    /* r111-11: el tope era INT64_MAX y dispatch_time
+     * sumaba ahora+ns envolviendo a pasado (fn inmediata
+     * en vez de tardia); tope ~1 ano como sem/cond. */
+    if (ns > 31536000ull * 1000000000ull)
+        ns = 31536000ull * 1000000000ull;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ctx, fn);
 }
 void plat_on_signal(int sig, void (*fn)(void *), void *ctx) {
     if (!fn) return;   /* sin handler no se ignora la señal en silencio */
-    signal(sig, SIG_IGN);
+    /* r121-19: una senal invalida (<=0 o >=NSIG) creaba
+     * la fuente con el numero casteado a uintptr y el
+     * signal() fallaba ignorado: ni handler ni error. */
+    /* r122-18: SIGKILL/SIGSTOP estan en rango pero no se
+     * pueden ignorar: la fuente nacia y el handler no
+     * llegaba nunca, sin decirlo. */
+    if (sig <= 0 || sig >= NSIG || sig == SIGKILL
+            || sig == SIGSTOP) return;
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0,
                                                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    /* r109-14: ignorar antes de crear la fuente dejaba la
+     * senal (SIGTERM) ignorada para siempre si la creacion
+     * fallaba: ni accion por defecto ni handler. */
     if (!src) return;   /* sin fuente, set_event_handler/resume caían en NULL */
+    /* r122-18: el retorno de signal() se ignoraba; si
+     * fallaba, la accion por defecto seguia viva junto a
+     * la fuente y el proceso moria al llegar la senal
+     * creyendo tener handler. Sin ignorar, no hay fuente. */
+    if (signal(sig, SIG_IGN) == SIG_ERR) {
+        dispatch_release(src);
+        return;
+    }
     dispatch_source_set_event_handler_f(src, fn);
     dispatch_set_context(src, ctx);
     dispatch_resume(src); /* vive lo que vive el proceso, como el original */
@@ -541,8 +694,16 @@ int plat_removexattr(const char *path, const char *name) {
 /* ---- Dispositivo ---- */
 void plat_device_model(char *out, size_t n) {
     if (!out || !n) return;
+    /* r123-16: con un buffer menor que el modelo,
+     * sysctlbyname fallaba sin tocar out y el llamante
+     * leia basura sin NUL; y un exito que llena justo
+     * el buffer tampoco garantizaba terminador. */
+    out[0] = 0;
     size_t len = n;
-    if (sysctlbyname("hw.machine", out, &len, NULL, 0) != 0) out[0] = 0;
+    if (sysctlbyname("hw.machine", out, &len, NULL, 0) != 0)
+        out[0] = 0;
+    else
+        out[n - 1] = 0;
 }
 void plat_build_commit(char *out, size_t n) { (void)out; (void)n; }
 
@@ -568,5 +729,9 @@ void plat_sha256(const void *p, size_t n, uint8_t out[32]) {
 
 int plat_sort_stable(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
     if (!cmp || (n && (!base || !size))) return -1;
+    /* r124-16: ordenar nada (n=0, base/size a cero)
+     * llegaba a mergesort y podia decir fallo donde
+     * el resto de plat dice exito con len 0. */
+    if (!n) return 0;
     return mergesort(base, n, size, cmp);
 }

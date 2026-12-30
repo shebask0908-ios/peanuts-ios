@@ -113,10 +113,10 @@ static void key_init(void) {   // RSA-2048, made once per run (a second or two o
 static const char *installed_version(void) {
     const char *v = NULL, *bid = dm_main_build(); int seen = 0;
 #ifdef DM_RUNTIME_PROFILE
-    for (unsigned j = 0; j < g_profile.ndisplay_versions; j++) if (bid && !strcasecmp(bid, g_profile.display_versions[j].build)) v = seen++ ? NULL : g_profile.display_versions[j].ver;   // r77
+    for (unsigned j = 0; j < g_profile.ndisplay_versions; j++) if (bid && *bid && g_profile.display_versions[j].build && g_profile.display_versions[j].ver && !strcasecmp(bid, g_profile.display_versions[j].build)) v = seen++ ? NULL : g_profile.display_versions[j].ver;   // r77; r241 (04-2): fila nula/vacia, como sdk16
 #elif defined(DM_GAME_DISPLAY_VERSIONS)
     static const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
-    for (unsigned j = 0; j < sizeof k / sizeof *k; j++) if (bid && !strcasecmp(bid, k[j].build)) v = seen++ ? NULL : k[j].ver;   // r77
+    for (unsigned j = 0; j < sizeof k / sizeof *k; j++) if (bid && *bid && k[j].build && k[j].ver && !strcasecmp(bid, k[j].build)) v = seen++ ? NULL : k[j].ver;   // r77; r241 (04-2)
 #endif
     if (!v || !*v || strlen(v) > 15) return NULL;
     for (const char *c = v;; c++) {

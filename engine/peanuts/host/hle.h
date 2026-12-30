@@ -39,6 +39,7 @@ void dm_thread_service_request(void);   // an HLE call that is a blocking servic
 void dm_thread_save_request(void);      // save-mount request wait for woken save workers (#299)
 uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance while frozen, guest_clock_freeze)
 int dm_detclock_enabled(void);
+uint64_t dm_detclock_step(void);   /* r118 (04-6) */
 void dm_guest_clock_advanced(void);
 uint64_t dm_guest_frame(void);        // Incremented each time the host presents a frame; unaffected by machine load
 void guest_clock_freeze(int on);
@@ -87,6 +88,7 @@ static inline int dm_fps_elapsed_step(void) {
 }
 int dm_movie_playing(void);   // hle_movie.c: a video decoder of the SDK's movie library handed out a picture in the last half second (the frame step then holds 30 fps)
 void dm_audio_suspend(int on);
+void dm_audio_suspend_for(int reason, int on);   /* r205 (04-3): suspension por dueno (0 front/fondo, 1 ExecuteProgram/salida, 2 pausa del panel r246 (01-2)): reanudar uno no despierta al otro */
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)
 void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnits (hle_audio.c)
 // An nn::gs::NativeSyncHandle (16 bytes, magic first) the host made that never signals: GameChat's camera pictures, which never come (no camera; hle_misc.c). nn::gs::TryWaitNativeSync (hle_codec_video.c) reads it as not reached
@@ -110,7 +112,13 @@ typedef struct sf_req {
 typedef Result (*sf_serve)(sf_req *r);
 unsigned sf_new_object(int slot);                                      // hle_sf.c: the next object ID of a domain session (2, 3, ...; 1 is the session's own)
 uint32_t sf_new_session(const char *name, sf_serve serve);             // hle_sf.c: a host session answered by serve (a moved interface of a plain session)
-int sf_session_slot(uint32_t h);                                        // hle_sf.c: the slot (sf_req.slot) of a host session handle, -1 for none
+int sf_session_slot(uint32_t h);                                      // hle_sf.c: the slot (sf_req.slot) of a host session handle, -1 for none
+void sf_abandon_session(uint32_t h);   // hle_sf.c: r235 (04-3): abandonar una sesion creada y no entregada (SF_CLOSE al servicio y slot libre)
 int hle_signal_event_handle(uint32_t write_end);                        // hle_thread.c: signal a kernel event by its write end (any thread); 0 when the handle is gone
 
-uint32_t hle_new_event(uint32_t *write_end);   // hle_thread.c: a new kernel event's read end (a service's handle copied to its client); its write end in *write_end, none when NULL (never signaled)
+uint32_t hle_new_event(uint32_t *write_end);
+uint32_t hle_new_event_token(uint32_t *write_end, uint64_t *token);   // r221 (04-4): + identidad del evento
+int hle_signal_event_token(uint32_t write_end, uint64_t token);   // r221 (04-4)
+uint32_t hle_dup_readable_token(uint32_t h, uint64_t token);   // r221 (04-4)
+void hle_close_event_handle(uint32_t h);   // hle_thread.c: close one end of a kernel event the host made and could not deliver (r179 04-10)
+void hle_close_event_token(uint32_t h, uint64_t token);   // r235 (04-1): como hle_close_event_handle pero solo si el slot sigue siendo ese evento (token de hle_new_event_token)

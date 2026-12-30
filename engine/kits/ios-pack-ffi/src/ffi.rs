@@ -1,6 +1,8 @@
 //! La C ABI que sustituye al JNI de Android (`include/PeanutsKits.h`):
-//! mismas operaciones y mismos JSON que `PnkNative`, para llamarla desde
-//! Swift. Ninguna función descarga nada ni toca la red: trabaja sobre
+//! mismas operaciones que `PnkNative` y sus JSON salvo las desviaciones
+//! declaradas en `engine/kits/README.md` (errores saneados/truncados,
+//! códigos nuevos, `pnk_caracteristicas` extra, versión 0.1.0 de la
+//! librería), para llamarla desde Swift. Ninguna función descarga nada ni toca la red: trabaja sobre
 //! archivos locales que el jugador ya permitió bajar o importó a mano.
 //! Un kit es solo datos, nunca código; eso lo impone el verificador
 //! `pnk-format`, no esta capa.
@@ -12,6 +14,7 @@
 //! pánico nunca cruza la frontera: se responde
 //! `{"ok":false,"code":"panic",…}`.
 
+use std::borrow::Cow;
 use std::ffi::CString;
 #[cfg(test)]
 use std::ffi::CStr;
@@ -24,7 +27,8 @@ use pnk_format::PnkError;
 
 use crate::{
     caracteristicas_json, compile_profile_file, diferencia_kit, instalar_kit, oldkit, pack_version,
-    trust, verificar_kit, verify_and_filter_feed_trusted, with_ok,
+    trust, verificar_kit, verify_and_filter_feed_trusted,
+    verify_and_filter_feed_with_trust, with_ok,
 };
 
 const MAX_TRUST_FILE_BYTES: usize = 4 << 20;
@@ -203,7 +207,101 @@ fn redactar_b64_largo(texto: &str) -> String {
     salida
 }
 
+/// Saneado solo del prefijo que puede salir
+/// (r181-08.3): redactar_hex_separado copiaba
+/// el mensaje entero (un error TOML puede
+/// ecoar ~1 MiB) y el bucle por tokens
+/// cortaba a 2 048: trabajo y copia del
+/// mensaje entero para enseñar 2 KiB. Se
+/// sanea un prefijo acabado en blanco (sin
+/// partir un token) y solo se acepta si la
+/// salida ya pasa del tope con un margen
+/// mayor que lo que una huella separada que
+/// cruce el corte podría encogerla al
+/// redactarse entera (grupos con total <32:
+/// como mucho ~1 951 bytes emitidos; si ya
+/// suma 32, el prefijo ya la redacta y solo
+/// faltan 11 bytes de «[redactado]»); así
+/// nada redactado se filtra ni cambia el
+/// texto final. Si no llega, el prefijo
+/// crece (paso doble) hasta el mensaje
+/// entero, que es el camino de siempre.
 pub(crate) fn sanear_texto_error(texto: &str) -> String {
+    const PREFIJO: usize = 8192;
+    const MARGEN: usize = 4096;
+    if texto.len() <= PREFIJO {
+        return sanear_texto_error_nucleo(texto).0;
+    }
+    let mut limite = PREFIJO;
+    let mut paso = PREFIJO;
+    loop {
+        if limite >= texto.len() {
+            return sanear_texto_error_nucleo(texto).0;
+        }
+        // Corte en el primer blanco desde el
+        // límite, incluido: ningún token
+        // queda partido entre prefijo y resto.
+        let mut corte = limite;
+        while !texto.is_char_boundary(corte) {
+            corte += 1;
+        }
+        match texto[corte..].find(char::is_whitespace) {
+            Some(i) => {
+                let blanco = texto[corte + i..]
+                    .chars()
+                    .next()
+                    .expect("blanco encontrado");
+                corte += i + blanco.len_utf8();
+            }
+            None => {
+                return sanear_texto_error_nucleo(texto).0;
+            }
+        }
+        if corte >= texto.len() {
+            return sanear_texto_error_nucleo(texto).0;
+        }
+        let (salida, largo) =
+            sanear_texto_error_nucleo(&texto[..corte]);
+        if largo > 2048 + MARGEN {
+            return salida;
+        }
+        paso = paso.saturating_mul(2);
+        limite = corte.saturating_add(paso);
+    }
+}
+
+fn se_sanea_error(c: char) -> bool {
+    c.is_control()
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || matches!(c, '\u{00ad}' | '\u{180e}' | '\u{2060}' | '\u{feff}')
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        // r50: ALM bidi, invisibles U+2061-2064,
+        // formato obsoleto U+206A-206F, tags
+        // U+E0001/E0020-E007F y demás invisibles
+        // que escapaban a la lista común.
+        || ('\u{180b}'..='\u{180d}').contains(&c)
+        || ('\u{2061}'..='\u{2064}').contains(&c)
+        || ('\u{206a}'..='\u{206f}').contains(&c)
+        || ('\u{fff9}'..='\u{fffb}').contains(&c)
+        || ('\u{e0020}'..='\u{e007f}').contains(&c)
+        || matches!(c, '\u{034f}' | '\u{061c}' | '\u{115f}'
+            | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{3164}' | '\u{ffa0}' | '\u{e0001}')
+        || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// Núcleo del saneado; devuelve también el
+/// largo de la salida antes del tope de
+/// 2 048, para juzgar el prefijo de arriba.
+/// El bucle para pasado el tope más el
+/// margen: lo anexado después del tope se
+/// recorta igual al final, así que el texto
+/// entregado es el mismo que parando en el
+/// tope.
+fn sanear_texto_error_nucleo(
+    texto: &str,
+) -> (String, usize) {
     // Huella con separadores que incluyen espacio/punto/
     // guion_bajo: por tokens cada grupo de dos escapaba.
     let texto = &redactar_hex_separado(texto);
@@ -216,60 +314,65 @@ pub(crate) fn sanear_texto_error(texto: &str) -> String {
         // Bidi/formato también: is_control solo cubre Cc y
         // un U+202E en el error invertía visualmente la
         // ficha, como ya sanean pack_ios y Swift.
-        let limpio: String = nucleo
-            .chars()
-            .map(|c| {
-                if c.is_control()
-                    || ('\u{200b}'..='\u{200f}').contains(&c)
-                    || matches!(c, '\u{00ad}' | '\u{180e}' | '\u{2060}' | '\u{feff}')
-                    || ('\u{202a}'..='\u{202e}').contains(&c)
-                    || ('\u{2066}'..='\u{2069}').contains(&c)
-                    // r50: ALM bidi, invisibles U+2061-2064,
-                    // formato obsoleto U+206A-206F, tags
-                    // U+E0001/E0020-E007F y demás invisibles
-                    // que escapaban a la lista común.
-                    || ('\u{180b}'..='\u{180d}').contains(&c)
-                    || ('\u{2061}'..='\u{2064}').contains(&c)
-                    || ('\u{206a}'..='\u{206f}').contains(&c)
-                    || ('\u{fff9}'..='\u{fffb}').contains(&c)
-                    || ('\u{e0020}'..='\u{e007f}').contains(&c)
-                    || matches!(c, '\u{034f}' | '\u{061c}' | '\u{115f}'
-                        | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-                        | '\u{3164}' | '\u{ffa0}' | '\u{e0001}')
-                    || c == '\u{2028}' || c == '\u{2029}'
-                {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect();
+        // Sin copia si el token ya viene
+        // limpio (r193-08.9): el map +
+        // collect asignaba una cadena
+        // por token del error, también
+        // sin controles ni invisibles,
+        // que es lo normal. Con algo que
+        // sanear manda el map de
+        // siempre; mismo token limpio.
+        let limpio: Cow<'_, str> =
+            if nucleo.chars().any(se_sanea_error) {
+                Cow::Owned(
+                    nucleo
+                        .chars()
+                        .map(|c| {
+                            if se_sanea_error(c) {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(nucleo)
+            };
         // Ruta tras = o file:// o entre comillas/paréntesis:
         // el token no empieza por '/' y la ruta entera salía.
         let tras_igual = limpio
             .split_once('=')
             .map(|(_, resto)| resto)
             .unwrap_or(&limpio);
-        let sin_prefijo = tras_igual
-            .trim_start_matches(['(', '[', '{', '\'', '"', ':'])
+        // Recorte una vez (r193-08.9):
+        // sin file:// se recortaba el
+        // prefijo dos veces por token.
+        let recortado = tras_igual
+            .trim_start_matches(['(', '[', '{', '\'', '"', ':']);
+        let sin_prefijo = recortado
             .strip_prefix("file://")
-            .unwrap_or_else(|| {
-                tras_igual.trim_start_matches(['(', '[', '{', '\'', '"', ':'])
-            });
+            .unwrap_or(recortado);
         // Ruta relativa con carpetas tambien: «var/mobile/
         // Containers/.../prod.keys» sin barra inicial salia
         // entera. Dos barras o mas en el token es una ruta,
         // no una version ni una fraccion.
+        // Conteos y recorte una vez (r148-08.7):
+        // un token ecoado enorme se reescaneaba
+        // en cada matches()/trim_end_matches()
+        // antes de que el tope de salida cortara.
+        let barras = sin_prefijo.matches('/').count();
+        let barras_inv = sin_prefijo.matches('\\').count();
+        let sin_relleno = limpio.trim_end_matches('=');
         let ruta_relativa = !sin_prefijo.starts_with('/')
-            && sin_prefijo.matches('/').count() >= 2
+            && barras >= 2
             && sin_prefijo
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_alphanumeric() || c == '.' || c == '~');
-        if (sin_prefijo.starts_with('/')
-            && sin_prefijo.matches('/').count() > 1)
+        if (sin_prefijo.starts_with('/') && barras > 1)
             || ruta_relativa
-            || sin_prefijo.matches('\\').count() >= 2
+            || barras_inv >= 2
         {
             // El basename también saneado: a/b/<64 hex> o
             // C:\\x\\<base64> lo copiaba crudo, como ya
@@ -280,9 +383,8 @@ pub(crate) fn sanear_texto_error(texto: &str) -> String {
                     .next()
                     .unwrap_or("ruta"),
             ));
-        } else if limpio.trim_end_matches('=').len() >= 40
-            && limpio
-                .trim_end_matches('=')
+        } else if sin_relleno.len() >= 40
+            && sin_relleno
                 .chars()
                 .all(|c| {
                     c.is_ascii_alphanumeric()
@@ -373,15 +475,16 @@ pub(crate) fn sanear_texto_error(texto: &str) -> String {
         if !cola.is_empty() {
             salida.push(' ');
         }
-        if salida.len() > 2048 {
+        if salida.len() > 2048 + 4096 {
             break;
         }
     }
+    let largo = salida.len();
     // Tope total sin partir un carácter.
     while salida.len() > 2048 {
         salida.pop();
     }
-    salida.trim_end().to_string()
+    (salida.trim_end().to_string(), largo)
 }
 
 
@@ -454,7 +557,12 @@ unsafe fn texto_con_tope(
     };
     std::str::from_utf8(crudo)
         .map(str::to_string)
-        .map_err(|e| PnkError::new("argumento", format!("{nombre} no es texto UTF-8 válido: {e}")))
+        .map_err(|_| {
+            PnkError::new(
+                "argumento",
+                format!("{nombre} no es texto UTF-8 válido"),
+            )
+        })
 }
 
 /// Copia un documento de confianza opcional (NULL = ausente), con el mismo
@@ -502,9 +610,16 @@ pub extern "C" fn pnk_caracteristicas() -> *mut c_char {
 /// Como [`texto`]: `ruta_pnk` es NULL o UTF-8 terminado en NUL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnk_verificar(ruta_pnk: *const c_char) -> *mut c_char {
-    json_call(|| {
-        let ruta = unsafe { texto(ruta_pnk, "ruta_pnk")? };
-        verificar_kit(Path::new(&ruta))
+    // Lectura del cerrojo de confianza (r108-08.12):
+    // también cuando entra el packer por ctypes, sin
+    // pasar por el cerrojo de Swift, espera a que acabe
+    // la sección de sincronizar en vez de juzgar el
+    // tier con la confianza a medias.
+    trust::con_cerrojo_lectura(|| {
+        json_call(|| {
+            let ruta = unsafe { texto(ruta_pnk, "ruta_pnk")? };
+            verificar_kit(Path::new(&ruta))
+        })
     })
 }
 
@@ -521,14 +636,16 @@ pub unsafe extern "C" fn pnk_instalar(
     directorio_destino: *const c_char,
     permitir_sin_firmar: c_int,
 ) -> *mut c_char {
-    json_call(|| {
-        let ruta = unsafe { texto(ruta_pnk, "ruta_pnk")? };
-        let destino = unsafe { texto(directorio_destino, "directorio_destino")? };
-        instalar_kit(
-            Path::new(&ruta),
-            Path::new(&destino),
-            permitir_sin_firmar != 0,
-        )
+    trust::con_cerrojo_lectura(|| {
+        json_call(|| {
+            let ruta = unsafe { texto(ruta_pnk, "ruta_pnk")? };
+            let destino = unsafe { texto(directorio_destino, "directorio_destino")? };
+            instalar_kit(
+                Path::new(&ruta),
+                Path::new(&destino),
+                permitir_sin_firmar != 0,
+            )
+        })
     })
 }
 
@@ -558,10 +675,12 @@ pub unsafe extern "C" fn pnk_diferencia(
     ruta_pnk: *const c_char,
     directorio_pack_actual: *const c_char,
 ) -> *mut c_char {
-    json_call(|| {
-        let ruta = unsafe { texto(ruta_pnk, "ruta_pnk")? };
-        let actual = unsafe { texto(directorio_pack_actual, "directorio_pack_actual")? };
-        diferencia_kit(Path::new(&ruta), Path::new(&actual))
+    trust::con_cerrojo_lectura(|| {
+        json_call(|| {
+            let ruta = unsafe { texto(ruta_pnk, "ruta_pnk")? };
+            let actual = unsafe { texto(directorio_pack_actual, "directorio_pack_actual")? };
+            diferencia_kit(Path::new(&ruta), Path::new(&actual))
+        })
     })
 }
 
@@ -600,25 +719,27 @@ pub unsafe extern "C" fn pnk_fijar_confianza(
     min_serial_delegaciones: c_longlong,
     min_serial_revocaciones: c_longlong,
 ) -> *mut c_char {
-    json_call(|| {
-        let root = unsafe { documento(claves_raiz, claves_raiz_len, "claves_raiz")? };
-        let del = unsafe { documento(delegaciones, delegaciones_len, "delegaciones")? };
-        let rev = unsafe { documento(revocaciones, revocaciones_len, "revocaciones")? };
-        // Un serial negativo no es 0: recortarlo desactivaba la
-        // protección anti-rollback sin decir nada.
-        if min_serial_delegaciones < 0 || min_serial_revocaciones < 0 {
-            return Err(PnkError::new(
-                "argumento",
-                "el serial mínimo de confianza no puede ser negativo",
-            ));
-        }
-        trust::set_trust(
-            root.as_deref(),
-            del.as_deref(),
-            rev.as_deref(),
-            min_serial_delegaciones as u64,
-            min_serial_revocaciones as u64,
-        )
+    trust::con_cerrojo_escritura(|| {
+        json_call(|| {
+            let root = unsafe { documento(claves_raiz, claves_raiz_len, "claves_raiz")? };
+            let del = unsafe { documento(delegaciones, delegaciones_len, "delegaciones")? };
+            let rev = unsafe { documento(revocaciones, revocaciones_len, "revocaciones")? };
+            // Un serial negativo no es 0: recortarlo desactivaba la
+            // protección anti-rollback sin decir nada.
+            if min_serial_delegaciones < 0 || min_serial_revocaciones < 0 {
+                return Err(PnkError::new(
+                    "argumento",
+                    "el serial mínimo de confianza no puede ser negativo",
+                ));
+            }
+            trust::set_trust(
+                root.as_deref(),
+                del.as_deref(),
+                rev.as_deref(),
+                min_serial_delegaciones as u64,
+                min_serial_revocaciones as u64,
+            )
+        })
     })
 }
 
@@ -635,15 +756,87 @@ pub unsafe extern "C" fn pnk_verificar_feed(
     clave_publica_hex: *const c_char,
     instalados_json: *const c_char,
 ) -> *mut c_char {
-    json_call(|| {
-        let feed = unsafe { texto_con_tope(feed_json, "feed_json", 16 << 20)? };
-        let sig = unsafe { texto(firma_hex, "firma_hex")? };
-        let pubkey = unsafe { texto(clave_publica_hex, "clave_publica_hex")? };
-        let installed = unsafe { texto_con_tope(instalados_json, "instalados_json", 4 << 20)? };
-        Ok(verify_and_filter_feed_trusted(
-            &feed, &sig, &pubkey, &installed,
-        ))
+    trust::con_cerrojo_lectura(|| {
+        json_call(|| {
+            let feed = unsafe { texto_con_tope(feed_json, "feed_json", 16 << 20)? };
+            let sig = unsafe { texto(firma_hex, "firma_hex")? };
+            let pubkey = unsafe { texto(clave_publica_hex, "clave_publica_hex")? };
+            let installed = unsafe { texto_con_tope(instalados_json, "instalados_json", 4 << 20)? };
+            Ok(verify_and_filter_feed_trusted(
+                &feed, &sig, &pubkey, &installed,
+            ))
+        })
     })
+}
+
+/// Verifica el feed contra una confianza candidata sin
+/// activarla (r108-08.11): los documentos se juzgan contra
+/// los suelos y lo ya aceptado, pero la confianza vigente
+/// no se toca; solo si el feed pasa, el llamador la activa
+/// con `pnk_fijar_confianza`. Documentos rechazados salen
+/// con `code: "confianza_rechazada"`. No descarga nada.
+///
+/// # Safety
+/// Como [`texto`] para los textos y [`documento`] para los
+/// tres documentos.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnk_verificar_feed_con_confianza(
+    feed_json: *const c_char,
+    firma_hex: *const c_char,
+    instalados_json: *const c_char,
+    claves_raiz: *const u8,
+    claves_raiz_len: usize,
+    delegaciones: *const u8,
+    delegaciones_len: usize,
+    revocaciones: *const u8,
+    revocaciones_len: usize,
+    min_serial_delegaciones: c_longlong,
+    min_serial_revocaciones: c_longlong,
+) -> *mut c_char {
+    trust::con_cerrojo_escritura(|| {
+        json_call(|| {
+            let feed = unsafe { texto_con_tope(feed_json, "feed_json", 16 << 20)? };
+            let sig = unsafe { texto(firma_hex, "firma_hex")? };
+            let installed = unsafe { texto_con_tope(instalados_json, "instalados_json", 4 << 20)? };
+            let root = unsafe { documento(claves_raiz, claves_raiz_len, "claves_raiz")? };
+            let del = unsafe { documento(delegaciones, delegaciones_len, "delegaciones")? };
+            let rev = unsafe { documento(revocaciones, revocaciones_len, "revocaciones")? };
+            if min_serial_delegaciones < 0 || min_serial_revocaciones < 0 {
+                return Err(PnkError::new(
+                    "argumento",
+                    "el serial mínimo de confianza no puede ser negativo",
+                ));
+            }
+            Ok(verify_and_filter_feed_with_trust(
+                &feed,
+                &sig,
+                &installed,
+                root.as_deref(),
+                del.as_deref(),
+                rev.as_deref(),
+                min_serial_delegaciones as u64,
+                min_serial_revocaciones as u64,
+            ))
+        })
+    })
+}
+
+/// Toma el cerrojo de la transacción de confianza en
+/// escritura para una sección entera (r108-08.12): quien
+/// aplica/juzga/guardar en secuencia desde Swift lo
+/// mantiene y ningún juicio suelto —el packer por ctypes
+/// incluido— entra a mitad. Recursivo por hilo; cada
+/// tomar pide su `pnk_soltar_cerrojo_confianza` en el
+/// mismo hilo.
+#[unsafe(no_mangle)]
+pub extern "C" fn pnk_tomar_cerrojo_confianza() {
+    trust::tomar_cerrojo_confianza();
+}
+
+/// Suelta una toma de `pnk_tomar_cerrojo_confianza`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pnk_soltar_cerrojo_confianza() {
+    trust::soltar_cerrojo_confianza();
 }
 
 /// `PnkNative.nativeGpu`, adaptado: la GPU Apple y Metal, sin driver de

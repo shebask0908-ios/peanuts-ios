@@ -10,6 +10,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <optional>
+#include <array> // r129 (05-3): direct, not via transitive headers
+#include <stddef.h> // r129 (05-3): direct, not via transitive headers
+#include <string> // r129 (05-3): direct, not via transitive headers
+#include <utility> // r129 (05-3): direct, not via transitive headers
+#include <vector> // r151 (05-4): direct, not via transitive headers
 
 #include "core/mods/mod_runtime_shared.h"
 #include "core/mods/mod_ui.h"
@@ -57,14 +62,78 @@ ScrollMetrics MeasureScroll(const Page& page, const ScrollRegion& region,
     m.cols = std::max(1, region.cols);
     m.row_h = region.row_h;
     s64 template_count = 0;
+    // r151 (05-4): this scanned every widget three times (rows,
+    // auto_w document, x extent), and PublishScroll measures
+    // every region every tick: 1024 regions x 8192 widgets x 3
+    // scroll-id compares a tick. One pass collects all three;
+    // the auto_w candidates are judged after, as before, when
+    // the region declares no row height. The regions x widgets
+    // product itself remains (partial, declared): the header
+    // that could carry a per-page index is outside this tree.
+    const auto declared = [&snapshot](s32 constant, const std::string& bind) -> std::optional<s64> {
+        if (!bind.empty()) {
+            if (const auto v = SnapshotNumber(snapshot, bind)) {
+                return std::max<s64>(0, RoundedSaturating(*v));
+            }
+        }
+        if (constant > 0) {
+            return constant;
+        }
+        return std::nullopt;
+    };
+    const std::optional<s64> declared_w =
+        (region.axes & ScrollRegion::AxisX) != 0
+            ? declared(region.content_w, region.content_w_bind)
+            : std::nullopt;
+    const bool want_x = (region.axes & ScrollRegion::AxisX) != 0 && !declared_w.has_value();
+    // r170 (05-8): con alto declarado, el contenido auto_w se
+    // medía entero (copia del widget y medida de texto por
+    // candidato, región y tick) para sobrescribirlo después.
+    const std::optional<s64> declared_h =
+        declared(region.content_h, region.content_h_bind);
+    // r183 (05-4): el conteo del candidato auto_w ya se
+    // calculó en la pasada principal; guardarlo evita
+    // re-hashear su bind al medirlo.
+    std::vector<std::pair<const Widget*, s64>> auto_candidates;
+    s64 x_extent = m.content_w;
     for (const auto& w : page.widgets) {
-        if (w.repeat <= 0 || w.scroll != region.id) {
+        if (w.scroll != region.id) {
             continue;
         }
-        if (m.row_h <= 0) {
-            m.row_h = RepeatRowPitch(w);
+        s64 repeat_n = 0;
+        if (w.repeat > 0) {
+            if (m.row_h <= 0) {
+                m.row_h = RepeatRowPitch(w);
+            }
+            // r167 (05-2): RepeatElementCount (hash del
+            // bind en el snapshot) se pagaba dos veces
+            // por widget con want_x, por región y tick;
+            // una vez, mismo conteo.
+            const s64 n = RepeatElementCount(w, snapshot);
+            repeat_n = n; // r183 (05-4)
+            template_count = std::max(template_count, n);
+            if (want_x && (w.scroll_follow & ScrollRegion::AxisX) != 0) {
+                const s64 across = w.repeat_cols > 0 ? std::min<s64>(n, w.repeat_cols)
+                                   : (w.repeat_dy == 0 && w.repeat_dx != 0 ? n : 1);
+                const s64 span = across > 0
+                                     ? static_cast<s64>(std::min<__int128>(
+                                           static_cast<__int128>(across - 1) *
+                                                   std::abs(static_cast<s64>(w.repeat_dx)) +
+                                               w.rect[2],
+                                           static_cast<__int128>(4'000'000'000'000LL)))
+                                     : 0;
+                x_extent = std::max<s64>(
+                    x_extent, static_cast<s64>(w.rect[0]) - region.rect[0] + span);
+            }
         }
-        template_count = std::max(template_count, RepeatElementCount(w, snapshot));
+        // r191 (05-10): candidatos con conteo != 1 se
+        // guardaban (vector que crece por region y tick)
+        // para saltarlos al medir; solo entra el que se
+        // mide, mismo content_h.
+        if (region.row_h <= 0 && !declared_h.has_value() && w.repeat == 1 && w.auto_w &&
+            repeat_n == 1) {
+            auto_candidates.emplace_back(&w, repeat_n);
+        }
     }
     // r85: count_bind is snapshot data; INT64_MAX overflowed rows/content_h
     // (signed UB) and wrapped the content height negative. Cap the count far
@@ -80,10 +149,10 @@ ScrollMetrics MeasureScroll(const Page& page, const ScrollRegion& region,
     // A single wrapped auto_w label is a document, with its real native-font height.
     // Reuse the same measuring scope as rendering/hit tests; fixed-pitch lists keep
     // their existing metrics. This avoids either truncating text or blank scroll tails.
-    if (region.row_h <= 0) {
-        for (const auto& w : page.widgets) {
-            if (w.scroll != region.id || w.repeat != 1 || !w.auto_w ||
-                RepeatElementCount(w, snapshot) != 1) {
+    if (region.row_h <= 0 && !declared_h.has_value()) {
+        for (const auto& [candidate, candidate_n] : auto_candidates) {
+            const Widget& w = *candidate;
+            if (candidate_n != 1) { // r183 (05-4)
                 continue;
             }
             Widget measured = w;
@@ -98,43 +167,12 @@ ScrollMetrics MeasureScroll(const Page& page, const ScrollRegion& region,
     // Two-axis regions: a declared extent replaces the computed one on that axis, so a single
     // pane picture (or a table wider than its rect) scrolls over its whole size. Without one, the
     // x extent is what the templates span: each template's offset in the rect plus its columns.
-    const auto declared = [&snapshot](s32 constant, const std::string& bind) -> std::optional<s64> {
-        if (!bind.empty()) {
-            if (const auto v = SnapshotNumber(snapshot, bind)) {
-                return std::max<s64>(0, RoundedSaturating(*v));
-            }
-        }
-        if (constant > 0) {
-            return constant;
-        }
-        return std::nullopt;
-    };
-    if (const auto h = declared(region.content_h, region.content_h_bind)) {
-        m.content_h = *h;
+    if (declared_h.has_value()) {
+        m.content_h = *declared_h;
     }
     if ((region.axes & ScrollRegion::AxisX) != 0) {
-        if (const auto w = declared(region.content_w, region.content_w_bind)) {
-            m.content_w = *w;
-        } else {
-            for (const auto& w : page.widgets) {
-                if (w.repeat <= 0 || w.scroll != region.id ||
-                    (w.scroll_follow & ScrollRegion::AxisX) == 0) {
-                    continue;
-                }
-                const s64 n = RepeatElementCount(w, snapshot);
-                const s64 across = w.repeat_cols > 0 ? std::min<s64>(n, w.repeat_cols)
-                                   : (w.repeat_dy == 0 && w.repeat_dx != 0 ? n : 1);
-                const s64 span = across > 0
-                                     ? static_cast<s64>(std::min<__int128>(
-                                           static_cast<__int128>(across - 1) *
-                                                   std::abs(static_cast<s64>(w.repeat_dx)) +
-                                               w.rect[2],
-                                           static_cast<__int128>(4'000'000'000'000LL)))
-                                     : 0;
-                m.content_w = std::max<s64>(
-                    m.content_w, static_cast<s64>(w.rect[0]) - region.rect[0] + span);
-            }
-        }
+        // r151 (05-4): the x extent was collected in the one pass.
+        m.content_w = declared_w.has_value() ? *declared_w : x_extent;
         m.max_offset_x = static_cast<s32>(
             std::clamp<s64>(m.content_w - std::max(0, region.rect[2]), 0, 1'000'000));
     }
@@ -149,6 +187,13 @@ ScrollMetrics MeasureScroll(const Page& page, const ScrollRegion& region,
 
 float FollowOffset(const ScrollMetrics& m, s32 view_h, s64 index, float offset) {
     const float max_offset = static_cast<float>(std::max(0, m.max_offset));
+    // r122 (05-7): std::clamp passes NaN through, so a NaN
+    // offset stayed NaN here and in PublishScroll (neither
+    // end branch fires, the follow comparison is false) --
+    // the list never scrolled again. Non-finite is the top.
+    if (!std::isfinite(offset)) {
+        offset = 0.0f;
+    }
     offset = std::clamp(offset, 0.0f, max_offset);
     if (index < 0 || m.row_h <= 0) {
         return offset;
@@ -168,7 +213,12 @@ float FollowOffset(const ScrollMetrics& m, s32 view_h, s64 index, float offset) 
 }
 
 s32 ScrollOffset(const ScrollRegion& region, const StateSnapshot& snapshot) {
-    const s64 v = snapshot.GetInt(ScrollOffsetKey(region.id));
+    // r175 (05-3): la clave se construia (asignacion + copia del
+    // id sin cota) por region y render; buffer reutilizado.
+    thread_local std::string key;
+    key.assign("@scroll:");
+    key += region.id;
+    const s64 v = snapshot.GetInt(key);
     return static_cast<s32>(std::clamp<s64>(v, 0, 1'000'000));
 }
 
@@ -176,7 +226,10 @@ s32 ScrollOffsetX(const ScrollRegion& region, const StateSnapshot& snapshot) {
     if ((region.axes & ScrollRegion::AxisX) == 0) {
         return 0;
     }
-    const s64 v = snapshot.GetInt(ScrollOffsetXKey(region.id));
+    thread_local std::string key;
+    key.assign("@scroll_x:");
+    key += region.id;
+    const s64 v = snapshot.GetInt(key);
     return static_cast<s32>(std::clamp<s64>(v, 0, 1'000'000));
 }
 
@@ -242,11 +295,18 @@ std::array<s32, 4> ScrollBarThumb(const ScrollRegion& region, const ScrollMetric
     const s32 track = region.rect[3];
     const s32 thumb = std::clamp(static_cast<s32>(static_cast<s64>(track) * track / m.content_h),
                                  std::min(track, 24), track);
-    const s32 y =
-        region.rect[1] + static_cast<s32>(static_cast<s64>(track - thumb) *
-                                          std::clamp(offset, 0, m.max_offset) / m.max_offset);
+    const s32 y = static_cast<s32>(std::clamp<s64>(
+        static_cast<s64>(region.rect[1]) +
+            static_cast<s64>(track - thumb) *
+                std::clamp(offset, 0, m.max_offset) / m.max_offset,
+        -1'000'000'000LL, 1'000'000'000LL));
     const s32 bw = std::max(1, region.bar_w);
-    return {region.rect[0] + region.rect[2] - bw, y, bw, thumb};
+    // r112 (05-6): rect extremes overflowed s32 here (and in
+    // the x thumb below) before the draw could clip them.
+    const s32 x = static_cast<s32>(std::clamp<s64>(
+        static_cast<s64>(region.rect[0]) + region.rect[2] - bw,
+        -1'000'000'000LL, 1'000'000'000LL));
+    return {x, y, bw, thumb};
 }
 
 std::array<s32, 4> ScrollBarThumbX(const ScrollRegion& region, const ScrollMetrics& m,
@@ -257,11 +317,16 @@ std::array<s32, 4> ScrollBarThumbX(const ScrollRegion& region, const ScrollMetri
     const s32 track = region.rect[2];
     const s32 thumb = std::clamp(static_cast<s32>(static_cast<s64>(track) * track / m.content_w),
                                  std::min(track, 24), track);
-    const s32 x = region.rect[0] +
-                  static_cast<s32>(static_cast<s64>(track - thumb) *
-                                   std::clamp(offset_x, 0, m.max_offset_x) / m.max_offset_x);
+    const s32 x = static_cast<s32>(std::clamp<s64>(
+        static_cast<s64>(region.rect[0]) +
+            static_cast<s64>(track - thumb) *
+                std::clamp(offset_x, 0, m.max_offset_x) / m.max_offset_x,
+        -1'000'000'000LL, 1'000'000'000LL));
     const s32 bw = std::max(1, region.bar_w);
-    return {x, region.rect[1] + region.rect[3] - bw, thumb, bw};
+    const s32 y = static_cast<s32>(std::clamp<s64>(
+        static_cast<s64>(region.rect[1]) + region.rect[3] - bw,
+        -1'000'000'000LL, 1'000'000'000LL));
+    return {x, y, thumb, bw};
 }
 
 const ScrollMetrics& ScrollMemo::Get(const Page& page, const ScrollRegion& region,

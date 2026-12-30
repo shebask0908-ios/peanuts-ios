@@ -19,10 +19,13 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h> /* r213 (06-3): size_t/NULL abajo, no de rebote por nx_internal.h */
+#include <stdint.h> /* r213 (06-3): uint8_t/uint64_t/UINT64_MAX abajo */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h> /* r213 (06-3): off_t/ssize_t abajo */
 #include <sys/statvfs.h>   // r85: free-space check before unpacking a solid body
 #include <unistd.h>
 

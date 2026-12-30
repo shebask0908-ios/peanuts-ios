@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <chrono> // r126 (05-8): std::chrono below
 #include <cstring>
+#include <memory> // r126 (05-8): std::unique_ptr/shared_ptr/weak_ptr below
+#include <mutex> // r126 (05-8): std::scoped_lock below
 #include <utility>
+#include <stddef.h> // r131 (05-7): size_t below, not via transitive headers
 
 #include "common/logging.h"
 #include "core/mods/mod_texture_readback.h"
@@ -126,13 +130,16 @@ u64 TextureReadbackBroker::Request(const EdenDsmodTextureRequest* request, s32* 
     } catch (...) {
         LOG_ERROR(Core, "DSMod texture readback: the renderer threw while queueing");
     }
+    // r112 (05-9): only successful submits counted, so a
+    // backend refusing (or throwing) could be hammered at
+    // any rate through Request. Attempts count.
+    accepted.push_back(now);
     if (!submitted) {
         std::scoped_lock lock{state->mutex};
         state->tickets.erase(ticket);
         out = EDEN_DSMOD_TEXTURE_UNSUPPORTED;
         return 0;
     }
-    accepted.push_back(now);
     out = EDEN_DSMOD_TEXTURE_PENDING;
     return ticket;
 }
@@ -203,10 +210,28 @@ s32 TextureReadbackBroker::Poll(u64 ticket, void* output, size_t output_size,
         }
         return fill(EDEN_DSMOD_TEXTURE_INVALID); // the ticket stays: poll again with room
     }
-    std::memcpy(output, pixels.data(), pixels.size());
-    const s32 result = fill(EDEN_DSMOD_TEXTURE_READY);
+    // r190 (05-10): la copia (hasta el tope de bytes del
+    // readback) iba bajo el cerrojo de estado, bloqueando
+    // la complecion de la GPU y los demas tickets. El
+    // resultado sale del mapa y se copia ya sin cerrojo;
+    // mismos bytes e info.
+    auto listo = std::move(entry.result);
+    const auto formato = entry.format;
     state->tickets.erase(it);
-    return result;
+    lock.unlock();
+    std::memcpy(output, listo.pixels.data(), listo.pixels.size());
+    if (info) {
+        *info = {.struct_size = sizeof(EdenDsmodTextureInfo),
+                 .status = EDEN_DSMOD_TEXTURE_READY,
+                 .gpu_address = listo.gpu_addr,
+                 .width = listo.width,
+                 .height = listo.height,
+                 .format = formato,
+                 .candidates = listo.candidates,
+                 .generation = listo.generation,
+                 .size = listo.pixels.size()};
+    }
+    return EDEN_DSMOD_TEXTURE_READY;
 }
 
 void TextureReadbackBroker::Cancel(u64 ticket) {

@@ -9,6 +9,8 @@
 // Accepted and rejected inputs, the returned length and the first `returned` bytes of dst are those of the plain decoder this replaces
 // (tests/nx_selftest.h keeps it as the reference); bytes of dst after the returned length may have been written.
 #include "nx_internal.h"
+#include <stddef.h>   /* r212 (06-8): size_t abajo, no de rebote por nx_internal.h */
+#include <stdint.h>   /* r212 (06-8): uint8_t/uintptr_t/INT64_MAX/UINTPTR_MAX abajo */
 #include <string.h>
 
 #define COPY16(d, s) memcpy((d), (s), 16)   // a fixed size: the compiler makes it one unaligned load and store

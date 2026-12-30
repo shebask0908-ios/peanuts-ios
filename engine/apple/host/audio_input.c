@@ -21,12 +21,29 @@ struct dm_audio_input_stream {
     _Atomic uint32_t pre_peak, post_peak;
     _Atomic uint64_t last_report_ns;
     _Atomic int state;
+    _Atomic int closing;   /* r115 (04-7): close lo reclama; ningun lector nuevo entra */
+    _Atomic unsigned refs; /* r115 (04-7): lectores/purge en vuelo que close espera */
     pthread_mutex_t read_lock;   // r94: serialises readers and purge (below)
     _Atomic(dm_audio_input_notify_fn) notify;
     void *notify_ctx;
 };
 
 static _Atomic(dm_audio_input_stream *) input_streams[INPUT_MAX];
+/* r115 (04-7): registro de streams vivos (tambien muted) bajo
+ * input_lock. Un lector reclama por igualdad de puntero sin
+ * desreferenciar s: si close ya lo libero, no esta en el registro y
+ * no se toca; si esta, refs impide liberarlo hasta que salga. */
+static dm_audio_input_stream *input_all[INPUT_MAX + INPUT_MUTED_MAX];
+static int input_all_n;
+static int input_register_locked(dm_audio_input_stream *s) {
+    if (input_all_n >= INPUT_MAX + INPUT_MUTED_MAX) return -1;
+    input_all[input_all_n++] = s;
+    return 0;
+}
+static void input_unregister_locked(dm_audio_input_stream *s) {
+    for (int i = 0; i < input_all_n; i++)
+        if (input_all[i] == s) { input_all[i] = input_all[--input_all_n]; return; }
+}
 static _Atomic uint32_t input_writers;
 static _Atomic int input_ready;
 static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -49,10 +66,38 @@ static float bits_float(uint32_t u) { float f; memcpy(&f, &u, sizeof f); return 
 
 static float input_user_gain(void) {
     const char *text = getenv("DM_MIC_GAIN");
+    /* r227 (04-7): sin recorte de env.txt (" 2"/"2\r\n" caian a 1.0 en
+     * rojo) y strtof escaneaba un env enorme de espacios/digitos. */
+    if (text && strnlen(text, 257) > 256) text = "largo";
+    if (text) { while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') text++; }
     if (!text || !*text) return 1.0f;
     char *end = NULL;
     float gain = strtof(text, &end);
-    return end != text && !*end && isfinite(gain) && gain >= 1.0f && gain <= 8.0f ? gain : 1.0f;
+    while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+    if (end != text && !*end && isfinite(gain) && gain >= 1.0f && gain <= 8.0f) return gain;
+    /* r124 (04-8): basura o fuera de 1..8 caia a 1.0 en silencio en
+     * cada open. Una vez en rojo, sin el valor entero. */
+    static _Atomic int said;
+    if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+        fprintf(stderr, "[dm] [RED] DM_MIC_GAIN: want 1..8; gain 1.0\n");
+    return 1.0f;
+}
+/* r124 (04-8): DM_MIC solo encendia con "1" exacto y "true"/basura
+ * apagaba el microfono en silencio. Bool exacto; basura en rojo una
+ * vez y apagado (el defecto). */
+static int input_mic_on(void) {
+    const char *e = getenv("DM_MIC");
+    if (e && strnlen(e, 257) > 256) e = "largo";   /* r227 (04-7): idem, y " 1"/"1\r\n" apagaba el microfono en rojo */
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+    size_t en = e ? strlen(e) : 0;
+    while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+    if (!en) return 0;
+    if ((en == 1 && e[0] == '1') || (en == 4 && !strncmp(e, "true", 4)) || (en == 2 && !strncmp(e, "on", 2))) return 1;
+    if ((en == 1 && e[0] == '0') || (en == 5 && !strncmp(e, "false", 5)) || (en == 3 && !strncmp(e, "off", 3))) return 0;
+    static _Atomic int said;
+    if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+        fprintf(stderr, "[dm] [RED] DM_MIC: not a boolean (want 1/true/on or 0/false/off); microphone off\n");
+    return 0;
 }
 
 static uint64_t monotonic_ns(void) {
@@ -94,8 +139,7 @@ static float dbfs(uint32_t peak, uint64_t squares, uint64_t samples, int rms) {
 }
 
 int dm_audio_input_available(void) {
-    const char *enabled = getenv("DM_MIC");
-    return enabled && !strcmp(enabled, "1") && dm_audio_input_platform_device_available();
+    return input_mic_on() && dm_audio_input_platform_device_available();   /* r124 (04-8) */
 }
 
 void dm_audio_input_device_name(char out[DM_AUDIO_INPUT_NAME_SIZE]) {
@@ -124,7 +168,17 @@ static dm_audio_input_stream *input_open(int format, int channels, int rate, int
         atomic_init(&s->gain_bits, float_bits(1.0f));
         atomic_init(&s->user_gain_bits, float_bits(input_user_gain()));
         atomic_init(&s->state, INPUT_STOPPED); pthread_mutex_init(&s->read_lock, NULL);   // r94
+        atomic_init(&s->closing, 0); atomic_init(&s->refs, 0);   /* r115 (04-7) */
         atomic_init(&s->notify, NULL);
+        pthread_mutex_lock(&input_lock);
+        if (input_register_locked(s)) {
+            input_muted_n--;
+            pthread_mutex_unlock(&input_lock);
+            pthread_mutex_destroy(&s->read_lock);
+            free(s);
+            return NULL;
+        }
+        pthread_mutex_unlock(&input_lock);
         return s;
     }
 
@@ -153,7 +207,14 @@ static dm_audio_input_stream *input_open(int format, int channels, int rate, int
     atomic_init(&s->pre_squares, 0); atomic_init(&s->post_squares, 0); atomic_init(&s->level_samples, 0);
     atomic_init(&s->pre_peak, 0); atomic_init(&s->post_peak, 0); atomic_init(&s->last_report_ns, 0);
     atomic_init(&s->state, INPUT_STOPPED); pthread_mutex_init(&s->read_lock, NULL);   // r94
+    atomic_init(&s->closing, 0); atomic_init(&s->refs, 0);   /* r115 (04-7) */
     atomic_init(&s->notify, NULL);
+    if (input_register_locked(s)) {   /* r115 (04-7): sin registro no hay reclamo seguro */
+        pthread_mutex_destroy(&s->read_lock);
+        free(s->samples); free(s);
+        pthread_mutex_unlock(&input_lock);
+        return NULL;
+    }
     atomic_store_explicit(&input_streams[free_slot], s, memory_order_seq_cst);
     pthread_mutex_unlock(&input_lock);
     return s;
@@ -186,8 +247,7 @@ void dm_audio_input_route_changed(void) {
     pthread_mutex_lock(&input_lock);
     if (input_started_count && dm_audio_input_platform_route_changed()) input_start_capture_locked();
     pthread_mutex_unlock(&input_lock);
-    const char *enabled = getenv("DM_MIC");
-    if (enabled && !strcmp(enabled, "1")) dm_audio_input_device_changed();
+    if (input_mic_on()) dm_audio_input_device_changed();   /* r124 (04-8) */
 }
 
 static void input_stop_locked(dm_audio_input_stream *s) {
@@ -197,39 +257,71 @@ static void input_stop_locked(dm_audio_input_stream *s) {
     if (!--input_started_count) input_close_capture_locked();
 }
 
+/* r115 (04-7): reclamar un stream para leer/purgar. Solo se compara
+ * el puntero contra el registro bajo input_lock (sin desreferenciar
+ * un s que close ya pudo liberar); reclamado, refs mantiene vivo el
+ * objeto y su read_lock hasta input_release. */
+static int input_claim(dm_audio_input_stream *s) {
+    if (!s) return 0;
+    pthread_mutex_lock(&input_lock);
+    int ok = 0;
+    for (int i = 0; i < input_all_n; i++)
+        if (input_all[i] == s && !atomic_load_explicit(&s->closing, memory_order_relaxed)) {
+            atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
+            ok = 1;
+            break;
+        }
+    pthread_mutex_unlock(&input_lock);
+    return ok;
+}
+static void input_release(dm_audio_input_stream *s) {
+    atomic_fetch_sub_explicit(&s->refs, 1, memory_order_release);
+}
+
 void dm_audio_input_close(dm_audio_input_stream *s) {
     if (!s) return;
     pthread_mutex_lock(&input_lock);
+    /* r115 (04-7): reclamar el stream y sacarlo del registro antes de
+     * liberar nada: ningun lector/purge nuevo entra, y los que ya
+     * estan dentro se esperan abajo. Antes close solo esperaba a los
+     * escritores del callback y destruia read_lock/free(samples) con
+     * un lector copiando dentro (use-after-free; en muted ni espera). */
+    int live = 0;
+    for (int i = 0; i < input_all_n; i++) if (input_all[i] == s) live = 1;
+    if (!live) { pthread_mutex_unlock(&input_lock); return; }   // ya cerrado: no tocar memoria liberada
+    atomic_store_explicit(&s->closing, 1, memory_order_release);
+    input_unregister_locked(s);
     input_stop_locked(s);
-    if (s->muted) {
-        if (input_muted_n > 0) input_muted_n--;
-        pthread_mutex_unlock(&input_lock);
-        pthread_mutex_destroy(&s->read_lock);
-        free(s);
-        return;
-    }
-    for (int i = 0; i < INPUT_MAX; i++) {
-        if (atomic_load_explicit(&input_streams[i], memory_order_relaxed) == s) {
-            atomic_store_explicit(&input_streams[i], NULL, memory_order_seq_cst);
-            break;
+    int muted = s->muted;
+    if (muted && input_muted_n > 0) input_muted_n--;
+    if (!muted)
+        for (int i = 0; i < INPUT_MAX; i++) {
+            if (atomic_load_explicit(&input_streams[i], memory_order_relaxed) == s) {
+                atomic_store_explicit(&input_streams[i], NULL, memory_order_seq_cst);
+                break;
+            }
         }
-    }
     pthread_mutex_unlock(&input_lock);
 
     // A callback that has sampled the old slot must finish. A callback entering after the
     // count is observed at zero can only see the cleared slot (the writer-count and slot atomics are seq_cst).
-    while (atomic_load_explicit(&input_writers, memory_order_seq_cst)) sched_yield();
+    if (!muted) while (atomic_load_explicit(&input_writers, memory_order_seq_cst)) sched_yield();
+    while (atomic_load_explicit(&s->refs, memory_order_acquire)) sched_yield();   /* r115 (04-7): lectores/purge en vuelo */
     pthread_mutex_destroy(&s->read_lock);
     free(s->samples);
     free(s);
 }
 
 int dm_audio_input_start(dm_audio_input_stream *s) {
-    if (!s) return -1;
+    /* r124 (04-4): start/stop/state/capacity/gain/set_gain/set_notify
+     * desreferenciaban s sin reclamar: tras close (que libera) era
+     * use-after-free; r115 solo reclamo read/purge. */
+    if (!input_claim(s)) return -1;
     pthread_mutex_lock(&input_lock);
     if (s->muted) {
         atomic_store_explicit(&s->state, INPUT_STARTED, memory_order_release);
         pthread_mutex_unlock(&input_lock);
+        input_release(s);   /* r124 (04-4) */
         return 0;
     }
     int was_started = atomic_load_explicit(&s->state, memory_order_relaxed) == INPUT_STARTED;
@@ -242,14 +334,16 @@ int dm_audio_input_start(dm_audio_input_stream *s) {
         else input_started_count++;
     }
     pthread_mutex_unlock(&input_lock);
+    input_release(s);   /* r124 (04-4) */
     return result;
 }
 
 void dm_audio_input_stop(dm_audio_input_stream *s) {
-    if (!s) return;
+    if (!input_claim(s)) return;   /* r124 (04-4) */
     pthread_mutex_lock(&input_lock);
     input_stop_locked(s);
     pthread_mutex_unlock(&input_lock);
+    input_release(s);
 }
 
 /* r74: head solo avanza. Un purge y un read concurrentes se pisaban:
@@ -261,23 +355,30 @@ static void head_advance(dm_audio_input_stream *s, uint32_t target) {
            !atomic_compare_exchange_weak_explicit(&s->head, &cur, target, memory_order_release, memory_order_acquire)) { }
 }
 void dm_audio_input_purge(dm_audio_input_stream *s) {
-    if (!s) return;
+    if (!input_claim(s)) return;   /* r115 (04-7) */
     /* r94: under read_lock, as dm_audio_input_read: a purge landing
      * mid-copy advanced head past the samples being copied, letting the
      * producer overwrite them before the copy finished. */
     pthread_mutex_lock(&s->read_lock);
     head_advance(s, atomic_load_explicit(&s->tail, memory_order_acquire));
     pthread_mutex_unlock(&s->read_lock);
+    input_release(s);
 }
 
 int dm_audio_input_state(const dm_audio_input_stream *s) {
-    if (!s) return INPUT_CLOSED;
+    if (!input_claim((dm_audio_input_stream *)s)) return INPUT_CLOSED;   /* r124 (04-4) */
     int state = atomic_load_explicit(&s->state, memory_order_acquire);
-    if (state == INPUT_STARTED && !s->muted && (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed())) return INPUT_STOPPED;
+    if (state == INPUT_STARTED && !s->muted && (!atomic_load_explicit(&input_ready, memory_order_acquire) || dm_audio_input_platform_failed())) state = INPUT_STOPPED;
+    input_release((dm_audio_input_stream *)s);
     return state;
 }
 
-int dm_audio_input_capacity(const dm_audio_input_stream *s) { return s ? (int)s->capacity : 0; }
+int dm_audio_input_capacity(const dm_audio_input_stream *s) {
+    if (!input_claim((dm_audio_input_stream *)s)) return 0;   /* r124 (04-4) */
+    int cap = (int)s->capacity;
+    input_release((dm_audio_input_stream *)s);
+    return cap;
+}
 
 static void input_report_if_due(dm_audio_input_stream *s) {
     uint64_t now = monotonic_ns(), last = atomic_load_explicit(&s->last_report_ns, memory_order_relaxed);
@@ -308,25 +409,33 @@ static void input_report_if_due(dm_audio_input_stream *s) {
 }
 
 int dm_audio_input_filled(const dm_audio_input_stream *s) {
-    if (!s || s->muted || dm_audio_input_state(s) != INPUT_STARTED) return 0;
-    uint32_t tail = atomic_load_explicit(&s->tail, memory_order_acquire);
-    uint32_t head = atomic_load_explicit(&s->head, memory_order_acquire);
-    uint32_t n = tail - head;
-    input_report_if_due((dm_audio_input_stream *)s);
-    return n > s->capacity ? (int)s->capacity : (int)n;
+    if (!input_claim((dm_audio_input_stream *)s)) return 0;   /* r124 (04-4) */
+    int out = 0;
+    if (!s->muted && dm_audio_input_state(s) == INPUT_STARTED) {
+        uint32_t tail = atomic_load_explicit(&s->tail, memory_order_acquire);
+        uint32_t head = atomic_load_explicit(&s->head, memory_order_acquire);
+        uint32_t n = tail - head;
+        input_report_if_due((dm_audio_input_stream *)s);
+        out = n > s->capacity ? (int)s->capacity : (int)n;
+    }
+    input_release((dm_audio_input_stream *)s);
+    return out;
 }
 
 int dm_audio_input_free(const dm_audio_input_stream *s) {
-    if (!s) return 0;
+    if (!input_claim((dm_audio_input_stream *)s)) return 0;   /* r124 (04-4) */
     int filled = dm_audio_input_filled(s);
-    return s->capacity - filled;
+    int out = (int)s->capacity - filled;
+    input_release((dm_audio_input_stream *)s);
+    return out;
 }
 
 int dm_audio_input_read(dm_audio_input_stream *s, void *dst, int frames) {
     if (!s || !dst || frames <= 0) return 0;
+    if (!input_claim(s)) return 0;   /* r115 (04-7): cerrado o cerrandose */
     if (frames > (int)s->capacity) frames = (int)s->capacity;
     memset(dst, 0, (size_t)frames * sizeof(int16_t));
-    if (s->muted || dm_audio_input_state(s) != INPUT_STARTED) return 0;
+    if (s->muted || dm_audio_input_state(s) != INPUT_STARTED) { input_release(s); return 0; }
     /* r94: two concurrent readers both copied from the same head and
      * both returned the same samples (head_advance only stopped the
      * second store, not the duplicate delivery). One reader at a time;
@@ -350,28 +459,35 @@ int dm_audio_input_read(dm_audio_input_stream *s, void *dst, int frames) {
     if (n < (uint32_t)frames) atomic_fetch_add_explicit(&s->underruns, 1, memory_order_relaxed);
     pthread_mutex_unlock(&s->read_lock);
     input_report_if_due(s);
+    input_release(s);   /* r115 (04-7) */
     return (int)n;
 }
 
 float dm_audio_input_gain(const dm_audio_input_stream *s) {
-    return s ? bits_float(atomic_load_explicit(&s->gain_bits, memory_order_relaxed)) : 1.0f;
+    if (!input_claim((dm_audio_input_stream *)s)) return 1.0f;   /* r124 (04-4) */
+    float g = bits_float(atomic_load_explicit(&s->gain_bits, memory_order_relaxed));
+    input_release((dm_audio_input_stream *)s);
+    return g;
 }
 
 void dm_audio_input_set_gain(dm_audio_input_stream *s, float gain) {
-    if (!s) return;
+    if (!input_claim(s)) return;   /* r124 (04-4) */
     if (!(gain >= 0.0f)) gain = 0.0f;
     if (gain > 8.0f) gain = 8.0f;
     atomic_store_explicit(&s->gain_bits, float_bits(gain), memory_order_relaxed);
+    input_release(s);
 }
 
 void dm_audio_input_set_notify(dm_audio_input_stream *s, dm_audio_input_notify_fn fn, void *ctx) {
-    if (!s || s->muted) return;
+    if (!input_claim(s)) return;   /* r124 (04-4) */
+    if (s->muted) { input_release(s); return; }
     /* Siempre serializar: sin notify previo, un callback en vuelo podía
      * cargar el fn nuevo con el ctx viejo (o a la inversa). */
     atomic_store_explicit(&s->notify, NULL, memory_order_seq_cst);
     while (atomic_load_explicit(&input_writers, memory_order_seq_cst)) sched_yield();
     s->notify_ctx = ctx;
     if (fn) atomic_store_explicit(&s->notify, fn, memory_order_seq_cst);
+    input_release(s);   /* r124 (04-4) */
 }
 
 static void input_push_sample(float value, dm_audio_input_stream *const *streams, input_level_window *levels) {

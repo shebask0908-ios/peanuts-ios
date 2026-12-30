@@ -10,6 +10,34 @@
 #include "hle.h"
 #include "bounded_row.h"   // r29: pack tables read in bounded rows, never getline-allocated whole
 
+/* r143 (04-2): los env de env.txt llegan con espacios/CRLF y los
+ * bool exactos de este archivo los rechazaban (o " 0" encendia lo
+ * que debia apagar), con eco crudo en el [RED]. Vista recortada:
+ * NULL si no puesto o solo espacios. */
+static const char *env_view(const char *name, size_t *len) {
+    const char *e = getenv(name);
+    if (!e) return NULL;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;   /* r152 (04-6): CRLF de cabeza, como la cola */
+    size_t n = strlen(e);
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    if (!n) return NULL;
+    if (len) *len = n;
+    return e;
+}
+static int env_es(const char *name, const char *want) {
+    size_t n; const char *e = env_view(name, &n);
+    return e && n == strlen(want) && !memcmp(e, want, n);
+}
+static int env_on(const char *name) { return env_view(name, NULL) && !env_es(name, "0"); }   // puesto y no "0" (=0 apaga, r21)
+/* r153 (04-1): las tablas del pack se abrian con fopen: un FIFO
+ * plantado como fixups/gates/nro/game/pack/xmod.tsv colgaba el
+ * arranque para siempre. Solo regular, sin bloquear. */
+static FILE *table_open(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); if (fd < 0) return NULL;
+    struct stat st; if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
+    FILE *f = fdopen(fd, "r"); if (!f) close(fd); return f;
+}
+
 module_t *g_mod;
 int g_nmod;
 int dm_mods_ready;   // set once every module is mapped and relocated (hle_fpslock.c lock_found)
@@ -126,17 +154,33 @@ static void *module_sym_linear(module_t *m, const char *name) {
 }
 // Symbol name hash table: inserted in ascending index order, not overwritten if the same name is already there ⇒ lookup results are identical, entry by entry, to a linear scan (the first defined symbol with that name).
 // Of the 91–99 ms of ① host loading, relocation + forced take-over took 77–86 ms, mainly because every by-name relocation scanned the symbol tables of two modules linearly
-static uint32_t sym_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
+/* r149 (04-5): FNV determinista sobre nombres de un modulo
+ * artesanal: nombres precalculados con los mismos bits bajos
+ * formaban un cluster y build/lookup degradaban a O(n^2). Semilla
+ * aleatoria por modulo y mezcla final. Sin memoria para la tabla
+ * se degrada al escaneo lineal que module_sym ya tenia, sin die(). */
+static uint32_t sym_hash_seed(uint32_t seed, const char *s) {
+    uint32_t h = 2166136261u ^ seed; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+    return h;
+}
+static uint32_t sym_hash(const module_t *m, const char *s) { return sym_hash_seed(m->symh_seed, s); }
+/* r207 (04-1): r149 cambio sym_hash a (modulo, nombre) y la tabla
+ * force siguio llamandola con un argumento: no compilaba. La force
+ * no tiene modulo: semilla propia, fijada en force_init. */
+static uint32_t g_fseed;
 static void build_symhash(module_t *m) {
+    m->symh = NULL; m->symh_mask = 0;
+    if (!m->symh_seed) m->symh_seed = arc4random();
     uint64_t cap = 16; while (cap < (uint64_t)m->nsym * 2) cap <<= 1;
-    if (cap > 0xffffffffULL) die("%s: too many symbols to hash", m->name);
+    if (cap > 0xffffffffULL) { LOG("[RED] %s: too many symbols to hash; linear symbol lookup", m->name); return; }
     m->symh = calloc((size_t)cap, sizeof *m->symh);
-    if (!m->symh) die("%s: symbol hash allocation", m->name);
+    if (!m->symh) { LOG("[RED] %s: no host memory for the symbol hash; linear symbol lookup", m->name); return; }
     m->symh_mask = (unsigned)cap - 1;
     for (unsigned i = 1; i < m->nsym; i++) {
         const Elf64_Sym *s = &m->symtab[i]; if (!s->st_shndx) continue;
         const char *nm = sym_name(m, s);
-        for (unsigned j = sym_hash(nm) & m->symh_mask;; j = (j + 1) & m->symh_mask) {
+        for (unsigned j = sym_hash(m, nm) & m->symh_mask;; j = (j + 1) & m->symh_mask) {
             if (!m->symh[j]) { m->symh[j] = i; break; }
             if (!strcmp(sym_name(m, &m->symtab[m->symh[j]]), nm)) break;   // The same name already exists with a smaller index: keep that one
         }
@@ -147,11 +191,11 @@ void *module_sym(module_t *m, const char *name) {
     unsigned long nq; (void)nq;
     if (!m->symh) return module_sym_linear(m, name);
     void *r = NULL;
-    for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
+    for (unsigned j = sym_hash(m, name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
         const Elf64_Sym *s = &m->symtab[m->symh[j]];
         if (!strcmp(sym_name(m, s), name)) { r = m->base + s->st_value; break; }
     }
-    static int chk = -1; if (chk < 0) { const char *e = getenv("DM_SYMCHECK"); chk = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */
+    static int chk = -1; if (chk < 0) chk = env_on("DM_SYMCHECK");   /* r21: =0 apaga; r143 (04-2): recorte env.txt */
     if (chk) { void *l = module_sym_linear(m, name); g_symchk_n++; nq = g_symchk_n;
                if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, r, l); } }
     return r;
@@ -199,10 +243,13 @@ int dm_game_imports(const char *prefix) {
 // SDK major version, from the version string the SDK's libraries keep in the sdk module's read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
 // Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no sdk module or no version string
-int dm_sdk_major(void) {
-    static int major = -1;
-    if (major >= 0) return major;
-    major = 0;
+/* r152 (04-1): major/ounce se publicaban a 0 antes de escanear:
+ * un segundo hilo durante el escaneo leia 0 (SDK desconocido / no
+ * Ounce) y nvnDeviceInitialize lo cacheaba para siempre (orden GOB
+ * y timestamps NVN2). pthread_once, como nvn2_find_switch. */
+static int g_sdk_major;
+static void sdk_major_scan(void) {
+    int major = 0;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
         const char *b = (const char *)g_mod[i].base + g_mod[i].ro_off, *e = (const char *)g_mod[i].base + g_mod[i].key_page_off;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {
@@ -210,26 +257,33 @@ int dm_sdk_major(void) {
             const char *v = p + 7;
             while (v < e && ((*v >= 'A' && *v <= 'Z') || (*v >= 'a' && *v <= 'z'))) v++;   // a variant name ("Generic") and its '_'
             if (v > p + 7 && v < e && *v == '_') v++;
-            if (v < e && *v >= '0' && *v <= '9') { major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d)", p + 7, major); break; }
+            if (v < e && *v >= '0' && *v <= '9') {   /* r121 (04-7): atoi(v) leia pasado el fin del rango ro/data si los digitos llegaban a e, y un major enorme era UB */
+                long mv = 0; const char *d = v;
+                while (d < e && *d >= '0' && *d <= '9') { mv = mv * 10 + (*d++ - '0'); if (mv > 999) { mv = 0; break; } }
+                if (!mv) continue;
+                major = (int)mv;
+                int shown = (int)(e - (p + 7)) < 20 ? (int)(e - (p + 7)) : 20;
+                LOG("sdk: NintendoSDK nnSdk-%.*s (major %d)", shown, p + 7, major); break; }
         }
     }
     if (!major) LOG("[RED] sdk: no SDK version string in the sdk module; SDK-dependent behaviour takes the newer SDKs' side");
-    return major;
+    g_sdk_major = major;
 }
+int dm_sdk_major(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sdk_major_scan); return g_sdk_major; }
 
 // Whether the sdk module was built for the Switch 2 ("Ounce"): its file system access log line names the build spec ("FS_ACCESS: { sdk_version: 20.5.19, spec: Ounce }";
 // Switch 1 SDKs say "spec: NX"). The Switch 2's NVN (NVN2) reports another API version (nvn_device.c nvn_api)
-int dm_sdk_ounce(void) {
-    static int ounce = -1;
-    if (ounce >= 0) return ounce;
-    ounce = 0;
+static int g_sdk_ounce;
+static void sdk_ounce_scan(void) {
+    int ounce = 0;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
         const char *b = (const char *)g_mod[i].base + g_mod[i].ro_off, *e = (const char *)g_mod[i].base + g_mod[i].key_page_off;
         if (memmem(b, (size_t)(e - b), "spec: Ounce", 11)) ounce = 1;
     }
     if (ounce) LOG("sdk: built for the Switch 2 (spec: Ounce)");
-    return ounce;
+    g_sdk_ounce = ounce;
 }
+int dm_sdk_ounce(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, sdk_ounce_scan); return g_sdk_ounce; }
 
 // The constants NVN2's own nvnDeviceGetInteger answers: the driver is compiled into the game's sdk, and its API and GPU code versions move with the SDK (20.5.19: API 231.30, GPU code minor 17;
 // 21.4.4: 231.39 and 20). Games check them: Splatoon Raiders requires minor >= 39 and otherwise creates no graphics system (main+0x31b86b0). The driver's switch over the items loads w0 with the
@@ -274,6 +328,7 @@ static void nvn2_find_switch(void) {
     g_nvn2_table = table; g_nvn2_cases = cases; g_nvn2_last = last; g_nvn2_found = found;
 }
 int dm_sdk_nvn2_item(unsigned item, int *out) {
+    if (!out) return 0;   /* r173 (04-6): la fuerte desreferenciaba out sin mirar (la debil de nvn_device tampoco, pero nunca escribe) */
     pthread_once(&g_nvn2_once, nvn2_find_switch);
     if (!g_nvn2_found || item > g_nvn2_last) return 0;
     const uint32_t *c = g_nvn2_cases + g_nvn2_table[item];
@@ -298,10 +353,10 @@ static void force_init(void) {
     if (!g_force_hits) die("forced takeover hits allocation");
     uint64_t cap64 = 16; while (cap64 < (uint64_t)g_nforce * 2) cap64 <<= 1;
     if (cap64 > 0xffffffffULL) die("too many forced takeover entries to hash");
-    unsigned cap = (unsigned)cap64;
+    unsigned cap = (unsigned)cap64; if (!g_fseed) g_fseed = arc4random();   /* r207 (04-1) */
     g_fidx = calloc(cap, sizeof *g_fidx); if (!g_fidx) die("forced takeover hash allocation"); g_fmask = cap - 1;
     for (unsigned i = 0; i < g_nforce; i++)   // insertion doubles as the duplicate check (a wrong list must still fail loudly, at once)
-        for (unsigned j = sym_hash(g_force[i].name) & g_fmask;; j = (j + 1) & g_fmask) {
+        for (unsigned j = sym_hash_seed(g_fseed, g_force[i].name) & g_fmask;; j = (j + 1) & g_fmask) {
             if (!g_fidx[j]) { g_fidx[j] = i + 1; break; }
             if (!strcmp(g_force[g_fidx[j] - 1].name, g_force[i].name)) die("duplicate entry in the forced takeover list: %s", g_force[i].name);
         }
@@ -314,7 +369,7 @@ static void *force_lookup(const char *name) {
     { void *pn_force_lookup(const char *); void *pn = pn_force_lookup(name); if (pn) return pn; }
 #endif
     if (!g_fmask) return NULL;
-    for (unsigned j = sym_hash(name) & g_fmask; g_fidx[j]; j = (j + 1) & g_fmask) {
+    for (unsigned j = sym_hash_seed(g_fseed, name) & g_fmask; g_fidx[j]; j = (j + 1) & g_fmask) {
         unsigned i = g_fidx[j] - 1;
         if (!strcmp(g_force[i].name, name)) {
             if (!g_force_hits[i]++ && g_flag.imports) LOG("force %s  (%s)", name, g_force[i].why);
@@ -325,7 +380,7 @@ static void *force_lookup(const char *name) {
 }
 // Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
 static void force_check(void) {
-    unsigned unused = 0; const char *se = getenv("DM_FORCE_STRICT"); int strict = se && *se && strcmp(se, "0");   /* r21: DM_FORCE_STRICT=0 no fuerza el fallo que documenta =1 */
+    unsigned unused = 0; int strict = env_on("DM_FORCE_STRICT");   /* r143 (04-2) */   /* r21: DM_FORCE_STRICT=0 no fuerza el fallo que documenta =1 */
     for (unsigned i = 0; i < g_nforce; i++)
         if (!g_force_hits[i]) { if (strict || g_flag.imports) LOG("forced takeover entry with no reference at all: %s", g_force[i].name); unused++; }
     if (unused && strict) die("forced takeover list is wrong");
@@ -335,7 +390,7 @@ static void force_check(void) {
 // Read the rewriter table header (segment boundaries, slot numbers); any row beyond the header means an old-format build output (code modified at load time), which is rejected
 static void read_layout(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.fixups.tsv", dir, m->name);
-    FILE *f = fopen(path, "r");
+    FILE *f = table_open(path)   /* r153 (04-1) */;
     if (!f) die("open %s", path);
     static const char *kn[KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
     char line[256]; size_t got; int row_bad;
@@ -358,7 +413,9 @@ static void read_layout(module_t *m, const char *dir) {
         "BUILD_ID", "TARGET_ANDROID",
     };
     unsigned seen_fields = 0;
-    while (pn_bounded_row(f, line, sizeof line, &got, &row_bad)) {
+    for (;;) { int rc = pn_bounded_row(f, line, sizeof line, &got, &row_bad);   /* r171 (04-7): -1 (error de lectura) es truthy: entraba como fila y el die decia fila larga/NUL */
+        if (rc < 0) die("%s: a fixups row could not be read", path);
+        if (!rc) break;
         char tok[160];
         /* r27: a row longer than the buffer was parsed from its
          * prefix, and a third token was ignored: a torn row could
@@ -520,22 +577,23 @@ void dm_fps_state_apply(void) {
         if (dm_fps_limit_state) dm_fps_step_fold();
         return;
     }
-    const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
-    if (t != 0 && t != 30 && t != 60) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30 or 60; using the game's own frame step", e); t = 0; }
+    const char *e = env_view("DM_FPS_TARGET", NULL);   /* r121 (04-7); r143 (04-2): recorte, sin eco crudo */
+    int t = !e ? DM_GAME_FPS_TARGET : env_es("DM_FPS_TARGET", "0") ? 0 : env_es("DM_FPS_TARGET", "30") ? 30 : env_es("DM_FPS_TARGET", "60") ? 60 : -1;
+    if (t < 0) { LOG("[RED] DM_FPS_TARGET: must be 0, 30 or 60; using the game's own frame step"); t = 0; }
     float f = (float)t; memcpy(dm_fps_state, &f, sizeof f);
     // the elapsed-time frame step on Android: DM_FPS_ELAPSED_STEP=1, which the launcher passes for a profile with fps_step_elapsed 1 (a game whose rewritten
     // clock counts elapsed time). The state page exists only for the main build its frame step names (the profile's patches.tsv step_* rows), so the step stays gated by that build
-    const char *es = getenv("DM_FPS_ELAPSED_STEP");
-    if (PLAT_ANDROID && t && es && !strcmp(es, "1")) {
+    if (PLAT_ANDROID && t && env_es("DM_FPS_ELAPSED_STEP", "1")) {   /* r143 (04-2) */
         __atomic_store_n((uint32_t *)(dm_fps_state + 0x3c), 1, __ATOMIC_RELAXED);
     }
     // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880): 1.0 keeps the game's own size and dynamic resolution;
     // another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.5 to 1.0). Independent of the frame step: written at target 0 too
-    const char *rs = getenv("DM_RENDER_SCALE"); float sc = 1.0f;
-    if (rs && *rs) {   /* r21: coma decimal ("0,75", teclado en español; el catálogo lo declara text y la UI solo corrige la coma en los number) y vacío = sin escala, no un [RED] */
-        char buf[32]; snprintf(buf, sizeof buf, "%s", rs);
-        if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
-        char *end; sc = strtof(buf, &end); if (end == buf || *end || !(sc >= 0.5f && sc <= 1.0f)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.5 to 1.0; keeping the game's size", rs); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
+    size_t rs_n; const char *rs = env_view("DM_RENDER_SCALE", &rs_n); float sc = 1.0f;
+    if (rs) {   /* r21: coma decimal; r143 (04-2): recorte, sin eco, y un valor largo ya no se acepta truncado a 31 */
+        char buf[32]; int fits = rs_n < sizeof buf;
+        if (fits) { memcpy(buf, rs, rs_n); buf[rs_n] = 0; }
+        if (fits && !strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
+        char *end; sc = fits ? strtof(buf, &end) : 0; if (!fits || end == buf || *end || !(sc >= 0.5f && sc <= 1.0f)) { LOG("[RED] DM_RENDER_SCALE: must be 0.5 to 1.0; keeping the game's size"); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     // Report the active clock mode in the launch log.
@@ -604,10 +662,12 @@ static int gate_hex(const char **pp, int64_t *out) {
 static void register_gates(module_t *m, const char *dir) {
     char path[1024], line[256]; size_t got; int row_bad;
     snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, m->name);
-    FILE *f = fopen(path, "r");
+    FILE *f = table_open(path)   /* r153 (04-1) */;
     int ng = 0;
     if (f) {
-        while (pn_bounded_row(f, line, sizeof line, &got, &row_bad)) {
+        for (;;) { int rc = pn_bounded_row(f, line, sizeof line, &got, &row_bad);   /* r171 (04-7) */
+            if (rc < 0) die("%s: a gates row could not be read", path);
+            if (!rc) break;
             (void)got;
             if (row_bad)   // r28: real length; an embedded NUL's prefix parsed as the row. r29: bounded, not getline-allocated
                 die("%s: a gates row is longer than 255 bytes or holds a NUL: a torn gates table", path);
@@ -841,9 +901,9 @@ int nro_refused(const uint8_t sha256[32]) {   // asked by ro::RegisterModuleInfo
 }
 static FILE *open_nros(const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/nro.tsv", dir);
-    const char *off = getenv("DM_NRO");
-    if (off && !atoi(off)) { LOG("NRO: loading off (DM_NRO=0): every LoadModule fails"); return NULL; }
-    return fopen(path, "r");
+    int off = env_es("DM_NRO", "0") || env_es("DM_NRO", "false") || env_es("DM_NRO", "off");   /* r143 (04-2) */
+    if (off) { LOG("NRO: loading off (DM_NRO=0): every LoadModule fails"); return NULL; }   /* r121 (04-7): atoi: "0junk" apagaba, enorme UB */
+    return table_open(path)   /* r153 (04-1) */;
 }
 // Final Fantasy X/X-2 registers 1,432 NROs, exceeding the old 128-slot array before nnMain. Size both tables from the actual manifest before any module pointer escapes;
 // never realloc them, since nn::ro handles and the activation list retain module_t pointers. Refused SDK rows need no slot.
@@ -851,9 +911,23 @@ static void allocate_modules(int n, FILE *nros) {
     char line[512], name[16];
     if (n <= 0) die("no modules to load");
     if (nros) {
-        while (fgets(line, sizeof line, nros)) {
+        /* r199 (04-1): fgets partia una fila larga en varias (un
+         * comentario largo contaba modulos de mas y un refused
+         * partido tambien) y no habia cota: un manifiesto artesanal
+         * de millones de filas pedia calloc de GiB o moria en
+         * INT_MAX. Filas enteras acotadas como preload_nros, y un
+         * tope muy por encima de los 1.432 NRO reales. */
+        size_t total = 0;
+        for (;;) {
+            size_t got = 0; int row_bad = 0;
+            int rc = pn_bounded_row(nros, line, sizeof line, &got, &row_bad);
+            if (rc < 0) die("cannot read NRO manifest");
+            if (!rc) break;
+            if (got > (64u << 20) || total > (64u << 20) - got) die("NRO manifest too large");
+            total += got;
+            if (row_bad) die("NRO manifest: torn row");
             if (line[0] == '#' || sscanf(line, "%15s", name) != 1 || !strcmp(name, "refused")) continue;
-            if (n == INT_MAX) die("too many modules");
+            if (n >= (1 << 20)) die("too many modules");
             n++;
         }
         if (ferror(nros) || fseek(nros, 0, SEEK_SET)) die("cannot read NRO manifest");
@@ -883,10 +957,12 @@ static int hex32(const char *hex, uint8_t out[32]) {
 static void preload_nros(const char *dir, FILE *f) {
     char path[1024], line[512]; size_t got; int row_bad;
     snprintf(path, sizeof path, "%s/nro.tsv", dir);
-    const char *off = getenv("DM_NRO");
-    if (!f) { if (!(off && !atoi(off))) g_no_nro_tsv = 1; return; }   // logged once if the game turns out to use nn::ro (nro_refused)
+    int off = env_es("DM_NRO", "0") || env_es("DM_NRO", "false") || env_es("DM_NRO", "off");   /* r143 (04-2) */
+    if (!f) { if (!off) g_no_nro_tsv = 1; return; }   /* r121 (04-7) */
     int n0 = g_nmod; size_t data = 0;
-    while (pn_bounded_row(f, line, sizeof line, &got, &row_bad)) {
+    for (;;) { int rc = pn_bounded_row(f, line, sizeof line, &got, &row_bad);   /* r171 (04-7) */
+        if (rc < 0) die("%s: a row could not be read", path);
+        if (!rc) break;
         /* r28: an embedded NUL, a row over the buffer, junk after the
          * size, a negative size (%u wrapped it) or a name over 15
          * chars (truncated into another module's) were all read as a
@@ -895,11 +971,20 @@ static void preload_nros(const char *dir, FILE *f) {
         (void)got;
         if (row_bad) die("%s: torn row", path);
         if (line[0] == '#' || line[0] == '\n') continue;
-        char name[64], hex[65], extra[2]; unsigned size; int used = 0;
-        if (sscanf(line, "%63s %64s %u %1s%n", name, hex, &size, extra, &used) < 3 || strlen(hex) != 64 ||
-            strlen(name) >= 16 || strchr(line, '-')) die("%s: bad row %s", path, line);
-        (void)used;
-        if (strcmp(name, "refused") && sscanf(line, "%*s %*s %*u %1s", extra) == 1) die("%s: bad row %s", path, line);
+        char name[64], hex[65], extra[2], size_tok[64]; unsigned size = 0;
+        /* r199 (04-2): el %u de un size enorme era UB, el segundo
+         * sscanf repetia el parseo y los die ecoaban la fila cruda
+         * (controles/ESC del manifiesto al log). Size en digitos
+         * exactos con cota y sin eco de la fila. */
+        int fields = sscanf(line, "%63s %64s %63s %1s", name, hex, size_tok, extra);
+        int size_ok = fields >= 3 && size_tok[0];
+        for (const char *q = size_tok; size_ok && *q; q++) {
+            if (*q < '0' || *q > '9' || size > (0xffffffffu - (unsigned)(*q - '0')) / 10) size_ok = 0;
+            else size = size * 10 + (unsigned)(*q - '0');
+        }
+        if (!size_ok || strlen(hex) != 64 ||
+            strlen(name) >= 16 || strchr(line, '-')) die("%s: bad row", path);
+        if (strcmp(name, "refused") && fields == 4) die("%s: bad row", path);
         if (!strcmp(name, "refused")) {   // an online SDK the pack left out (packer/nro_collect.py ONLINE_SDKS): LoadModule refuses its hash
             if (strstr(line, "(Epic Online Services SDK)")) g_eos_sdk = 1;   // the row's last column names the SDK (nro_collect.py ONLINE_SDKS)
             /* r29: past the 16 stored hashes the row's hash was not
@@ -907,10 +992,10 @@ static void preload_nros(const char *dir, FILE *f) {
              * Validate every one; only the first 16 are kept (a
              * refused load past them still fails as unknown). */
             uint8_t rh[32];
-            if (!hex32(hex, rh)) die("%s: refused row hash is not hex: %s", path, line);
+            if (!hex32(hex, rh)) die("%s: refused row hash is not hex", path);   /* r199 (04-2): sin eco de la fila */
             if (g_nrefused < (int)(sizeof g_refused / sizeof *g_refused))
                 memcpy(g_refused[g_nrefused], rh, 32);
-            g_nrefused++; continue;
+            if (g_nrefused < (1 << 20)) g_nrefused++; continue;   /* r199 (04-2): el contador envolvia con millones de filas refused */
         }
         if (g_nmod >= g_mod_capacity) die("%s: NRO manifest grew while loading", path);
         /* r29: the duplicate test ran only over the NROs: a row
@@ -924,7 +1009,7 @@ static void preload_nros(const char *dir, FILE *f) {
         }
         module_t *m = &g_mod[g_nmod];
         strlcpy(m->name, name, sizeof m->name); m->nro = 1; m->nro_size = size;
-        if (!hex32(hex, m->sha256)) die("%s: NRO hash is not hex: %s", path, line);
+        if (!hex32(hex, m->sha256)) die("%s: NRO hash is not hex", path);   /* r199 (04-2): sin eco de la fila */
         read_layout(m, dir); map_image(m, dir); parse_dynamic(m); register_gates(m, dir);
         // The NRO header gives initialized data separately from bss. Keep only those bytes: bss is known zero before the first load, even for FFX's 925 MB static heap.
         m->pristine_len = *(const uint32_t *)(m->base + 0x34);
@@ -1007,7 +1092,7 @@ void nro_unload(module_t *m) {
 // Module base addresses and host ASLR differ every run, and only the values of the relocation slots change with them: copy the image and, using the same relocation table, replace every slot with an address-independent token --
 // RELATIVE → (0, addend); symbol target falls in some module → (1 + module number, offset within the module); otherwise (host forced take-over / host symbol) → (name FNV, addend); all other bytes as is.
 void loader_hash_log(void) {
-    { const char *e = getenv("DM_LOADHASH"); if (!e || !*e || !strcmp(e, "0")) return; }   /* r21: =0 apaga */
+    if (!env_on("DM_LOADHASH")) return;   /* r21: =0 apaga; r143 (04-2) */
     for (int k = 0; k < g_nmod; k++) {
         module_t *m = &g_mod[k];
         uint8_t *cp = malloc(m->size ? m->size : 1); if (!cp) die("%s: DM_LOADHASH copy", m->name); memcpy(cp, m->base, m->size);
@@ -1052,25 +1137,27 @@ void loader_hash_log(void) {
 // seal), and after checking each function's shape: fixed addresses never run on another build. Not on iOS: the text is embedded there as signed code (map_image above)
 static void window_apply(module_t *m) {
     if (strcmp(m->name, "main") || m->nro) return;
-    const char *e = getenv("DM_WINDOW_SIZE");
+    size_t e_n; const char *e_view = env_view("DM_WINDOW_SIZE", &e_n);   /* r143 (04-2): recorte, sin eco crudo */
+    char e_buf[64]; const char *e = NULL;
+    if (e_view && e_n < sizeof e_buf) { memcpy(e_buf, e_view, e_n); e_buf[e_n] = 0; e = e_buf; }
 #ifdef DM_RUNTIME_PROFILE   // the generic host reads the profile's own table instead of a static const initialized from the macro
     dm_pf_window_fn_t *rows = g_profile.window_fn;
 #else
     static const struct { const char *build; uint64_t wfn, hfn; unsigned w, h; } rows[] = DM_GAME_WINDOW_FN;
 #endif
-    int r = -1, own = !e || !*e || !strcmp(e, "original");
+    int r = -1, own = !e_view || (e && !strcmp(e, "original"));
     for (int i = 0; i < (int)DM_GAME_NWINDOW_FN; i++) if (!strcmp(rows[i].build, m->build_id)) r = i;
     if (r < 0) {
         unsigned a, b; char x;
         if (own) return;
-        if (sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b) { LOG("[RED] DM_WINDOW_SIZE=%s: must be <width>x<height> or original; the size stays the game's", e); return; }
-        LOG("[RED] DM_WINDOW_SIZE=%s: the profile has no window_fn row for main build %s; the window stays the game's", e, m->build_id);
+        if (!e || sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b) { LOG("[RED] DM_WINDOW_SIZE: must be <width>x<height> or original; the size stays the game's"); return; }
+        LOG("[RED] DM_WINDOW_SIZE: the profile has no window_fn row for main build %s; the window stays the game's", m->build_id);
         return;
     }
     unsigned w = rows[r].w, h = rows[r].h;
     if (!own) {
         unsigned a, b; char x;
-        if (sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b || a > 0xFFFF || b > 0xFFFF) LOG("[RED] DM_WINDOW_SIZE=%s: must be <width>x<height> or original; the window stays %ux%u", e, w, h);
+        if (!e || sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b || a > 0xFFFF || b > 0xFFFF) LOG("[RED] DM_WINDOW_SIZE: must be <width>x<height> or original; the window stays %ux%u", w, h);
         else w = a, h = b;
     }
     uint64_t fn[2] = {rows[r].wfn, rows[r].hfn}; unsigned v[2] = {w, h}, was[2];
@@ -1108,24 +1195,56 @@ static void fiber_pac_apply(module_t *m) {
     }
 }
 
-static uint8_t *slurp(const char *path, size_t *n) {
+/* r102: la imagen ya no se lee entera a un malloc para copiarla
+ * después a la arena (dos veces en RAM en el pico de carga, y el
+ * free no devolvía la huella). Se abre, se copia por rangos con
+ * pread directo a su sitio y el escaneo de marcadores va por
+ * trozos con solape. */
+static int image_open(const char *path, size_t *n) {
     int fd = open(path, O_RDONLY | O_NONBLOCK);   /* r95: un FIFO bloqueaba el open antes del fstat que lo rechaza */
     if (fd < 0) die("open %s", path);
     struct stat st;
-    /* r29: fstat/malloc were unchecked and one read() was trusted
-     * whole: a torn pack file (or an interrupted read) died as a
-     * short read at best, and malloc's failure was read into. */
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) die("stat %s", path);
-    uint8_t *p = malloc(st.st_size ? (size_t)st.st_size : 1);
-    if (!p) die("%s: %lld bytes do not fit in memory", path, (long long)st.st_size);
-    size_t done = 0;
-    while (done < (size_t)st.st_size) {
-        ssize_t k = read(fd, p + done, (size_t)st.st_size - done);
+    *n = (size_t)st.st_size;
+    return fd;
+}
+static void image_copy_range(int fd, const char *path, uint64_t off,
+                             uint8_t *dst, uint64_t len) {
+    uint64_t done = 0;
+    while (done < len) {
+        uint64_t want = len - done;
+        if (want > (uint64_t)256 * 1024) want = 256 * 1024;
+        ssize_t k = pread(fd, dst + done, (size_t)want,
+                          (off_t)(off + done));
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) die("read %s", path);
-        done += (size_t)k;
+        done += (uint64_t)k;
     }
-    close(fd); *n = (size_t)st.st_size; return p;
+}
+/* «exl::» / «exlaunch» en cualquier caja, por trozos: el solape
+ * de 7 bytes caza el marcador partido entre dos lecturas. */
+static int image_has_exlaunch_marker(const char *path) {
+    size_t sz; int fd = image_open(path, &sz);
+    uint8_t buf[64 * 1024 + 7];
+    size_t carry = 0; uint64_t done = 0; int hit = 0;
+    while (!hit && done < sz) {
+        size_t want = sz - (size_t)done;
+        if (want > 64 * 1024) want = 64 * 1024;
+        ssize_t k = pread(fd, buf + carry, want, (off_t)done);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) die("read %s", path);
+        size_t have = carry + (size_t)k;
+        for (size_t i = 0; i + 5 <= have && !hit; i++)
+            hit = (buf[i] | 0x20) == 'e' &&
+                  (!strncasecmp((char *)buf + i, "exl::", 5) ||
+                   (i + 8 <= have &&
+                    !strncasecmp((char *)buf + i, "exlaunch", 8)));
+        done += (uint64_t)k;
+        carry = have < 7 ? have : 7;
+        memmove(buf, buf + have - carry, carry);
+    }
+    close(fd);
+    return hit;
 }
 
 // Pointer authentication, host side. Switch 2 modules return through RETAA/RETAB
@@ -1176,32 +1295,46 @@ void *dm_module_arena_tail(size_t size) {
 int g_hook_pack; uint8_t *g_rtld; static char g_hook_name[32];
 // The profile's own module list (game.tsv modules row, copied into the pack), for the subsdk9 test below; 1 when it names subsdk9, 0 when it does not, -1 when there is no list to read
 static int profile_has(const char *dir, const char *name) {
-    char path[1100], line[512]; snprintf(path, sizeof path, "%s/game.tsv", dir);
-    FILE *f = fopen(path, "r"); if (!f) return -1;
+    char path[1100], line[512];
+    /* r191 (04-10): path truncado abria otro game.tsv (o ninguno
+     * dicho como -1 por suerte) y fgets cortaba la fila modules a
+     * 511: un subsdk9 tras el corte se perdia y el aviso de hook
+     * salia como si el perfil no lo tuviera. Fila rota = -1. */
+    if (snprintf(path, sizeof path, "%s/game.tsv", dir) >= (int)sizeof path) return -1;
+    FILE *f = table_open(path)   /* r153 (04-1) */; if (!f) return -1;
     int r = -1; size_t nl = strlen(name);
-    while (fgets(line, sizeof line, f)) {
+    for (;;) {
+        int bad = 0; int rc = pn_bounded_row(f, line, sizeof line, NULL, &bad);
+        if (rc <= 0) { if (rc < 0) r = -1; break; }
+        if (bad) { if (!strncmp(line, "modules", 7)) { r = -1; break; } continue; }
         if (strncmp(line, "modules\t", 8)) continue;
-        r = 0;
-        for (char *t = strtok(line + 8, " \t\r\n"); t; t = strtok(NULL, " \t\r\n")) if (strlen(t) == nl && !strcmp(t, name)) r = 1;
+        r = 0; char *save = NULL;
+        for (char *t = strtok_r(line + 8, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) if (strlen(t) == nl && !strcmp(t, name)) r = 1;
         break;
     }
     fclose(f); return r;
 }
 static int hook_pack(const char *dir, const char **mdir, const char **names, int n) {
-    char path[1100], line[256], name[32]; snprintf(path, sizeof path, "%s/pack.tsv", dir);
-    FILE *f = fopen(path, "r"); if (!f) return 0;
+    char path[1100], line[256], name[32];
+    /* r199 (04-3): la ruta truncada abria otro pack.tsv, fgets
+     * partia una fila larga (un mod_build partido casaba por el
+     * prefijo truncado a 31) y un error de lectura salia como
+     * "sin hook" en silencio. Ruta entera, filas acotadas y el
+     * error dicho; una fila rota no casa. */
+    if (snprintf(path, sizeof path, "%s/pack.tsv", dir) >= (int)sizeof path) return 0;
+    FILE *f = table_open(path)   /* r153 (04-1) */; if (!f) return 0;
     int hit = 0;
-    while (!hit && fgets(line, sizeof line, f)) {
+    while (!hit) {
+        int row_bad = 0; int rc = pn_bounded_row(f, line, sizeof line, NULL, &row_bad);
+        if (rc <= 0) { if (rc < 0) LOG("[RED] pack.tsv could not be read whole: a hook module may be missed"); break; }
+        if (row_bad) continue;
         if (sscanf(line, "mod_build\t%31[^=]=", name) != 1 || !strcmp(name, "main")) continue;
         for (int i = 0; i < n && !hit; i++) {
             if (strcmp(names[i], name)) continue;
             // ModdedBuild.exlaunchWarning counts subsdk9 without a marker only when the profile had none (the mod added it); a mod that replaces the game's own subsdk9 needs the marker
             if (!(hit = !strcmp(name, "subsdk9") && !profile_has(dir, name))) {
-                snprintf(path, sizeof path, "%s/%s.patched.bin", mdir[i], name);
-                size_t sz; uint8_t *b = slurp(path, &sz);
-                for (size_t k = 0; k + 5 <= sz && !hit; k++)
-                    hit = (b[k] | 0x20) == 'e' && (!strncasecmp((char *)b + k, "exl::", 5) || (k + 8 <= sz && !strncasecmp((char *)b + k, "exlaunch", 8)));
-                free(b);
+                if (snprintf(path, sizeof path, "%s/%s.patched.bin", mdir[i], name) < (int)sizeof path)
+                    hit = image_has_exlaunch_marker(path);   /* r199 (04-3): ruta truncada = otro archivo */
             }
             if (hit) {
                 snprintf(g_hook_name, sizeof g_hook_name, "%s", name);
@@ -1231,7 +1364,7 @@ static size_t module_span(module_t *m, const char *dir) {   // what map_image ma
     return fpslocker_reserve(m, image) + (m->patch_off < 0 ? (size_t)-m->patch_off : 0);
 }
 static void arena_reserve(module_t *mods, int n, const char *dir) {
-    const char *e = getenv("DM_MODULE_ARENA"); if (e && !strcmp(e, "0")) { if (g_hook_pack) { g_hook_pack = 0; LOG("[RED] DM_MODULE_ARENA=0: no shared module memory, the hook module's hooks do not take effect"); } return; }   // the hook-pack part
+    if (env_es("DM_MODULE_ARENA", "0"))   /* r143 (04-2) */ { if (g_hook_pack) { g_hook_pack = 0; LOG("[RED] DM_MODULE_ARENA=0: no shared module memory, the hook module's hooks do not take effect"); } return; }   // the hook-pack part
     size_t total = 0;
     for (int i = 0; i < n; i++) {
         size_t span = module_span(&mods[i], dir);
@@ -1272,7 +1405,7 @@ static uint8_t *module_mmap(const char *name, size_t len, int nro) {   // the ne
 static void option_apply_patches(module_t *m) {
     if (strcmp(m->name, "main") || m->nro) return;
     const char *spec = getenv("DM_OPTION_PATCHES");
-    if (!spec || !*spec) return;
+    if (!env_view("DM_OPTION_PATCHES", NULL)) return;   /* r143 (04-2): solo espacios = no puesto */
     int n = dm_option_patch(spec, m->build_id, m->base, m->text_end);
     if (n < 0) die("Option code patches failed expected-byte/text check (%d); no option writes applied", n);
     if (!n) { LOG("Option code patches: no rows for main build %s; skipped", m->build_id); return; }
@@ -1283,11 +1416,11 @@ static uint64_t fpslocker_reserve(module_t *m,uint64_t size) {
     if (strcmp(m->name,"main")) return size;
     // arena_reserve sizes the same allocation before map_image consumes it.
     if (m->fpslocker_plan) return size + (m->fpslocker_code_off ? 2 * FPW_AUX_PAGE : 0);
-    const char *spec=getenv("DM_FPSLOCKER_PLAN");if (!spec || !*spec) return size;
+    const char *spec=getenv("DM_FPSLOCKER_PLAN");if (!env_view("DM_FPSLOCKER_PLAN",NULL)) return size;   /* r143 (04-2) */
     struct fpw_plan *p=calloc(1,sizeof *p);if (!p) die("FPSLocker plan allocation");
     int n=fpw_plan_parse(spec,m->build_id,p);if (n<0) die("FPSLocker plan is malformed");
     if (!n) { free(p);die("FPSLocker code plan does not match main build %s",m->build_id); }
-    int owned=getenv("DM_FPSLOCKER_OWNED") && !strcmp(getenv("DM_FPSLOCKER_OWNED"),"1");
+    int owned = env_es("DM_FPSLOCKER_OWNED", "1");   /* r142 (04-9), r143 (04-2) */
     m->fpslocker_plan=p;m->fpslocker_active=!owned;m->fpslocker_clock=p->clock;
     if (!owned && p->aux) { m->fpslocker_code_off=size;m->fpslocker_data_off=size+FPW_AUX_PAGE;size+=2*FPW_AUX_PAGE; }
     return size;
@@ -1296,7 +1429,7 @@ static uint64_t fpslocker_reserve(module_t *m,uint64_t size) {
 #include "aspect_plan.h"
 static void aspect_apply_plan(module_t *m) {
     if (strcmp(m->name,"main") || m->nro) return;
-    const char *spec=getenv("DM_ASPECT_PLAN");if (!spec || !*spec) return;
+    const char *spec=getenv("DM_ASPECT_PLAN");if (!env_view("DM_ASPECT_PLAN",NULL)) return;   /* r143 (04-2) */
     double shape=asp_shape(getenv("DM_VK_PICTURE_ASPECT"));if (!shape) return;   // 16:9 or no shape: the game as shipped
     struct asp_plan p;int n=asp_plan_parse(spec,m->build_id,&p);
     if (n<0) die("Aspect plan is malformed");
@@ -1333,7 +1466,7 @@ static int fpslocker_clock_selected(void) { for (int i=0;i<g_nmod;i++) if (g_mod
 // what lies between (ro and data on the same page can only go together) is writable
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
-    size_t sz; uint8_t *raw = slurp(path, &sz);
+    size_t sz; int fd = image_open(path, &sz);
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
         // With a back patch area (patch_nso.py TWO) the file ends with it, BACK_LEN bytes, copied to BACK_OFF in the image
@@ -1344,8 +1477,10 @@ static void map_image(module_t *m, const char *dir) {
         uint8_t *a = module_mmap(m->name, pre + m->size, m->nro);   // module arena (see above)
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
-        memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
-        free(raw); install_key_page(m); window_apply(m); fiber_pac_apply(m); pac_patch_text(m); option_apply_patches(m); fpslocker_apply_plan(m);
+        image_copy_range(fd, path, 0, m->base, fl);
+        image_copy_range(fd, path, fl, a, sz - bl - fl);
+        if (bl) image_copy_range(fd, path, sz - bl, m->base + m->back_off, bl);
+        close(fd); install_key_page(m); window_apply(m); fiber_pac_apply(m); pac_patch_text(m); option_apply_patches(m); fpslocker_apply_plan(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
@@ -1357,7 +1492,8 @@ static void map_image(module_t *m, const char *dir) {
     m->size = fpslocker_reserve(m,(sz + 0x3FFF) & ~0x3FFFull);
     m->base = module_mmap(m->name, m->size, m->nro);   // module arena (see above)
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
-    memcpy(m->base, raw, sz); free(raw); install_key_page(m); window_apply(m); fiber_pac_apply(m); pac_patch_text(m); option_apply_patches(m); fpslocker_apply_plan(m);
+    image_copy_range(fd, path, 0, m->base, sz);
+    close(fd); install_key_page(m); window_apply(m); fiber_pac_apply(m); pac_patch_text(m); option_apply_patches(m); fpslocker_apply_plan(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = m->patch_off & ~0x3FFFull;
@@ -1381,21 +1517,46 @@ static module_t *xmod_named(const char *name) { for (int i = 0; i < g_nmod; i++)
 // ptrs 0: the table's b / bl rows, before relocation; 1: its ptr rows, after it. into: rows applied, by target module
 static unsigned xmod_apply(module_t *m, const char *dir, unsigned *into, int ptrs) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.xmod.tsv", dir, m->name);
-    FILE *f = fopen(path, "r");
+    FILE *f = table_open(path)   /* r153 (04-1) */;
     if (!f) return 0;
     typedef struct { uint64_t off, toff; module_t *to; int bl; } row_t;
     row_t *rows = NULL; size_t n = 0, cap = 0;
     char line[256], kind[8], to[32]; unsigned long off, toff;
     uint64_t lo = ~0ull, hi = 0;
-    while (fgets(line, sizeof line, f)) {
+    /* r199 (04-4): fgets partia una fila larga en dos, el %lx de un
+     * offset enorme era UB, la basura tras el cuarto campo se
+     * aceptaba, el die ecoaba la fila cruda y las filas no tenian
+     * cota (duplicadas validas hasta OOM). Filas enteras acotadas,
+     * hex exacto con cota, sin eco y tope de filas muy por encima
+     * de las reales (1.228 + 116 en el caso citado). */
+    for (;;) {
+        int row_bad = 0; int rc = pn_bounded_row(f, line, sizeof line, NULL, &row_bad);
+        if (rc < 0) die("%s: a row could not be read", path);
+        if (!rc) break;
+        if (row_bad) die("%s: torn row", path);
         if (line[0] == '#') {
-            char id[40] = "";
-            if (sscanf(line, "# BUILD_ID %39s", id) == 1 && *m->build_id && strcmp(id, m->build_id)) die("%s is of build %s, %s is %s: build the game with its mods again", path, id, m->name, m->build_id);
+            char id[40] = "", extra[2];
+            int fields = sscanf(line, "# BUILD_ID %39s %1s", id, extra);
+            if (fields >= 1 && *m->build_id && (fields == 2 || strlen(id) == sizeof id - 1 || strcmp(id, m->build_id))) die("%s is of another build than %s: build the game with its mods again", path, m->name);
             continue;
         }
         int isptr = 0;
-        if (sscanf(line, "%lx %7s %31s %lx", &off, kind, to, &toff) != 4 || (strcmp(kind, "b") && strcmp(kind, "bl") && !(isptr = !strcmp(kind, "ptr"))))
-            die("%s: not a row of offset, b / bl / ptr, module, offset: %s", path, line);
+        char off_tok[32], toff_tok[32], extra[2];
+        int fields = sscanf(line, "%31s %7s %31s %31s %1s", off_tok, kind, to, toff_tok, extra);
+        unsigned long *dst[2] = {&off, &toff}; const char *tok[2] = {off_tok, toff_tok};
+        int hex_ok = fields == 4;
+        for (int i = 0; hex_ok && i < 2; i++) {
+            const char *q = tok[i]; unsigned long v = 0;
+            if (!*q) hex_ok = 0;
+            for (; hex_ok && *q; q++) {
+                int d = *q >= '0' && *q <= '9' ? *q - '0' : *q >= 'a' && *q <= 'f' ? *q - 'a' + 10 : *q >= 'A' && *q <= 'F' ? *q - 'A' + 10 : -1;
+                if (d < 0 || v > (~0ul - (unsigned)d) / 16) hex_ok = 0;
+                else v = v * 16 + (unsigned)d;
+            }
+            *dst[i] = v;
+        }
+        if (!hex_ok || (strcmp(kind, "b") && strcmp(kind, "bl") && !(isptr = !strcmp(kind, "ptr"))))
+            die("%s: not a row of offset, b / bl / ptr, module, offset", path);
         module_t *t = xmod_named(to);
         if (!t || t == m) die("%s: %s+%#lx goes into %s, which is not loaded (the modules come from pack.tsv's modules row): build the game with its mods again", path, m->name, off, to);
         if (isptr) {   // a word of the module's own data (after its code, before bss and the key page), holding an address anywhere in the target's image
@@ -1403,6 +1564,7 @@ static unsigned xmod_apply(module_t *m, const char *dir, unsigned *into, int ptr
             if ((off & 7) || off < m->text_end || off + 8 > end || toff >= t->key_page_off) die("%s: the pointer at %s+%#lx to %s+%#lx is outside the modules' data", path, m->name, off, to, toff);
         } else if ((off & 3) || off + 4 > m->text_end || (toff & 3) || toff >= t->text_end) die("%s: %s+%#lx to %s+%#lx is outside the code", path, m->name, off, to, toff);
         if (isptr != ptrs) continue;
+        if (n >= (4u << 20)) die("%s: too many rows", path);   /* r199 (04-4) */
         if (n == cap && !(rows = realloc(rows, (cap = cap ? cap * 2 : 256) * sizeof *rows))) die("%s: out of memory", path);
         rows[n++] = (row_t){off, toff, t, !strcmp(kind, "bl")};
         if (off < lo) lo = off;
@@ -1459,8 +1621,11 @@ const char *dm_main_dir(void) { return *g_main_dir ? g_main_dir : g_module_dir; 
 // DM_PATCH_VARIANT=<name> (the launcher's Game settings › Aspect ratio: 43 for a native 4:3 mod): a module the pack has under <dir>/<name>/ (pack_android.py
 // rewrite_variants, patch_nso.py VARIANT_CUTS) is loaded from there with its tables; the others, and every module without the switch, from dir
 static const char *variant_dir(const char *dir, const char *name, char *buf, size_t n) {
-    const char *v = getenv("DM_PATCH_VARIANT");
-    if (!v || !*v || strchr(v, '/') || strchr(v, '.')) return dir;
+    size_t v_n; const char *v_view = env_view("DM_PATCH_VARIANT", &v_n);   /* r143 (04-2): recorte; controles fuera (eco en log) */
+    char v_buf[128]; if (!v_view || v_n >= sizeof v_buf) return dir;
+    memcpy(v_buf, v_view, v_n); v_buf[v_n] = 0; const char *v = v_buf;
+    for (size_t i = 0; i < v_n; i++) if ((unsigned char)v[i] < 0x20 || v[i] == 0x7f) return dir;
+    if (strchr(v, '/') || strchr(v, '.') || strchr(v, '\\')) return dir;
     char p[1100]; snprintf(p, sizeof p, "%s/%s", dir, v);
     if (access(p, R_OK)) { static int told; if (!told++) LOG("[RED] DM_PATCH_VARIANT=%s: the pack has no %s/ folder (Prepare again makes it): the game runs without the variant", v, v); return dir; }
     snprintf(p, sizeof p, "%s/%s/%s.patched.bin", dir, v, name);
@@ -1509,9 +1674,14 @@ void load_modules(const char *dir, const char **names, int n) {
     force_check();
     preload_nros(dir, nros);   // mapped now, relocated when the game loads them (hle_ro.c)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
-    { const char *e = getenv("DM_SYMCHECK"); if (e && *e && strcmp(e, "0")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad); }
+    { if (env_on("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad); }
     if (g_flag.bootprof) LOG("① breakdown: mapping (read + copy + seal pages) %.1f ms, dynamic section parsing %.1f ms, gate registration %.1f ms, relocation + forced takeover %.1f ms, total %.1f ms",
                              tm / 1e6, tp / 1e6, tg / 1e6, tr / 1e6, (now_ns() - t0) / 1e6);
+    /* r102: el pico transitorio de la carga no debe quedar en
+     * la huella física (iOS mata por huella, no por virtual).
+     * Débil: solo Apple lo define (plat_apple.c). */
+    { __attribute__((weak)) void plat_pressure_relief(void);
+      if (plat_pressure_relief) plat_pressure_relief(); }
 }
 
 // hle_svc.c's; units linked without it (host unit tests) take this one, which has no views to check
@@ -1524,7 +1694,7 @@ void run_module_inits(void) {
         // DM_MOD_INIT_ARRAY=1 (a test switch, off by default): a module without DT_INIT that has an init_array (a mod's own module built with
         // devkitA64, such as Luminescent Platinum's subsdk1: 5 entries, static constructors) gets its entries called here in order. rtld calls DT_INIT only,
         // so by default they do not run, as far as is known on the console either; the switch is for a mod whose globals read as zero without them
-        if (!m->init && !m->nro && m->init_arraysz >= 8 && getenv("DM_MOD_INIT_ARRAY") && *getenv("DM_MOD_INIT_ARRAY") == '1') {
+        if (!m->init && !m->nro && m->init_arraysz >= 8 && env_es("DM_MOD_INIT_ARRAY", "1")   /* r143 (04-2): "1junk" ya no enciende */) {
             LOG("%s: no DT_INIT: its %llu init_array entries are called (DM_MOD_INIT_ARRAY=1)", m->name, (unsigned long long)(m->init_arraysz / 8));
             for (uint64_t k = 0; k < m->init_arraysz / 8; k++) {
                 uint64_t f; memcpy(&f, m->base + m->init_array + 8 * k, 8);

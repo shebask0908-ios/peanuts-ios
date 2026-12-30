@@ -25,10 +25,10 @@
 //   the system fires on every ceil(screen_hz / rate)-th physical refresh;
 // - otherwise: 1 / rate.
 static inline double nvn_link_tick_period(int rate, double vperiod, int screen_hz, int screen_vrr) {
+    if (rate != 30 && rate != 60 && rate != 120) return 0;   /* r193 (03-7): un vperiod valido rescataba un rate invalido que el contrato no admite */
     if (isfinite(vperiod) && vperiod > 0 && vperiod <= 0.25) return vperiod;
-    if (rate != 30 && rate != 60 && rate != 120) return 0;
     if (screen_hz > 0 && screen_hz < rate) return 1.0 / (double)screen_hz;
-    if (!screen_vrr && screen_hz > rate && screen_hz % rate) return (double)((screen_hz + rate - 1) / rate) / (double)screen_hz;
+    if (!screen_vrr && screen_hz > rate && screen_hz % rate) return (double)((screen_hz - 1) / rate + 1) / (double)screen_hz;   /* r131 (02-1): screen_hz + rate - 1 desbordaba int con screen_hz cerca de INT_MAX (UBSan) */
     return 1.0 / (double)rate;
 }
 
@@ -61,7 +61,7 @@ static inline double nvn_link_latch_reach(double room, double period) {
     return r > 0 ? r : 0;
 }
 static inline double nvn_link_latch_wait(double cb, double target_ts, double period, unsigned misses, uint64_t woken, int drain_end) {
-    if (misses >= LINK_LATCH_GIVE_UP && !drain_end && woken % LINK_LATCH_PROBE) return 0;
+    if (misses >= LINK_LATCH_GIVE_UP && !drain_end && (!woken || woken % LINK_LATCH_PROBE)) return 0;   /* r233 (03-1): woken incluye este callback (>=1); 0 leia como sonda (0 % PROBE == 0) y esperaba tras el give-up */
     return nvn_link_latch_reach(target_ts - cb, period);
 }
 
@@ -79,13 +79,18 @@ typedef struct {
 // LINK_LATCH_GIVE_UP frames have held), where a single skipped tick exits at once. Returns 1 when the callback should exit the latch now.
 static inline int nvn_link_latch_check(nvn_link_latch_health *h, double gap, double period, int late_gpu, int fresh_entry) {
     if (!h) return 0;   // r32
-    if (!isfinite(gap) || !isfinite(period)) { h->skips = 0; h->clean = 0; return 0; }   // r32: NaN gap judged nothing but kept a stale skip count
+    if (!isfinite(gap) || !isfinite(period) || period <= 0 || gap <= 0) { h->skips = 0; h->clean = 0; return 0; }   /* r231 (03-3): gap 0 (callback duplicado/mismo timestamp) no contaba ni limpio ni skip y conservaba el conteo viejo */   // r32: NaN gap judged nothing but kept a stale skip count; r138 (02-5): idem periodo no positivo o gap negativo (reloj hacia atras), el skip viejo sobrevivía a la pausa
     if (late_gpu) { h->skips = 0; h->clean = 0; return 1; }
     if (h->prev != 1) { h->prev = 0; h->skips = 0; h->clean = 0; return 0; }
     if (h->skips > 1 || h->clean > LINK_LATCH_GIVE_UP) { h->skips = 0; h->clean = 0; }
+    /* r136 (02-3): una pausa (>= LINK_LATCH_SKIP_MAX) no es un
+     * tick saltado por el latch, pero el conteo de skips de
+     * antes de la pausa sobrevivía y el primer skip de despues
+     * salia del latch como si fueran dos seguidos. */
+    if (gap >= LINK_LATCH_SKIP_MAX) { h->skips = 0; h->clean = 0; return 0; }
     if (period > 0 && gap > LINK_LATCH_SKIP_GAP * period && gap < LINK_LATCH_SKIP_MAX) {
         h->skips++; h->clean = 0;
-        if (h->skips >= 2 || fresh_entry) { h->skips = 0; return 1; }
+        if (h->skips >= 2 || fresh_entry) { h->skips = 0; h->clean = 0; return 1; }   /* r231 (03-3): salir conservaba clean, que perdonaba skips del siguiente episodio (late_gpu/pausa si lo resetean) */
         return 0;
     }
     if (period > 0 && gap > 0 && gap <= LINK_LATCH_SKIP_GAP * period) {

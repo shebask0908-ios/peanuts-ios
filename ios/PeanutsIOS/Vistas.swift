@@ -1,3 +1,5 @@
+import Foundation // r133 (06-10): Date/CharacterSet/URL abajo, no vía SwiftUI/UIKit
+import Metal
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -18,6 +20,9 @@ struct SenalEscaneo: View {
                 Text("Escaneando tu carpeta de juegos…")
                     .foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(
+                "Escaneando tu carpeta de juegos")
         }
         if let error = tienda.errorEscaneo {
             // Aviso del tema (r94): el rojo del
@@ -57,6 +62,68 @@ func juegosEncontrados(_ tienda: Tienda) -> Int {
 /// vacío fiel. Los huérfanos (no detectados en el último escaneo) se
 /// ocultan tras su interruptor, como los «hidden» del original.
 struct BibliotecaView: View {
+    // Nombre en minúsculas cacheado (r149-07.4):
+    // el resumen lo bajaba por juego (hasta
+    // 10 000, nombre de 256 bytes) en cada
+    // tecla y render con búsqueda. Función
+    // pura; caché acotada con cerrojo.
+    private static let cerrojoMinusculas = NSLock()
+    nonisolated(unsafe) private static var
+        cacheMinusculas: [String: String] = [:]
+
+    // Letra del rail cacheada (r150-07.9):
+    // letra(de:) recorre el nombre (256 bytes)
+    // escalar a escalar con categoría Unicode
+    // hasta la primera letra; un nombre
+    // artesanal de signos la pagaba entera por
+    // juego (10 000) y render con rail.
+    // Función pura; caché acotada con cerrojo.
+    private static let cerrojoLetra = NSLock()
+    nonisolated(unsafe) private static var
+        cacheLetra: [String: String] = [:]
+
+    /// Presión de memoria (r243-07.1), como
+    /// Ajustes: minúsculas y letras del rail
+    /// son puras y se recalculan igual; sin
+    /// soltarlas quedaban hasta 8 192 nombres
+    /// retenidos tras el aviso de iOS.
+    static func soltarCachesPresion() {
+        cerrojoMinusculas.lock()
+        cacheMinusculas = [:]
+        cerrojoMinusculas.unlock()
+        cerrojoLetra.lock()
+        cacheLetra = [:]
+        cerrojoLetra.unlock()
+        posicionElegidoFila = nil
+    }
+
+    private static func nombreMinusculas(
+        _ nombre: String) -> String {
+        // Ya en minúsculas ASCII (r177-07.8): el
+        // nombre (hasta 10 000 por tecla) pagaba
+        // cerrojo, hash y copia en lowercased()
+        // también cuando bajarlo no cambia nada,
+        // que es lo normal en el catálogo. Sin
+        // mayúsculas ASCII ni no ASCII, lowercased
+        // es la identidad: mismo texto.
+        if nombre.utf8.allSatisfy({
+            $0 < 128 && !(65...90).contains($0)
+        }) {
+            return nombre
+        }
+        cerrojoMinusculas.lock()
+        let cacheado = cacheMinusculas[nombre]
+        cerrojoMinusculas.unlock()
+        if let cacheado { return cacheado }
+        let bajado = nombre.lowercased()
+        cerrojoMinusculas.lock()
+        if cacheMinusculas.count < 4096 {
+            cacheMinusculas[nombre] = bajado
+        }
+        cerrojoMinusculas.unlock()
+        return bajado
+    }
+
     @EnvironmentObject var tienda: Tienda
     @Environment(\.dynamicTypeSize) private var tamanoTexto
     /// La construcción se sigue desde aquí (r92): su
@@ -69,6 +136,12 @@ struct BibliotecaView: View {
     @State private var busqueda = ""
     @State private var buscando = false
     @FocusState private var focoBuscador: Bool
+    /// Foco VoiceOver del buscador (r240-07.6):
+    /// «Limpiar búsqueda» desaparece al tocarlo
+    /// y el foco caía al principio; vuelve al
+    /// campo sin abrir el teclado.
+    @AccessibilityFocusState
+    private var focoVozBuscador: Bool
     /// Foco pedido al abrir el buscador, consumido al
     /// aparecer: el onAppear a secas reenfocaba y
     /// reabría el teclado al volver de otra pestaña o
@@ -116,6 +189,12 @@ struct BibliotecaView: View {
 
     private var orden: Orden { Orden(rawValue: ordenGuardado) ?? .jugado }
 
+    // Listas fijas una vez (r155-07.10):
+    // allCases construía el array en cada
+    // render de la cabecera.
+    private static let ordenes = Orden.allCases
+    private static let vistas = Vista.allCases
+
     enum Vista: String, CaseIterable {
         case cuadricula = "Cuadrícula"
         case fila = "Fila"
@@ -134,57 +213,238 @@ struct BibliotecaView: View {
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
 
-    /// Juegos que se ven: los huérfanos solo con su interruptor
-    /// encendido, como el original (sus contadores tampoco los cuentan).
-    private var visibles: [JuegoBiblioteca] {
-        mostrarHuerfanos
-            ? tienda.biblioteca
-            : tienda.biblioteca.filter { !tienda.idsHuerfanos.contains($0.id) }
-    }
+    // Sin `visibles` (r165-07.10): el resumen recoge
+    // los visibles en su pasada única (r156-07.2) y
+    // la propiedad no tenía llamadores.
 
     /// Estados disjuntos, como el reparto de `Library.render`: quien
     /// construye no sale en ningún otro filtro, y Sin perfil no cuenta
     /// como Falta construir.
-    private func enFiltro(_ juego: JuegoBiblioteca, _ filtro: Filtro) -> Bool {
+    // Por campos (r195-07.4): el juego
+    // entero se copiaba al juzgar el
+    // filtro de cada visible por render.
+    private func enFiltro(
+        estado: EstadoJuego, tienePerfil: Bool,
+        _ filtro: Filtro) -> Bool {
         switch filtro {
         case .todos: return true
-        case .construyendo: return juego.estado == .construyendo
-        case .listos: return juego.estado == .listo
+        case .construyendo: return estado == .construyendo
+        case .listos: return estado == .listo
         case .faltaConstruir:
-            return juego.tienePerfil && juego.estado != .listo
-                && juego.estado != .construyendo
+            return tienePerfil && estado != .listo
+                && estado != .construyendo
         case .sinPerfil:
             // Disjunto con Listos, como el status() del
             // original: un listo sin perfil (kit instalado)
             // se juega y cuenta solo como listo; contarlo
             // también aquí inflaba los chips (Listos + Sin
             // perfil > Todos) y lo duplicaba en Todos (r34).
-            return !juego.tienePerfil && juego.estado != .construyendo
-                && juego.estado != .listo
+            return !tienePerfil && estado != .construyendo
+                && estado != .listo
         }
     }
 
-    /// Comparador de `LibrarySort.order`: el valor mayor primero y los
-    /// empates A-Z por nombre sin importar mayúsculas.
-    private func antes(_ a: JuegoBiblioteca, _ b: JuegoBiblioteca) -> Bool {
-        switch orden {
-        case .nombre:
-            break
-        case .jugado:
-            let x = a.ultimoJugado ?? .distantPast
-            let y = b.ultimoJugado ?? .distantPast
-            if x != y { return x > y }
-        case .anadidos:
-            if a.fechaAnadido != b.fechaAnadido {
-                return a.fechaAnadido > b.fechaAnadido
+    /// Orden de `LibrarySort.order`: el valor
+    /// mayor primero y los empates A-Z por
+    /// nombre sin importar mayúsculas. Clave de
+    /// nombre una vez por juego (r151-07.1):
+    /// el comparador transformaba unidad a
+    /// unidad y cada unidad no ASCII tomaba el
+    /// cerrojo de la transformada en cada
+    /// comparación (~10 000 nombres con prefijo
+    /// común no ASCII, millones de cerrojos por
+    /// render). Mismo orden, empates incluidos:
+    /// sorted es estable y la clave es la
+    /// transformada de antesNombreJava.
+    /// Índices ordenados con el criterio de
+    /// arriba, sin copiar juegos (r181-07.3):
+    /// el resumen ordena grupos de la base
+    /// por índices y materializa una sola
+    /// vez; `ordenados` permuta su array.
+    /// `indice` da el índice en la lista de
+    /// origen de cada posición y
+    /// `nombre`/`primariaDe` leen solo
+    /// esos campos de ese juego, sin
+    /// copiarlo entero (r196-07.5: el
+    /// cierre devolvía el JuegoBiblioteca
+    /// completo por clave primaria y por
+    /// clave de nombre, hasta 10 000).
+    /// Mismo orden y empates: sorted es
+    /// estable y las posiciones parten en
+    /// el mismo orden (r155-07.1).
+    private func indicesOrdenados(
+        cantidad: Int,
+        indice: (Int) -> Int,
+        nombre: (Int) -> String,
+        primariaDe: (Int, Orden) -> Double) -> [Int] {
+        if cantidad < 2 {
+            return (0..<cantidad).map(indice)
+        }
+        // Orden una vez (r158-07.1): el
+        // comparador leía `orden` en cada
+        // comparación y cada lectura
+        // reparseaba su rawValue de
+        // AppStorage. Mismo criterio.
+        let ordenActual = orden
+        // Claves perezosas y sin devolverlas
+        // (r156-07.1, r174-07.6, r181-07.2):
+        // clave(i) devolvía el [UInt16]
+        // guardado dos veces por comparación
+        // (~10 000·log 10 000 por render, con
+        // su retain) y el array de opcionales
+        // se asignaba aunque nadie pidiera
+        // clave. Se calcula y guarda igual la
+        // primera vez y se compara en el
+        // sitio, unidad a unidad; mismo orden
+        // y mismos empates que
+        // lexicographicallyPrecedes.
+        // Aseguradas y largos guardados
+        // (r182-07.7): la cadena de
+        // opcionales claves?[a]?.count se
+        // evaluaba en cada vuelta del
+        // while y claves![a]![i] por
+        // unidad comparada. Claves sin
+        // opcionales, aseguradas una vez
+        // y comparación por buffer
+        // directo; mismo orden y empates.
+        var claves: [[UInt16]] = []
+        var aseguradas: [Bool] = []
+        var largos: [Int] = []
+        func asegurarClave(_ posicion: Int) {
+            if claves.isEmpty {
+                claves = Array(repeating: [],
+                               count: cantidad)
+                aseguradas = Array(repeating: false,
+                                   count: cantidad)
+                largos = Array(repeating: 0,
+                               count: cantidad)
             }
-        case .tiempo:
-            if a.tiempoJugadoSegundos != b.tiempoJugadoSegundos {
-                return a.tiempoJugadoSegundos > b.tiempoJugadoSegundos
+            if !aseguradas[posicion] {
+                let clave = claveNombreJava(
+                    nombre(indice(posicion)))
+                claves[posicion] = clave
+                largos[posicion] = clave.count
+                aseguradas[posicion] = true
             }
         }
-        return antesNombreJava(a.catalogo.nombre,
-                               b.catalogo.nombre)
+        func antesPorClave(_ a: Int, _ b: Int) -> Bool {
+            asegurarClave(a)
+            asegurarClave(b)
+            let limite = min(largos[a], largos[b])
+            return claves[a].withUnsafeBufferPointer {
+                bufferA in
+                claves[b].withUnsafeBufferPointer {
+                    bufferB in
+                    var i = 0
+                    while i < limite {
+                        if bufferA[i] != bufferB[i] {
+                            return bufferA[i]
+                                < bufferB[i]
+                        }
+                        i += 1
+                    }
+                    return largos[a] < largos[b]
+                }
+            }
+        }
+        // Clave primaria una vez (r173-07.1):
+        // el comparador releía el campo de
+        // los dos juegos dos veces por
+        // comparación. El intervalo ordena
+        // igual que la fecha y el tiempo
+        // jugado cabe exacto en Double (tope
+        // de decode); en Nombre no hay clave
+        // primaria.
+        let primaria: [Double] =
+            ordenActual == .nombre
+            ? []
+            : (0..<cantidad).map {
+                primariaDe(indice($0), ordenActual)
+            }
+        return (0..<cantidad).sorted { a, b in
+            if !primaria.isEmpty,
+               primaria[a] != primaria[b] {
+                // Fecha NaN guardada (r235-07.1):
+                // va tras las fechas de verdad y
+                // entre NaN manda el nombre, como
+                // en el empate. Devolver false en
+                // los dos sentidos la daba por
+                // igual a todas y el comparador
+                // dejaba de ser transitivo: el
+                // orden de los demás dependía de
+                // dónde cayera la NaN al ordenar.
+                if primaria[a].isNaN
+                    || primaria[b].isNaN {
+                    if primaria[a].isNaN
+                        != primaria[b].isNaN {
+                        return primaria[b].isNaN
+                    }
+                } else {
+                    return primaria[a] > primaria[b]
+                }
+            }
+            return antesPorClave(a, b)
+        }.map(indice)
+    }
+
+    /// Clave primaria desde los campos,
+    /// sin copiar el juego (r196-07.5).
+    private static func clavePrimaria(
+        ultimoJugado: Date?, fechaAnadido: Date,
+        tiempoJugadoSegundos: Int,
+        orden: Orden) -> Double {
+        switch orden {
+        case .nombre:
+            return 0
+        case .jugado:
+            return (ultimoJugado ?? .distantPast)
+                .timeIntervalSinceReferenceDate
+        case .anadidos:
+            return fechaAnadido
+                .timeIntervalSinceReferenceDate
+        case .tiempo:
+            return Double(tiempoJugadoSegundos)
+        }
+    }
+
+    private func ordenados(
+        _ juegos: [JuegoBiblioteca])
+        -> [JuegoBiblioteca] {
+        if juegos.count < 2 { return juegos }
+        var permutacion = indicesOrdenados(
+            cantidad: juegos.count,
+            indice: { $0 },
+            nombre: { juegos[$0].catalogo.nombre },
+            primariaDe: { i, orden in
+                Self.clavePrimaria(
+                    ultimoJugado: juegos[i].ultimoJugado,
+                    fechaAnadido: juegos[i].fechaAnadido,
+                    tiempoJugadoSegundos:
+                        juegos[i].tiempoJugadoSegundos,
+                    orden: orden)
+            })
+        // Permuta en el sitio (r172-07.9): el
+        // map copiaba cada JuegoBiblioteca
+        // (hasta 10 000) a un array nuevo en
+        // cada render. Ciclos de la
+        // permutación: salida[i] es
+        // juegos[permutacion[i]], empates
+        // incluidos.
+        var salida = juegos
+        for i in salida.indices
+        where permutacion[i] != i {
+            let temporal = salida[i]
+            var j = i
+            while permutacion[j] != i {
+                salida[j] = salida[permutacion[j]]
+                let siguiente = permutacion[j]
+                permutacion[j] = j
+                j = siguiente
+            }
+            salida[j] = temporal
+            permutacion[j] = j
+        }
+        return salida
     }
 
     /// Todo lo derivado de la biblioteca, calculado UNA vez
@@ -196,33 +456,188 @@ struct BibliotecaView: View {
     private struct Resumen {
         var juegos: [JuegoBiblioteca]
         var visiblesVacio: Bool
+        var visiblesCount: Int
+        var puedeConstruirTodo: Bool
         var huerfanosOcultos: Int
         var chips: [Filtro]
         var cuentas: [Filtro: Int]
         var filtro: Filtro
         var continuar: JuegoBiblioteca?
+        var nuevos: [JuegoBiblioteca]
     }
 
     private var resumen: Resumen {
-        let visiblesAhora = visibles
-        var cuentas: [Filtro: Int] = [:]
-        for juego in visiblesAhora {
-            for filtro in Filtro.allCases
-            where enFiltro(juego, filtro) {
-                cuentas[filtro, default: 0] += 1
+        // Una pasada (r156-07.2): visibles
+        // filtraba la biblioteca entera
+        // (10 000, con hash de huérfano por
+        // juego) y la pasada de cuentas la
+        // recorría otra vez por render. Se
+        // recogen los visibles contando, en
+        // el mismo orden y con el mismo
+        // corte de huérfanos.
+        // Compartidos sin huérfanos que
+        // ocultar (r182-07.1): en el caso
+        // normal se reservaba para los
+        // 10 000 y se copiaba cada juego
+        // a visiblesAhora en cada render
+        // aunque nadie se descartara.
+        // Solo se copia cuando de verdad
+        // se descarta alguno; mismos
+        // visibles, cuentas y Continuar.
+        let hayHuerfanos =
+            !tienda.idsHuerfanos.isEmpty
+        let descartaHuerfanos = hayHuerfanos
+            && !mostrarHuerfanos
+        var visiblesAhora: [JuegoBiblioteca] =
+            descartaHuerfanos ? [] : tienda.biblioteca
+        if descartaHuerfanos {
+            visiblesAhora.reserveCapacity(
+                tienda.biblioteca.count)
+        }
+        // Contadores directos (r155-07.4):
+        // el diccionario pagaba dos hash de
+        // clave por juego y render (10 000);
+        // se construye una vez al final con
+        // las mismas claves presentes.
+        var cuentaTodos = 0
+        var cuentaConstruyendo = 0
+        var cuentaListos = 0
+        var cuentaFalta = 0
+        var cuentaSinPerfil = 0
+        // Cabecera y huérfanos en esta pasada
+        // (r150-07.3, r150-07.4): cabecera
+        // refiltraba los visibles tres veces por
+        // render (hayJuegos/varios/puede) y el
+        // conteo de huérfanos refiltraba la
+        // biblioteca entera al final del resumen.
+        var puedeConstruirTodo = false
+        var huerfanosEnVisibles = 0
+        // Candidato por índice (r156-07.2):
+        // copiar el JuegoBiblioteca entero
+        // en cada mejora (fechas en orden
+        // creciente: 10 000 copias por
+        // render) sobraba; se guarda dónde
+        // está en visiblesAhora.
+        var continuarIndice: Int?
+        var continuarJugado: Date?
+        // Sin huérfanos no hay hash que
+        // pagar (r157-07.5): contains
+        // hasheaba el id de los 10 000
+        // juegos por render aunque el
+        // conjunto estuviera vacío, que
+        // es lo normal. Mismo corte.
+        // Por índices (r195-07.4):
+        // enumerated copiaba cada
+        // JuegoBiblioteca por render
+        // (10 000) para leer id/estado/
+        // perfil/fecha; la copia solo
+        // hace falta al recoger visibles.
+        for indiceBiblioteca
+            in tienda.biblioteca.indices {
+            if hayHuerfanos, !mostrarHuerfanos,
+               tienda.idsHuerfanos.contains(
+                   tienda.biblioteca[indiceBiblioteca].id) {
+                continue
+            }
+            if descartaHuerfanos {
+                visiblesAhora.append(
+                    tienda.biblioteca[indiceBiblioteca])
+            }
+            // Conteo directo (r153-07.4):
+            // Filtro.allCases construía el array
+            // de 5 por juego (hasta 10 000) y
+            // enFiltro se juzgaba cinco veces por
+            // render. Los estados son disjuntos
+            // (ver enFiltro): todos siempre, y
+            // como mucho uno de construyendo/
+            // listos/falta/sinPerfil.
+            cuentaTodos += 1
+            let estadoJuego =
+                tienda.biblioteca[indiceBiblioteca].estado
+            if estadoJuego == .construyendo {
+                cuentaConstruyendo += 1
+            } else if estadoJuego == .listo {
+                cuentaListos += 1
+            } else if tienda.biblioteca[indiceBiblioteca]
+                        .tienePerfil {
+                cuentaFalta += 1
+                if estadoJuego != .versionNoProbada {
+                    puedeConstruirTodo = true
+                }
+            } else {
+                cuentaSinPerfil += 1
+            }
+            if hayHuerfanos, mostrarHuerfanos,
+               tienda.idsHuerfanos.contains(
+                   tienda.biblioteca[indiceBiblioteca].id) {
+                huerfanosEnVisibles += 1
+            }
+            if estadoJuego == .listo,
+               let jugado = tienda
+                   .biblioteca[indiceBiblioteca]
+                   .ultimoJugado,
+               continuarJugado == nil
+                   || jugado > (continuarJugado
+                       ?? .distantPast) {
+                continuarJugado = jugado
+                continuarIndice = descartaHuerfanos
+                    ? visiblesAhora.count - 1
+                    : indiceBiblioteca
             }
         }
         // Chips de HomeFilters.chips y filtro mostrado
         // (HomeFilters.shown): un filtro cuyo chip
         // desapareció vuelve a Todos.
-        let estados = [Filtro.listos, .faltaConstruir, .sinPerfil]
-            .filter { (cuentas[$0] ?? 0) > 0 }.count
-        let chips: [Filtro] =
-            (cuentas[.construyendo] ?? 0) == 0 && estados < 2
-            ? []
-            : Filtro.allCases.filter {
-                $0 == .todos || (cuentas[$0] ?? 0) > 0
+        // Chips directos (r154-07.3): el
+        // array literal con filter y
+        // Filtro.allCases con filter se
+        // construían en cada render. Mismo
+        // orden que allCases y mismo corte:
+        // sin construyendo y con menos de
+        // dos estados, no hay chips.
+        let estados = (cuentaListos > 0 ? 1 : 0)
+            + (cuentaFalta > 0 ? 1 : 0)
+            + (cuentaSinPerfil > 0 ? 1 : 0)
+        var chips: [Filtro] = []
+        if cuentaConstruyendo > 0 || estados >= 2 {
+            chips.append(.todos)
+            if cuentaConstruyendo > 0 {
+                chips.append(.construyendo)
             }
+            if cuentaListos > 0 {
+                chips.append(.listos)
+            }
+            if cuentaFalta > 0 {
+                chips.append(.faltaConstruir)
+            }
+            if cuentaSinPerfil > 0 {
+                chips.append(.sinPerfil)
+            }
+        }
+        // Cuentas solo si hay chips
+        // (r158-07.9): el diccionario se
+        // construía en cada render aunque
+        // sin chips nadie lo mirara (los
+        // chips son su único lector).
+        var cuentas: [Filtro: Int] = [:]
+        if !chips.isEmpty {
+            if cuentaTodos > 0 {
+                cuentas[.todos] = cuentaTodos
+            }
+            if cuentaConstruyendo > 0 {
+                cuentas[.construyendo] =
+                    cuentaConstruyendo
+            }
+            if cuentaListos > 0 {
+                cuentas[.listos] = cuentaListos
+            }
+            if cuentaFalta > 0 {
+                cuentas[.faltaConstruir] = cuentaFalta
+            }
+            if cuentaSinPerfil > 0 {
+                cuentas[.sinPerfil] = cuentaSinPerfil
+            }
+        }
         let filtroMostrado = chips.contains(filtro) ? filtro : .todos
         // Buscar es solo por nombre, como el Find del
         // original: trim() de Java y contains sobre
@@ -230,67 +645,386 @@ struct BibliotecaView: View {
         // quitaba un NBSP que allí queda y la búsqueda
         // localizada casaba acentos/caja de otro locale
         // que allí no casan (r57).
-        let texto = ModKits.recortarJava(
-            consultaAcotada(busqueda)).lowercased()
-        let base = visiblesAhora.filter {
-            texto.isEmpty
-                || $0.catalogo.nombre.lowercased()
-                    .range(of: texto, options: .literal) != nil
+        let recortadaTexto = ModKits.recortarJava(
+            consultaAcotada(busqueda))
+        let texto = recortadaTexto.utf8.allSatisfy({
+                $0 < 128 && !(65...90).contains($0)
+            }) ? recortadaTexto
+            : recortadaTexto.lowercased()
+        // KMP de bytes con texto ASCII
+        // (r199-07.2): range(of:literal)
+        // buscaba por grafemas en el nombre
+        // de cada visible (hasta 10 000) por
+        // tecla. Un patrón ASCII solo casa
+        // como bytes ASCII en el nombre ya
+        // en minúsculas, como el literal;
+        // fuera de ASCII manda range.
+        let patronTexto: [UInt8] =
+            !texto.isEmpty
+                && texto.utf8.allSatisfy({ $0 < 128 })
+                ? Array(texto.utf8) : []
+        var falloTexto = [Int](
+            repeating: 0, count: patronTexto.count)
+        if patronTexto.count > 1 {
+            var largo = 0
+            var i = 1
+            while i < patronTexto.count {
+                if patronTexto[i]
+                    == patronTexto[largo] {
+                    largo += 1
+                    falloTexto[i] = largo
+                    i += 1
+                } else if largo > 0 {
+                    largo = falloTexto[largo - 1]
+                } else {
+                    i += 1
+                }
+            }
+        }
+        func nombreCasa(_ nombre: String) -> Bool {
+            let bajo = Self.nombreMinusculas(nombre)
+            if patronTexto.isEmpty {
+                return bajo.range(
+                    of: texto, options: .literal)
+                    != nil
+            }
+            var estado = 0
+            for byte in bajo.utf8 {
+                while estado > 0,
+                      byte != patronTexto[estado] {
+                    estado = falloTexto[estado - 1]
+                }
+                if byte == patronTexto[estado] {
+                    estado += 1
+                    if estado == patronTexto.count {
+                        return true
+                    }
+                }
+            }
+            return false
         }
         let juegos: [JuegoBiblioteca]
+        var nuevosTodos: [JuegoBiblioteca] = []
         if filtroMostrado != .todos {
-            juegos = base.filter { enFiltro($0, filtroMostrado) }
-                .sorted(by: antes)
+            // Una pasada (r157-07.1): con
+            // búsqueda y filtro se filtraba
+            // dos veces —base por nombre y
+            // luego por filtro, copiando los
+            // que pasaban el nombre (hasta
+            // 10 000) por render—. Mismo
+            // conjunto y orden; enFiltro
+            // primero, que es barato.
+            if texto.isEmpty {
+                // Por índices (r198-07.4): el
+                // filter copiaba cada juego
+                // visible (hasta 10 000) por
+                // render para leer estado y
+                // perfil; la copia solo al
+                // pasar el filtro.
+                var filtrados: [JuegoBiblioteca] = []
+                // Con reserva (r204-07.6):
+                // filtrados crecía realojando
+                // y copiando los juegos ya
+                // recogidos (hasta 10 000)
+                // en cada render; el tope es
+                // los visibles. Misma lista.
+                filtrados.reserveCapacity(
+                    visiblesAhora.count)
+                for indiceVisible
+                    in visiblesAhora.indices
+                where enFiltro(
+                        estado: visiblesAhora[indiceVisible]
+                            .estado,
+                        tienePerfil:
+                            visiblesAhora[indiceVisible]
+                                .tienePerfil,
+                        filtroMostrado) {
+                    filtrados.append(
+                        visiblesAhora[indiceVisible])
+                }
+                juegos = ordenados(filtrados)
+            } else {
+                var filtrados: [JuegoBiblioteca] = []
+                filtrados.reserveCapacity(
+                    visiblesAhora.count)
+                // Por índices (r195-07.4): la
+                // copia solo al pasar filtro y
+                // nombre. Mismo conjunto/orden.
+                for indiceVisible
+                    in visiblesAhora.indices
+                where enFiltro(
+                        estado: visiblesAhora[indiceVisible]
+                            .estado,
+                        tienePerfil:
+                            visiblesAhora[indiceVisible]
+                                .tienePerfil,
+                        filtroMostrado)
+                    && nombreCasa(
+                        visiblesAhora[indiceVisible]
+                            .catalogo.nombre) {
+                    filtrados.append(
+                        visiblesAhora[indiceVisible])
+                }
+                juegos = ordenados(filtrados)
+            }
         } else {
+            // Sin búsqueda, sin copia
+            // (r153-07.5): filter copiaba los
+            // visibles enteros (hasta
+            // 10 000) en cada render aunque
+            // el texto vacío dejaba pasar
+            // todos. El array compartido no
+            // se muta abajo.
+            // Por índices (r198-07.5): el
+            // filter de búsqueda copiaba
+            // cada juego visible (hasta
+            // 10 000) por tecla para leer
+            // su nombre; la copia solo al
+            // casar.
+            let base: [JuegoBiblioteca]
+            if texto.isEmpty {
+                base = visiblesAhora
+            } else {
+                var filtrados: [JuegoBiblioteca] = []
+                filtrados.reserveCapacity(
+                    visiblesAhora.count)
+                for indiceVisible
+                    in visiblesAhora.indices
+                where nombreCasa(
+                        visiblesAhora[indiceVisible]
+                            .catalogo.nombre) {
+                    filtrados.append(
+                        visiblesAhora[indiceVisible])
+                }
+                base = filtrados
+            }
             // Todos (LibrarySort.all): construyendo primero,
             // tal cual vienen; después Listos, Falta construir
             // y Sin perfil, cada grupo ordenado si agrupado,
             // o una sola lista ordenada si no.
-            let construyendo = base.filter {
-                enFiltro($0, .construyendo)
+            // Grupos en una pasada (r150-07.4):
+            // cuatro filter recorrían la base
+            // (hasta 10 000) por render. Los
+            // grupos son disjuntos y el orden
+            // dentro de cada uno es el de la
+            // base, como con los filter.
+            // Grupos por índices (r181-07.3):
+            // cada juego se copiaba a su grupo,
+            // otra vez a la salida de
+            // restoYNuevosDe (con el literal de
+            // tres grupos reteniendo los tres
+            // arrays) y otra vez al anexar el
+            // resto tras construyendo: tres
+            // copias de hasta 10 000 por
+            // render. Se reparte por índices
+            // de la base y se materializa una
+            // sola vez en el orden final;
+            // misma lista y mismos nuevos.
+            var construyendo: [Int] = []
+            var listos: [Int] = []
+            var falta: [Int] = []
+            var sinPerfil: [Int] = []
+            // Reparto directo (r154-07.3):
+            // enFiltro se juzgaba hasta cuatro
+            // veces por juego (10 000) y render,
+            // como las cuentas de r153-07.4.
+            // Los estados son disjuntos (ver
+            // enFiltro): construyendo, listo,
+            // con perfil falta, sin perfil el
+            // resto; mismo grupo para cada
+            // juego, en el orden de la base.
+            // Por índices (r195-07.4).
+            for indice in base.indices {
+                if base[indice].estado == .construyendo {
+                    construyendo.append(indice)
+                } else if base[indice].estado == .listo {
+                    listos.append(indice)
+                } else if base[indice].tienePerfil {
+                    falta.append(indice)
+                } else {
+                    sinPerfil.append(indice)
+                }
             }
-            let listos = base.filter { enFiltro($0, .listos) }
-                .sorted(by: antes)
-            let falta = base.filter { enFiltro($0, .faltaConstruir) }
-                .sorted(by: antes)
-            let sinPerfil = base.filter { enFiltro($0, .sinPerfil) }
-                .sorted(by: antes)
-            // Los grupos ya son disjuntos (enFiltro); el
-            // dedup queda de red por si un estado nuevo
-            // volviera a solaparlos con la misma identidad.
-            let unicos = sinDuplicados(
-                listos + falta + sinPerfil)
-            let resto = agrupado
-                ? unicos
-                : unicos.sorted(by: antes)
-            juegos = construyendo + resto
+            // Sin agrupar se ordena una sola vez
+            // (r149-07.3): cada grupo se ordenaba y
+            // la lista entera se volvía a ordenar.
+            // Los grupos son disjuntos y sorted es
+            // estable, así que concatenar sin
+            // ordenar y ordenar una vez da la
+            // misma lista, empates incluidos.
+            // Sin dedup (r160-07.1): el conjunto de
+            // vistos hasheaba el id de los 10 000
+            // juegos en cada render de Todos, pero
+            // los grupos son disjuntos por estado y
+            // la biblioteca no trae ids repetidos
+            // (sinDuplicados al cargar y al escanear),
+            // así que nunca quitaba ninguno.
+            // Nuevos al recoger el resto
+            // (r156-07.3): un filter posterior
+            // recorría los 10 000 juegos ya
+            // ordenados por render solo para
+            // quedarse con los nuevos, que son
+            // un subconjunto del resto en su
+            // mismo orden.
+            let ahora = Date()
+            // Nuevos solo si se enseñan
+            // (r158-07.9): con un filtro
+            // puesto se recogían igual
+            // (edad por candidato) y al
+            // final se descartaban.
+            let recogerNuevos = texto.isEmpty
+                && filtroMostrado == .todos
+            var nuevosIndices: [Int] = []
+            func recogerNuevosDe(_ indices: [Int]) {
+                guard recogerNuevos else { return }
+                for indice in indices {
+                    // Campos por índice
+                    // (r198-07.6): el juego
+                    // entero se copiaba por
+                    // candidato a nuevo (hasta
+                    // 10 000) en cada render.
+                    if base[indice].tienePerfil,
+                       base[indice].estado != .construyendo,
+                       base[indice].ultimoJugado == nil {
+                        let edad = ahora
+                            .timeIntervalSince(
+                                base[indice].fechaAnadido)
+                        if edad >= 0,
+                           edad < 14 * 24 * 60 * 60 {
+                            nuevosIndices.append(indice)
+                        }
+                    }
+                }
+            }
+            func ordenadosIndices(
+                _ indices: [Int]) -> [Int] {
+                self.indicesOrdenados(
+                    cantidad: indices.count,
+                    indice: { indices[$0] },
+                    nombre: {
+                        base[$0].catalogo.nombre
+                    },
+                    primariaDe: { i, orden in
+                        Self.clavePrimaria(
+                            ultimoJugado:
+                                base[i].ultimoJugado,
+                            fechaAnadido:
+                                base[i].fechaAnadido,
+                            tiempoJugadoSegundos:
+                                base[i]
+                                    .tiempoJugadoSegundos,
+                            orden: orden)
+                    })
+            }
+            let resto: [Int]
+            if agrupado {
+                var ordenado: [Int] = []
+                ordenado.reserveCapacity(
+                    listos.count + falta.count
+                        + sinPerfil.count)
+                ordenado.append(
+                    contentsOf: ordenadosIndices(listos))
+                ordenado.append(
+                    contentsOf: ordenadosIndices(falta))
+                ordenado.append(
+                    contentsOf: ordenadosIndices(sinPerfil))
+                recogerNuevosDe(ordenado)
+                resto = ordenado
+            } else {
+                var sinOrdenar: [Int] = []
+                sinOrdenar.reserveCapacity(
+                    listos.count + falta.count
+                        + sinPerfil.count)
+                sinOrdenar.append(contentsOf: listos)
+                sinOrdenar.append(contentsOf: falta)
+                sinOrdenar.append(contentsOf: sinPerfil)
+                recogerNuevosDe(sinOrdenar)
+                resto = ordenadosIndices(sinOrdenar)
+                if recogerNuevos,
+                   !nuevosIndices.isEmpty {
+                    // Sin reordenar los nuevos
+                    // (r183-07.4): se ordenaban
+                    // otra vez con el mismo
+                    // criterio, recalculando
+                    // sus claves de nombre, solo
+                    // para quedar en el orden
+                    // que ya tienen dentro del
+                    // resto ordenado (sorted es
+                    // estable y parten del mismo
+                    // orden sin ordenar). Se
+                    // filtran del resto.
+                    // Mismos nuevos y orden.
+                    var esNuevo = [Bool](
+                        repeating: false,
+                        count: base.count)
+                    for indice in nuevosIndices {
+                        esNuevo[indice] = true
+                    }
+                    nuevosIndices = resto.filter {
+                        esNuevo[$0]
+                    }
+                }
+            }
+            nuevosTodos = nuevosIndices.map { base[$0] }
+            // Materializar una sola vez, en el
+            // orden final: construyendo tal
+            // cual viene y luego el resto.
+            var todos: [JuegoBiblioteca] = []
+            todos.reserveCapacity(base.count)
+            for indice in construyendo {
+                todos.append(base[indice])
+            }
+            for indice in resto {
+                todos.append(base[indice])
+            }
+            juegos = todos
         }
+        // Nuevo (sección New de la biblioteca del
+        // original): los mismos que llevan la marca
+        // «Nuevo» en la tarjeta (HomeOrder.isNew +
+        // Library.isNew: vistos hace menos de 14 días,
+        // nunca arrancados, con perfil y sin
+        // construir), en el orden de la biblioteca,
+        // solo en Todos y sin búsqueda como Continuar.
+        // Recogidos en el dedup (r156-07.3).
+        let nuevos: [JuegoBiblioteca] =
+            filtroMostrado == .todos && texto.isEmpty
+            ? nuevosTodos : []
         // Continuar (Library.lastPlayed): el listo jugado más
         // recientemente, solo en Todos y sin búsqueda.
+        // Candidato de la pasada de cuentas
+        // (r150-07.4): filter+max recorría los
+        // visibles otra vez; en empate manda el
+        // primero, como max(by:).
         let continuar: JuegoBiblioteca? =
             filtroMostrado == .todos && texto.isEmpty
-            ? visiblesAhora
-                .filter { $0.estado == .listo && $0.ultimoJugado != nil }
-                .max { ($0.ultimoJugado ?? .distantPast)
-                    < ($1.ultimoJugado ?? .distantPast) }
+            ? continuarIndice.map { visiblesAhora[$0] }
             : nil
         return Resumen(
             juegos: juegos,
             visiblesVacio: visiblesAhora.isEmpty,
-            huerfanosOcultos: tienda.biblioteca.filter {
-                tienda.idsHuerfanos.contains($0.id)
-            }.count,
+            visiblesCount: visiblesAhora.count,
+            puedeConstruirTodo: puedeConstruirTodo,
+            // Ocultos: biblioteca menos visibles
+            // (visibles ya los excluye); mostrados:
+            // los contados en la pasada.
+            huerfanosOcultos: mostrarHuerfanos
+                ? huerfanosEnVisibles
+                : tienda.biblioteca.count
+                    - visiblesAhora.count,
             chips: chips, cuentas: cuentas,
-            filtro: filtroMostrado, continuar: continuar)
+            filtro: filtroMostrado, continuar: continuar,
+            nuevos: nuevos)
     }
 
     var body: some View {
         let r = resumen
+        let tema = self.tema  // una vez (r158-07.4)
         return NavigationStack {
             ScrollViewReader { lector in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        cabecera
+                        cabecera(r)
                         if buscando { buscador }
                         if tienda.escaneando {
                             HStack(spacing: 8) {
@@ -298,6 +1032,10 @@ struct BibliotecaView: View {
                                 Text("Escaneando tu carpeta de juegos…")
                                     .foregroundStyle(tema.texto2)
                             }
+                            .accessibilityElement(
+                                children: .combine)
+                            .accessibilityLabel(
+                                "Escaneando tu carpeta de juegos")
                         }
                         if constructor.esperandoPermiso
                             || constructor.enMarcha {
@@ -334,8 +1072,11 @@ struct BibliotecaView: View {
                        // trim() de Java como la búsqueda: un
                        // NBSP solo es búsqueda allí y el
                        // rail salía sobre la lista filtrada
-                       // (r60).
-                       ModKits.recortarJava(busqueda).isEmpty,
+                       // (r60). Solo con orden A-Z y
+                       // 24 juegos se recorta, como
+                       // antes por cortocircuito.
+                       ModKits.recorteJavaVacio(
+                           consultaAcotada(busqueda)), // r219-07.4
                        vista == .cuadricula || vista == .compacta
                             || vista == .caratulas,
                        r.filtro != .todos || !agrupado {
@@ -351,6 +1092,14 @@ struct BibliotecaView: View {
             .onAppear {
                 if let guardada = Vista(rawValue: tienda.ajustes.vistaInicio) {
                     vista = guardada
+                }
+                // Orden guardado artesanal (r219-07.5):
+                // @AppStorage retenía una cadena de
+                // megas restaurada y se comparaba en
+                // cada render cayendo a «último jugado»;
+                // se repone el defecto que ya se pintaba.
+                if Orden(rawValue: ordenGuardado) == nil {
+                    ordenGuardado = Orden.jugado.rawValue
                 }
             }
             .onChange(of: vista) { _, nueva in
@@ -452,15 +1201,49 @@ struct BibliotecaView: View {
                         .Announcement(nuevo).post()
                 }
             }
+            // Fin de la construcción anunciado
+            // también en Biblioteca (r240-08.8):
+            // la tarjeta desaparece al terminar y
+            // el anuncio solo vivía en la tarjeta
+            // del área Construir; quien respondió
+            // el permiso aquí y se quedó, no oía
+            // si terminó, falló o espera otro sí.
+            // Con la página de un juego empujada
+            // manda aquella tarjeta, sin duplicar.
+            .onChange(of: constructor.estado) {
+                _, nuevo in
+                guard paginaJuegoID == nil else {
+                    return
+                }
+                let texto: String? = switch nuevo {
+                case .listo:
+                    "Construcción lista para jugar."
+                case .error:
+                    "La construcción ha fallado. "
+                        + constructor.detalle
+                case .esperandoPermisoKit:
+                    "La construcción espera tu "
+                        + "permiso para descargar "
+                        + "el kit."
+                case .cancelado:
+                    "Construcción cancelada."
+                default:
+                    nil
+                }
+                if let texto {
+                    AccessibilityNotification
+                        .Announcement(texto).post()
+                }
+            }
         }
     }
 
     private var mensajeVersionNoProbada: String {
         guard let juego = confirmarConstruirIgualmente else { return "" }
-        let probada = juego.catalogo.versionesPantalla.isEmpty
-            ? "no hay una versión probada registrada"
-            : "la probada es "
-                + juego.catalogo.versionesPantalla.joined(separator: ", ")
+        let probada = juego.catalogo
+            .textoVersionesPantalla.map {
+                "la probada es " + $0
+            } ?? "no hay una versión probada registrada"
         return "Tu copia de «\(juego.catalogo.nombre)» es la versión "
             + "\(juego.versionDetectada ?? "desconocida") y \(probada). "
             + "Puede que no arranque o que dibuje mal."
@@ -476,7 +1259,12 @@ struct BibliotecaView: View {
     /// la tarjeta; el detalle y cancelar siguen en el
     /// área Construir de su página.
     private var tarjetaConstruccion: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        // Tema una vez (r158-07.4), como
+        // cabecera/rail (r157-07.9): cada
+        // acceso pagaba cerrojo y
+        // comparaciones de efectivo().
+        let tema = self.tema
+        return VStack(alignment: .leading, spacing: 10) {
             Label(constructor.esperandoPermiso
                       ? "La construcción espera tu permiso"
                       : "Construyendo en este iPhone",
@@ -491,6 +1279,13 @@ struct BibliotecaView: View {
                 ProgressView(
                     value: Double(constructor.porcentaje),
                     total: 100)
+                    // Etiqueta propia (r108-07.10): sin
+                    // ella VoiceOver paraba en la barra
+                    // con el porcentaje a secas y el
+                    // texto de abajo lo repetía.
+                    .accessibilityLabel("Construcción")
+                    .accessibilityValue(
+                        "\(constructor.porcentaje) %")
                 Text("\(constructor.porcentaje) %"
                      + (constructor.enCola > 0
                         ? " · en cola: \(constructor.enCola)"
@@ -498,6 +1293,14 @@ struct BibliotecaView: View {
                     .font(.caption)
                     .foregroundStyle(tema.texto2)
                     .monospacedDigit()
+                    // El % ya lo dice la barra; a
+                    // VoiceOver solo le queda la cola.
+                    .accessibilityHidden(
+                        constructor.enCola == 0)
+                    .accessibilityLabel(
+                        constructor.enCola > 0
+                            ? "en cola: \(constructor.enCola)"
+                            : "")
             }
             if constructor.esperandoPermiso {
                 Text("Hace falta descargar el kit de "
@@ -527,8 +1330,17 @@ struct BibliotecaView: View {
 
     // MARK: Cabecera (Find / Sort / View / Build all / FAQ / Settings)
 
-    private var cabecera: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func cabecera(_ r: Resumen) -> some View {
+        // Tema y orden una vez (r157-07.9,
+        // r157-07.10): cada acceso a tema
+        // pagaba cerrojo y seis
+        // comparaciones de la caché de
+        // efectivo(), y orden reparseaba
+        // su rawValue por opción del menú
+        // y render. Mismos valores.
+        let tema = self.tema
+        let ordenActual = orden
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 ZStack {
                     Circle().fill(tema.primario)
@@ -554,7 +1366,17 @@ struct BibliotecaView: View {
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Volver a escanear")
+                    // Apagado escaneando (r234-07.2),
+                    // como los demás «Volver a
+                    // escanear»: repetir el toque
+                    // cancelaba el escaneo en curso y
+                    // lo empezaba de cero cada vez.
+                    .disabled(tienda.escaneando)
+                    .accessibilityLabel(
+                        tienda.escaneando
+                            ? "Volver a escanear: ya se "
+                                + "está escaneando"
+                            : "Volver a escanear")
                 }
             }
             // HomeViews.tools (r68): sin juegos no hay
@@ -563,16 +1385,20 @@ struct BibliotecaView: View {
             // Buscar/Ordenar desde dos juegos, Buscar
             // también con texto que limpiar, Construir
             // todo solo si construiría algo.
-            let hayJuegos = !visibles.isEmpty
-            let varios = visibles.count > 1
-            let puedeConstruirTodo = visibles.contains {
-                enFiltro($0, .faltaConstruir)
-                    && $0.estado != .versionNoProbada
-            }
+            // Del resumen (r150-07.3): visibles
+            // refiltraba la biblioteca (hasta
+            // 10 000) en cada acceso y la
+            // cabecera lo tocaba tres veces por
+            // render, contains incluido.
+            let hayJuegos = r.visiblesCount > 0
+            let varios = r.visiblesCount > 1
+            let puedeConstruirTodo =
+                r.puedeConstruirTodo
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if hayJuegos && (varios || !busqueda.isEmpty) {
-                        botonCabecera("Buscar", icono: "magnifyingglass") {
+                        botonCabecera("Buscar", icono: "magnifyingglass",
+                                  tema: tema) {
                             buscando = true
                             // El campo nacía sin foco y había
                             // que tocarlo otra vez para teclear.
@@ -582,14 +1408,14 @@ struct BibliotecaView: View {
                     }
                     if hayJuegos && varios {
                     Menu {
-                        ForEach(Orden.allCases, id: \.self) { opcion in
+                        ForEach(Self.ordenes, id: \.self) { opcion in
                             Button { ordenGuardado = opcion.rawValue } label: {
-                                if opcion == orden {
+                                if opcion == ordenActual {
                                     Label(opcion.etiqueta, systemImage: "checkmark")
                                 } else { Text(opcion.etiqueta) }
                             }
                             .accessibilityAddTraits(
-                                opcion == orden
+                                opcion == ordenActual
                                     ? AccessibilityTraits(
                                         [.isButton, .isSelected])
                                     : .isButton)
@@ -598,11 +1424,11 @@ struct BibliotecaView: View {
                         // El interruptor del diálogo Sort del original.
                         Toggle("Mantener Listos, Falta construir y Sin perfil aparte",
                                isOn: $agrupado)
-                    } label: { etiquetaCabecera("Ordenar", icono: "arrow.up.arrow.down") }
+                    } label: { etiquetaCabecera("Ordenar", icono: "arrow.up.arrow.down", tema: tema) }
                     }
                     if hayJuegos {
                     Menu {
-                        ForEach(Vista.allCases, id: \.self) { opcion in
+                        ForEach(Self.vistas, id: \.self) { opcion in
                             Button { vista = opcion } label: {
                                 if opcion == vista {
                                     Label(opcion.rawValue, systemImage: "checkmark")
@@ -650,15 +1476,18 @@ struct BibliotecaView: View {
                             }
                             .disabled(columnas >= 6)
                         }
-                    } label: { etiquetaCabecera("Vista", icono: "square.grid.2x2") }
+                    } label: { etiquetaCabecera("Vista", icono: "square.grid.2x2", tema: tema) }
                     }
                     if hayJuegos && puedeConstruirTodo {
-                        botonCabecera("Construir todo", icono: "hammer") { construirTodo() }
+                        botonCabecera("Construir todo", icono: "hammer",
+                                  tema: tema) { construirTodo() }
                     }
-                    botonCabecera("Ayuda", icono: "questionmark.circle") {
+                    botonCabecera("Ayuda", icono: "questionmark.circle",
+                                  tema: tema) {
                         mostrandoAyuda = true
                     }
-                    botonCabecera("Ajustes", icono: "gearshape") {
+                    botonCabecera("Ajustes", icono: "gearshape",
+                                  tema: tema) {
                         mostrandoAjustes = true
                     }
                 }
@@ -667,21 +1496,24 @@ struct BibliotecaView: View {
     }
 
     private var buscador: some View {
-        HStack(spacing: 8) {
+        let tema = self.tema  // una vez (r158-07.4)
+        return HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(tema.texto2)
             // Find del original: «A game's name», solo el nombre.
             TextField("El nombre de un juego", text: $busqueda)
                 .focused($focoBuscador)
+                .accessibilityFocused($focoVozBuscador)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .onChange(of: busqueda) { _, nuevo in
-                    if nuevo.utf8.count > 256 {
+                    if nuevo.utf8.prefix(257).count > 256 {
                         busqueda = textoAcotado(nuevo, maximo: 256)
                     }
                 }
             if !busqueda.isEmpty {
                 Button {
                     busqueda = ""
+                    focoVozBuscador = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(tema.texto2)
@@ -711,7 +1543,9 @@ struct BibliotecaView: View {
         }
     }
 
-    private func etiquetaCabecera(_ titulo: String, icono: String) -> some View {
+    private func etiquetaCabecera(
+        _ titulo: String, icono: String,
+        tema: TemaPeanuts) -> some View {
         Label(titulo, systemImage: icono)
             .font(.subheadline.bold())
             .foregroundStyle(tema.texto)
@@ -726,9 +1560,14 @@ struct BibliotecaView: View {
             .contentShape(Rectangle())
     }
 
-    private func botonCabecera(_ titulo: String, icono: String,
-                               accion: @escaping () -> Void) -> some View {
-        Button(action: accion) { etiquetaCabecera(titulo, icono: icono) }
+    private func botonCabecera(
+        _ titulo: String, icono: String,
+        tema: TemaPeanuts,
+        accion: @escaping () -> Void) -> some View {
+        Button(action: accion) {
+            etiquetaCabecera(titulo, icono: icono,
+                             tema: tema)
+        }
     }
 
     /// Build all del original: encola cada juego con perfil que
@@ -743,10 +1582,19 @@ struct BibliotecaView: View {
         // contarlo como pendiente lo saltaba como «sin
         // perfil» y el aviso decía «Encolados: 0 de 1» de
         // un juego que no falta construir (r33).
-        let pendientes = visibles.filter {
-            enFiltro($0, .faltaConstruir)
-                || (enFiltro($0, .sinPerfil) && !$0.estaListo)
-        }
+        // Una pasada y guardas primero
+        // (r156-07.4): pendientes filtraba
+        // los visibles (10 000) juzgando
+        // enFiltro dos veces por juego y
+        // copiando los pendientes, antes
+        // incluso de las guardas de carpeta
+        // y claves que devuelven sin usarlos.
+        // Los pendientes son los disjuntos
+        // de siempre: con perfil y sin
+        // construir/listo, o sin perfil y
+        // sin construir/listo (sinPerfil ya
+        // excluye listo). Mismo orden, mismos
+        // saltados y mismo aviso.
         if !tienda.configuracion.carpetaElegida {
             aviso = "Elige primero tu carpeta de juegos."
             return
@@ -756,43 +1604,93 @@ struct BibliotecaView: View {
                 + "y tu firmware. Añádelos en Importar."
             return
         }
-        if pendientes.isEmpty {
-            aviso = visibles.isEmpty
-                ? "No se encontró ningún juego en tu carpeta."
-                : "No falta construir ningún juego."
-            return
-        }
+        var pendientes = 0
+        var hayVisibles = false
         var encolados = 0
+        // Solo los 20 que se enseñan
+        // (r157-07.2): se construía el
+        // nombre de cada saltado (hasta
+        // 10 000 cadenas) para enseñar
+        // 20 y contar el resto.
+        // Autoclosure: ni la cadena de
+        // los que no salen se construye.
         var saltados: [String] = []
+        var saltadosCuenta = 0
+        func saltado(
+            _ texto: @autoclosure () -> String) {
+            saltadosCuenta += 1
+            if saltados.count < 20 {
+                saltados.append(texto())
+            }
+        }
         var primerMotivo: String?
-        for juego in pendientes {
-            if !juego.tienePerfil {
-                saltados.append("\(juego.catalogo.nombre) (sin perfil)")
+        let hayHuerfanos =
+            !tienda.idsHuerfanos.isEmpty
+        // Por índices (r195-07.4): la copia
+        // solo al encolar. Mismo conteo.
+        for indiceBiblioteca
+            in tienda.biblioteca.indices {
+            if hayHuerfanos, !mostrarHuerfanos,
+               tienda.idsHuerfanos.contains(
+                   tienda.biblioteca[indiceBiblioteca].id) {
                 continue
             }
-            if juego.estado == .versionNoProbada {
-                saltados.append("\(juego.catalogo.nombre) (versión no probada: "
+            hayVisibles = true
+            guard tienda.biblioteca[indiceBiblioteca]
+                      .estado != .construyendo,
+                  tienda.biblioteca[indiceBiblioteca]
+                      .estado != .listo
+            else { continue }
+            pendientes += 1
+            // Ya encolado de un «Construir todo»
+            // anterior (r234-07.1): su estado en la
+            // biblioteca sigue sin ser construyendo
+            // (solo el actual se sincroniza) y repetir
+            // lo contaba saltado con «ya está en la
+            // cola», como si no hubiera entrado.
+            if constructor.yaEnCola(
+                titleID: tienda.biblioteca[indiceBiblioteca]
+                    .catalogo.titleID) {
+                encolados += 1
+                continue
+            }
+            if !tienda.biblioteca[indiceBiblioteca]
+                    .tienePerfil {
+                saltado("\(tienda.biblioteca[indiceBiblioteca].catalogo.nombre) (sin perfil)")
+                continue
+            }
+            if tienda.biblioteca[indiceBiblioteca]
+                   .estado == .versionNoProbada {
+                saltado("\(tienda.biblioteca[indiceBiblioteca].catalogo.nombre) (versión no probada: "
                                 + "constrúyelo desde su página)")
                 continue
             }
-            if let motivo = encolarConstruccion(juego) {
+            if let motivo = encolarConstruccion(
+                   tienda.biblioteca[indiceBiblioteca]) {
                 primerMotivo = primerMotivo ?? motivo
-                saltados.append(juego.catalogo.nombre)
+                saltado(tienda.biblioteca[indiceBiblioteca]
+                            .catalogo.nombre)
             } else {
                 encolados += 1
             }
         }
+        if pendientes == 0 {
+            aviso = hayVisibles
+                ? "No falta construir ningún juego."
+                : "No se encontró ningún juego en tu carpeta."
+            return
+        }
         aviso = "Encolados para construir: \(encolados) de "
-            + "\(pendientes.count). Los pasos están en el área Construir "
+            + "\(pendientes). Los pasos están en el área Construir "
             + "de cada juego."
             // Acotado: con miles de juegos sin perfil el
             // aviso era una alerta de megabytes con todos
             // los nombres, que congelaba al presentarse.
-            + (saltados.isEmpty ? ""
+            + (saltadosCuenta == 0 ? ""
                : " No entraron: "
-                 + saltados.prefix(20).joined(separator: "; ")
-                 + (saltados.count > 20
-                    ? " y \(saltados.count - 20) más" : "")
+                 + saltados.joined(separator: "; ")
+                 + (saltadosCuenta > 20
+                    ? " y \(saltadosCuenta - 20) más" : "")
                  + ".")
             + (primerMotivo.map { " Motivo: \($0)" } ?? "")
     }
@@ -843,9 +1741,14 @@ struct BibliotecaView: View {
                 aviso = motivo
                 return
             }
-            let juegoFresco = tienda.biblioteca.first {
-                $0.id == juego.id
-            } ?? juego
+            // Índice, no escaneo
+            // (r184-07.5): first recorría
+            // los hasta 10 000 juegos al
+            // jugar desde Biblioteca, como
+            // ya no hace la página
+            // (r183-07.1). Mismo juego.
+            let juegoFresco = tienda.juego(
+                id: juego.id) ?? juego
             let env: String = CatalogoInterruptores.fusionando(
                 entornoExtra: juegoFresco.ajustes.entornoExtra,
                 sobre: CatalogoInterruptores.envTxt(
@@ -857,11 +1760,25 @@ struct BibliotecaView: View {
             // Hora concreta, CRT y DRS por rango antes de las líneas
             // del jugador, que ganan (settingsEnv), igual que en la
             // página del juego.
-            let envParidad: String = (
-                LineasArranqueParidad.lineas(
-                    juego: juegoFresco.ajustes, global: tienda.ajustes)
-                + [env]).filter { !$0.isEmpty }
-                .joined(separator: "\n")
+            // Directo (r156-07.10): concatenar
+            // [env], filtrar y unir copiaba
+            // las líneas tres veces al jugar.
+            var envParidad = ""
+            for linea in LineasArranqueParidad.lineas(
+                juego: juegoFresco.ajustes,
+                global: tienda.ajustes)
+            where !linea.isEmpty {
+                if !envParidad.isEmpty {
+                    envParidad += "\n"
+                }
+                envParidad += linea
+            }
+            if !env.isEmpty {
+                if !envParidad.isEmpty {
+                    envParidad += "\n"
+                }
+                envParidad += env
+            }
             // Ready (r79): idJugador asegurado y
             // localPlay (ausente = "") dentro de
             // ArranqueJuego.lineasLocal; el consumo
@@ -900,6 +1817,7 @@ struct BibliotecaView: View {
 
     @ViewBuilder
     private func filtros(_ r: Resumen) -> some View {
+        let tema = self.tema  // una vez (r158-07.4)
         // Chips de HomeFilters y, si hay huérfanos, su interruptor
         // «N ocultos · Mostrar/Ocultar» en la misma fila, como el
         // original; sin chips ni huérfanos no hay fila.
@@ -907,14 +1825,18 @@ struct BibliotecaView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(r.chips, id: \.self) { opcion in
+                        // Elegido una vez
+                        // (r190-07.7), como el chip
+                        // del catálogo.
+                        let elegido = r.filtro == opcion
                         Button { filtro = opcion } label: {
                             Text("\(opcion.rawValue) \(r.cuentas[opcion] ?? 0)")
                                 .font(.subheadline.bold())
-                                .foregroundStyle(r.filtro == opcion
+                                .foregroundStyle(elegido
                                                  ? tema.sobrePrimario : tema.texto)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
-                                .background(r.filtro == opcion
+                                .background(elegido
                                             ? tema.primario : tema.tarjeta,
                                             in: Capsule())
                                 .overlay(Capsule().stroke(tema.bordeTarjeta))
@@ -925,7 +1847,7 @@ struct BibliotecaView: View {
                         // VoiceOver ningún chip decía
                         // ser el filtro puesto (r42/r43).
                         .accessibilityAddTraits(
-                            r.filtro == opcion
+                            elegido
                                 ? AccessibilityTraits(
                                     [.isButton, .isSelected])
                                 : .isButton)
@@ -962,6 +1884,96 @@ struct BibliotecaView: View {
     /// primera letra o dígito; A-Z en mayúscula sin acento, y dígitos y
     /// todo lo demás bajo «#».
     private func letra(de nombre: String) -> String {
+        // ASCII directo sin caché
+        // (r186-07.1): cerrojo y hash del
+        // nombre por juego del rail (hasta
+        // 10 000 por render) también cuando
+        // la primera letra/dígito es ASCII,
+        // que es lo normal. Mismo recorrido
+        // que letraCalculada hasta la
+        // primera unidad no ASCII; ahí
+        // manda la caché de siempre.
+        var hayNoASCII = false
+        for unidad in nombre.utf16 {
+            if unidad >= 48, unidad <= 57 {
+                return "#"
+            }
+            if unidad >= 65, unidad <= 90,
+               let escalar = Unicode.Scalar(
+                   UInt32(unidad)) {
+                return String(escalar)
+            }
+            if unidad >= 97, unidad <= 122,
+               let escalar = Unicode.Scalar(
+                   UInt32(unidad - 32)) {
+                return String(escalar)
+            }
+            if unidad >= 128 {
+                hayNoASCII = true
+                break
+            }
+        }
+        // Sin letra ASCII y sin no ASCII:
+        // todo era signo ASCII o vacío, y
+        // letraCalculada da «#» sin caché.
+        // Sin reescanear (r189-07.7): el
+        // allSatisfy recorría otra vez el
+        // nombre (hasta 10 000 por render
+        // con rail) para saber lo que el
+        // bucle ya vio al parar. Misma
+        // letra.
+        if !hayNoASCII {
+            return "#"
+        }
+        Self.cerrojoLetra.lock()
+        let cacheada = Self.cacheLetra[nombre]
+        Self.cerrojoLetra.unlock()
+        if let cacheada { return cacheada }
+        let calculada = letraCalculada(de: nombre)
+        Self.cerrojoLetra.lock()
+        if Self.cacheLetra.count < 4096 {
+            Self.cacheLetra[nombre] = calculada
+        }
+        Self.cerrojoLetra.unlock()
+        return calculada
+    }
+
+    /// Índice de la letra del rail
+    /// (r190-07.10): 0...25 para A-Z y
+    /// 26 para «#». letra(de:) asignaba
+    /// una cadena por juego y el rail la
+    /// hasheaba en el diccionario de
+    /// destinos (hasta 10 000 por
+    /// render). El camino ASCII da el
+    /// índice sin asignar; con no ASCII
+    /// manda letra(de:) de siempre y su
+    /// única letra se traduce. Misma
+    /// letra y mismo destino.
+    private func indiceLetra(de nombre: String) -> Int {
+        for unidad in nombre.utf16 {
+            if unidad >= 48, unidad <= 57 {
+                return 26
+            }
+            if unidad >= 65, unidad <= 90 {
+                return Int(unidad - 65)
+            }
+            if unidad >= 97, unidad <= 122 {
+                return Int(unidad - 97)
+            }
+            if unidad >= 128 {
+                let letra = letra(de: nombre)
+                guard let byte = letra.utf8.first,
+                      byte >= 65, byte <= 90 else {
+                    return 26
+                }
+                return Int(byte - 65)
+            }
+        }
+        return 26
+    }
+
+    private func letraCalculada(
+        de nombre: String) -> String {
         // HomeOrder.letter tal cual (r28): recorre
         // unidades UTF-16 como charAt de Java, dígito solo
         // decimal (Character.isDigit) y NFD canónico, no
@@ -969,9 +1981,37 @@ struct BibliotecaView: View {
         // siguiente (isNumber incluye superíndices) y
         // æ/ø/ﬁ se archivaban distinto que en el original.
         for unidad in nombre.utf16 {
+            // ASCII directo (r169-07.9): dígito
+            // y letra ASCII pagaban CharacterSet,
+            // categoría, descomposición y
+            // uppercased por nombre (10 000 al
+            // primer rail) para salir «#» o su
+            // mayúscula, que es lo mismo.
+            if unidad >= 48, unidad <= 57 {
+                return "#"
+            }
+            if unidad >= 65, unidad <= 90,
+               let escalar = Unicode.Scalar(
+                   UInt32(unidad)) {
+                return String(escalar)
+            }
+            if unidad >= 97, unidad <= 122,
+               let escalar = Unicode.Scalar(
+                   UInt32(unidad - 32)) {
+                return String(escalar)
+            }
+            if unidad < 128 { continue }
             guard let escalar = Unicode.Scalar(UInt32(unidad))
             else { continue }
-            if CharacterSet.decimalDigits.contains(escalar) {
+            // Dígito decimal por categoría
+            // (r194-07.10): decimalDigits se
+            // pedía por unidad no ASCII de cada
+            // nombre (10 000 al primer rail) y
+            // la categoría se reabría abajo.
+            // decimalDigits es la categoría Nd.
+            let categoria =
+                escalar.properties.generalCategory
+            if categoria == .decimalNumber {
                 return "#"
             }
             // isLetter de Java es solo L: letters de
@@ -980,10 +2020,12 @@ struct BibliotecaView: View {
             // (U+093E, que nonBaseCharacters no quita),
             // también, donde allí se salta y manda la
             // letra siguiente (r59).
-            if [.uppercaseLetter, .lowercaseLetter,
-                .titlecaseLetter, .modifierLetter,
-                .otherLetter].contains(
-                    escalar.properties.generalCategory) {
+            // Sin array literal por unidad
+            // (r169-07.9).
+            switch categoria {
+            case .uppercaseLetter, .lowercaseLetter,
+                 .titlecaseLetter, .modifierLetter,
+                 .otherLetter:
                 let descompuesta = String(escalar)
                     .decomposedStringWithCanonicalMapping
                 guard let primero = descompuesta
@@ -997,6 +2039,8 @@ struct BibliotecaView: View {
                     return mayuscula
                 }
                 return "#"
+            default:
+                continue
             }
         }
         return "#"
@@ -1004,11 +2048,46 @@ struct BibliotecaView: View {
 
     private func railLetras(lector: ScrollViewProxy,
                             juegos: [JuegoBiblioteca]) -> some View {
+        let tema = self.tema  // una vez (r157-07.9)
         // Las letras que hay, en el orden de la lista (HomeOrder.letters).
+        // Primer destino por letra en la misma
+        // pasada (r149-07.5): tocar una letra
+        // recalculaba letra(de:) juego a juego
+        // hasta dar con el destino, y el render
+        // ya lo había calculado para las letras.
         var letras: [String] = []
-        for juego in juegos {
-            let letra = letra(de: juego.catalogo.nombre)
-            if !letras.contains(letra) { letras.append(letra) }
+        // Solo el id destino (r156-07.8):
+        // el diccionario copiaba el
+        // JuegoBiblioteca entero por letra
+        // y render; tocar la letra solo
+        // necesita su id para desplazar.
+        // Destinos por índice
+        // (r190-07.10): sin cadena ni hash
+        // por juego; la letra se monta
+        // solo al estrenarla (27 como
+        // mucho). Mismas letras, orden y
+        // destinos.
+        var destinos: [String?] =
+            Array(repeating: nil, count: 27)
+        // Por índices (r195-07.4).
+        for indiceJuego in juegos.indices {
+            let indice = indiceLetra(
+                de: juegos[indiceJuego].catalogo.nombre)
+            if destinos[indice] == nil {
+                destinos[indice] = juegos[indiceJuego].id
+                letras.append(indice == 26
+                    ? "#"
+                    : String(Unicode.Scalar(
+                        UInt8(65 + indice))))
+                // Solo hay 27 letras posibles
+                // (A-Z y «#», r155-07.2): con
+                // todas, el resto de la
+                // biblioteca (10 000) se
+                // recorría con su cerrojo y
+                // hash de nombre por render
+                // sin poder añadir ninguna.
+                if letras.count >= 27 { break }
+            }
         }
         // LetterRail.show lo retira con menos de tres
         // letras: 24 juegos de una o dos letras enseñaban
@@ -1023,17 +2102,27 @@ struct BibliotecaView: View {
         VStack(spacing: 2) {
             ForEach(letras, id: \.self) { letra in
                 Button(letra) {
-                    if let destino = juegos.first(where: {
-                        self.letra(de: $0.catalogo.nombre) == letra
-                    }) {
+                    // Índice desde la letra ya
+                    // montada (r190-07.10).
+                    let indice = letra == "#"
+                        ? 26
+                        : Int((letra.utf8.first ?? 65)
+                              - 65)
+                    if let destino = destinos[indice] {
                         withAnimation {
-                            lector.scrollTo("juego-\(destino.id)", anchor: .top)
+                            lector.scrollTo("juego-\(destino)", anchor: .top)
                         }
                     }
                 }
                 .font(.caption2.bold())
                 .foregroundStyle(tema.acento)
                 .frame(minWidth: 24, minHeight: 24)
+                // VoiceOver leía la letra suelta (r105):
+                // decir a dónde salta.
+                .accessibilityLabel(letra == "#"
+                    ? "Ir a los juegos que no empiezan "
+                        + "por letra"
+                    : "Ir a los juegos con \(letra)")
             }
         }
         .padding(.vertical, 8)
@@ -1051,6 +2140,7 @@ struct BibliotecaView: View {
 
     @ViewBuilder
     private func contenido(_ r: Resumen) -> some View {
+        let tema = self.tema  // una vez (r158-07.4)
         if !tienda.configuracion.carpetaElegida {
             estadoVacio(
                 titulo: "Elige tu carpeta de juegos",
@@ -1077,9 +2167,15 @@ struct BibliotecaView: View {
             // Todo lo que hay son huérfanos ocultos: se dice y se
             // ofrece mostrarlos, no una biblioteca vacía a secas.
             VStack(alignment: .leading, spacing: 10) {
+                // Concordancia con 1 (r232-07.1):
+                // «Hay 1 que ya no se encontraron
+                // y están ocultos» no concordaba.
                 Text("Ningún juego de tu carpeta está a la vista. "
-                     + "Hay \(r.huerfanosOcultos) que ya no se encontraron "
-                     + "en el último escaneo y están ocultos.")
+                     + (r.huerfanosOcultos == 1
+                        ? "Hay 1 que ya no se encontró "
+                            + "en el último escaneo y está oculto."
+                        : "Hay \(r.huerfanosOcultos) que ya no se encontraron "
+                            + "en el último escaneo y están ocultos."))
                     .foregroundStyle(tema.texto2)
                 Button("Mostrar los ocultos") { mostrarHuerfanos = true }
                     .foregroundStyle(tema.acento)
@@ -1097,7 +2193,8 @@ struct BibliotecaView: View {
                 // juego que sí existe pero está fuera
                 // del filtro puesto (el Catálogo ya lo
                 // distinguía; Biblioteca no).
-                Text(ModKits.recortarJava(busqueda).isEmpty
+                Text(ModKits.recorteJavaVacio(
+                         consultaAcotada(busqueda)) // r219-07.4
                      ? (r.filtro == .listos
                         ? "Todavía no hay juegos listos. Construye uno y aparecerá aquí con su marca verde."
                         : "Ningún juego está en este filtro.")
@@ -1106,7 +2203,18 @@ struct BibliotecaView: View {
                         : "Ningún juego se llama así.")
                     .foregroundStyle(tema.texto2)
                 if !busqueda.isEmpty {
-                    Button("Limpiar búsqueda") { busqueda = "" }
+                    // Como la x del buscador
+                    // (r240-07.6, gemelo que
+                    // faltaba r241-07.9): este
+                    // botón también desaparece
+                    // al tocarlo y el foco
+                    // VoiceOver caía al
+                    // principio; vuelve al campo
+                    // sin abrir el teclado.
+                    Button("Limpiar búsqueda") {
+                        busqueda = ""
+                        focoVozBuscador = true
+                    }
                         .foregroundStyle(tema.acento)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -1123,9 +2231,11 @@ struct BibliotecaView: View {
             .padding(.top, 24)
         } else {
             VStack(alignment: .leading, spacing: 18) {
-                if vista != .fila && vista != .carrusel,
-                   let ultimo = r.continuar {
+                if let ultimo = r.continuar {
                     estante(titulo: "Continuar", juegos: [ultimo])
+                }
+                if !r.nuevos.isEmpty {
+                    estante(titulo: "Nuevo", juegos: r.nuevos)
                 }
                 vistaActual(r.juegos)
             }
@@ -1134,7 +2244,8 @@ struct BibliotecaView: View {
 
     private func estadoVacio(titulo: String, texto: String, boton: String,
                              accion: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let tema = self.tema  // una vez (r158-07.4)
+        return VStack(alignment: .leading, spacing: 12) {
             Image(systemName: "folder.badge.questionmark")
                 .font(.largeTitle)
                 .foregroundStyle(tema.acento)
@@ -1153,6 +2264,16 @@ struct BibliotecaView: View {
                     .foregroundStyle(tema.acento)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
+                    // Apagado escaneando (r234-07.2),
+                    // como los demás «Volver a
+                    // escanear»: repetir el toque
+                    // reiniciaba el escaneo en curso.
+                    .disabled(tienda.escaneando)
+                    .accessibilityLabel(
+                        tienda.escaneando
+                            ? "Volver a escanear: ya se "
+                                + "está escaneando"
+                            : "Volver a escanear")
             }
         }
         .padding(20)
@@ -1163,7 +2284,8 @@ struct BibliotecaView: View {
     }
 
     private func estante(titulo: String, juegos: [JuegoBiblioteca]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let tema = self.tema  // una vez (r158-07.4)
+        return VStack(alignment: .leading, spacing: 10) {
             Text(titulo).font(.headline).foregroundStyle(tema.texto)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
@@ -1190,12 +2312,27 @@ struct BibliotecaView: View {
         }
     }
 
+    // Columnas una vez (r159-07.9): el
+    // array de GridItem se reconstruía en
+    // cada render de Cuadrícula/Carátulas;
+    // el recuento solo vale 2...6 (y +2).
+    private static let columnasCuadricula:
+        [[GridItem]] = (2...6).map {
+            Array(repeating: GridItem(
+                .flexible(), spacing: 14), count: $0)
+        }
+    private static let columnasCaratulas:
+        [[GridItem]] = (4...8).map {
+            Array(repeating: GridItem(
+                .flexible(), spacing: 8), count: $0)
+        }
+
     @ViewBuilder
     private func vistaActual(_ juegos: [JuegoBiblioteca]) -> some View {
         switch vista {
         case .cuadricula:
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14),
-                                     count: columnas),
+            LazyVGrid(columns: Self.columnasCuadricula[
+                        columnas - 2],
                       spacing: 14) {
                 ForEach(juegos) { juego in
                     tarjetaTactil(juego).id("juego-\(juego.id)")
@@ -1204,8 +2341,8 @@ struct BibliotecaView: View {
             .simultaneousGesture(pellizcoColumnas)
         case .caratulas:
             // Covers del original: muchas carátulas pequeñas, sin nombre.
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8),
-                                     count: columnas + 2),
+            LazyVGrid(columns: Self.columnasCaratulas[
+                        columnas - 2],
                       spacing: 8) {
                 ForEach(juegos) { juego in
                     CaratulaJuego(juego: juego)
@@ -1221,7 +2358,8 @@ struct BibliotecaView: View {
                                : juego.tienePerfil ? "Construir" : "Abrir") {
                             accionPrincipal(juego)
                         }
-                        if tienda.idsHuerfanos.contains(juego.id) {
+                        if !tienda.idsHuerfanos.isEmpty,
+                           tienda.idsHuerfanos.contains(juego.id) {
                             Button("Quitar de la biblioteca", role: .destructive) {
                                 confirmarQuitar = juego
                             }
@@ -1229,7 +2367,7 @@ struct BibliotecaView: View {
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(juego.catalogo.nombre)
-                    .accessibilityValue(juego.textoEstado)
+                    .accessibilityValue(valorAccesible(juego))
                     .accessibilityAddTraits(.isButton)
                     .accessibilityHint(
                         "Toca dos veces para jugar o construir; "
@@ -1251,9 +2389,63 @@ struct BibliotecaView: View {
         }
     }
 
+    /// Estado, versión y tiempo para VoiceOver (r104:
+    /// solo el estado se anunciaba; tiempo y versión
+    /// quedaban en pantalla sin decirse).
+    private func valorAccesible(_ juego: JuegoBiblioteca) -> String {
+        // Directo (r156-07.9): array +
+        // joined por tarjeta y render.
+        var salida = juego.textoEstado + ", "
+            + juego.textoVersion
+        if juego.tiempoJugadoSegundos > 0 {
+            salida += ", Jugado: "
+                + textoTiempo(juego.tiempoJugadoSegundos)
+        }
+        return salida
+    }
+
+    // Posición del elegido en Fila,
+    // validada por id (r183-07.8):
+    // first escaneaba hasta los
+    // 10 000 juegos comparando ids en
+    // cada render con el elegido al
+    // final. La posición guardada
+    // solo vale si sigue trayendo ese
+    // id; si no, se escanea una vez.
+    // Mismo elegido y mismo primero
+    // si ya no está.
+    nonisolated(unsafe) private static var
+        posicionElegidoFila: (id: String,
+                              indice: Int)?
+
+    private func elegidoFila(
+        _ juegos: [JuegoBiblioteca])
+        -> JuegoBiblioteca? {
+        guard let id = seleccionadoID else {
+            return juegos.first
+        }
+        if let guardada = Self.posicionElegidoFila,
+           guardada.id == id,
+           juegos.indices.contains(guardada.indice),
+           juegos[guardada.indice].id == id {
+            return juegos[guardada.indice]
+        }
+        guard let indice = juegos.firstIndex(
+            where: { $0.id == id }) else {
+            return juegos.first
+        }
+        Self.posicionElegidoFila = (id, indice)
+        return juegos[indice]
+    }
+
     /// Row del original: tira horizontal con el elegido grande.
     private func vistaFila(_ juegos: [JuegoBiblioteca]) -> some View {
-        let elegido = juegos.first { $0.id == seleccionadoID } ?? juegos.first
+        // Sin escaneo si no hay elegido
+        // (r156-07.5) y con posición
+        // validada si lo hay (r183-07.8).
+        let elegido = elegidoFila(juegos)
+        let elegidoID = elegido?.id
+        let tema = self.tema  // una vez (r158-07.4)
         return VStack(alignment: .leading, spacing: 14) {
             if let elegido {
                 // Dynamic Type enorme: carátula de 150 y
@@ -1300,7 +2492,8 @@ struct BibliotecaView: View {
                                 .foregroundStyle(tema.acento)
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
-                            if tienda.idsHuerfanos.contains(elegido.id) {
+                            if !tienda.idsHuerfanos.isEmpty,
+                               tienda.idsHuerfanos.contains(elegido.id) {
                                 Button("Quitar de la biblioteca",
                                        role: .destructive) {
                                     confirmarQuitar = elegido
@@ -1320,7 +2513,7 @@ struct BibliotecaView: View {
                                 .frame(width: 76, height: 76)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10)
-                                        .stroke(juego.id == elegido?.id
+                                        .stroke(juego.id == elegidoID
                                                 ? tema.primario : Color.clear,
                                                 lineWidth: 3))
                         }
@@ -1331,9 +2524,9 @@ struct BibliotecaView: View {
                         // marco de color (r42) y quien
                         // no lo ve no sabía cuál estaba
                         // elegido ni si estaba listo.
-                        .accessibilityValue(juego.textoEstado)
+                        .accessibilityValue(valorAccesible(juego))
                         .accessibilityAddTraits(
-                            juego.id == elegido?.id
+                            juego.id == elegidoID
                                 ? AccessibilityTraits(
                                     [.isButton, .isSelected])
                                 : .isButton)
@@ -1345,7 +2538,10 @@ struct BibliotecaView: View {
 
     /// Carousel del original: elegido grande en el centro, con snap.
     private func vistaCarrusel(_ juegos: [JuegoBiblioteca]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        // Tema una vez (r158-07.4): se
+        // leía por juego del carrusel.
+        let tema = self.tema
+        return ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 16) {
                 ForEach(juegos) { juego in
                     VStack(spacing: 10) {
@@ -1368,7 +2564,7 @@ struct BibliotecaView: View {
                     .onLongPressGesture { paginaJuegoID = juego.id }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(juego.catalogo.nombre)
-                    .accessibilityValue(juego.textoEstado)
+                    .accessibilityValue(valorAccesible(juego))
                     .accessibilityAddTraits(.isButton)
                     .accessibilityHint(
                         "Toca dos veces para jugar o construir; "
@@ -1383,7 +2579,8 @@ struct BibliotecaView: View {
                                : juego.tienePerfil ? "Construir" : "Abrir") {
                             accionPrincipal(juego)
                         }
-                        if tienda.idsHuerfanos.contains(juego.id) {
+                        if !tienda.idsHuerfanos.isEmpty,
+                           tienda.idsHuerfanos.contains(juego.id) {
                             Button("Quitar de la biblioteca", role: .destructive) {
                                 confirmarQuitar = juego
                             }
@@ -1409,7 +2606,7 @@ struct BibliotecaView: View {
             // tocar (ni que mantener abre la página).
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(juego.catalogo.nombre)
-            .accessibilityValue(juego.textoEstado)
+            .accessibilityValue(valorAccesible(juego))
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(
                 "Toca dos veces para jugar o construir; "
@@ -1420,7 +2617,8 @@ struct BibliotecaView: View {
                    : juego.tienePerfil ? "Construir" : "Abrir") {
                 accionPrincipal(juego)
             }
-            if tienda.idsHuerfanos.contains(juego.id) {
+            if !tienda.idsHuerfanos.isEmpty,
+                           tienda.idsHuerfanos.contains(juego.id) {
                 Button("Quitar de la biblioteca", role: .destructive) {
                     confirmarQuitar = juego
                 }
@@ -1435,7 +2633,7 @@ struct BibliotecaView: View {
             .onLongPressGesture { paginaJuegoID = juego.id }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(juego.catalogo.nombre)
-            .accessibilityValue(juego.textoEstado)
+            .accessibilityValue(valorAccesible(juego))
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(
                 "Toca dos veces para jugar o construir; "
@@ -1446,7 +2644,8 @@ struct BibliotecaView: View {
                    : juego.tienePerfil ? "Construir" : "Abrir") {
                 accionPrincipal(juego)
             }
-            if tienda.idsHuerfanos.contains(juego.id) {
+            if !tienda.idsHuerfanos.isEmpty,
+                           tienda.idsHuerfanos.contains(juego.id) {
                 Button("Quitar de la biblioteca", role: .destructive) {
                     confirmarQuitar = juego
                 }
@@ -1474,10 +2673,15 @@ struct CaratulaJuego: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        // Tema una vez (r158-07.5): se
+        // leía varias veces por carátula
+        // visible y render.
+        let tema = self.tema
+        return ZStack(alignment: .topTrailing) {
             if let datos = tienda.caratulas[juego.id],
                let imagen = AmiiboBase.imagenAcotada(
-                datos, maximoLado: 512) {
+                datos, maximoLado: 512,
+                dueno: "caratula:" + juego.id) {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(tema.tinte)
                     .aspectRatio(1, contentMode: .fit)
@@ -1527,12 +2731,37 @@ struct CaratulaJuego: View {
     }
 
     private var iniciales: String {
-        juego.catalogo.nombre
-            .split(separator: " ")
-            .prefix(2)
-            .compactMap { $0.first.map(String.init) }
-            .joined()
-            .uppercased()
+        // Solo las dos primeras palabras
+        // (r153-07.8): split partía el nombre
+        // entero en cada render de la carátula
+        // sin imagen. Mismas iniciales: primer
+        // grafema de las dos primeras palabras
+        // separadas por espacio (split omite
+        // vacías), en mayúsculas.
+        var salida = ""
+        var enPalabra = false
+        var palabras = 0
+        for caracter in juego.catalogo.nombre {
+            if caracter == " " {
+                enPalabra = false
+                continue
+            }
+            if !enPalabra {
+                enPalabra = true
+                palabras += 1
+                if palabras > 2 { break }
+                salida.append(caracter)
+            }
+        }
+        // Ya en mayúsculas ASCII no se sube
+        // (r179-07.10): uppercased() copiaba
+        // las iniciales por render de la
+        // carátula también sin minúsculas
+        // ASCII ni no ASCII, donde subir es
+        // la identidad. Mismas iniciales.
+        return salida.utf8.allSatisfy({
+            $0 < 128 && !(97...122).contains($0)
+        }) ? salida : salida.uppercased()
     }
 }
 
@@ -1546,7 +2775,8 @@ struct TarjetaJuego: View {
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let tema = self.tema  // una vez (r158-07.5)
+        return VStack(alignment: .leading, spacing: 8) {
             CaratulaJuego(juego: juego)
             Text(juego.catalogo.nombre)
                 .font(compacta ? .caption.bold() : .subheadline.bold())
@@ -1559,6 +2789,7 @@ struct TarjetaJuego: View {
                     Image(systemName: juego.estaListo
                           ? "checkmark.circle.fill" : "hammer.circle")
                         .foregroundStyle(juego.estaListo ? tema.hoja : tema.peligro)
+                        .accessibilityHidden(true)
                     Text(juego.textoEstado)
                         .font(.caption.bold())
                         .foregroundStyle(juego.estaListo ? tema.hoja : tema.texto2)
@@ -1591,22 +2822,23 @@ struct FilaJuego: View {
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
 
     var body: some View {
-        HStack(spacing: 12) {
+        let tema = self.tema  // una vez (r158-07.5)
+        return HStack(spacing: 12) {
             CaratulaJuego(juego: juego)
                 .frame(width: 52, height: 52)
             VStack(alignment: .leading, spacing: 2) {
                 Text(juego.catalogo.nombre)
                     .font(.subheadline.bold())
                     .foregroundStyle(tema.texto)
-                    // Accesible (r92): 1 línea cortaba
-                    // nombre y estado en Compacta.
+                    // Accesible (r92/r104): 2 líneas
+                    // antes que truncar en Compacta.
                     .lineLimit(tamanoTexto.isAccessibilitySize
-                               ? nil : 1)
+                               ? nil : 2)
                 Text("\(juego.textoEstado) · \(juego.textoVersion)")
                     .font(.caption)
                     .foregroundStyle(tema.texto2)
                     .lineLimit(tamanoTexto.isAccessibilitySize
-                               ? nil : 1)
+                               ? nil : 2)
                 if juego.tiempoJugadoSegundos > 0 {
                     Text("Jugado: \(textoTiempo(juego.tiempoJugadoSegundos))")
                         .font(.caption)
@@ -1617,6 +2849,7 @@ struct FilaJuego: View {
             Image(systemName: juego.estaListo
                   ? "checkmark.circle.fill" : "chevron.right")
                 .foregroundStyle(juego.estaListo ? tema.hoja : tema.texto2)
+                .accessibilityHidden(true)
         }
         .padding(10)
         .background(tema.tarjeta, in: RoundedRectangle(cornerRadius: 14))
@@ -1678,6 +2911,7 @@ struct ImportarView: View {
     @State private var eligiendo: Selector?
     @State private var aviso: String?
     @State private var confirmarQuitarKit: String?
+    @State private var importandoKit = false
 
     enum Selector: String, Identifiable {
         case carpeta, kit
@@ -1697,11 +2931,23 @@ struct ImportarView: View {
                     Button("Abrir la configuración inicial") {
                         tienda.reabrirConfiguracion()
                     }
+                    // También con una importación
+                    // manual en curso (r240-08.3):
+                    // abrir el asistente destruye
+                    // esta vista y el aviso de fin
+                    // de la importación se perdía,
+                    // como el sí del feed.
                     .disabled(trabajoKits.instalando != nil
-                              || trabajoKits.esperandoSi)
+                              || trabajoKits.esperandoSi
+                              || importandoKit)
                     if trabajoKits.instalando != nil
                         || trabajoKits.esperandoSi {
                         Text("Un kit se está descargando o espera tu sí en Ajustes: termina eso antes de abrir la configuración inicial, o ese sí se perdería.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if importandoKit {
+                        Text("Se está importando un kit: espera a que termine antes de abrir la configuración inicial, o su aviso de fin se perdería.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1712,6 +2958,24 @@ struct ImportarView: View {
                     Button("Elegir carpeta de juegos") { eligiendo = .carpeta }
                     Button("Volver a escanear la carpeta") { tienda.escanear() }
                         .disabled(!tienda.configuracion.carpetaElegida || tienda.escaneando)
+                        // Motivo en la etiqueta
+                        // (r240-08.5), como su gemelo
+                        // de Ajustes (r116-07.7): sin
+                        // carpeta o escaneando solo
+                        // se oía el título en gris.
+                        .accessibilityLabel(
+                            !tienda.configuracion
+                                .carpetaElegida
+                                ? "Volver a escanear la "
+                                    + "carpeta: elige "
+                                    + "primero tu carpeta "
+                                    + "de juegos"
+                                : tienda.escaneando
+                                    ? "Volver a escanear "
+                                        + "la carpeta: ya "
+                                        + "se está escaneando"
+                                    : "Volver a escanear "
+                                        + "la carpeta")
                     SenalEscaneo()
                     LabeledContent("Juegos encontrados",
                                    value: "\(juegosEncontrados(tienda))")
@@ -1729,10 +2993,30 @@ struct ImportarView: View {
                         // constructor podía elegirlo; solo
                         // se podía sustituir por otro con
                         // el mismo nombre.
-                        ForEach(tienda.ajustes.kitsImportados, id: \.self) { kit in
+                        // Nombre una vez e identidad por
+                        // posición (r159-07.2): URL se
+                        // construía dos veces por kit
+                        // (hasta 1 000) y la identidad
+                        // hasheaba la ruta entera.
+                        ForEach(tienda.ajustes.kitsImportados.indices,
+                                id: \.self) { indiceKit in
+                            let kit = tienda.ajustes
+                                .kitsImportados[indiceKit]
+                            let nombreKit = URL(
+                                fileURLWithPath: kit)
+                                .lastPathComponent
+                            // Pintado saneado (r219-08.1),
+                            // como el aviso de importar.
+                            let nombreVisibleKit = {
+                                let seguro =
+                                    textoSeguroAcotado(
+                                        nombreKit,
+                                        maximo: 512)
+                                return seguro.isEmpty
+                                    ? "kit" : seguro
+                            }()
                             HStack {
-                                Text(URL(fileURLWithPath: kit)
-                                    .lastPathComponent)
+                                Text(nombreVisibleKit)
                                 Spacer()
                                 Button(role: .destructive) {
                                     confirmarQuitarKit = kit
@@ -1742,15 +3026,62 @@ struct ImportarView: View {
                                                minHeight: 44)
                                         .contentShape(Rectangle())
                                 }
+                                // Apagada importando
+                                // (r240-08.3): quitar el
+                                // kit que se está
+                                // importando (o su
+                                // gemelo de nombre) lo
+                                // volvía a registrar al
+                                // terminar, contra lo
+                                // que promete el
+                                // diálogo de quitar.
+                                // Y con el feed en
+                                // curso/esperando su sí
+                                // (r241-08.4): instalar
+                                // registra el suyo al
+                                // terminar y deshacía
+                                // el quitar igual.
+                                .disabled(importandoKit
+                                    || trabajoKits
+                                        .instalando != nil
+                                    || trabajoKits
+                                        .esperandoSi)
                                 .accessibilityLabel(
-                                    "Quitar de la lista el kit "
-                                    + URL(fileURLWithPath: kit)
-                                        .lastPathComponent)
+                                    importandoKit
+                                        || trabajoKits
+                                            .instalando != nil
+                                        || trabajoKits
+                                            .esperandoSi
+                                        ? "Quitar de la "
+                                            + "lista el kit "
+                                            + nombreVisibleKit
+                                            + ": espera a "
+                                            + "que termine "
+                                            + "el kit en curso"
+                                        : "Quitar de la "
+                                            + "lista el kit "
+                                            + nombreVisibleKit)
                             }
                         }
                     }
-                    Button("Importar kit firmado") { eligiendo = .kit }
-                    Text("Los kits dicen cómo construir y ejecutar cada juego y van firmados; un juego puede recibir arreglo sin esperar a una versión nueva de la app. Nada se descarga sin tu permiso.")
+                    Button("Importar kit (.pnk o kit antiguo .zip)") { eligiendo = .kit }
+                        .disabled(importandoKit)
+                    if importandoKit {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Importando el kit… "
+                                 + "espera a que termine.")
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Importando el kit")
+                    }
+                    // Sin prometer firma (r246-08.2):
+                    // un .pnk importado a mano puede
+                    // venir sin firmar (nivel 2) y el
+                    // resumen lo dice; solo el .zip
+                    // antiguo se convierte sin firmar
+                    // siempre.
+                    Text("Los kits dicen cómo construir y ejecutar cada juego; cada .pnk se comprueba antes de registrarlo y el resumen dice su nivel de confianza. Un kit antiguo .zip se convierte a .pnk sin firmar en el propio iPhone. Nada se descarga sin tu permiso.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }.temaFormulario()
@@ -1773,7 +3104,12 @@ struct ImportarView: View {
                     case .carpeta:
                         tienda.registrarCarpetaJuegos(url)
                     case .kit:
-                        aviso = Self.importarKit(url, tienda: tienda).mensaje
+                        importandoKit = true
+                        Self.importarKitEnSegundoPlano(
+                            url, tienda: tienda) { mensaje, _ in
+                            importandoKit = false
+                            aviso = mensaje
+                        }
                     case nil:
                         aviso = "No se supo qué ibas a importar. "
                             + "Elige de nuevo la carpeta o el kit."
@@ -1783,6 +3119,25 @@ struct ImportarView: View {
                         error,
                         que: destino == .kit ? "el kit" : "la carpeta de juegos")
                 }
+            }
+            // r229-08.1: salir y volver recreaba
+            // importandoKit a false con la importación
+            // global en curso: ni progreso ni botón
+            // apagado, y reimportar solo daba el error
+            // de «ya se está importando». Se sincroniza
+            // al aparecer y se sondea hasta que acabe
+            // (el aviso de fin va a la vista que lanzó).
+            .onAppear {
+                importandoKit = Self.hayImportacionKitEnCurso
+            }
+            .task(id: importandoKit) {
+                guard importandoKit else { return }
+                while Self.hayImportacionKitEnCurso {
+                    try? await Task.sleep(
+                        for: .milliseconds(500))
+                    if Task.isCancelled { return }
+                }
+                importandoKit = false
             }
             .alert("Importar", isPresented: Binding(
                         get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
@@ -1797,14 +3152,48 @@ struct ImportarView: View {
                 Button("Seguir con el kit", role: .cancel) {}
                 Button("Quitar de la lista", role: .destructive) {
                     if let kit = confirmarQuitarKit {
+                        // Todas las formas de la
+                        // misma referencia
+                        // (r223-08.1): quitar solo la
+                        // exacta dejaba la gemela
+                        // pelada/absoluta/por caja y
+                        // el constructor lo seguía
+                        // eligiendo, contra el diálogo.
+                        let nombreKit = URL(
+                            fileURLWithPath: kit)
+                            .lastPathComponent
+                        // Solo si la fila quitada es
+                        // de kits/: una ruta de fuera
+                        // con el mismo nombre es otro
+                        // archivo y quitarla no
+                        // desregistra el de kits/.
+                        let esDeKits = Self
+                            .esMismoKitRegistrado(
+                                kit, nombreKit: nombreKit)
                         tienda.ajustes.kitsImportados
-                            .removeAll { $0 == kit }
+                            .removeAll {
+                                $0 == kit
+                                    || (esDeKits && Self
+                                        .esMismoKitRegistrado(
+                                            $0,
+                                            nombreKit:
+                                                nombreKit))
+                            }
                     }
                     confirmarQuitarKit = nil
                 }
             } message: {
+                // Nombre saneado como en la fila
+                // (r232-08.1): el diálogo enseñaba
+                // el crudo y un U+202E en el
+                // nombre importado lo disfrazaba
+                // justo al confirmar quitarlo.
                 Text("«\(confirmarQuitarKit.map {
-                    URL(fileURLWithPath: $0).lastPathComponent
+                    let seguro = textoSeguroAcotado(
+                        URL(fileURLWithPath: $0)
+                            .lastPathComponent,
+                        maximo: 512)
+                    return seguro.isEmpty ? "kit" : seguro
                 } ?? "")» deja de estar registrado y el "
                      + "constructor ya no lo elegirá. El "
                      + "archivo sigue en la app: importarlo "
@@ -1813,28 +3202,164 @@ struct ImportarView: View {
         }
     }
 
-    /// Importa un kit `.pnk`: lo copia a Application Support/kits con el
-    /// acceso de seguridad del selector, lo verifica con el verificador
-    /// de kits (tier y lo que falte, `missing`) y registra su ruta.
-    /// Si ya existe el mismo kit (mismos bytes), avisa y
-    /// no lo copia de nuevo; si es otro con el mismo
-    /// nombre, lo sustituye: sin eso, actualizar un kit
-    /// a mano era imposible (no hay borrar kit) y el
-    /// viejo seguía registrado como si fuera el nuevo.
+    /// Importa un kit: un `.pnk` o un kit antiguo `.zip`
+    /// (≤0.2.2, convertido a `.pnk` sin firmar en el propio
+    /// iPhone, como el `OldKit` del original; r102-08.1).
+    /// Lo sondea con el verificador antes de copiarlo y
+    /// registrarlo en Application Support/kits: un kit que
+    /// no verifica entero (corrupto, de otro formato, con
+    /// `missing`) no queda registrado como si valiera
+    /// (r102-08.6; el original sondea antes de instalar,
+    /// `KitFile.probeKit`). Si ya existe el mismo kit
+    /// (mismos bytes), avisa y no lo copia de nuevo; si es
+    /// otro con el mismo nombre, solo sustituye al de antes
+    /// si el nuevo verifica entero.
     /// Compartido con el área Construir de la página del
     /// juego («Usar un archivo de kit…» de la tarjeta):
     /// devuelve el aviso para que cada pantalla lo enseñe.
-    static func importarKit(_ url: URL, tienda: Tienda)
-        -> (mensaje: String, registrado: Bool) {
-        guard minusculasASCII(url.pathExtension) == "pnk" else {
-            return ("Eso no es un kit .pnk.", false)
+    /// Importación manual en curso (r102, 06-1): leer,
+    /// convertir, verificar y copiar hasta 64 MiB iban
+    /// en el hilo principal y congelaban la pantalla.
+    /// Ahora el archivo se trabaja fuera y el registro
+    /// se aplica en el principal al terminar; de una en
+    /// una y sin pisar una instalación del feed, como
+    /// cuando el hilo principal lo serializaba todo.
+    /// Solo se toca en el hilo principal.
+    nonisolated(unsafe) private static var
+        importandoKitEnCurso = false
+
+    /// ¿Hay una importación manual en curso?
+    /// (r221-08.1): la manual ya se negaba si el
+    /// feed instalaba/esperaba su sí, pero el feed
+    /// no miraba la manual; cambiar de pestaña con
+    /// una importación en curso y bajar el kit del
+    /// feed del mismo nombre ponía a las dos a
+    /// sustituir/rebobinar el mismo kits/<nombre>.pnk.
+    static var hayImportacionKitEnCurso: Bool {
+        importandoKitEnCurso
+    }
+
+    /// ¿Esta referencia registrada es el kit
+    /// `kits/<nombreKit>` en alguna de sus
+    /// formas (r223-08.1)? Nombre pelado,
+    /// `kits/<nombre>`, `./kits/<nombre>`,
+    /// absoluta vieja `…/kits/<nombre>` y las
+    /// gemelas por caja del nombre o de
+    /// `kits` —el mismo archivo en APFS—.
+    /// Una ruta de fuera con el mismo nombre
+    /// no es este kit y no se toca.
+    static func esMismoKitRegistrado(
+        _ registrada: String,
+        nombreKit: String) -> Bool {
+        let componentes = registrada.split(
+            separator: "/",
+            omittingEmptySubsequences: true)
+            .filter { $0 != "." }
+        guard let ultimo = componentes.last,
+              plegadoAPFS(String(ultimo))
+                  == plegadoAPFS(nombreKit)
+        else { return false }
+        // Penúltimo con plegado APFS
+        // (r224-08.3): «kitſ/<nombre>» o
+        // «Kits/<nombre>» es la misma
+        // carpeta kits/ en APFS y el
+        // plegado solo ASCII no lo casaba,
+        // así la gemela quedaba registrada
+        // al reimportar/quitar.
+        return componentes.count == 1
+            || plegadoAPFS(String(
+                componentes[componentes.count - 2]))
+                == "kits"
+    }
+
+    static func importarKitEnSegundoPlano(
+        _ url: URL, tienda: Tienda,
+        titleEsperado: String? = nil,
+        alTerminar: @escaping (String, Bool) -> Void) {
+        guard !importandoKitEnCurso else {
+            alTerminar("Ya se está importando un kit; "
+                       + "espera a que termine.", false)
+            return
+        }
+        guard TrabajoKitsUI.compartido.instalando == nil,
+              !TrabajoKitsUI.compartido.esperandoSi else {
+            alTerminar("Hay un kit del catálogo "
+                       + "instalándose o esperando tu sí en "
+                       + "Ajustes; termina eso y vuelve a "
+                       + "importarlo.", false)
+            return
+        }
+        importandoKitEnCurso = true
+        // Sin suspensión a mitad (r103, 06-2), como las
+        // operaciones de partidas.
+        let tareaFondo = TareaFondoOperacion()
+        tareaFondo.empezar(nombre: "Importar kit")
+        Task.detached(priority: .userInitiated) {
+            let resultado = importarKitArchivo(
+                url, titleEsperado: titleEsperado)
+            await MainActor.run {
+                importandoKitEnCurso = false
+                if resultado.registrado,
+                   let nombreKit = resultado.nombreKit,
+                   let rutaDestino = resultado.rutaDestino {
+                    // Ruta registrada (sustituye un
+                    // registro viejo solo con el nombre).
+                    // También la forma absoluta vieja del
+                    // mismo nombre (r222-08.1): solo salía
+                    // el nombre pelado y quedaban las dos
+                    // referencias al mismo kits/<nombre>;
+                    // quitar una de la lista dejaba la
+                    // otra y el constructor lo seguía
+                    // eligiendo contra lo que dice el
+                    // diálogo. El destino es ese nombre
+                    // en kits/, así que manda él.
+                    // Y las demás formas de la
+                    // misma referencia (r223-08.1):
+                    // relativa, con «./» o gemela
+                    // por caja quedaban junto a la
+                    // nueva y quitar una dejaba la
+                    // otra para el constructor.
+                    tienda.ajustes.kitsImportados.removeAll {
+                        Self.esMismoKitRegistrado(
+                            $0, nombreKit: nombreKit)
+                    }
+                    tienda.ajustes.registrarKitImportado(
+                        rutaDestino)
+                }
+                // Registrar y guardar el estado ANTES de
+                // cerrar la tarea en segundo plano (r104,
+                // 06-8): el didSet solo programa el
+                // guardado con 400 ms de pausa, y si el
+                // jugador salió de la app durante la
+                // importación iOS podía matar el proceso
+                // en esa ventana con el kit copiado pero
+                // sin registro al reabrir.
+                tienda.guardarEstadoAhora()
+                tareaFondo.terminar()
+                alTerminar(resultado.mensaje,
+                           resultado.registrado)
+            }
+        }
+    }
+
+    /// El trabajo de archivos de importar un kit, sin
+    /// tocar Tienda (@MainActor): devuelve el aviso y,
+    /// si el kit quedó en la app, su nombre y ruta para
+    /// registrarlo en el hilo principal.
+    private static func importarKitArchivo(
+        _ url: URL, titleEsperado: String? = nil)
+        -> (mensaje: String, registrado: Bool,
+            nombreKit: String?, rutaDestino: String?) {
+        let extensionKit = minusculasASCII(url.pathExtension)
+        guard extensionKit == "pnk" || extensionKit == "zip" else {
+            return ("Eso no es un kit .pnk ni un kit antiguo .zip.", false, nil, nil)
         }
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
         guard let base = FileManager.default.urls(
                 for: .applicationSupportDirectory, in: .userDomainMask).first
         else {
-            return ("No se pudo abrir la carpeta de la app para guardar el kit.", false)
+            return ("No se pudo abrir la carpeta de la app para guardar el kit.", false, nil, nil)
         }
         let carpeta = base.appendingPathComponent("kits", isDirectory: true)
         // kits/ como enlace: importar escribía el .pnk en la
@@ -1843,16 +3368,45 @@ struct ImportarView: View {
         guard !PartidasJuegoView.esEnlace(carpeta) else {
             return ("En la app, kits/ es un enlace simbólico: "
                 + "no se ha importado ni registrado el kit. "
-                + "Quita el enlace y deja una carpeta de verdad.", false)
+                + "Quita el enlace y deja una carpeta de verdad.", false, nil, nil)
         }
-        let destino = carpeta.appendingPathComponent(url.lastPathComponent)
         // Mismo tope que un kit del feed: copiar sin límite
         // llenaba el disco con cualquier archivo renombrado
         // a .pnk y bloqueaba la app mientras tanto.
-        guard let datosKit = url.datosSiNoPasaDe(64 << 20) else {
+        guard let datosElegidos = url.datosSiNoPasaDe(64 << 20) else {
             return ("Ese kit pesa más de 64 MiB o no se pudo "
-                + "leer: no se ha copiado.", false)
+                + "leer: no se ha copiado.", false, nil, nil)
         }
+        var nombreKit = url.lastPathComponent
+        var datosKit = datosElegidos
+        var avisoConversion = ""
+        if extensionKit == "zip" {
+            // Kit antiguo: se convierte antes de sondear, y
+            // lo que se registra es el .pnk convertido (sin
+            // firmar, nivel 2: pedirá el sí del jugador).
+            let convertido = convertirKitAntiguo(datosElegidos)
+            guard let datosConvertidos = convertido.datos else {
+                return (convertido.aviso, false, nil, nil)
+            }
+            datosKit = datosConvertidos
+            let baseNombre = String(
+                url.lastPathComponent.dropLast(4))
+            nombreKit = (baseNombre.isEmpty
+                ? "kit-antiguo" : baseNombre) + ".pnk"
+            avisoConversion = "Kit antiguo convertido a .pnk "
+                + "sin firmar. " + convertido.aviso
+        }
+        let destino = carpeta.appendingPathComponent(nombreKit)
+        // Solo para pintar (r219-08.1): el nombre
+        // real manda en destino/registro, pero un
+        // archivo artesanal con bidi/invisibles
+        // disfrazaba el aviso que lo nombra; el
+        // kit antiguo ya saneaba sus rutas así.
+        let nombreVisibleKit = {
+            let seguro = textoSeguroAcotado(
+                nombreKit, maximo: 512)
+            return seguro.isEmpty ? "kit" : seguro
+        }()
         var sustituyendo = false
         if FileManager.default.fileExists(atPath: destino.path) {
             // Una carpeta o un enlace con ese nombre no es
@@ -1864,97 +3418,353 @@ struct ImportarView: View {
             guard !esDirectorio.boolValue,
                   !PartidasJuegoView.esEnlace(destino) else {
                 return ("En la app ya hay algo llamado "
-                    + "«\(url.lastPathComponent)» que no es un "
+                    + "«\(nombreVisibleKit)» que no es un "
                     + "archivo de kit, así que no se ha "
-                    + "importado ni registrado.", false)
+                    + "importado ni registrado.", false, nil, nil)
             }
             if destino.datosSiNoPasaDe(datosKit.count) == datosKit {
-                // El mismo kit: su ruta queda registrada
-                // (sustituye un registro viejo solo con el
-                // nombre) y se avisa sin recopiar.
-                tienda.ajustes.kitsImportados.removeAll {
-                    $0 == url.lastPathComponent
+                // El mismo kit ya está: se sondea igual
+                // antes de registrarlo (r102-08.6); un kit
+                // corrupto copiado por una versión anterior
+                // no se registra por reimportarlo.
+                let verificacion = verificarKit(
+                    ruta: destino.path,
+                    titleEsperado: titleEsperado)
+                guard verificacion.correcto else {
+                    return ("Ese kit ya existe en la app "
+                        + "(«\(nombreVisibleKit)»), pero no ha "
+                        + "verificado entero y no queda "
+                        + "registrado. " + verificacion.resumen, false, nil, nil)
                 }
-                tienda.ajustes.registrarKitImportado(destino.path)
                 return ("Ese kit ya existe en la app: "
-                    + "\(url.lastPathComponent). "
-                    + "No se ha copiado de nuevo.", true)
+                    + "\(nombreVisibleKit). No se ha copiado de nuevo. "
+                    + avisoConversion + verificacion.resumen,
+                    true, nombreKit, destino.path)
             }
-            // Otro kit con el mismo nombre: abajo se
-            // verifica el nuevo en un temporal y solo
-            // sustituye al de antes si verifica entero.
             sustituyendo = true
         }
-        let resumen: String
-        if sustituyendo {
-            // Un kit corrupto (o sin verificar: confianza
-            // ilegible, verificador sin enlazar) con el
-            // mismo nombre pisaba y registraba encima del
-            // bueno que ya había: se perdía el kit que
-            // funcionaba por importar uno roto, y el
-            // aviso lo daba por copiado. El original
-            // sondea el archivo antes de instalar nada
-            // (KitFile.probeKit). Sin kit previo se
-            // conserva el trato de siempre (copiar y
-            // registrar a la espera de verificar).
-            // Sin .pnk: si la app muere verificando, el
-            // temporal que quede no se confunde con un
-            // kit importado al escanear kits/.
-            let temporal = carpeta.appendingPathComponent(
-                ".importando-\(UUID().uuidString).tmp")
-            do {
-                try FileManager.default.createDirectory(
-                    at: carpeta, withIntermediateDirectories: true)
-                try datosKit.write(to: temporal, options: .atomic)
-            } catch {
-                try? FileManager.default.removeItem(at: temporal)
-                return (mensajeErrorArchivo(
-                    error,
-                    accion: "copiar el kit «\(url.lastPathComponent)» a la app",
-                    consejo: "Revisa que el archivo sigue donde estaba y que "
-                        + "queda espacio libre, y vuelve a importarlo."), false)
-            }
-            let verificacion = verificarKit(ruta: temporal.path)
-            guard verificacion.correcto else {
-                try? FileManager.default.removeItem(at: temporal)
-                return ("No se ha sustituido el kit que ya "
-                    + "tenías («\(url.lastPathComponent)»): el "
-                    + "nuevo no ha verificado entero y el de "
-                    + "antes queda como estaba. "
-                    + verificacion.resumen, false)
-            }
-            do {
+        // Sondeo en temporal antes de copiar/registrar,
+        // haya kit previo o no (r102-08.6). Sin .pnk: si la
+        // app muere verificando, el temporal que quede no
+        // se confunde con un kit importado al escanear kits/.
+        let temporal = carpeta.appendingPathComponent(
+            ".importando-\(UUID().uuidString).tmp")
+        // Espacio antes de copiar (r243-08.2),
+        // como el feed: la escritura atómica
+        // duplica el kit un momento y con el
+        // disco justo moría a mitad con el
+        // genérico tras verificar/sondear.
+        if let libre = (try? base.resourceValues(
+                forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage,
+           libre < Int64(datosKit.count) {
+            return ("No hay espacio libre para copiar el kit "
+                + "«\(nombreVisibleKit)» a la app: libera "
+                + "espacio y vuelve a importarlo.",
+                false, nil, nil)
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: carpeta, withIntermediateDirectories: true)
+            try datosKit.write(to: temporal, options: .atomic)
+        } catch {
+            try? FileManager.default.removeItem(at: temporal)
+            return (mensajeErrorArchivo(
+                error,
+                accion: "copiar el kit «\(nombreVisibleKit)» a la app",
+                consejo: "Revisa que el archivo sigue donde estaba y que "
+                    + "queda espacio libre, y vuelve a importarlo."), false, nil, nil)
+        }
+        let verificacion = verificarKit(
+            ruta: temporal.path,
+            titleEsperado: titleEsperado)
+        guard verificacion.correcto else {
+            try? FileManager.default.removeItem(at: temporal)
+            return ((sustituyendo
+                ? "No se ha sustituido el kit que ya tenías "
+                    + "(«\(nombreVisibleKit)»): el nuevo no ha "
+                    + "verificado entero y el de antes queda "
+                    + "como estaba. "
+                : "No se ha importado ni registrado el kit "
+                    + "«\(nombreVisibleKit)»: no ha verificado "
+                    + "entero. ")
+                + avisoConversion + verificacion.resumen, false, nil, nil)
+        }
+        do {
+            if sustituyendo {
                 _ = try FileManager.default.replaceItemAt(
                     destino, withItemAt: temporal)
-            } catch {
-                try? FileManager.default.removeItem(at: temporal)
-                return (mensajeErrorArchivo(
-                    error,
-                    accion: "sustituir el kit «\(url.lastPathComponent)» en la app",
-                    consejo: "Revisa que queda espacio libre y "
-                        + "vuelve a importarlo; el kit de antes "
-                        + "no se ha tocado."), false)
+            } else {
+                try FileManager.default.moveItem(
+                    at: temporal, to: destino)
             }
-            resumen = verificacion.resumen
-        } else {
-            do {
-                try FileManager.default.createDirectory(
-                    at: carpeta, withIntermediateDirectories: true)
-                try datosKit.write(to: destino, options: .atomic)
-            } catch {
-                return (mensajeErrorArchivo(
-                    error,
-                    accion: "copiar el kit «\(url.lastPathComponent)» a la app",
-                    consejo: "Revisa que el archivo sigue donde estaba y que "
-                        + "queda espacio libre, y vuelve a importarlo."), false)
-            }
-            resumen = verificarKit(ruta: destino.path).resumen
+        } catch {
+            try? FileManager.default.removeItem(at: temporal)
+            return (mensajeErrorArchivo(
+                error,
+                accion: "guardar el kit «\(nombreVisibleKit)» en la app",
+                consejo: "Revisa que queda espacio libre y "
+                    + "vuelve a importarlo; el kit de antes "
+                    + "no se ha tocado."), false, nil, nil)
         }
-        // Ruta registrada (sustituye un registro viejo solo con el nombre).
-        tienda.ajustes.kitsImportados.removeAll { $0 == url.lastPathComponent }
-        tienda.ajustes.registrarKitImportado(destino.path)
-        return ("Kit copiado a la app: \(url.lastPathComponent). "
-            + resumen, true)
+        return ("Kit copiado a la app: \(nombreVisibleKit). "
+            + avisoConversion + verificacion.resumen,
+            true, nombreKit, destino.path)
+    }
+
+    /// Kit antiguo `.zip` ya leído -> `.pnk` sin firmar, con
+    /// `KitsPnk.desdeCarpeta` (el `OldKit` del original).
+    /// El zip se desempaqueta en un temporal propio con las
+    /// rutas juzgadas (nada de `..`, absolutas, barras
+    /// invertidas ni duplicados que en APFS sean el mismo
+    /// archivo) y el temporal se borra siempre. Devuelve
+    /// los bytes del `.pnk` y el aviso de lo que la
+    /// conversión descartó, o el motivo en español.
+    private static func convertirKitAntiguo(_ datosZip: Data)
+        -> (datos: Data?, aviso: String) {
+        var entradas: [(nombre: String, datos: Data)]
+        do {
+            // Tope total el de oldkit (256 MiB) y de
+            // entradas generoso para un kit de tablas.
+            entradas = try ZipPnc.leer(
+                datosZip, maximoTotal: 256 << 20,
+                maximoEntradas: 10_000)
+        } catch {
+            return (nil, "Ese .zip no se pudo leer como "
+                + "kit antiguo: no se ha importado nada.")
+        }
+        let fm = FileManager.default
+        // Disco antes de desempaquetar
+        // (r243-08.2): la expansión temporal
+        // (hasta 256 MiB), el temporal atómico
+        // de la entrada mayor y la salida .pnk
+        // (hasta 64 MiB) conviven; sin mirarlo
+        // se llenaba a mitad y el aviso era el
+        // genérico de desempaquetar.
+        var totalEntradas = 0
+        var mayorEntrada = 0
+        for indiceEntrada in entradas.indices {
+            totalEntradas += entradas[indiceEntrada].datos.count
+            mayorEntrada = max(
+                mayorEntrada,
+                entradas[indiceEntrada].datos.count)
+        }
+        let necesarioConvertir = Int64(totalEntradas)
+            + Int64(mayorEntrada) + Int64(64 << 20)
+        if let libre = (try? fm.temporaryDirectory
+                .resourceValues(forKeys: [
+                    .volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage,
+           libre < necesarioConvertir {
+            return (nil, "No hay espacio libre para "
+                + "desempaquetar y convertir el kit "
+                + "antiguo: libera espacio y vuelve "
+                + "a importarlo.")
+        }
+        let raiz = fm.temporaryDirectory.appendingPathComponent(
+            "kit-antiguo-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: raiz) }
+        var vistas: Set<String> = []
+        // Carpetas ya creadas
+        // (r158-08.10): createDirectory
+        // se pedía por entrada (10 000)
+        // aunque el padre fuera el mismo.
+        var carpetasCreadas: Set<String> = []
+        do {
+            try fm.createDirectory(
+                at: raiz, withIntermediateDirectories: true)
+            // Por índices (r200-08.10): el for copiaba
+            // cada entrada (nombre y Data retenidos,
+            // hasta 10 000) y hasSuffix buscaba la
+            // barra final por grafemas; el byte 47
+            // final dice lo mismo y los datos se
+            // escriben desde el sitio.
+            for indiceEntrada in entradas.indices {
+                let nombre = entradas[indiceEntrada].nombre
+                if nombre.utf8.last == 47 { continue }
+                // Componentes sin array (r163-08.10):
+                // split materializaba todos los de
+                // cada nombre (hasta 4 096 entradas)
+                // y reduce los recorría otra vez
+                // para el destino; una pasada valida
+                // y construye el destino, con los
+                // mismos rechazos.
+                var destino = raiz
+                // Padre al construir (r188-08.10):
+                // deletingLastPathComponent y
+                // .path rehacían la ruta por
+                // entrada (hasta 10 000); el
+                // destino anterior al último
+                // componente es el mismo padre.
+                var padre = raiz
+                var componentesValidos = !nombre.isEmpty
+                var inicioComponente = nombre.startIndex
+                while componentesValidos {
+                    let corte = nombre[inicioComponente...]
+                        .firstIndex(of: "/")
+                        ?? nombre.endIndex
+                    let componente =
+                        nombre[inicioComponente..<corte]
+                    if componente.isEmpty
+                        || componente == "."
+                        || componente == ".." {
+                        componentesValidos = false
+                        break
+                    }
+                    padre = destino
+                    destino = destino
+                        .appendingPathComponent(
+                            String(componente))
+                    if corte == nombre.endIndex { break }
+                    inicioComponente =
+                        nombre.index(after: corte)
+                }
+                // Nombre en una pasada
+                // (r188-08.9): hasPrefix y dos
+                // contains reescaneaban cada
+                // nombre y allSatisfy lo recorría
+                // otra vez por entrada del zip
+                // (hasta 10 000). Los tres signos
+                // son bytes ASCII, que nunca van
+                // dentro de un carácter
+                // multibyte; mismos rechazos y
+                // misma clave de vistas.
+                var nombreValido = true
+                var asciiMinusculas = true
+                var primerByte = true
+                for byte in nombre.utf8 {
+                    if primerByte, byte == 47 {
+                        nombreValido = false
+                    }
+                    primerByte = false
+                    if byte == 92 || byte == 58 {
+                        nombreValido = false
+                    }
+                    if byte >= 128
+                        || (65...90).contains(byte) {
+                        asciiMinusculas = false
+                    }
+                }
+                // Clave APFS de verdad
+                // (r224-08.1): descompuesto +
+                // lowercased no pliega ſ/ß, así
+                // «ſkyline/x» y «skyline/x»
+                // (o «straße/x» y
+                // «strasse/x») pasaban como
+                // rutas distintas y la segunda
+                // pisaba a la primera al
+                // desempaquetar en APFS.
+                guard nombreValido,
+                      componentesValidos,
+                      vistas.insert(asciiMinusculas
+                          ? nombre
+                          : ModKits.claveAPFS(nombre))
+                          .inserted
+                else {
+                    return (nil, "Ese kit antiguo trae una "
+                        + "ruta que no se puede desempaquetar "
+                        + "con seguridad («\(textoSeguroAcotado(nombre, maximo: 128))»): "
+                        + "no se ha importado nada.")
+                }
+                if carpetasCreadas.insert(
+                    padre.path).inserted {
+                    try fm.createDirectory(
+                        at: padre,
+                        withIntermediateDirectories: true)
+                }
+                try entradas[indiceEntrada].datos
+                    .write(to: destino, options: .atomic)
+                // Soltarla ya (r243-08.2): las
+                // 256 MiB descomprimidas seguían
+                // en memoria mientras se escribían
+                // en disco y durante desdeCarpeta.
+                entradas[indiceEntrada] = (nombre, Data())
+            }
+        } catch {
+            return (nil, mensajeErrorArchivo(
+                error,
+                accion: "desempaquetar el kit antiguo",
+                consejo: "Revisa que queda espacio libre y "
+                    + "vuelve a importarlo."))
+        }
+        // kit.tsv en la raíz del zip, o dentro de la única
+        // carpeta que lo envuelve.
+        var carpetaKit = raiz
+        if !fm.fileExists(
+            atPath: raiz.appendingPathComponent("kit.tsv").path) {
+            let hijos = (try? fm.contentsOfDirectory(
+                at: raiz, includingPropertiesForKeys: nil)) ?? []
+            // Sin filter (r199-08.9): se
+            // copiaba cada hijo y se stataba
+            // kit.tsv en todos aunque ya
+            // hubiera dos con kit y el
+            // veredicto (no es único) no
+            // pudiera cambiar.
+            var unica: URL?
+            var conKit = 0
+            for indiceHijo in hijos.indices
+            where fm.fileExists(
+                atPath: hijos[indiceHijo]
+                    .appendingPathComponent(
+                        "kit.tsv").path) {
+                conKit += 1
+                if conKit > 1 { break }
+                unica = hijos[indiceHijo]
+            }
+            guard conKit == 1, let unica else {
+                return (nil, "Eso no es un kit antiguo: "
+                    + "no trae kit.tsv y no se ha importado nada.")
+            }
+            carpetaKit = unica
+        }
+        // Fuera de la carpeta del kit: oldkit rechaza una
+        // salida dentro de ella (se leería como un archivo
+        // más del kit).
+        let salida = fm.temporaryDirectory.appendingPathComponent(
+            "kit-convertido-\(UUID().uuidString).pnk")
+        defer { try? fm.removeItem(at: salida) }
+        entradas = []
+        vistas = []
+        carpetasCreadas = []
+        let resultado = KitsPnk.desdeCarpeta(
+            directorio: carpetaKit.path, salida: salida.path)
+        guard resultado.esCorrecto,
+              let datos = salida.datosSiNoPasaDe(64 << 20) else {
+            return (nil, "El kit antiguo no se pudo "
+                + "convertir a .pnk: "
+                + (resultado.errorTexto
+                    ?? "no se ha importado nada."))
+        }
+        // Lo que la conversión dejó fuera se dice, no se
+        // pierde en silencio (r102-08.9).
+        var aviso = ""
+        if let crudo = resultado.json.data(using: .utf8),
+           !ValorJSON.anidamientoExcesivo(crudo),
+           let objeto = try? JSONSerialization
+               .jsonObject(with: crudo) as? [String: Any],
+           let descartados = objeto["descartados"] as? [Any],
+           !descartados.isEmpty {
+            // La lista viene capada a 64 nombres; el
+            // total real viaja aparte (r103-08.19).
+            let totalDescartados = max(
+                descartados.count,
+                KitsPnk.enteroJSON(
+                    objeto["total_descartados"])
+                    .map { Int(clamping: $0) } ?? 0)
+            let nombres = descartados.prefix(8).compactMap {
+                ($0 as? String).map {
+                    textoSeguroAcotado($0, maximo: 128)
+                }
+            }
+            aviso = "Al convertir se dejaron fuera "
+                + textoCantidad(totalDescartados,
+                                "archivo", "archivos")
+                + (nombres.isEmpty ? ". "
+                    : ": \(nombres.joined(separator: ", "))"
+                        + (totalDescartados > nombres.count
+                            ? "…" : "") + ". ")
+        }
+        return (datos, aviso)
     }
 
     /// Verificar con la confianza guardada reaplicada:
@@ -1963,10 +3773,17 @@ struct ImportarView: View {
     /// Si no se puede aplicar (y hay verificador), no se
     /// finge un nivel: se dice y al construir no se
     /// encolará. `correcto` exige además `missing`
-    /// vacío y title ID de verdad, como la ficha de
-    /// verificarDetallado: es lo que deja sustituir un
-    /// kit que ya había.
-    private static func verificarKit(ruta: String)
+    /// vacío, title ID de verdad y que el
+    /// `profile/runtime.toml` compile a `profile.bin`
+    /// para ese juego (`compilarPerfil`, r102-08.1),
+    /// como la ficha de verificarDetallado: es lo que
+    /// deja registrar o sustituir un kit. El resumen
+    /// añade, cuando toca, la diferencia de impacto
+    /// sobre el kit ya instalado de ese juego y, si
+    /// falta algo, qué declara esta app (características
+    /// y GPU Metal) para explicar el rechazo.
+    private static func verificarKit(
+        ruta: String, titleEsperado: String? = nil)
         -> (resumen: String, correcto: Bool) {
         do {
             // Aplicar y verificar en la misma sección
@@ -1992,22 +3809,85 @@ struct ImportarView: View {
                 }
                 let resultado = KitsPnk.verificar(ruta: ruta)
                 var correcto = false
-                if resultado.esCorrecto,
-                   let datos = resultado.json.data(using: .utf8),
+                var titleID = ""
+                var faltan: [String] = []
+                var missingVacio = false
+                var nivel = 2
+                if let datos = resultado.json.data(using: .utf8),
                    !ValorJSON.anidamientoExcesivo(datos),
                    let objeto = try? JSONSerialization
                        .jsonObject(with: datos),
-                   let diccionario = objeto as? [String: Any],
-                   let faltan = diccionario["missing"] as? [Any],
-                   faltan.isEmpty,
-                   let title = diccionario["title_id"] as? String,
-                   title.count == 16,
-                   title.allSatisfy({
-                       $0.isASCII && $0.isHexDigit
-                   }) {
-                    correcto = true
+                   let diccionario = objeto as? [String: Any] {
+                    if let lista = diccionario["missing"] as? [Any] {
+                        // Vacío de verdad: un missing con
+                        // elementos no texto no es «no falta
+                        // nada» aunque no se puedan nombrar.
+                        missingVacio = lista.isEmpty
+                        faltan = lista.prefix(64).compactMap {
+                            ($0 as? String).map {
+                                textoSeguroAcotado($0, maximo: 128)
+                            }
+                        }
+                    }
+                    titleID = diccionario["title_id"] as? String ?? ""
+                    nivel = KitsPnk.nivelConfianza(
+                        texto: diccionario["tier"] as? String,
+                        nivel: KitsPnk.enteroJSON(
+                            diccionario["tier_level"])
+                            .map { Int(clamping: $0) })
+                    correcto = resultado.esCorrecto
+                        && missingVacio
+                        && titleID.utf8.prefix(17).count
+                            == 16
+                        && titleID.utf8.allSatisfy({
+                            (48...57).contains($0)
+                                || (65...70).contains($0)
+                                || (97...102).contains($0)
+                        })
                 }
-                return (resumenVerificacion(resultado), correcto)
+                var resumen = resumenVerificacion(resultado)
+                // Desde la página de un juego, un kit de
+                // otro juego no se registra en silencio
+                // (r103-08.16).
+                if correcto, let esperado = titleEsperado,
+                   !esperado.isEmpty,
+                   mayusculasASCII(titleID)
+                       != mayusculasASCII(esperado) {
+                    correcto = false
+                    resumen += " Es el kit de otro juego ("
+                        + textoSeguroAcotado(
+                            titleID, maximo: 64)
+                        + "), no de este: no se ha "
+                        + "registrado desde aquí. Impórtalo "
+                        + "desde Importar si lo quieres en "
+                        + "la lista."
+                }
+                if correcto {
+                    let perfil = motivoPerfilNoCompila(
+                        ruta: ruta, titleID: titleID)
+                    if let motivo = perfil.motivo {
+                        correcto = false
+                        resumen += " " + motivo
+                    } else if let aviso = perfil.aviso {
+                        // Perfil no juzgado se declara
+                        // (r103-08.11), no se finge juzgado.
+                        resumen += " " + aviso
+                    }
+                }
+                if !faltan.isEmpty {
+                    resumen += " " + explicacionFaltan()
+                }
+                if correcto {
+                    if nivel >= 2 {
+                        resumen += " Sin firmar (nivel 2): "
+                            + "pedirá tu sí antes de usarlo."
+                    }
+                    if let diferencia = resumenDiferencia(
+                        ruta: ruta, titleID: titleID) {
+                        resumen += " " + diferencia
+                    }
+                }
+                return (resumen, correcto)
             }
         } catch {
             return ("Verificación: la confianza guardada del "
@@ -2015,6 +3895,251 @@ struct ImportarView: View {
                 + "es fiable y no se usará al construir hasta "
                 + "buscar kits de nuevo.", false)
         }
+    }
+
+    /// El `profile/runtime.toml` del kit tiene que compilar
+    /// a `profile.bin` para su juego (`compilarPerfil` del
+    /// original): un kit que verifica pero cuyo perfil no
+    /// compila moría al instalar/construir sin decirlo en
+    /// la ficha. Sin runtime.toml en el kit, o sin poder
+    /// leer el zip con nuestro lector (zip64), no se juzga
+    /// aquí: manda el verificador. Devuelve el motivo si
+    /// no compila o compila para otro juego.
+    private static func motivoPerfilNoCompila(
+        ruta: String, titleID: String)
+        -> (motivo: String?, aviso: String?) {
+        guard KitsPnk.enlazado else {
+            return (nil, "Su perfil no se ha podido "
+                + "juzgar aquí (sin verificador enlazado).")
+        }
+        // Solo runtime.toml sale del zip
+        // (r243-08.3): datos (64 MiB) y todas
+        // las entradas infladas (otros 64)
+        // seguían retenidos mientras se
+        // escribía el toml y compilaba el
+        // perfil. La clausura los suelta al
+        // salir; mismo juicio y mismos avisos.
+        let lectura: (leido: Bool, runtime: Data?) = {
+            guard let datos = URL(fileURLWithPath: ruta)
+                      .datosSiNoPasaDe(64 << 20),
+                  let entradas = try? ZipPnc.leer(
+                      datos, maximoTotal: 64 << 20,
+                      maximoEntradas: 10_000)
+            else { return (false, nil) }
+            // Por índices (r199-08.10):
+            // first(where:) copiaba la tupla
+            // (nombre y Data retenidos) de
+            // cada entrada (hasta 10 000)
+            // hasta dar con runtime.toml.
+            for indiceEntrada in entradas.indices
+            where entradas[indiceEntrada].nombre
+                    == "profile/runtime.toml" {
+                return (true,
+                        entradas[indiceEntrada].datos)
+            }
+            return (true, nil)
+        }()
+        guard lectura.leido else {
+            return (nil, "Su perfil no se ha podido "
+                + "juzgar aquí (no se pudo leer el kit "
+                + "como zip).")
+        }
+        var runtime = lectura.runtime
+        guard runtime != nil
+        else {
+            return (nil, "Este kit no trae perfil "
+                + "(profile/runtime.toml) que juzgar.")
+        }
+        let fm = FileManager.default
+        let raiz = fm.temporaryDirectory.appendingPathComponent(
+            "perfil-kit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: raiz) }
+        let toml = raiz.appendingPathComponent("runtime.toml")
+        let bin = raiz.appendingPathComponent("profile.bin")
+        do {
+            try fm.createDirectory(
+                at: raiz, withIntermediateDirectories: true)
+            try runtime?.write(to: toml, options: .atomic)
+        } catch {
+            return (nil, "Su perfil no se ha podido "
+                + "juzgar aquí (sin sitio temporal).")
+        }
+        runtime = nil
+        let resultado = KitsPnk.compilarPerfil(
+            runtimeToml: toml.path, salida: bin.path)
+        guard resultado.esCorrecto else {
+            return ("Su perfil (profile/runtime.toml) no "
+                + "compila: " + (resultado.errorTexto
+                    ?? "el verificador no dio el motivo."),
+                    nil)
+        }
+        // ok sin title_id legible no es
+        // «compila para este kit»
+        // (r244-08.1): el verificador lo
+        // emite siempre al compilar, y sin
+        // él el perfil quedaba dado por
+        // juzgado sin haberlo comparado.
+        guard let crudo = resultado.json.data(using: .utf8),
+              !ValorJSON.anidamientoExcesivo(crudo),
+              let objeto = try? JSONSerialization
+                  .jsonObject(with: crudo) as? [String: Any],
+              let tituloPerfil = objeto["title_id"] as? String
+        else {
+            return (nil, "Su perfil no se ha podido "
+                + "juzgar aquí (el verificador no "
+                + "dijo para qué juego compila).")
+        }
+        if mayusculasASCII(tituloPerfil) != mayusculasASCII(titleID) {
+            return ("Su perfil compila para otro juego "
+                + "(\(textoSeguroAcotado(tituloPerfil, maximo: 64))), "
+                + "no para este kit.", nil)
+        }
+        return (nil, nil)
+    }
+
+    /// Qué declara esta app (características y GPU Metal),
+    /// para explicar un `missing` sin adivinar: el kit
+    /// pide algo que aquí no hay y la ficha dice qué hay.
+    private static func explicacionFaltan() -> String {
+        var partes: [String] = []
+        let caracteristicas = KitsPnk.caracteristicas()
+        // Solo campos de una respuesta ok
+        // (r244-08.2): sin mirar esCorrecto,
+        // un error con «features»/«group»
+        // de una librería distinta se
+        // enseñaba como lo que esta app
+        // declara.
+        if caracteristicas.esCorrecto,
+           let crudo = caracteristicas.json.data(using: .utf8),
+           !ValorJSON.anidamientoExcesivo(crudo),
+           let objeto = try? JSONSerialization
+               .jsonObject(with: crudo) as? [String: Any],
+           let lista = objeto["features"] as? [Any] {
+            let nombres = lista.prefix(16).compactMap {
+                ($0 as? String).map {
+                    textoSeguroAcotado($0, maximo: 64)
+                }
+            }
+            if !nombres.isEmpty {
+                partes.append("Esta app declara: "
+                    + nombres.joined(separator: ", ") + ".")
+            }
+        }
+        let nombreGPU = MTLCreateSystemDefaultDevice()?.name
+            ?? "Apple"
+        let gpu = KitsPnk.gpuMetal(nombre: nombreGPU)
+        if gpu.esCorrecto,
+           let crudo = gpu.json.data(using: .utf8),
+           !ValorJSON.anidamientoExcesivo(crudo),
+           let objeto = try? JSONSerialization
+               .jsonObject(with: crudo) as? [String: Any],
+           let grupo = objeto["group"] as? String,
+           let driver = objeto["driver"] as? String {
+            partes.append("GPU: "
+                + textoSeguroAcotado(nombreGPU, maximo: 64)
+                + " (\(textoSeguroAcotado(grupo, maximo: 32))/"
+                + "\(textoSeguroAcotado(driver, maximo: 32))).")
+        }
+        return partes.joined(separator: " ")
+    }
+
+    /// Diferencia de impacto sobre el kit ya instalado de
+    /// este juego (`diferencia`, el `nativeDiffKitImpact`
+    /// del original): qué pasos pediría este kit sobre el
+    /// pack desempaquetado. Sin kit instalado no hay
+    /// diferencia que enseñar. Se llama con el cerrojo de
+    /// confianza y la guardada ya aplicada, como verificar.
+    private static func resumenDiferencia(
+        ruta: String, titleID: String) -> String? {
+        guard let base = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask).first else { return nil }
+        let instalado = base
+            .appendingPathComponent("kits-instalados", isDirectory: true)
+            .appendingPathComponent(
+                mayusculasASCII(titleID), isDirectory: true)
+        var esDirectorio: ObjCBool = false
+        guard FileManager.default.fileExists(
+                atPath: instalado.path, isDirectory: &esDirectorio),
+              esDirectorio.boolValue,
+              !PartidasJuegoView.esEnlace(instalado)
+        else { return nil }
+        let resultado = KitsPnk.diferencia(
+            ruta: ruta, packActual: instalado.path)
+        guard resultado.esCorrecto else {
+            return "No se pudo calcular la diferencia con "
+                + "el kit ya instalado de este juego: "
+                + (resultado.errorTexto ?? "sin motivo.")
+        }
+        guard let crudo = resultado.json.data(using: .utf8),
+              !ValorJSON.anidamientoExcesivo(crudo),
+              let objeto = try? JSONSerialization
+                  .jsonObject(with: crudo) as? [String: Any]
+        else { return nil }
+        // Campos escalares de la respuesta, saneados y
+        // acotados: el JSON es del verificador y no se
+        // inventa un resumen que no dice.
+        // Solo los ocho primeros que valen
+        // (r178-07.9): keys.sorted() ordenaba
+        // todas las claves del JSON del
+        // verificador aunque solo viajan ocho
+        // campos, y enteroJSON se calculaba
+        // dos veces por número. Se guardan
+        // los ocho menores que valen.
+        // Por UTF-16 (r235-07.3), como el
+        // JSON canónico del feed: con el
+        // «>» de Swift una clave fuera del
+        // BMP quedaba tras una en
+        // U+E000–U+FFFF y entraba o salía
+        // de los ocho al revés que allí.
+        var elegidos: [(clave: String, campo: String)] = []
+        for clave in objeto.keys where clave != "ok" {
+            // Con ocho elegidos, una clave mayor
+            // que el octavo no entra valga lo
+            // que valga: ni su valor se mira.
+            if elegidos.count == 8,
+               antesUTF16(elegidos[7].clave, clave) {
+                continue
+            }
+            let valor: String?
+            switch objeto[clave] {
+            case let texto as String:
+                valor = textoSeguroAcotado(texto, maximo: 128)
+            case let numero as NSNumber:
+                valor = KitsPnk.enteroJSON(numero)
+                    .map { String($0) }
+            case let lista as [Any]:
+                let textos = lista.prefix(8).compactMap {
+                    ($0 as? String).map {
+                        textoSeguroAcotado($0, maximo: 64)
+                    }
+                }
+                valor = textos.isEmpty ? nil
+                    : textos.joined(separator: ", ")
+            default:
+                valor = nil
+            }
+            guard let valor, !valor.isEmpty else { continue }
+            var posicion = elegidos.count
+            while posicion > 0,
+                  antesUTF16(clave,
+                             elegidos[posicion - 1].clave) {
+                posicion -= 1
+            }
+            if posicion < 8 {
+                elegidos.insert(
+                    (clave: clave,
+                     campo: "\(textoSeguroAcotado(clave, maximo: 64)): \(valor)"),
+                    at: posicion)
+                if elegidos.count > 8 {
+                    elegidos.removeLast()
+                }
+            }
+        }
+        let campos = elegidos.map { $0.campo }
+        guard !campos.isEmpty else { return nil }
+        return "Diferencia con el kit ya instalado: "
+            + campos.joined(separator: "; ") + "."
     }
 
     /// Tier y `missing` del JSON del verificador, en español y sin
@@ -2030,14 +4155,33 @@ struct ImportarView: View {
            diccionario["tier"] == nil {
             return "Verificación: \(textoSeguroAcotado(error, maximo: 512))"
         }
-        let tier: String
-        if let numero = KitsPnk.enteroJSON(diccionario["tier"]) {
-            tier = String(numero)
-        } else if let texto = diccionario["tier"] as? String {
-            tier = textoSeguroAcotado(texto, maximo: 64)
-        } else {
-            tier = "sin determinar"
+        // En español como la fila/diálogo del feed
+        // (r107-07.2): el tier crudo no se enseña.
+        // El nivel enseñado es el que manda al
+        // instalar (r231-08.1): solo se leía
+        // `tier`, así que un `tier_level` 2 con
+        // `tier` «official» salía «oficial» en el
+        // resumen y pedía el sí como sin firmar,
+        // y un tier solo en `tier_level` salía
+        // «sin determinar». Manda el peor, como
+        // nivelConfianza/verificarDetallado; un
+        // tier numérico fuera de 0...2 también
+        // es sin firmar, como lo juzga la
+        // instalación.
+        let numeroTier =
+            KitsPnk.enteroJSON(diccionario["tier"])
+        var nivel = KitsPnk.nivelConfianza(
+            texto: diccionario["tier"] as? String,
+            nivel: KitsPnk.enteroJSON(
+                diccionario["tier_level"])
+                .map { Int(clamping: $0) })
+        if let numeroTier {
+            nivel = (0...2).contains(numeroTier)
+                ? max(nivel, Int(numeroTier)) : 2
         }
+        let tier = nivel == 0 ? "oficial"
+            : nivel == 1 ? "de confianza"
+            : "sin firmar"
         // var, no let: con más de 64 faltantes se le
         // añade el «y N más» y un let no compila (r33).
         var faltan: [String]
@@ -2046,7 +4190,14 @@ struct ImportarView: View {
             // verificador no pinta un aviso de MiB.
             faltan = lista.prefix(64).map { elemento in
                 if let texto = elemento as? String {
-                    return textoSeguroAcotado(texto, maximo: 256)
+                    let limpio = textoSeguroAcotado(
+                        texto, maximo: 256)
+                    // En blanco no dice qué falta
+                    // (r231-08.2), como en
+                    // verificarDetallado: salía
+                    // «Falta: , .».
+                    return limpio.isEmpty
+                        ? "elemento no legible" : limpio
                 }
                 if let numero = KitsPnk.enteroJSON(elemento) {
                     return String(numero)
@@ -2057,10 +4208,17 @@ struct ImportarView: View {
                 faltan.append("y \(lista.count - 64) más")
             }
         } else if let texto = diccionario["missing"] as? String,
-                  !texto.isEmpty {
-            faltan = [textoSeguroAcotado(texto, maximo: 512)]
+                  case let limpio = textoSeguroAcotado(
+                      texto, maximo: 512),
+                  !limpio.isEmpty {
+            faltan = [limpio]
         } else {
-            faltan = []
+            // Ausente o de otro tipo no es «no
+            // falta nada» (r231-08.2), espejo de
+            // verificarDetallado: el resumen lo
+            // decía y correcto ya era false por
+            // no venir la lista vacía.
+            faltan = ["respuesta del verificador sin missing"]
         }
         return "Nivel: \(tier). "
             + (faltan.isEmpty
@@ -2080,15 +4238,25 @@ struct CatalogoView: View {
     @State private var busqueda = ""
     @State private var filtro = "Todos"
 
-    private var buscando: Bool {
-        // trim() de Java (r68): un NBSP solo es
-        // búsqueda sin resultados allí; el recorte
-        // Unicode enseñaba el catálogo entero.
-        !ModKits.recortarJava(
-            consultaAcotada(busqueda)).isEmpty
-    }
+    // trim() de Java (r68): un NBSP solo es
+    // búsqueda sin resultados allí; el recorte
+    // Unicode enseñaba el catálogo entero.
+    // Se juzga en el cuerpo, una vez
+    // (r158-07.7).
 
-    private var encontrados: [JuegoCatalogo] {
+    // Rango conservado (r182-07.3):
+    // encontrados calculaba el rango
+    // de los 282 y lo descartaba, y
+    // cada fila lo recalculaba entero
+    // para el motivo. Se conserva
+    // (rango, índice); sin buscar el
+    // rango es nil y el motivo no se
+    // pide. Mismos resultados, orden
+    // y motivos.
+    private func encontrados(
+        consulta q: String,
+        buscando: Bool)
+        -> [(rango: Int?, indice: Int)] {
         // GameSearch del original: sin acentos, palabras
         // en cualquier orden, iniciales, aka y title ID
         // (también el de actualización/DLC), ordenado
@@ -2096,36 +4264,49 @@ struct CatalogoView: View {
         // consulta de solo signos («!!!») no encuentra
         // nada, como el fold vacío del original: antes
         // enseñaba el catálogo entero (r30).
-        let q = consultaAcotada(busqueda)
-        if ModKits.recortarJava(q).isEmpty {
-            return tienda.catalogoCompleto
+        // Consulta y buscando ya ligados
+        // en el cuerpo (r158-07.7): se
+        // acotaba y recortaba otra vez
+        // aquí y otra en `buscando`.
+        if !buscando {
+            return tienda.catalogoCompleto.indices
+                .map { (rango: nil, indice: $0) }
         }
-        if JuegoCatalogo.textoBusquedaPlano(q).isEmpty {
+        if JuegoCatalogo.consultaPlanaVacia(q) {
             return []
         }
-        return tienda.catalogoCompleto.enumerated()
-            .compactMap { indice, juego in
-                juego.rangoBusquedaCatalogo(consulta: q)
-                    .map { (rango: $0, indice: indice,
-                            juego: juego) }
+        // Solo (rango, índice) (r155-07.8):
+        // las tuplas copiaban cada
+        // JuegoCatalogo entero al recoger y
+        // al ordenar, por tecla. Mismo orden:
+        // rango y luego índice del catálogo.
+        // Rango opcional desde el
+        // principio (r183-07.7): el map
+        // final copiaba las parejas a un
+        // segundo array por tecla solo
+        // para envolver el rango.
+        // Buscando nunca es nil; mismo
+        // orden por rango e índice.
+        var parejas: [(rango: Int?, indice: Int)] = []
+        // Con reserva (r204-07.9):
+        // parejas y filtrados crecían
+        // realojando por tecla; el tope
+        // es el catálogo. Mismos
+        // resultados y orden.
+        parejas.reserveCapacity(
+            tienda.catalogoCompleto.count)
+        // Por índices (r195-07.4).
+        for indice in tienda.catalogoCompleto.indices {
+            if let rango = tienda.catalogoCompleto[indice]
+                .rangoBusquedaCatalogo(consulta: q) {
+                parejas.append((rango, indice))
             }
-            .sorted {
-                ($0.rango, $0.indice) < ($1.rango, $1.indice)
-            }
-            .map { $0.juego }
-    }
-
-    private func juegos(
-        de encontrados: [JuegoCatalogo]) -> [JuegoCatalogo] {
-        switch filtro {
-        case "Nuevos": return encontrados.filter(\.esNuevo)
-        case "Companion": return encontrados.filter(\.companion)
-        default: return encontrados
         }
-    }
-
-    private var idsBiblioteca: Set<String> {
-        Set(tienda.biblioteca.map(\.id))
+        parejas.sort {
+            (($0.rango ?? 0), $0.indice)
+                < (($1.rango ?? 0), $1.indice)
+        }
+        return parejas
     }
 
     /// Versión de los «nuevos» según el catálogo
@@ -2133,21 +4314,95 @@ struct CatalogoView: View {
     /// iba fija en 0.2.3 y al subir de versión mentía
     /// aunque `esNuevo` saliera bien (r32 lo nombró; r33
     /// lo cierra). Catálogo viejo sin el campo: 0.2.3.
-    private var versionNuevos: String {
-        tienda.catalogoCompleto.first(where: \.esNuevo)?
-            .nuevoEn ?? "0.2.3"
-    }
-
     var body: some View {
         // Una vez por render: `encontrados` buscaba en
         // los 282 juegos en cada acceso (chips, conteos,
         // lista) y el cuerpo lo tocaba nueve veces (r31).
-        let encontrados = self.encontrados
-        let juegos = juegos(de: encontrados)
-        // Una vez por render: cada fila reconstruía el
-        // conjunto de ids de la biblioteca (hasta 10 000)
-        // para pintar «En tu biblioteca» (r32).
-        let ids = idsBiblioteca
+        // Una vez (r156-07.7): cada fila
+        // recalculaba buscando (recorte de
+        // la consulta) y consultaAcotada
+        // por fila pintada y render. El
+        // cuerpo también lo releía dos
+        // veces en el vacío (r157-07.6).
+        // Y una sola acotada/recorte para
+        // cuerpo y encontrados
+        // (r158-07.7): eran tres.
+        let consulta = consultaAcotada(busqueda)
+        let buscandoAhora =
+            !ModKits.recorteJavaVacio(consulta)
+        let encontrados = encontrados(
+            consulta: consulta,
+            buscando: buscandoAhora)
+        // Cuentas y hay en una pasada cada
+        // una (r155-07.7): dos filter
+        // retenían los nuevos/companion de
+        // la búsqueda solo para contarlos,
+        // dos contains recorrían el
+        // catálogo y versionNuevos lo
+        // recorría otra vez, por render.
+        var cuentaNuevos = 0
+        var cuentaCompanion = 0
+        // Filtrados en la misma pasada
+        // (r159-07.6): con chip puesto, un
+        // filter posterior recorría los
+        // encontrados otra vez por render.
+        // Mismo conjunto y orden.
+        var filtrados: [(rango: Int?, indice: Int)] = []
+        filtrados.reserveCapacity(
+            encontrados.count)
+        // Campos por índice (r197-07.7):
+        // el juego entero se copiaba por
+        // encontrado y render para leer
+        // esNuevo/companion.
+        // Por índices (r203-07.10): el for
+        // copiaba cada pareja rango/índice
+        // por render y tecla para leerla.
+        for indicePareja in encontrados.indices {
+            if tienda.catalogoCompleto[
+                    encontrados[indicePareja].indice]
+                .esNuevo {
+                cuentaNuevos += 1
+                if filtro == "Nuevos" {
+                    filtrados.append(
+                        encontrados[indicePareja])
+                }
+            }
+            if tienda.catalogoCompleto[
+                    encontrados[indicePareja].indice]
+                .companion {
+                cuentaCompanion += 1
+                if filtro == "Companion" {
+                    filtrados.append(
+                        encontrados[indicePareja])
+                }
+            }
+        }
+        let juegos = filtro == "Nuevos"
+            || filtro == "Companion"
+            ? filtrados : encontrados
+        // Hay/versión del catálogo una
+        // vez en la tienda (r183-07.6):
+        // buscando se reescaneaba el
+        // catálogo (282) en cada tecla y
+        // sin buscar se buscaba el primer
+        // nuevo otra vez, para valores
+        // que no cambian en el proceso.
+        // Mismos chips y versión.
+        let hayNuevos = tienda.hayNuevosCatalogo
+        let hayCompanion =
+            tienda.hayCompanionCatalogo
+        let versionNuevos =
+            tienda.versionNuevosCatalogo
+        // Sin conjunto de ids (r182-07.2):
+        // hashear los hasta 10 000 ids en
+        // cada render/tecla para responder
+        // «En tu biblioteca» de como mucho
+        // 282 filas sobraba; cada fila
+        // pregunta al índice cacheado y
+        // validado de la tienda (con sus
+        // ausentes cacheados por
+        // generación de biblioteca).
+        let tema = self.tema  // una vez (r158-07.4)
         NavigationStack {
             List {
                 // Chips de About › Games del original, con
@@ -2168,18 +4423,17 @@ struct CatalogoView: View {
                                showsIndicators: false) {
                     HStack(spacing: 8) {
                         chip("Todos", "Todos",
-                             encontrados.count)
-                        if tienda.catalogoCompleto
-                            .contains(where: \.esNuevo) {
+                             encontrados.count,
+                             tema: tema)
+                        if hayNuevos {
                             chip("Nuevos en \(versionNuevos)", "Nuevos",
-                                 encontrados.filter(\.esNuevo)
-                                     .count)
+                                 cuentaNuevos,
+                                 tema: tema)
                         }
-                        if tienda.catalogoCompleto
-                            .contains(where: \.companion) {
+                        if hayCompanion {
                             chip("Con companion", "Companion",
-                                 encontrados.filter(\.companion)
-                                     .count)
+                                 cuentaCompanion,
+                                 tema: tema)
                         }
                     }
                     }
@@ -2191,20 +4445,20 @@ struct CatalogoView: View {
                     // «ningún juego se llama así» ni salen
                     // parecidos por errata (el original solo
                     // los enseña sin resultados, r31).
-                    if buscando, !encontrados.isEmpty {
+                    if buscandoAhora, !encontrados.isEmpty {
                         Text("Ningún juego de esta búsqueda "
                              + "pasa este filtro.")
                             .foregroundStyle(.secondary)
-                    } else if buscando,
+                    } else if buscandoAhora,
                        JuegoCatalogo
                            .consultaEsTitleIDDesconocido(
-                               consultaAcotada(busqueda),
+                               consulta,
                                en: tienda.catalogoCompleto) {
                         Text("Ningún juego de esta app tiene "
                              + "ese title ID. Puede ser de un "
                              + "juego que aún no tiene perfil.")
                             .foregroundStyle(.secondary)
-                    } else if buscando {
+                    } else if buscandoAhora {
                         Text("Ningún juego con perfil se llama "
                              + "así. Prueba con su nombre corto "
                              + "o su title ID.")
@@ -2217,7 +4471,7 @@ struct CatalogoView: View {
                     // no ofrecía limpiar y el «Cancelar»
                     // de searchable solo sale con el
                     // campo enfocado.
-                    if buscando {
+                    if buscandoAhora {
                         Button("Limpiar búsqueda") {
                             busqueda = ""
                         }
@@ -2229,27 +4483,35 @@ struct CatalogoView: View {
                     }
                     // Parecidos por errata, apartados como
                     // en el original, solo sin resultados.
-                    let parecidos = buscando
+                    let parecidos = buscandoAhora
                         && encontrados.isEmpty
                         ? JuegoCatalogo.parecidosCatalogo(
                             tienda.catalogoCompleto,
-                            consulta: consultaAcotada(busqueda))
+                            consulta: consulta)
                         : []
                     if !parecidos.isEmpty {
                         Section("Parecidos") {
                             ForEach(parecidos) { juego in
-                                fila(juego, ids: ids)
+                                fila(juego, rango: nil,
+                                 buscando: buscandoAhora,
+                                 consulta: consulta,
+                                 tema: tema)
                             }
                         }
                     }
                 }
-                ForEach(juegos) { juego in
-                    fila(juego, ids: ids)
+                ForEach(juegos, id: \.indice) { pareja in
+                    fila(tienda.catalogoCompleto[
+                            pareja.indice],
+                         rango: pareja.rango,
+                                 buscando: buscandoAhora,
+                                 consulta: consulta,
+                                 tema: tema)
                 }
             }.temaFormulario()
             .searchable(text: $busqueda, prompt: "Buscar por nombre o ID del juego")
         .onChange(of: busqueda) { _, nuevo in
-            if nuevo.utf8.count > 256 {
+            if nuevo.utf8.prefix(257).count > 256 {
                 busqueda = textoAcotado(nuevo, maximo: 256)
             }
         }
@@ -2263,8 +4525,14 @@ struct CatalogoView: View {
     }
 
     private func chip(_ texto: String, _ valor: String,
-                      _ conteo: Int) -> some View {
-        Button {
+                      _ conteo: Int,
+                      tema: TemaPeanuts) -> some View {
+        // Elegido una vez (r190-07.7): se
+        // comparaba tres veces por chip y
+        // render (fondo, texto y rasgos),
+        // como en los chips de Biblioteca.
+        let elegido = filtro == valor
+        return Button {
             filtro = valor
         } label: {
             Text("\(texto) (\(conteo))")
@@ -2277,12 +4545,12 @@ struct CatalogoView: View {
                     // sistema es azul, no el acento del
                     // tema, y blanco sobre el acento oscuro
                     // (amarillo) no se leía (r85).
-                    filtro == valor
+                    elegido
                         ? tema.primario
                         : Color.secondary.opacity(0.15),
                     in: Capsule())
                 .foregroundStyle(
-                    filtro == valor ? tema.sobrePrimario : Color.primary)
+                    elegido ? tema.sobrePrimario : Color.primary)
         }
         .frame(minHeight: 44)
         .contentShape(Rectangle())
@@ -2290,40 +4558,61 @@ struct CatalogoView: View {
         // Como los chips de la biblioteca: el elegido
         // iba solo por color (r42).
         .accessibilityAddTraits(
-            filtro == valor
+            elegido
                 ? AccessibilityTraits([.isButton, .isSelected])
                 : .isButton)
     }
 
     @ViewBuilder
     private func fila(_ juego: JuegoCatalogo,
-                      ids: Set<String>) -> some View {
-        NavigationLink {
-            DetalleCatalogoView(juego: juego).id(juego.titleID) // (r67)
+                      rango: Int?,
+                      buscando: Bool,
+                      consulta: String,
+                      tema: TemaPeanuts) -> some View {
+        // En biblioteca por el índice de
+        // la tienda (r182-07.2), una vez
+        // para destino y etiqueta; el
+        // titleID es el id del juego.
+        let enBiblioteca =
+            tienda.indiceJuego(id: juego.titleID) != nil
+        return NavigationLink {
+            // En biblioteca ya juzgado con
+            // el índice de la fila
+            // (r158-07.2, r182-07.2): la
+            // ficha escaneaba la biblioteca
+            // entera (10 000 comparaciones)
+            // en cada render. Al publicar la
+            // tienda, el catálogo se repinta
+            // y el destino se reconstruye,
+            // como antes el escaneo en vivo.
+            DetalleCatalogoView(
+                juego: juego,
+                enBiblioteca: enBiblioteca)
+                .id(juego.titleID) // (r67)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(juego.nombreParaCatalogo)
                 Text("\(juego.titleID) · versión con perfil "
-                     + (juego.versionesPantalla.isEmpty
-                        ? "sin registrar"
-                        : juego.versionesPantalla
-                            .joined(separator: ", ")))
+                     + (juego.textoVersionesPantalla
+                        ?? "sin registrar"))
                     .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 6) {
                     // Una etiqueta, como la tarjeta del
                     // original: nuevo manda sobre companion.
                     if juego.esNuevo {
-                        etiqueta("Nuevo en \(juego.nuevoEn ?? "0.2.3")")
+                        etiqueta("Nuevo en \(juego.nuevoEn ?? "0.2.3")",
+                                 tema: tema)
                     } else if juego.companion {
-                        etiqueta("Companion")
+                        etiqueta("Companion", tema: tema)
                     }
-                    if ids.contains(juego.titleID) {
-                        etiqueta("En tu biblioteca")
+                    if enBiblioteca {
+                        etiqueta("En tu biblioteca", tema: tema)
                     }
                 }
                 if buscando,
                    let motivo = juego.motivoBusquedaCatalogo(
-                       consulta: consultaAcotada(busqueda)) {
+                       consulta: consulta,
+                       rango: rango) {
                     Text(motivo)
                         .font(.caption.bold())
                         .foregroundStyle(tema.acento)
@@ -2332,7 +4621,8 @@ struct CatalogoView: View {
         }
     }
 
-    private func etiqueta(_ texto: String) -> some View {
+    private func etiqueta(_ texto: String,
+                          tema: TemaPeanuts) -> some View {
         Text(texto)
             .font(.caption2.bold())
             .padding(.horizontal, 6)
@@ -2346,16 +4636,14 @@ struct CatalogoView: View {
 /// original): versiones que construye, qué volcar,
 /// companion y quién lo trajo.
 struct DetalleCatalogoView: View {
-    @EnvironmentObject var tienda: Tienda
     let juego: JuegoCatalogo
-
-    /// En vivo, no la foto de al tocar la fila: con la
-    /// ficha abierta un escaneo podía añadir o quitar
-    /// el juego y la ficha seguía diciendo lo de antes
-    /// (r35 nombrado).
-    private var enBiblioteca: Bool {
-        tienda.biblioteca.contains { $0.id == juego.titleID }
-    }
+    /// Del índice de la tienda al pintar
+    /// la fila: con la ficha abierta un
+    /// escaneo que añade o quita el
+    /// juego repinta el catálogo y este
+    /// valor (r35), sin escanear la
+    /// biblioteca aquí (r158-07.2).
+    let enBiblioteca: Bool
 
     var body: some View {
         Form {
@@ -2368,10 +4656,8 @@ struct DetalleCatalogoView: View {
                 }
                 LabeledContent(
                     "Versiones con perfil",
-                    value: juego.versionesPantalla.isEmpty
-                        ? "Sin registrar"
-                        : juego.versionesPantalla
-                            .joined(separator: ", "))
+                    value: juego.textoVersionesPantalla
+                        ?? "Sin registrar")
                 if enBiblioteca {
                     LabeledContent("En tu biblioteca", value: "Sí")
                 }
@@ -2382,11 +4668,14 @@ struct DetalleCatalogoView: View {
                 }
             }
             Section("Qué volcar") {
-                if juego.actualizacionesPantalla.isEmpty {
+                // Una vez (r182-07.8): se
+                // calculaba para isEmpty y
+                // otra vez para cuales.
+                let cuales = juego.actualizacionesPantalla
+                if cuales.isEmpty {
                     Text("Vuelca el juego base. Esta app lo "
                          + "construye sin actualización.")
                 } else {
-                    let cuales = juego.actualizacionesPantalla
                     let texto = cuales.count == 1
                         ? cuales[0]
                         : cuales.dropLast()
@@ -2397,9 +4686,13 @@ struct DetalleCatalogoView: View {
                     // SINID-… el recorte inventaba un ID
                     // («800» a secas) en la ficha (r33).
                     let updateID: String? =
-                        juego.titleID.count == 16
-                        && juego.titleID.allSatisfy(
-                            { $0.isASCII && $0.isHexDigit })
+                        juego.titleID.utf8.prefix(17)
+                            .count == 16
+                        && juego.titleID.utf8.allSatisfy({
+                            (48...57).contains($0)
+                                || (65...70).contains($0)
+                                || (97...102).contains($0)
+                        })
                         ? String(juego.titleID.dropLast(3))
                             + "800" : nil
                     Text("Vuelca el juego base y una de sus "

@@ -155,10 +155,13 @@ typedef struct {
     uint64_t k_at;            // present number P at which the current hold took effect (0 = unset)
     uint16_t slow_bits;       // bitmask of the last 16 frames that started late against the current hold
     int k;                    // the hold slow_bits and k_at belong to
+    uint64_t last_pn;         // r231 (03-2): last present judged (pn_seen: any yet)
+    int pn_seen;
 } nvn_fstep_screen;
 
 static inline void nvn_fstep_screen_note_hold(nvn_fstep_screen *sc, int k, uint64_t present) {
     if (!sc || k == sc->k) return;
+    if (sc->k_at && present < sc->k_at) return;   /* r231 (03-2): una nota vieja/fuera de orden rebobinaba k_at y borraba slow_bits del hold vigente */
     sc->k_at = present;
     sc->k = k;
     sc->slow_bits = 0;
@@ -173,16 +176,23 @@ static inline int nvn_fstep_screen_verdict(nvn_fstep_screen *sc, uint64_t pn, do
      * as on time; only finite readings judge. A negative interval
      * (b after a: the ring wrapped onto a newer frame) is no reading. */
     if (sc->k_at && pn <= sc->k_at) scr = 1;
-    else if (isfinite(a) && a < 0) scr = 2;
-    else if (isfinite(a) && isfinite(b) && isfinite(expect_ms) && expect_ms > 0 && a > 0 && b > 0 && a >= b)
+    else if (isfinite(a) && isfinite(b) && a >= 0 && b >= 0 && a < b) scr = 2;   /* r109: un a negativo solo no es un intervalo negativo (b podia ser basura) */
+    else if (isfinite(a) && isfinite(b) && isfinite(expect_ms) && expect_ms > 0 && expect_ms <= 1e6 && a > 0 && b > 0 && a >= b)   /* r196 (03-8): un expect finito enorme desbordaba 1.25*expect a inf y ningun intervalo era tarde */
         scr = (a - b) * 1e3 > 1.25 * expect_ms ? 2 : 1;
+    /* r231 (03-2): el mismo pn (o uno viejo) desplazaba slow_bits otra
+     * vez: 12 lecturas duplicadas de un frame forzaban tarde. Un salto
+     * de pn deja frames sin juzgar: los bits viejos ya no son los
+     * ultimos 16, se descartan en vez de contar como a tiempo. */
+    if (sc->pn_seen && pn <= sc->last_pn) return __builtin_popcount(sc->slow_bits) >= 12 ? 2 : scr;
+    if (sc->pn_seen && pn > sc->last_pn + 1) sc->slow_bits = 0;
+    sc->pn_seen = 1; sc->last_pn = pn;
     sc->slow_bits = (uint16_t)((sc->slow_bits << 1) | (shown_late != 0));
     if (__builtin_popcount(sc->slow_bits) >= 12) scr = 2;
     return scr;
 }
 
 // Whether the cost at the longer hold is the cost that held kmin (a probe without a slowed report)
-static inline int nvn_fstep_same(const nvn_fstep *s) { return s && isfinite(s->cref) && isfinite(s->ccur) && s->cref > 0 && s->cn >= FSTEP_RUN && s->ccur <= FSTEP_SAME * s->cref; }
+static inline int nvn_fstep_same(const nvn_fstep *s) { return s && isfinite(s->cref) && isfinite(s->ccur) && s->cref > 0 && s->ccur > 0 && s->cn >= FSTEP_RUN && s->ccur <= FSTEP_SAME * s->cref; }   /* r195 (03-7): un coste 0/negativo era la misma escena; la copia peanuts ya lo exige (r80) */
 // Whether the longer hold is one the GPU does not explain while the frames' time is all the game's own (a probe without a slowed report)
 static inline int nvn_fstep_unpaced(const nvn_fstep *s) { return s && s->urun >= FSTEP_RUN; }
 
@@ -199,11 +209,16 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
      * the hold: it changes nothing it cannot prove. */
     if (!isfinite(shown) || shown < 0) shown = s->k > 0 ? s->k : 1;
     if (!isfinite(cost) || cost < 0) cost = shown;
+    /* r191 (02-10): un cost finito enorme (1e300, con shown
+     * pequeno) envenenaba crun/ccur y llegaba al cast
+     * (int)ceil(c3) del step-up, UB. Mas alla de un stall no
+     * dice mas del coste: acotar como el debt. */
     if (!isfinite(s->debt)) s->debt = 0;
     if (!isfinite(s->shown_slack) || s->shown_slack < 0) s->shown_slack = 0;
     if (s->over_i < 0 || s->over_i >= FSTEP_RUN) { s->over_i = 0; s->over_sum = 0; memset(s->over, 0, sizeof s->over); }   // r31: wrote past over[]
     const int u = s->t120 ? 2 : 1;   // ticks per vsync of the margins and limits when t120 is on (120 fps keeps u = 1 with per_vsync = 2)
     const int pv = s->per_vsync == 1 || s->per_vsync == 2 ? s->per_vsync : u;
+    if (cost > FSTEP_STALL * pv) cost = FSTEP_STALL * pv;   /* r191 (02-10) */
     const double hold0 = FSTEP_HOLD0 * pv, hold_max = FSTEP_HOLD_MAX * pv, uhold_max = FSTEP_UHOLD_MAX * pv, rhold0 = FSTEP_RHOLD0 * pv, rhold_max = FSTEP_RHOLD_MAX * pv;
     const double late_by = FSTEP_LATE * u, short_max = FSTEP_SHORT_MAX * u, debt_max = FSTEP_DEBT_MAX * u, gpu_idle = FSTEP_GPU_IDLE * u, ceil_slack = 0.05 * u;
     const int smax = (s->smax > 0 && s->smax < FSTEP_MAX ? s->smax : FSTEP_MAX) * u;
@@ -383,7 +398,7 @@ static inline double nvn_fgpu_ratio(const nvn_fgpu *g) {
            g->kmin >= 1 && g->kmin <= FSTEP_KMIN_MAX && g->k >= 1 && g->k <= FSTEP_HOLD_TOP && g->ratio_n[g->kmin][g->k] >= FSTEP_GPU_FAILS ? g->ratio_at[g->kmin][g->k] : 0;
 }
 static inline int nvn_fgpu_slow(const nvn_fgpu *g) {
-    if (!g || !isfinite(g->cur) || g->n < FSTEP_GPU_N || g->cur <= FSTEP_FIT * g->kmin) return FSTEP_SLOW_NONE;
+    if (!g || g->kmin < 1 || g->kmin > FSTEP_KMIN_MAX || !isfinite(g->cur) || g->n < FSTEP_GPU_N || g->cur <= FSTEP_FIT * g->kmin) return FSTEP_SLOW_NONE;   /* r229 (03-10): kmin corrupto (0/negativo/>max) juzgaba el slow por la rama ref, como ratio/learn ya lo rechazaban */
     double r = nvn_fgpu_ratio(g);
     if (r > 0) return g->cur / r <= g->kmin ? (g->cpu_fail ? FSTEP_SLOW_BACKOFF : FSTEP_SLOW_FAST) : FSTEP_SLOW_RETRY;
     return g->ref > 0 && g->cur >= FSTEP_GPU_SLOW * g->ref ? (g->cpu_fail ? FSTEP_SLOW_BACKOFF : FSTEP_SLOW_FAST) : FSTEP_SLOW_NONE;
@@ -407,7 +422,12 @@ static inline int nvn_fstep_gpu_slowed(nvn_fgpu *g, double gpu, const nvn_fstep 
     if (!isfinite(gpu) || gpu < 0) gpu = 0;   // r31: a NaN GPU time was learned into ref/cur and poisoned both means
     if (kmin < 1 || kmin > FSTEP_KMIN_MAX) return FSTEP_SLOW_NONE;   // no reference slot for it (hle_nvn.c passes 1 or 2, in ticks of 1/120 s 2 to 4)
     int k = s->k ? s->k : kmin, probe = s->probe;
-    const int u = s->t120 ? 2 : 1, pv = s->per_vsync ? s->per_vsync : u;
+    const int u = s->t120 ? 2 : 1, pv = s->per_vsync == 1 || s->per_vsync == 2 ? s->per_vsync : u;   /* r196 (03-7): per_vsync corrupto escalaba la cota de abajo (nvn_fstep_next ya lo valida) */
+    /* r196 (03-7): la copia Peanuts acota/sanea gpu y medias (r166); esta aprendia un gpu finito enorme en ref/cur/avg/post y el slow no volvia. Misma cota, en ticks. */
+    if (!isfinite(g->ref_at[kmin]) || g->ref_at[kmin] < 0 || g->ref_at[kmin] > 3600 * pv) g->ref_at[kmin] = 0;
+    if (!isfinite(g->cur) || !isfinite(g->avg) || g->cur < 0 || g->avg < 0 || g->cur > 3600 * pv || g->avg > 3600 * pv) { g->cur = g->avg = 0; g->n = 0; }
+    if (!isfinite(g->post) || g->post < 0 || g->post > 3600 * pv) { g->post = 0; g->pn = 0; }
+    if (gpu > 3600 * pv) gpu = 3600 * pv;
     if (kmin != g->kmin) { g->fail = 0; g->cpu_fail = 0; g->held_k = 0; }   // another cap: the clocks the probe measured are not this one's
     if (probe == 1 && g->was != 1) { g->pre_k = g->kmin == kmin && g->k > kmin && g->k <= FSTEP_HOLD_TOP && g->n >= FSTEP_GPU_N ? g->k : 0; g->pre = g->cur < g->avg ? g->cur : g->avg; g->post = 0; g->pn = 0; g->fail = 0; g->held_k = 0; }   // a probe from hold g->k
     else if (probe != 1 && g->was == 1) {

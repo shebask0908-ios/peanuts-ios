@@ -18,7 +18,13 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory> // r132 (05-4): std::unique_ptr below, not via transitive headers
+#include <new>
 #include <span>
+#include <optional> // r126 (05-2): std::optional/nullopt below
+#include <utility>
+#include <vector> // r126 (05-2): std::vector below
+#include <stddef.h> // r130 (05-2): size_t below, not via transitive headers
 
 #include <zlib.h>
 
@@ -43,24 +49,44 @@ std::vector<u8> InflateGzip(std::span<const u8> in) {
         inflateEnd(&zs);
         return {};
     }
-    std::vector<u8> out(1 << 20);
+    // r125 (05-2): the buffer allocations escaped as bad_alloc
+    // into GetImage, as the stbi sites did before r124 (05-10).
+    // r132 (05-4): buffer sin inicializar que se duplica copiando lo
+    // usado; resize ponía a cero 1 MiB y cada mitad nueva (hasta
+    // 64 MiB de ceros que inflate sobrescribía o se descartaban).
+    size_t capacity = 1 << 20;
+    std::unique_ptr<u8[]> out;
+    try {
+        out = std::make_unique<u8[]>(capacity);
+    } catch (const std::bad_alloc&) {
+        inflateEnd(&zs);
+        return {};
+    }
     size_t used = 0;
     zs.next_in = const_cast<Bytef*>(in.data());
     zs.avail_in = static_cast<uInt>(in.size());
     for (int status = Z_OK; status != Z_STREAM_END;) {
-        if (used == out.size()) {
-            if (out.size() >= (64u << 20)) { // PNRT: 64 MiB at most, as Yaz0 (MaxWholeRead): a gzip bomb
+        if (used == capacity) {
+            if (capacity >= (64u << 20)) { // PNRT: 64 MiB at most, as Yaz0 (MaxWholeRead): a gzip bomb
                 inflateEnd(&zs);              // grew the buffer until memory ran out
                 return {};
             }
-            out.resize(out.size() * 2);
+            try {
+                auto grown = std::make_unique<u8[]>(capacity * 2);
+                std::memcpy(grown.get(), out.get(), used);
+                out = std::move(grown);
+                capacity *= 2;
+            } catch (const std::bad_alloc&) { // r125 (05-2)
+                inflateEnd(&zs);
+                return {};
+            }
         }
-        zs.next_out = out.data() + used;
-        zs.avail_out = static_cast<uInt>(out.size() - used);
+        zs.next_out = out.get() + used;
+        zs.avail_out = static_cast<uInt>(capacity - used);
         const uInt in_before = zs.avail_in;
         const size_t used_before = used;
         status = inflate(&zs, Z_NO_FLUSH);
-        used = out.size() - zs.avail_out;
+        used = capacity - zs.avail_out;
         if (status == Z_OK && zs.avail_in == in_before && used == used_before) { // r89: no progress (truncated stream) looped for good below the size cap
             inflateEnd(&zs);
             return {};
@@ -71,8 +97,7 @@ std::vector<u8> InflateGzip(std::span<const u8> in) {
         }
     }
     inflateEnd(&zs);
-    out.resize(used);
-    return out;
+    return std::vector<u8>(out.get(), out.get() + used);
 }
 } // namespace
 
@@ -170,7 +195,12 @@ bool ModRuntime::DecodeBctex(std::span<const u8> file, Image& out) {
         const u32 block_bytes = format == FormatBc1 ? 8u : 16u;
         const u32 wide = (width + 3) / 4, tall = (height + 3) / 4;
         const u32 gobs = (wide * block_bytes + 63) / 64;
-        std::vector<u8> rgba(static_cast<size_t>(width) * height * 4, 0);
+        std::vector<u8> rgba;
+        try {
+            rgba.assign(static_cast<size_t>(width) * height * 4, 0);
+        } catch (const std::bad_alloc&) { // r125 (05-2)
+            return false;
+        }
         for (u32 by = 0; by < tall; ++by) {
             for (u32 bx = 0; bx < wide; ++bx) {
                 const u64 at_src = BlockLinearOffset(bx, by, block_bytes, block_height, gobs);
@@ -189,29 +219,56 @@ bool ModRuntime::DecodeBctex(std::span<const u8> file, Image& out) {
                 }
             }
         }
-        out.w = width;
-        out.h = height;
-        out.pixels.resize(static_cast<size_t>(width) * height);
-        for (size_t i = 0; i < out.pixels.size(); ++i) {
+        // r114 (05-6): publish only once the pixels exist, as
+        // DecodeSosXtx (r113, 05-8): w/h went out before the
+        // resize, so a bad_alloc left the new size over the old
+        // buffer for the caller to draw from.
+        // r125 (05-1): named decoded, as DecodeSosXtx -- a local
+        // `pixels` shadowed the source span (see the RGBA path).
+        // r132 (05-5): reserva + push_back, sin poner a cero lo que
+        // el bucle sobrescribe entero (como DecodeSosXtx).
+        std::vector<u32> decoded;
+        const size_t count = static_cast<size_t>(width) * height;
+        try {
+            decoded.reserve(count);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
             const u8 r = rgba[i * 4 + 0], g = rgba[i * 4 + 1];
             const u8 b = rgba[i * 4 + 2], a = rgba[i * 4 + 3];
-            out.pixels[i] = (static_cast<u32>(a) << 24) | (static_cast<u32>(r) << 16) |
-                            (static_cast<u32>(g) << 8) | b;
+            decoded.push_back((static_cast<u32>(a) << 24) | (static_cast<u32>(r) << 16) |
+                              (static_cast<u32>(g) << 8) | b);
         }
+        out.w = width;
+        out.h = height;
+        out.pixels = std::move(decoded);
         return true;
     }
     if (format != FormatRgba8 && format != FormatBgra8) {
         LOG_WARNING(Core, "DSMod: texture format {:#x} is not one this decodes", format);
         return false;
     }
-    out.w = width;
-    out.h = height;
-    out.pixels.assign(static_cast<size_t>(width) * height, 0);
+    // r125 (05-1): this was `std::vector<u32> pixels`, shadowing
+    // the source span above: the bounds check and memcpy below
+    // then read the destination (width*height u32) as if it were
+    // the source bytes, so most texels of a large texture were
+    // skipped (at_src is a byte offset) and the image came out
+    // mostly zero. Named decoded, as DecodeSosXtx.
+    std::vector<u32> decoded;
+    try {
+        // r136 (05-10): reserva + push_back, como ichigo (05-9);
+        // solo el texel saltado nace a cero.
+        decoded.reserve(static_cast<size_t>(width) * height);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     const u32 gobs_per_row = (width * 4 + 63) / 64;
     for (u32 y = 0; y < height; ++y) {
         for (u32 x = 0; x < width; ++x) {
             const u64 at_src = BlockLinearOffset(x, y, 4, block_height, gobs_per_row);
             if (at_src + 4 > pixels.size()) {
+                decoded.push_back(0); // r136 (05-10)
                 continue;
             }
             u32 texel{};
@@ -221,9 +278,12 @@ bool ModRuntime::DecodeBctex(std::span<const u8> file, Image& out) {
             if (format == FormatRgba8) {
                 texel = (texel & 0xFF00FF00u) | ((texel & 0xFFu) << 16) | ((texel >> 16) & 0xFFu);
             }
-            out.pixels[static_cast<size_t>(y) * width + x] = texel;
+            decoded.push_back(texel); // r136 (05-10): orden y/x, el indice es el push_back
         }
     }
+    out.w = width;
+    out.h = height;
+    out.pixels = std::move(decoded);
     return true;
 }
 
@@ -248,26 +308,37 @@ bool ModRuntime::ParseMfnt(std::span<const u8> param, FontMetrics& out) {
     const u32 count = read32(0x20);
     const u32 first = read32(0x28);
     // The count comes from the file, so bound it against the file rather than trusting it.
-    if (line_height == 0 || count == 0 || first + static_cast<u64>(count) * 14 > param.size()) {
+    // r114 (05-7): count 1 (notdef alone) built an empty font
+    // and still overwrote `out` before returning false, and a
+    // line_height in the billions scaled every glyph to
+    // nothing, as the module callback already judges (r86).
+    // Build locally and publish only a usable font.
+    if (line_height == 0 || line_height > 65536 || count < 2 ||
+        first + static_cast<u64>(count) * 14 > param.size()) {
         return false;
     }
-    out.first_codepoint = 0x20;
-    out.glyphs.clear();
-    out.glyphs.reserve(count - 1);
-    for (u32 i = 1; i < count; ++i) {
-        const size_t at = first + static_cast<size_t>(i) * 14;
-        FontGlyph g{};
-        std::memcpy(&g.x, param.data() + at + 0, 2);
-        std::memcpy(&g.y, param.data() + at + 2, 2);
-        std::memcpy(&g.w, param.data() + at + 4, 2);
-        std::memcpy(&g.h, param.data() + at + 6, 2);
-        std::memcpy(&g.bearing_x, param.data() + at + 8, 2);
-        std::memcpy(&g.bearing_y, param.data() + at + 10, 2);
-        std::memcpy(&g.advance, param.data() + at + 12, 2);
-        out.glyphs.push_back(g);
+    FontMetrics decoded;
+    decoded.first_codepoint = 0x20;
+    try {
+        decoded.glyphs.reserve(count - 1);
+        for (u32 i = 1; i < count; ++i) {
+            const size_t at = first + static_cast<size_t>(i) * 14;
+            FontGlyph g{};
+            std::memcpy(&g.x, param.data() + at + 0, 2);
+            std::memcpy(&g.y, param.data() + at + 2, 2);
+            std::memcpy(&g.w, param.data() + at + 4, 2);
+            std::memcpy(&g.h, param.data() + at + 6, 2);
+            std::memcpy(&g.bearing_x, param.data() + at + 8, 2);
+            std::memcpy(&g.bearing_y, param.data() + at + 10, 2);
+            std::memcpy(&g.advance, param.data() + at + 12, 2);
+            decoded.glyphs.push_back(g);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
     }
-    out.line_height = line_height;
-    return !out.glyphs.empty(); // matches FontMetrics::Valid()'s "no glyphs" rejection
+    decoded.line_height = line_height;
+    out = std::move(decoded);
+    return true;
 }
 
 std::optional<s64> ModRuntime::FindPlayerNode(const PlayerFind& spec) const {
@@ -282,7 +353,7 @@ std::optional<s64> ModRuntime::FindPlayerNode(const PlayerFind& spec) const {
             OwnerMemory().Read64(player_found) ==
                 main_region_begin + static_cast<u64>(spec.vtable) +
                     static_cast<u64>(nce_vtable_delta) &&
-            AddressIsSane(px, 4)) {
+            AddressIsSane(px, 8)) { // r145 (05-5): se leen px y px+4
             // Shape alone is not enough to stay confident: this class has thousands of
             // instances, so a freed node reused by another actor still passes the vtable test
             // while reporting somebody else's position.
@@ -380,6 +451,15 @@ std::optional<s64> ModRuntime::FindPlayerNode(const PlayerFind& spec) const {
                     std::fabs(y) > 100000.0f) {
                     continue;
                 }
+                // r125 (05-5): no candidate cap stood here -- a
+                // heap full of the vtable word (crafted/repeated
+                // guest memory) collected millions of candidates
+                // in six vectors, scored every frame. Dread holds
+                // ~16.7k; past the cap the sweep finishes without
+                // collecting more, as the other defensive caps.
+                if (player_at.size() >= 1'000'000) {
+                    continue;
+                }
                 player_at.push_back(page + at);
                 player_last_x.push_back(x);
                 player_last_y.push_back(y);
@@ -425,7 +505,14 @@ std::optional<s64> ModRuntime::FindPlayerNode(const PlayerFind& spec) const {
     // spills over a page edge, or a page without a host pointer, keeps the checked reads below.
     // Same values, same order, same bookkeeping as reading each one through Read32.
     const size_t candidates = player_at.size();
-    player_host.resize(candidates);
+    // r134 (05-1): clear+reserva+push_back; resize ponia a
+    // nullptr cada candidato que el bucle sobrescribe entero.
+    player_host.clear();
+    try {
+        player_host.reserve(candidates);
+    } catch (const std::bad_alloc&) { // r125 (05-5)
+        return std::nullopt;
+    }
     {
         VAddr cached_page = ~VAddr{0};
         const u8* cached_host = nullptr;
@@ -433,7 +520,7 @@ std::optional<s64> ModRuntime::FindPlayerNode(const PlayerFind& spec) const {
             const VAddr px = player_at[i] + static_cast<VAddr>(spec.pos_offset);
             const u64 in_page = px & 0xFFF;
             if (in_page + 8 > 0x1000) {
-                player_host[i] = nullptr;
+                player_host.push_back(nullptr); // r134 (05-1)
                 continue;
             }
             const VAddr page = px - in_page;
@@ -441,7 +528,7 @@ std::optional<s64> ModRuntime::FindPlayerNode(const PlayerFind& spec) const {
                 cached_page = page;
                 cached_host = memory.GetPointerSilent(page);
             }
-            player_host[i] = cached_host != nullptr ? cached_host + in_page : nullptr;
+            player_host.push_back(cached_host != nullptr ? cached_host + in_page : nullptr); // r134 (05-1)
         }
     }
     constexpr size_t PrefetchAhead = 16;

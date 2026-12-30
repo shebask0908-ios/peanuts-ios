@@ -33,6 +33,7 @@
 #include "hle.h"
 #include <sys/mman.h>
 #include <stdatomic.h>
+#include <pthread.h>   /* r107 (04-4): registro de bloques */
 #include <stdbool.h>   // bool (k_lay's size32, the flags below) came only through plat_apple.h's CoreFoundation, so clang-tidy could not read the file elsewhere (#2029)
 #include "ue_malloc_row.h"   // the layouts by name, and a profile's fixed-address row (DM_UE_MALLOC)
 
@@ -61,7 +62,12 @@ static uint32_t align_of(size_t n, uint32_t a) {
      * as is (and the realloc mask a-1 assumed a power of two): the
      * guest's contract is a power of two or 0, anything else rounds
      * up to one instead of failing the allocation. */
-    if (a & (a - 1)) { uint32_t r = 16; while (r < a && r < (1u << 20)) r <<= 1; a = r; }
+    /* r107 (04-5): el redondeo paraba en 1 MiB: pedir 3 MiB devolvia
+     * alineacion de 1 MiB, menos de lo pedido, y un bloque enmascarado
+     * por su alineacion declarada leia una cabecera donde no estaba.
+     * Siempre hacia arriba a la siguiente potencia de dos; si es
+     * absurda, memalign falla visible en vez de rebajar en silencio. */
+    if (a & (a - 1)) { uint32_t r = 16; while (r < a && r < (1u << 31)) r <<= 1; a = r; }
     // A page-aligned block of 64 KB or more gets 64 KB, the Switch's large-page granularity that Unreal's OS allocations come in there. Wwise's rpmalloc maps its spans
     // through FMemory::Malloc(size rounded up to 4 KB, 4096) and finds a span's header by masking a block to 64 KB, so 4 KB alignment read an unmapped page
     // (LEGO Horizon Adventures: SIGSEGV at main+0x515d3d0 setting the aligned-blocks flag, 1 s into the boot)
@@ -74,30 +80,116 @@ static uint32_t align_of(size_t n, uint32_t a) {
 // builds use it instead of Scudo) keeps an 8-byte size class at 8-byte alignment; Unreal's FMemory promises 16 for every size, and PhysX's foundation allocator refuses a
 // pointer that is not 16-aligned (returns null). Every size class from 16 up is a multiple of 16 in both allocators, so a size of at least 16 gets 16-aligned memory
 static size_t malloc16_size(size_t n) { return n < 16 ? 16 : n; }   // #455
+/* r107 (04-4): registro de bloques vivos de la zona. dm_ue_heap_owns
+ * aceptaba cualquier mapping RW del host (stack de un hilo host, heap
+ * de otro subsistema) como heap de Unreal para MapMemory/obj_made.
+ * Ahora el rango tiene que caer dentro de un bloque vivo de alloc
+ * (un stack puede ir dentro de una asignacion mayor). Tabla hash por
+ * puntero: alloc/free son calientes, owns es raro y escanea. */
+static struct { void *p; size_t n; } *g_blocks; static size_t g_blocks_cap, g_blocks_n;
+static pthread_mutex_t g_blocks_mu = PTHREAD_MUTEX_INITIALIZER;
+/* r149 (04-2): el slot era (p>>4)&mask: bloques muy alineados (64 KiB,
+ * la alineacion que este mismo allocator promete) caian en unos
+ * pocos slots y alloc/free bajo el mutex degradaban a O(k^2).
+ * Mezcla final con semilla por proceso. blocks_contain sigue
+ * escaneando la capacidad (owns es raro): parcial declarado. */
+static uint64_t g_blocks_seed;
+static size_t blocks_slot(const void *p, size_t cap) {
+    if (!g_blocks_seed) arc4random_buf(&g_blocks_seed, sizeof g_blocks_seed);
+    uint64_t x = (uint64_t)(uintptr_t)p ^ g_blocks_seed; x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 27; x *= 0x94d049bb133111ebull; x ^= x >> 31;
+    return (size_t)x & (cap - 1);
+}
+static void blocks_put(void *p, size_t n) {
+    if (!p) return;
+    pthread_mutex_lock(&g_blocks_mu);
+    if (!g_blocks || (g_blocks_n + 1) * 2 > g_blocks_cap) {
+        size_t cap = g_blocks_cap ? g_blocks_cap * 2 : 1 << 15;
+        __typeof__(g_blocks) nb = calloc(cap, sizeof *nb);
+        if (nb) {
+            for (size_t i = 0; i < g_blocks_cap; i++) if (g_blocks[i].p) {
+                size_t j = blocks_slot(g_blocks[i].p, cap);
+                while (nb[j].p) j = (j + 1) & (cap - 1);
+                nb[j] = g_blocks[i];
+            }
+            free(g_blocks); g_blocks = nb; g_blocks_cap = cap;
+        } else if (!g_blocks) { static int once; if (!once++) LOG("[RED] Unreal heap: no memory for the live-block registry: dm_ue_heap_owns refuses host ranges"); }
+    }
+    if (g_blocks && (g_blocks_n + 1) * 2 <= g_blocks_cap) {
+        size_t j = blocks_slot(p, g_blocks_cap);
+        while (g_blocks[j].p && g_blocks[j].p != p) j = (j + 1) & (g_blocks_cap - 1);
+        if (!g_blocks[j].p) g_blocks_n++;
+        g_blocks[j] = (__typeof__(*g_blocks)){p, n};
+    }
+    pthread_mutex_unlock(&g_blocks_mu);
+}
+static void blocks_drop(void *p) {
+    if (!p || !g_blocks) return;
+    pthread_mutex_lock(&g_blocks_mu);
+    if (g_blocks) {
+        size_t mask = g_blocks_cap - 1, j = blocks_slot(p, g_blocks_cap);
+        while (g_blocks[j].p && g_blocks[j].p != p) j = (j + 1) & mask;
+        if (g_blocks[j].p == p) {
+            g_blocks_n--;
+            /* borrado en hash abierto: reinsertar el cluster siguiente */
+            for (;;) {
+                g_blocks[j].p = NULL; g_blocks[j].n = 0;
+                size_t k = j;
+                for (;;) {
+                    k = (k + 1) & mask;
+                    if (!g_blocks[k].p) goto done;
+                    size_t h = blocks_slot(g_blocks[k].p, g_blocks_cap);
+                    if ((j < k && (h <= j || h > k)) || (j > k && (h <= j && h > k))) {
+                        g_blocks[j] = g_blocks[k]; j = k; break;
+                    }
+                }
+            }
+            done:;
+        }
+    }
+    pthread_mutex_unlock(&g_blocks_mu);
+}
+static int blocks_contain(uint64_t a, uint64_t n) {
+    int r = 0;
+    pthread_mutex_lock(&g_blocks_mu);
+    for (size_t i = 0; i < g_blocks_cap && !r; i++) if (g_blocks[i].p) {
+        uint64_t b = (uint64_t)(uintptr_t)g_blocks[i].p;
+        r = a >= b && a - b <= g_blocks[i].n && n <= g_blocks[i].n - (a - b);
+    }
+    pthread_mutex_unlock(&g_blocks_mu);
+    return r;
+}
 static void *alloc(size_t n, uint32_t a) {
     a = align_of(n, a);   // #236
     void *p = a == 16 ? plat_zone_malloc(g_zone, malloc16_size(n)) : plat_zone_memalign(g_zone, a, n ? n : 1);   // #455
-    if (p) used((int64_t)plat_malloc_size(p));
+    if (p) { used((int64_t)plat_malloc_size(p)); blocks_put(p, plat_malloc_size(p)); }
     return p;
 }
 // DM_UE_FREE_CHECK=1 (diagnostic): a block freed or moved by realloc while it holds the source of a live MapMemory (a thread stack moved into the stack region) is logged with
 // [RED]: UnmapMemory copies the stack back over the source, so a block freed before that is written after its reuse
-static int free_check(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_UE_FREE_CHECK"); v = e && *e == '1'; } return v; }
+static int free_check(void) {   /* r150 (04-7): "10"/"1junk" encendian y el static pelado era carrera */
+    static _Atomic int v = -1; int cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (cur < 0) { const char *e = getenv("DM_UE_FREE_CHECK");
+        if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+        size_t en = e ? strlen(e) : 0;
+        while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+        cur = (en == 1 && e[0] == '1') || (en == 4 && !strncmp(e, "true", 4)) || (en == 2 && !strncmp(e, "on", 2));
+        atomic_store_explicit(&v, cur, memory_order_relaxed); }
+    return cur; }
 static void check_freed(void *p, const char *how) {
     if (!p || !free_check()) return;
     int dm_map_source_overlap(uint64_t addr, uint64_t size, uint64_t *s, uint64_t *n);   // hle_svc.c
     uint64_t s, n, sz = plat_malloc_size(p);
-    if (dm_map_source_overlap((uint64_t)(uintptr_t)p, sz, &s, &n)) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 32)
+    if (dm_map_source_overlap((uint64_t)(uintptr_t)p, sz, &s, &n)) { static _Atomic int k; if (atomic_load(&k) < 32 && atomic_fetch_add(&k, 1) < 32 /* r164 (04-10): contador de log sin carga previa, envolvia y reabría el log */)
         LOG("[RED] Unreal heap: block %p +%#llx %s while it holds the source of a live MapMemory (%#llx +%#llx): its UnmapMemory will copy a stack over it", p, (unsigned long long)sz, how, (unsigned long long)s, (unsigned long long)n); }
 }
-static void release(void *p) { if (p) { check_freed(p, "freed"); used(-(int64_t)plat_malloc_size(p)); plat_zone_free(g_zone, p); } }
+static void release(void *p) { if (p) { check_freed(p, "freed"); blocks_drop(p); used(-(int64_t)plat_malloc_size(p)); plat_zone_free(g_zone, p); } }   /* r107 (04-4) */
 static void *realloc_aligned(void *p, size_t n, uint32_t a) {
     if (!p) return alloc(n, a);
     if (!n) { release(p); return NULL; }
     size_t old = plat_malloc_size(p);
     if (free_check()) check_freed(p, "reallocated");
     a = align_of(n, a);   // #236
-    if (a == 16) { void *q = plat_zone_realloc(g_zone, p, malloc16_size(n)); if (q) used((int64_t)plat_malloc_size(q) - (int64_t)old); return q; }   // #455
+    if (a == 16) { blocks_drop(p); void *q = plat_zone_realloc(g_zone, p, malloc16_size(n)); if (q) { used((int64_t)plat_malloc_size(q) - (int64_t)old); blocks_put(q, plat_malloc_size(q)); } else blocks_put(p, old); return q; }   // #455; r107 (04-4): el registro sigue al bloque movido
     if (!((uintptr_t)p & (a - 1)) && old >= n) return p;
     void *q = alloc(n, a); if (!q) return NULL;
     memcpy(q, p, old < n ? old : n); release(p); return q;
@@ -105,23 +197,27 @@ static void *realloc_aligned(void *p, size_t n, uint32_t a) {
 
 static void *m_Malloc(void *self, size_t n, uint32_t a) {
     (void)self; void *p = alloc(n, a);
-    if (!p) die("Unreal heap: out of memory (%zu bytes, alignment %u, %.2f GB in use)", n, a, atomic_load(&g_used) / 1073741824.0);
+    /* r149 (04-1): una asignacion guest enorme o la memoria agotada
+     * tumbaban el host; TryMalloc ya devolvia NULL. NULL tambien
+     * aqui: el guest puede fallar despues si no lo comprueba, pero
+     * el host no aborta por OOM guest. */
+    if (!p) { static _Atomic unsigned said; if (atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8) LOG("[RED] Unreal heap: out of memory (%zu bytes, alignment %u, %.2f GB in use); NULL", n, a, atomic_load(&g_used) / 1073741824.0); }
     return p;
 }
 static void *m_TryMalloc(void *self, size_t n, uint32_t a) { (void)self; return alloc(n, a); }
 static void *m_Realloc(void *self, void *p, size_t n, uint32_t a) {
     (void)self; void *q = realloc_aligned(p, n, a);
-    if (!q && n) die("Unreal heap: out of memory in Realloc (%zu bytes, alignment %u, %.2f GB in use)", n, a, atomic_load(&g_used) / 1073741824.0);
+    if (!q && n) { static _Atomic unsigned said; if (atomic_fetch_add_explicit(&said,1,memory_order_relaxed)<8) LOG("[RED] Unreal heap: out of memory in Realloc (%zu bytes, alignment %u, %.2f GB in use); NULL, the old block stands", n, a, atomic_load(&g_used) / 1073741824.0); }   /* r149 (04-1) */
     return q;
 }
 static void *m_TryRealloc(void *self, void *p, size_t n, uint32_t a) { (void)self; return realloc_aligned(p, n, a); }
 static void m_Free(void *self, void *p) { (void)self; release(p); }
 static size_t m_QuantizeSize(void *self, size_t n, uint32_t a) { (void)self; (void)a; return plat_malloc_good_size(n); }
-static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p || !out) return false; *out = plat_malloc_size(p); return true; }
+static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p || !out) return false; size_t v = plat_malloc_size(p); return !plat_mem_write((uint64_t)(uintptr_t)out, &v, sizeof v); }   /* r130 (04-10): out guest en sitio */
 static void *m_Malloc32(void *self, uint32_t n, uint32_t a) { return m_Malloc(self, n, a); }
 static void *m_Realloc32(void *self, void *p, uint32_t n, uint32_t a) { return m_Realloc(self, p, n, a); }
 static uint32_t m_QuantizeSize32(void *self, uint32_t n, uint32_t a) { (void)self; (void)a; size_t q = plat_malloc_good_size(n); return q > UINT32_MAX ? n : (uint32_t)q; }
-static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p || !out) return false; size_t s = plat_malloc_size(p); if (s > UINT32_MAX) return false; *out = (uint32_t)s; return true; }   /* r95: truncaba a un tamaño pequeño */
+static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p || !out) return false; size_t s = plat_malloc_size(p); if (s > UINT32_MAX) return false; uint32_t v = (uint32_t)s; return !plat_mem_write((uint64_t)(uintptr_t)out, &v, sizeof v); }   /* r130 (04-10) */
 static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
 static void *g_vt_storage[2 + NSLOT];   // keep the Itanium offset-to-top and RTTI words before the address point
 static void **const g_vt = g_vt_storage + 2;
@@ -165,7 +261,7 @@ static void obj_made(uint64_t *regs, int param) {
         return;
     }
     atomic_store(&g_taken, 1);
-    static int once; if (!once++) LOG("%s: Unreal's allocator (FMallocBinned3 at %#llx) runs on a host malloc zone", g_what, (unsigned long long)regs[param]);
+    static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("%s: Unreal's allocator (FMallocBinned3 at %#llx) runs on a host malloc zone", g_what, (unsigned long long)regs[param]);   /* r175 (04-10): once plano entre gates del constructor en hilos guest */
     // Unreal Engine 5.8.1's constructor ends by setting GMalloc to the object and its fixed-location pointer to &GMalloc (ue_malloc.py self_stores, fixups UE_MALLOC_SELF /
     // UE_MALLOC_SELF_PTR); with the call cut the host makes both stores, so FMemory finds the object (Professor Layton and the New World of Steam: GMalloc stayed null and
     // the game thread read through it at main+0x1b2fb0). Mains that do not name them (every earlier engine: GCreateMalloc sets GMalloc) are left as they are
@@ -185,7 +281,7 @@ static void obj_made(uint64_t *regs, int param) {
             var = 0;
         }
         if (var) { void *self = b + g_mod[i].ue_malloc_self; memcpy((void *)(uintptr_t)var, &self, sizeof self); }
-        static int once2; if (!once2++) LOG("%s: GMalloc (main+%#llx) set to the object%s, as the cut constructor would", g_what, (unsigned long long)g_mod[i].ue_malloc_self, var ? " and its fixed-location pointer to GMalloc" : "");
+        static _Atomic int once2; if (!atomic_exchange(&once2, 1)) LOG("%s: GMalloc (main+%#llx) set to the object%s, as the cut constructor would", g_what, (unsigned long long)g_mod[i].ue_malloc_self, var ? " and its fixed-location pointer to GMalloc" : "");   /* r175 (04-10): idem */
     }
 }
 
@@ -198,6 +294,7 @@ static void obj_made(uint64_t *regs, int param) {
 // 0x6fd233f000, lay across 0x6fd2301000+0x40000 and the next entry), so each mapping from a on is taken in turn, all of them read-write and with no gap between them
 int dm_ue_heap_owns(uint64_t a, uint64_t n) {
     if (!g_zone || !a || !n || n > UINT64_MAX - a) return 0;
+    if (!blocks_contain(a, n)) return 0;   /* r107 (04-4): dentro de un bloque vivo de la zona, no cualquier mapping RW del host */
     int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
     if (dm_guest_as_contains((uintptr_t)a) || dm_guest_as_contains((uintptr_t)(a + n - 1))) return 0;   // inside the guest block: not this heap
     for (uint64_t cur = a, end = a + n; cur < end;) {
@@ -219,7 +316,7 @@ void dm_ue_heap_why(uint64_t a, uint64_t n, char *buf, size_t len) {
     else {   // the first mapping of the walk dm_ue_heap_owns makes that does not hold
         uint64_t cur = a;
         while (cur < a + n && !plat_mem_region(cur, &at, &sz, &prot) && at <= cur && sz && (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE)) cur = at + sz;
-        if (cur >= a + n) snprintf(buf, len, "host mappings cover it read-write");
+        if (cur >= a + n) snprintf(buf, len, "host mappings cover it read-write but no live Unreal heap block holds it");   /* r107 (04-4) */
         else if (plat_mem_region(cur, &at, &sz, &prot)) snprintf(buf, len, "no host mapping at or after %#llx", (unsigned long long)cur);
         else snprintf(buf, len, "at %#llx: host mapping %#llx+%#llx prot %d%s", (unsigned long long)cur, (unsigned long long)at, (unsigned long long)sz, prot,
                       at > cur ? " (starts after it: unmapped)" : " (not read-write)");
@@ -321,18 +418,25 @@ int dm_ue_malloc_ue4_20(void) { return g_layout == UE4_20; }
 // cut call's object; fixups UE_TLS_ALLOC / UE_TLS_FREE). When the SDK is handed exactly the named pair and the host's allocator has the object, it gets the host zone's pair instead:
 // the same memory the vtable gives. Any other pair goes through unchanged (Unreal Engine 4.26 / 4.27's over another allocator, Unreal Engine 5's through the vtable, every other
 // engine's). The SDK's own function does the rest
-static void *tls_alloc(size_t n, size_t a) { return alloc(n, a > 16 && a <= 4096 ? (uint32_t)a : 16); }
+static void *tls_alloc(size_t n, size_t a) {   /* r107 (04-5): la alineacion TLS entera; mayor de 4096 se rebajaba a 16 en silencio */
+    if (a > UINT32_MAX) return NULL;
+    return alloc(n, a > 16 ? (uint32_t)a : 16);
+}
 static void tls_free(void *p, size_t n) { (void)n; release(p); }
+static void (*g_tls_real)(void *(*)(size_t, size_t), void (*)(void *, size_t));   /* r159 (04-10) */
+static void tls_real_resolve(void) { g_tls_real = (void (*)(void *(*)(size_t, size_t), void (*)(void *, size_t)))guest_sym("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE"); }
 HLE_FORCE("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE", "the thread-local allocator pair the rewriter names over a cut FMallocBinned3 (ue_malloc.py tls_pair); any other pair passes through",
           void, os_SetMemoryAllocatorForThreadLocal, void *(*a)(size_t, size_t), void (*f)(void *, size_t)) {
-    static void (*real)(void *(*)(size_t, size_t), void (*)(void *, size_t));
-    if (!real) real = (void (*)(void *(*)(size_t, size_t), void (*)(void *, size_t)))guest_sym("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE");
+    /* r159 (04-10): real/once planos entre hilos guest: dos llamadas
+     * a la vez se pisaban la resolucion y el log. Resolver una vez. */
+    static pthread_once_t real_once = PTHREAD_ONCE_INIT;
+    pthread_once(&real_once, tls_real_resolve);
     const module_t *mm = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) mm = &g_mod[i];
     if (mm && mm->ue_tls_alloc && (uintptr_t)a == (uintptr_t)(mm->base + mm->ue_tls_alloc) && (uintptr_t)f == (uintptr_t)(mm->base + mm->ue_tls_free) && atomic_load(&g_taken) && g_zone) {
-        static int once; if (!once++) LOG("%s: thread-local storage memory from the host zone, not the game's allocator pair (%p / %p): Unreal's allocator runs on the host", g_what, (void *)a, (void *)f);
+        static _Atomic int once; if (!atomic_exchange_explicit(&once, 1, memory_order_relaxed)) LOG("%s: thread-local storage memory from the host zone, not the game's allocator pair (%p / %p): Unreal's allocator runs on the host", g_what, (void *)a, (void *)f);   /* r159 (04-10) */
         a = tls_alloc; f = tls_free;
-    } else { static int once; if (!once++) LOG("nn::os::SetMemoryAllocatorForThreadLocal: the game's own allocator pair (%p / %p) passes through", (void *)a, (void *)f); }
-    if (!real) die("nn::os::SetMemoryAllocatorForThreadLocal: no module defines it");
-    real(a, f);
+    } else { static _Atomic int once; if (!atomic_exchange_explicit(&once, 1, memory_order_relaxed)) LOG("nn::os::SetMemoryAllocatorForThreadLocal: the game's own allocator pair (%p / %p) passes through", (void *)a, (void *)f); }   /* r159 (04-10) */
+    if (!g_tls_real) die("nn::os::SetMemoryAllocatorForThreadLocal: no module defines it");
+    g_tls_real(a, f);
 }

@@ -5,7 +5,14 @@
 // mod_font_pages.h.
 
 #include <algorithm>
+#include <chrono> // r126 (05-7): std::chrono below
+#include <memory> // r126 (05-7): std::shared_ptr/make_shared below
+#include <mutex> // r126 (05-7): std::scoped_lock/unique_lock below
+#include <stop_token> // r126 (05-7): std::stop_token below
+#include <thread> // r126 (05-7): std::jthread below
 #include <utility>
+#include <vector> // r152 (05-8): direct, not via transitive headers
+#include <stddef.h> // r130 (05-4): size_t below, not via transitive headers
 
 #include "common/logging.h"
 #include "core/mods/mod_font_pages.h"
@@ -46,7 +53,11 @@ std::shared_ptr<const Image> FontPages::Get(u32 page) {
         std::scoped_lock lock{mutex};
         if (const auto it = pages.find(page); it != pages.end()) {
             it->second.used = Clock::now();
-            lru.splice(lru.begin(), lru, it->second.lru);
+            // r171 (05-10): splice también si ya era la primera
+            // (la página del glifo en curso, por glifo).
+            if (it->second.lru != lru.begin()) {
+                lru.splice(lru.begin(), lru, it->second.lru);
+            }
             return it->second.image;
         }
         if (const auto f = failures.find(page); f != failures.end()) {
@@ -95,6 +106,14 @@ void FontPages::Load(u32 page) {
     } catch (...) {
         ok = false;
     }
+    // r144 (05-2): a page larger than the whole budget can never
+    // insert, but Insert's refusal was read as "no room right
+    // now": attempts never grew, so the oversized page was
+    // reloaded (and re-logged) after every RetryMs forever. It is
+    // a load failure like any other; the budget never changes.
+    if (ok && image.pixels.size() > budget / sizeof(u32)) {
+        ok = false;
+    }
     bool inserted = false;
     if (ok) {
         try {
@@ -138,6 +157,11 @@ bool FontPages::Insert(u32 page, Image&& image) {
     // on screen now, and evicting it would only queue it again.
     const auto now = Clock::now();
     size_t evictable = 0;
+    // r152 (05-8): the eviction loop below re-walked the same
+    // LRU tail and re-hashed pages.at(victim) for every victim
+    // the scan had just judged. Collect the victims (with
+    // their bytes) in the scan; same set, same order.
+    std::vector<std::pair<u32, size_t>> victims;
     for (auto it = lru.rbegin(); it != lru.rend() && bytes_resident - evictable + bytes > budget;
          ++it) {
         const Entry& e = pages.at(*it);
@@ -145,25 +169,38 @@ bool FontPages::Insert(u32 page, Image&& image) {
             break;
         }
         evictable += e.bytes;
+        victims.emplace_back(*it, e.bytes);
     }
     if (bytes_resident - evictable + bytes > budget) {
         refusals.fetch_add(1);
         return false;
     }
-    while (bytes_resident + bytes > budget && !lru.empty()) {
-        const u32 victim = lru.back();
-        lru.pop_back();
-        bytes_resident -= pages.at(victim).bytes;
+    // r112 (05-2): the shared image was made after evicting and
+    // pushing the LRU node; its bad_alloc (or emplace's) left a
+    // page in lru with no entry, and the next Insert/Get hit
+    // pages.at() on it. Make it first, roll the node back.
+    auto shared = std::make_shared<const Image>(std::move(image));
+    for (const auto& [victim, victim_bytes] : victims) {
+        if (bytes_resident + bytes <= budget) {
+            break;
+        }
+        lru.pop_back(); // victims are the LRU tail, oldest first
+        bytes_resident -= victim_bytes;
         pages.erase(victim);
         evictions.fetch_add(1);
     }
     lru.push_front(page);
     Entry entry;
-    entry.image = std::make_shared<const Image>(std::move(image));
+    entry.image = std::move(shared);
     entry.bytes = bytes;
     entry.used = now;
     entry.lru = lru.begin();
-    pages.emplace(page, std::move(entry));
+    try {
+        pages.emplace(page, std::move(entry));
+    } catch (...) {
+        lru.pop_front();
+        throw;
+    }
     bytes_resident += bytes;
     return true;
 }

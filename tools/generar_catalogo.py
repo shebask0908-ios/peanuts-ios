@@ -21,6 +21,7 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 
 raiz = pathlib.Path(__file__).resolve().parent.parent
 if len(sys.argv) > 2 or (len(sys.argv) == 2
@@ -44,13 +45,32 @@ ASPECT_KINDS = {"ratio_f32", "width_movz", "width_u32", "area_width_u32",
                 "ratio_movk"}
 
 
+def _corto(valor):
+    # r118-1: quedaban reprs enteros fuera de acotado/
+    # entero/sin_controles (linea >7 campos, colaborador,
+    # candidato aspect, filas locker/recommend/variant...):
+    # un campo de MB inundaba el log igual que r117-2.
+    # r117-2: los errores de acotado/entero/sin_controles
+    # volcaban el campo entero con !r: un campo de
+    # 100 KB (el TSV admite 16 MiB) inundaba el log de
+    # CI justo al nombrar la fila mala. Repr acotado.
+    # r122-10: repr() entero (campo de 16 MiB o lista de
+    # miles) antes de cortar a 120; cortar la fuente.
+    if isinstance(valor, (str, bytes)):
+        valor = valor[:140]
+    elif isinstance(valor, (list, tuple, set)):
+        valor = [str(x)[:40] for x in list(valor)[:5]]
+    r = repr(valor)
+    return r if len(r) <= 120 else r[:117] + "..."
+
+
 def acotado(tsv, clave, valor, maximo):
     # El lector Swift recorta en silencio (textoAcotado,
     # prefix): un valor que no cabe para la generación,
     # como la escena muerta de r27, en vez de viajar
     # truncado o desaparecer en el iPhone (r28).
     if len(valor.encode("utf-8")) > maximo:
-        sys.exit(f"{tsv}: {clave} pasa de {maximo} bytes: {valor!r}")
+        sys.exit(f"{tsv}: {clave} pasa de {maximo} bytes: {_corto(valor)}")
     return valor
 
 
@@ -61,7 +81,7 @@ def entero(tsv, clave, valor, validos):
     # de int) en vez de con el mensaje de fila mala (r32).
     if (len(valor) > 3 or not re.fullmatch(r"[0-9]+", valor)
             or int(valor) not in validos):
-        sys.exit(f"{tsv}: {clave} no válido: {valor!r}")
+        sys.exit(f"{tsv}: {clave} no válido: {_corto(valor)}")
     return int(valor)
 
 
@@ -94,7 +114,7 @@ def sin_controles(tsv, clave, valor):
            or 0x206a <= ord(c) <= 0x206f
            or 0xfff9 <= ord(c) <= 0xfffb
            or 0xe0020 <= ord(c) <= 0xe007f for c in valor):
-        sys.exit(f"{tsv}: {clave} con controles o bidi: {valor!r}")
+        sys.exit(f"{tsv}: {clave} con controles o bidi: {_corto(valor)}")
     return valor
 
 
@@ -230,7 +250,7 @@ if games_tsv.is_file():
             # y el aka con tabulador perdía el resto
             # (r42): fila mala, para como el resto.
             # Tabuladores finales vacíos no cuentan.
-            sys.exit(f"{games_tsv}: más de 7 campos: {linea!r}")
+            sys.exit(f"{games_tsv}: más de 7 campos: {_corto(linea)}")
         campos = (crudos + [""] * 6)[:7]
         # Validar antes de subir: upper() expande la
         # ligadura «ﬀ» a «FF» y un title_id de 15
@@ -239,7 +259,7 @@ if games_tsv.is_file():
         # casa con ningún perfil (r53).
         if not re.fullmatch(r"[0-9A-Fa-f]{16}",
                             campos[0].strip()):
-            sys.exit(f"{games_tsv}: title ID no válido: {campos[0]!r}")
+            sys.exit(f"{games_tsv}: title ID no válido: {_corto(campos[0])}")
         title_id = campos[0].strip().upper()
         if title_id in filas_catalogo:
             sys.exit(f"{games_tsv}: title ID repetido: {title_id}")
@@ -252,11 +272,11 @@ if games_tsv.is_file():
         sin_controles(games_tsv, "actualización", actualizacion)
         companion = campos[3].strip().casefold()
         if companion not in ("", "yes", "no"):
-            sys.exit(f"{games_tsv}: companion no válido: {campos[3]!r}")
+            sys.exit(f"{games_tsv}: companion no válido: {_corto(campos[3])}")
         since = campos[4].strip()
         if since and (len(since) > 32 or not re.fullmatch(
                 r"[0-9]+(?:\.[0-9]+){1,3}", since)):
-            sys.exit(f"{games_tsv}: since no válido: {since!r}")
+            sys.exit(f"{games_tsv}: since no válido: {_corto(since)}")
         colaboradores = []
         vistos_colaboradores = set()
         for colaborador in campos[5].split(","):
@@ -265,7 +285,7 @@ if games_tsv.is_file():
                 continue
             if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", colaborador):
                 sys.exit(f"{games_tsv}: colaborador no válido: "
-                         f"{colaborador!r}")
+                         f"{_corto(colaborador)}")
             # GitHub no distingue caja: «Foo» y «foo» son
             # la misma cuenta y salían dos veces en
             # «Traído por» (r31).
@@ -294,7 +314,15 @@ if games_tsv.is_file():
             # La búsqueda pliega caja y acentos: un aka
             # repetido con otra caja no encuentra nada
             # nuevo y duplica el «también conocido como».
-            clave_aka = nombre_aka.casefold()
+            # r115-8: la clave solo plegaba caja; «Pokémon»
+            # y «Pokemon» viajaban como dos aka que la
+            # búsqueda Swift (diacriticInsensitive) no
+            # distingue. NFKD sin marcas + casefold,
+            # conservando la primera grafía.
+            clave_aka = "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD", nombre_aka)
+                if not unicodedata.combining(c)).casefold()
             if clave_aka not in vistos_aka:
                 vistos_aka.add(clave_aka)
                 aka.append(nombre_aka)
@@ -325,16 +353,39 @@ if aspect_tsv.exists() and not aspect_tsv.is_file():
     # gemelo de games.tsv/VERSION en r34 (r73).
     sys.exit(f"{aspect_tsv}: existe y no es un archivo")
 if aspect_tsv.is_file():
-    for linea in lineas_tsv(leer_texto(aspect_tsv)):
+    for _nlinea, linea in enumerate(
+            lineas_tsv(leer_texto(aspect_tsv)), 1):
         if linea.strip() and not linea.startswith("#"):
             # Validar hex16 antes de upper(), como
             # games.tsv (r53): strip()/upper() Unicode
             # fabricaba un ID («ﬀ» -> FF, NBSP fuera)
             # y quitaba el aviso «sin probar» (r72).
-            candidato = linea.split("\t")[0].strip(
+            campos_aspect = linea.split("\t")
+            candidato = campos_aspect[0].strip(
                 "".join(map(chr, range(33))))
-            if re.fullmatch(r"[0-9A-Fa-f]{16}", candidato):
-                aspect_probados.add(candidato.upper())
+            if not re.fullmatch(r"[0-9A-Fa-f]{16}",
+                                candidato):
+                # r115-9: una fila deformada se saltaba
+                # en silencio y ese plan salia «sin
+                # probar» sin causa visible.
+                sys.exit(
+                    f"{aspect_tsv}:{_nlinea}: title ID "
+                    f"no válido: {_corto(candidato)}")
+            # r116-5: un campo extra no vacio tras el
+            # title ID (segunda columna deformada o
+            # desplazada al editar el TSV) se ignoraba y
+            # el plan contaba como probado sin nombrar
+            # el resto de la fila, al contrario que
+            # games.tsv con mas de 7 campos. Tabuladores
+            # finales vacios no cuentan.
+            _extra = next((c.strip() for c in
+                           campos_aspect[1:] if c.strip()),
+                          "")
+            if _extra:
+                sys.exit(
+                    f"{aspect_tsv}:{_nlinea}: campo extra "
+                    f"tras el title ID: {_corto(_extra[:80])}")
+            aspect_probados.add(candidato.upper())
 
 # Versión de la app (VERSION del original): «nuevo en
 # esta versión» de About es since == app_version.
@@ -353,7 +404,7 @@ if version_txt.is_file():
         "".join(map(chr, range(33))))
     if (len(version_app) > 32 or not re.fullmatch(
             r"[0-9]+(?:\.[0-9]+){1,3}", version_app)):
-        sys.exit(f"{version_txt}: versión no válida: {version_app!r}")
+        sys.exit(f"{version_txt}: versión no válida: {_corto(version_app)}")
 
 
 catalogo = []
@@ -439,7 +490,7 @@ for carpeta in carpetas:
                    for c in filas.get(clave, [])}
         if len(valores) > 1:
             sys.exit(f"{tsv}: {clave} repetida con "
-                     f"valores distintos: {sorted(valores)}")
+                     f"valores distintos: {_corto(sorted(valores))}")
 
     def primera(clave):
         rs = filas.get(clave, [])
@@ -450,7 +501,7 @@ for carpeta in carpetas:
     # fabricaban el title ID de otro juego (r53).
     crudo_id = primera("title_id") or carpeta.name
     if not re.fullmatch(r"[0-9A-Fa-f]{16}", crudo_id):
-        sys.exit(f"{tsv}: title_id no válido: {crudo_id!r}")
+        sys.exit(f"{tsv}: title_id no válido: {_corto(crudo_id)}")
     title_id = crudo_id.upper()
     if not re.fullmatch(r"[0-9A-Fa-f]{16}", carpeta.name) \
             or title_id != carpeta.name.upper():
@@ -491,11 +542,18 @@ for carpeta in carpetas:
             if " ".join(campos[1:]).strip(
                 " \t\n\x0b\f\r") else []
     conocidas = [c[1] for c in filas.get("build", []) if len(c) > 1]
+    # r119-8: membresia en lista en los dos sentidos
+    # (solo_android x conocidas y build x solo_android):
+    # miles de filas de cada en un TSV de 16 MiB eran
+    # millones de comparaciones. Conjuntos para buscar;
+    # las listas quedan para el orden del error.
+    conocidas_set = set(conocidas)
+    solo_android_set = set(solo_android)
     for version_android in solo_android:
-        if version_android not in conocidas:
+        if version_android not in conocidas_set:
             sys.exit(f"{tsv}: android_builds nombra "
-                     f"{version_android}, que ninguna fila "
-                     f"build tiene ({' '.join(conocidas)})")
+                     f"{_corto(version_android)}, que ninguna fila "
+                     f"build tiene ({_corto(' '.join(conocidas))})")
     # Builds emparejados (número, display), más nuevo
     # primero como GameCatalog.Entry del original. El
     # display es el del perfil; si falta o es «?», la
@@ -512,17 +570,17 @@ for carpeta in carpetas:
     builds_crudas = []
     for campos in filas.get("build", []):
         if len(campos) < 2 or not campos[1]:
-            sys.exit(f"{tsv}: build sin versión: {campos!r}")
-        if solo_android and campos[1] not in solo_android:
+            sys.exit(f"{tsv}: build sin versión: {_corto(campos)}")
+        if solo_android and campos[1] not in solo_android_set:
             continue
         if not re.fullmatch(r"v[0-9]+", campos[1]):
-            sys.exit(f"{tsv}: build no es v<número>: {campos[1]!r}")
+            sys.exit(f"{tsv}: build no es v<número>: {_corto(campos[1])}")
         # Sin ceros a la izquierda, como number() del
         # original: «v007» viajaba tal cual y la copia
         # [v7] del jugador no casaba con su perfil (r31).
         if len(campos[1]) > 13:
             sys.exit(f"{tsv}: versión numérica larga: "
-                     f"{campos[1]!r}")
+                     f"{_corto(campos[1])}")
         numero = str(int(campos[1][1:]))
         pantalla = campos[2] if len(campos) > 2 else ""
         if pantalla:
@@ -536,7 +594,7 @@ for carpeta in carpetas:
     numeros = [n for n, _ in builds_crudas]
     if len(numeros) != len(set(numeros)):
         sys.exit(f"{tsv}: build repetido: "
-                 f"{' '.join(numeros)}")
+                 f"{_corto(' '.join(numeros))}")
     builds = []
     for numero, pantalla in builds_crudas:
         if pantalla and pantalla != "?":
@@ -569,7 +627,7 @@ for carpeta in carpetas:
     displays = [d for _n, d in builds if d]
     if len(displays) != len(set(displays)):
         sys.exit(f"{tsv}: versión display repetida: "
-                 f"{' '.join(displays)}")
+                 f"{_corto(' '.join(displays))}")
     versiones = [display for _, display in builds]
     versiones_numero = [numero for numero, _ in builds]
     entrada = {"titleID": title_id, "nombre": nombre,
@@ -649,7 +707,7 @@ for carpeta in carpetas:
                 or any(m not in {"20", "30", "40", "45", "60", "90", "120"}
                        for m in modos)
                 or modos != sorted(modos, key=int)):
-            sys.exit(f"{tsv}: fps_modes no válido: {rs!r}")
+            sys.exit(f"{tsv}: fps_modes no válido: {_corto(rs)}")
         entrada["fpsModos"] = [int(m) for m in modos]
     # Fila presente sin valor: fpsLimitMaxOf/MinOf
     # paran la generación allí; aquí primera() vacía
@@ -748,7 +806,7 @@ for carpeta in carpetas:
                     r"[@%]?0x[0-9a-f]+(/0x[0-9a-f]+){0,4}",
                     c[3])
                 or c[4] not in ("1", "2")):
-            sys.exit(f"{tsv}: fila fpslocker no válida: {c!r}")
+            sys.exit(f"{tsv}: fila fpslocker no válida: {_corto(c)}")
     # fps_plan_120 es el gemelo que faltaba: fila mala
     # para la generación allí (fpsPlan120Of) y aquí se
     # ignoraba entera (r60).
@@ -757,7 +815,7 @@ for carpeta in carpetas:
               + filas.get("fps_plan_120", [])):
         if (len(c) != 5
                 or not re.fullmatch(r"[0-9a-f]{32}", c[1])):
-            sys.exit(f"{tsv}: fila fps_plan no válida: {c!r}")
+            sys.exit(f"{tsv}: fila fps_plan no válida: {_corto(c)}")
     # Filas validadoras que no alimentan el catálogo iOS
     # pero viajan en el pack: en el original paran la
     # generación (androidThreadTuningOf, ueMallocOf,
@@ -769,7 +827,7 @@ for carpeta in carpetas:
                     r"[A-Za-z0-9][A-Za-z0-9._ -]*", c[1])
                 or not re.fullmatch(r"[0-9a-f]{32}", c[2])):
             sys.exit(f"{tsv}: fila android_thread_tuning "
-                     f"no válida: {c!r}")
+                     f"no válida: {_corto(c)}")
     for c in filas.get("ue_malloc", []):
         if (len(c) != 7
                 or not re.fullmatch(r"[0-9a-f]{32}", c[1])
@@ -778,7 +836,7 @@ for carpeta in carpetas:
                 or any(not re.fullmatch(
                     r"0x[0-9a-f]{1,16}", x) for x in c[3:6])
                 or not re.fullmatch(r"0x[0-9a-f]{1,8}", c[6])):
-            sys.exit(f"{tsv}: fila ue_malloc no válida: {c!r}")
+            sys.exit(f"{tsv}: fila ue_malloc no válida: {_corto(c)}")
     kinds_lock = {
         "fps_f32", "vsyncs_i32", "ms_f32", "fps_i32",
         "ticks_u32", "secs_f32", "mode_u32", "fps_f64",
@@ -795,7 +853,7 @@ for carpeta in carpetas:
                 or not re.fullmatch(r"[0-9]{1,10}", c[5])
                 or not re.fullmatch(
                     r"[A-Za-z0-9 ._\/()'+:-]{1,47}", c[6])):
-            sys.exit(f"{tsv}: fila fps_lock no válida: {c!r}")
+            sys.exit(f"{tsv}: fila fps_lock no válida: {_corto(c)}")
     filas_drs = filas.get("drs_floor", [])
     if len({c[1] if len(c) > 1 else ""
             for c in filas_drs}) != len(filas_drs):
@@ -811,33 +869,40 @@ for carpeta in carpetas:
                     c[4])
                 or not re.fullmatch(
                     r"[A-Za-z0-9 ._()'+:-]{1,47}", c[5])):
-            sys.exit(f"{tsv}: fila drs_floor no válida: {c!r}")
+            sys.exit(f"{tsv}: fila drs_floor no válida: {_corto(c)}")
     # option_patch solo se valida ligado a su option
     # (optionsOf): un parche huérfano no para allí.
+    # r118-3: option x option_patch era cuadratico
+    # (miles de filas de cada en un TSV de 16 MiB =
+    # decenas de millones de comparaciones antes de
+    # validar nada). Indice por env, mismo orden de
+    # validacion por opcion.
+    _parches_por_env = {}
+    for _c in filas.get("option_patch", []):
+        if len(_c) > 1:
+            _parches_por_env.setdefault(_c[1], []).append(_c)
     for opcion in filas.get("option", []):
         env = opcion[1] if len(opcion) > 1 else ""
-        for c in filas.get("option_patch", []):
-            if len(c) <= 1 or c[1] != env:
-                continue
+        for c in _parches_por_env.get(env, []):
             if (len(c) != 6
                     or not re.fullmatch(r"[0-9a-f]{32}", c[2])
                     or not re.fullmatch(r"0x[0-9a-f]+", c[3])
                     or not re.fullmatch(r"[0-9a-f]{8}", c[4])
                     or not re.fullmatch(r"[0-9a-f]{8}", c[5])):
                 sys.exit(f"{tsv}: fila option_patch "
-                         f"no válida: {c!r}")
+                         f"no válida: {_corto(c)}")
     filas_modo = filas.get("screen_mode", [])
     if len(filas_modo) > 1 or (filas_modo and (
             len(filas_modo[0]) < 2 or filas_modo[0][1] not in (
                 "free", "always", "low_ram", "default"))):
-        sys.exit(f"{tsv}: screen_mode no válido: {filas_modo!r}")
+        sys.exit(f"{tsv}: screen_mode no válido: {_corto(filas_modo)}")
     if not filas_modo:
         filas_mano = filas.get("screen_mode_handheld", [])
         if filas_mano and (len(filas_mano[0]) < 2
                            or filas_mano[0][1] not in (
                                "always", "low_ram")):
             sys.exit(f"{tsv}: screen_mode_handheld "
-                     f"no válido: {filas_mano!r}")
+                     f"no válido: {_corto(filas_mano)}")
     # guest_spirv/guest_vulkan (shaderInputsOf del
     # original): una fila mala para allí y aquí pasaba
     # entera; con guest_spirv el de vulkan ni se mira,
@@ -852,13 +917,13 @@ for carpeta in carpetas:
                                     c[2])
                 or not re.fullmatch(r"[0-9a-f]{64}", c[3])):
             sys.exit(f"{tsv}: guest_spirv no válido: "
-                     f"{bancos!r}")
+                     f"{_corto(bancos)}")
     else:
         vk = filas.get("guest_vulkan", [])
         if vk and (len(vk) != 1 or len(vk[0]) != 2
                    or not re.fullmatch(r"[0-9a-f]{32}",
                                        vk[0][1])):
-            sys.exit(f"{tsv}: guest_vulkan no válido: {vk!r}")
+            sys.exit(f"{tsv}: guest_vulkan no válido: {_corto(vk)}")
     locker = ";".join(",".join(c[1:6]) for c in
                       filas.get("fpslocker", [])
                       + filas.get("fps_memory", []))
@@ -947,7 +1012,7 @@ for carpeta in carpetas:
                         for w in re.split(
                             r"[ \t\n\x0b\f\r]+", campo) if w]
             if len(palabras) < 2:
-                sys.exit(f"{tsv}: recommend sin ajuste: {c!r}")
+                sys.exit(f"{tsv}: recommend sin ajuste: {_corto(c)}")
             if palabras[0] != "any":
                 # split(',') de Java tira los vacíos de
                 # cola: «gpu.vendor=1,» vale allí y
@@ -968,13 +1033,13 @@ for carpeta in carpetas:
                                 for pre in ("feature.", "ext.",
                                             "limit."))):
                         sys.exit(f"{tsv}: recommend match no "
-                                 f"válido: {cond!r}")
+                                 f"válido: {_corto(cond)}")
             ajustes_rec = palabras[1:]
             for kv in ajustes_rec:
                 eq = kv.find("=")
                 if eq <= 0 or eq == len(kv) - 1:
                     sys.exit(f"{tsv}: recommend no es "
-                             f"ajuste=valor: {kv!r}")
+                             f"ajuste=valor: {_corto(kv)}")
                 k, v = kv[:eq], kv[eq + 1:]
                 def toma(validos, ofrecido, k=k, v=v):
                     if not ofrecido or v not in validos:
@@ -987,7 +1052,7 @@ for carpeta in carpetas:
                             r"[1-9][0-9]*", v)) \
                             or len(ajustes_rec) > 1:
                         sys.exit(f"{tsv}: recommend driver "
-                                 f"no válido: {kv!r}")
+                                 f"no válido: {_corto(kv)}")
                 elif k == "upscaler":
                     toma(["gsr2", "fsr1", "bilinear", "fsr3"]
                          if dlss_rec else
@@ -1013,7 +1078,7 @@ for carpeta in carpetas:
                     toma(["on", "off"], k[7:] in opciones_rec)
                 else:
                     sys.exit(f"{tsv}: recommend ajuste "
-                             f"desconocido: {k!r}")
+                             f"desconocido: {_corto(k)}")
 
     # --- variantes (variant: nombre, módulo, etiqueta; la
     # etiqueta manda: «60fps» dispara por límite, «4:3» por
@@ -1024,7 +1089,7 @@ for carpeta in carpetas:
             continue
         etiqueta = campos[3] if len(campos) > 3 and campos[3] else campos[1]
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", campos[1]):
-            sys.exit(f"{tsv}: variant no válida: {campos!r}")
+            sys.exit(f"{tsv}: variant no válida: {_corto(campos)}")
         acotado(tsv, "variant etiqueta", etiqueta, 64)
         sin_controles(tsv, "variant etiqueta", etiqueta)
         # variantsOf del original une «nombre=etiqueta»
@@ -1036,7 +1101,7 @@ for carpeta in carpetas:
         # lee el original es otra. Fila mala, para (r69).
         if "," in etiqueta or "=" in etiqueta:
             sys.exit(f"{tsv}: variant etiqueta con coma "
-                     f"o igual: {etiqueta!r}")
+                     f"o igual: {_corto(etiqueta)}")
         variantes.append({"nombre": campos[1], "etiqueta": etiqueta})
     if len(variantes) > 16:
         sys.exit(f"{tsv}: más de 16 variantes")
@@ -1049,7 +1114,7 @@ for carpeta in carpetas:
     if len({v["etiqueta"].casefold()
             for v in variantes}) != len(variantes):
         sys.exit(f"{tsv}: variante con etiqueta repetida: "
-                 f"{[v['etiqueta'] for v in variantes]}")
+                 f"{_corto([v['etiqueta'] for v in variantes])}")
     if variantes:
         entrada["variantes"] = variantes
 
@@ -1061,9 +1126,16 @@ for carpeta in carpetas:
         if len(campos) > 1 and campos[1]:
             if not re.fullmatch(r"[1-9][0-9]{0,2}:[1-9][0-9]{0,2}",
                                 campos[1]):
-                sys.exit(f"{tsv}: aspect no válido: {campos!r}")
+                sys.exit(f"{tsv}: aspect no válido: {_corto(campos)}")
             aspectos.append(campos[1])
     aspectos = list(dict.fromkeys(aspectos))
+    # r118-2: el tope de 16 iba tras el doble bucle de
+    # razones: miles de aspectos distintos (regex
+    # 1..999:1..999, TSV de 16 MiB) hacian el par
+    # cuadratico antes de parar. Tope primero; el
+    # error de razon repetida entre >16 pasa a este.
+    if len(aspectos) > 16:
+        sys.exit(f"{tsv}: más de 16 aspectos")
     # Misma razón con otra escritura (r99): «16:9» y
     # «32:18» son la misma forma y salían dos filas
     # indistinguibles en el picker de aspecto.
@@ -1074,8 +1146,6 @@ for carpeta in carpetas:
             if _ax * _by == _bx * _ay:
                 sys.exit(f"{tsv}: aspecto repetido en razón: "
                          f"{_a} y {_b}")
-    if len(aspectos) > 16:
-        sys.exit(f"{tsv}: más de 16 aspectos")
     if aspectos:
         entrada["aspectosCamara"] = aspectos
     plan = []
@@ -1085,7 +1155,7 @@ for carpeta in carpetas:
                 or campos[2] not in ASPECT_KINDS
                 or not re.fullmatch(r"m0x[0-9a-f]+", campos[3])
                 or not re.fullmatch(r"[0-9a-f]{8}", campos[4])):
-            sys.exit(f"{tsv}: aspect_plan no válido: {campos!r}")
+            sys.exit(f"{tsv}: aspect_plan no válido: {_corto(campos)}")
         plan.append(",".join(campos[1:5]))
     if plan:
         # El lector Swift descarta entero un plan de más
@@ -1130,7 +1200,7 @@ for carpeta in carpetas:
     # picker que el jugador no puede distinguir.
     if len({e.casefold() for _n, e in escenas}) != len(escenas):
         sys.exit(f"{tsv}: escena con etiqueta repetida: "
-                 f"{[e for _n, e in escenas]}")
+                 f"{_corto([e for _n, e in escenas])}")
     for nombre_escena, etiqueta_escena in escenas:
         acotado(tsv, "escena etiqueta", etiqueta_escena, 128)
         sin_controles(tsv, "escena etiqueta", etiqueta_escena)
@@ -1138,7 +1208,7 @@ for carpeta in carpetas:
         # fuera de este alfabeto: que pare la generación,
         # como variant, en vez de viajar muerto al iPhone.
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nombre_escena):
-            sys.exit(f"{tsv}: escena no válida: {nombre_escena!r}")
+            sys.exit(f"{tsv}: escena no válida: {_corto(nombre_escena)}")
     if escenas:
         entrada["escenas"] = [{"nombre": n, "etiqueta": e}
                               for n, e in escenas]
@@ -1221,7 +1291,9 @@ for carpeta in carpetas:
 sin_perfil = sorted(set(filas_catalogo) - {j["titleID"] for j in catalogo})
 if sin_perfil:
     sys.exit(f"{games_tsv}: filas sin perfil en games/: "
-             f"{', '.join(sin_perfil)}")
+             f"{', '.join(sin_perfil[:10])}"
+             f"{'...' if len(sin_perfil) > 10 else ''} "
+             f"(total {len(sin_perfil)})")  # r118-1
 ids = [j["titleID"] for j in catalogo]
 if len(ids) != len(set(ids)):
     sys.exit("catálogo con title ID repetidos: no se escribe")
@@ -1268,7 +1340,17 @@ try:
     os.fchmod(fd, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(catalogo, ensure_ascii=False, indent=1) + "\n")
+        # r112-6: sin fsync del parcial ni de la carpeta,
+        # un corte tras el replace resucitaba un catalogo
+        # vacio/truncado (los demas generadores ya lo hacen).
+        f.flush()
+        os.fsync(f.fileno())
     parcial.replace(salida)
+    _fd_dir = os.open(salida.parent, os.O_RDONLY)
+    try:
+        os.fsync(_fd_dir)
+    finally:
+        os.close(_fd_dir)
 except OSError as e:
     # Salida carpeta, disco lleno o sin permiso al
     # escribir/reemplazar: la misma clase que r33 cerró
@@ -1281,4 +1363,14 @@ except OSError as e:
         except OSError:
             pass
     sys.exit(f"{salida}: no se pudo escribir: {e.strerror or e}")
+finally:
+    # r242 (09-1): un fallo no-OSError (cancelar, dumps)
+    # dejaba el parcial huerfano en ios/PeanutsIOS/ y
+    # preparar lo veia como extra hasta borrarlo a mano;
+    # tras el replace la ruta ya no existe (missing_ok).
+    if parcial is not None:
+        try:
+            parcial.unlink(missing_ok=True)
+        except OSError:
+            pass
 print(f"{len(catalogo)} juegos -> {salida}")

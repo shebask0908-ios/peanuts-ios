@@ -2,6 +2,8 @@
 // input from a random-access picture so a replacement can reconstruct that
 // state without skipping pictures or returning substitutes to the player.
 #pragma once
+#include <stddef.h>   /* r208 (04-9): size_t propio, sin depender de VideoToolbox ni del orden de inclusion */
+#include <stdlib.h>   /* r208 (04-9): free de movie_vt_clear declarado aqui */
 #include <VideoToolbox/VideoToolbox.h>
 
 // Owned by a decoder's worker owner, so Stop / Flush / Finalize can cancel a
@@ -53,6 +55,8 @@ static OSStatus movie_vt_submit(movie_vt_history *h, VTDecompressionSessionRef s
 }
 static OSStatus movie_vt_create(movie_vt_history *h, CMVideoFormatDescriptionRef format, CFDictionaryRef attributes,
                                 const VTDecompressionOutputCallbackRecord *callback, VTDecompressionSessionRef *session) {
+    if (session) *session = NULL;   /* r195 (04-8): un fallo/cancelacion dejaba la sesion anterior en session */
+    if (!h || !session) return MOVIE_VT_CANCELLED;   /* r193 (04-5): h nulo desreferenciaba h->control (el resto de la cabecera guarda) */
     for (;;) {
         if (!movie_vt_wait(h->control)) return MOVIE_VT_CANCELLED;
         OSStatus status = VTDecompressionSessionCreate(NULL, format, NULL, attributes, callback, session);

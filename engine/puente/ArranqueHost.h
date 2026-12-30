@@ -7,6 +7,14 @@
 extern "C" {
 #endif
 
+/* r208 (05-2): estas funciones son raices -Wl,-u/-exported_symbol
+ * del generador, pero sin visibilidad por defecto quedaban
+ * private-extern con -fvisibility=hidden y el enlazador no las
+ * exportaba (como los nxhost_peanuts_* de r207). */
+#ifndef PN_PUENTE_API
+#define PN_PUENTE_API __attribute__((visibility("default")))
+#endif
+
 /// Arranque real del host de Peanuts Native en iOS (frente 1/5).
 ///
 /// Es el equivalente iOS de las dos piezas que arrancan el host en los
@@ -84,6 +92,8 @@ typedef struct {
     const char *directorio_msl;      ///< DM_MSL_DIR (caché de librerías Metal del juego)
     const char *ruta_mapa_shaders;   ///< DM_NVN_SHMAP (shader_map.tsv del pack/kit)
     const char *directorio_fuentes;  ///< DM_FONT_DIR (fuentes compartidas de reserva)
+    const char *ruta_fuente_firmware;     ///< DM_SHARED_FONT (standard.ttf del firmware del jugador; NULL si no se extrajo)
+    const char *ruta_fuente_firmware_ext; ///< DM_SHARED_FONT_EXT (nintendo_ext.ttf del firmware; NULL si no se extrajo)
     const char *directorio_casa;     ///< HOME
     const char *directorio_tmp;      ///< TMPDIR
     const char *ruta_registro;       ///< log del host (stdout+stderr); NULL = no redirigir
@@ -100,19 +110,19 @@ typedef struct {
 /// línea en el log. Por eso la validación de archivos va antes.
 /// Llamar una sola vez por proceso, desde el hilo principal, justo
 /// antes de presentar la ventana del juego.
-pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *params,
+PN_PUENTE_API pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *params,
                                              char *error, size_t capacidad_error);
 
-pn_arranque_estado_t pn_arranque_estado(void);
+PN_PUENTE_API pn_arranque_estado_t pn_arranque_estado(void);
 
 /// Estado en palabras, en español, listo para mostrar.
-const char *pn_arranque_estado_texto(void);
+PN_PUENTE_API const char *pn_arranque_estado_texto(void);
 
 /// Último motivo de rechazo/error en español ("" si no hay).
-const char *pn_arranque_mensaje(void);
+PN_PUENTE_API const char *pn_arranque_mensaje(void);
 
 /// Código con el que volvió peanuts_host_main (válido en TERMINADO).
-int pn_arranque_codigo_salida(void);
+PN_PUENTE_API int pn_arranque_codigo_salida(void);
 
 /// La ventana del juego: el DmRootVC de front_ios.m (CAMetalLayer +
 /// mando táctil + layout del original). Devuelve el UIViewController*
@@ -122,7 +132,7 @@ int pn_arranque_codigo_salida(void);
 /// «sin archivos» en inglés del original en vez del juego).
 /// Cada llamada crea un controlador nuevo; el que se presente es el
 /// dueño de la capa Metal (g_layer) y no debe descartarse en marcha.
-void *pn_arranque_vista_raiz(void);
+PN_PUENTE_API void *pn_arranque_vista_raiz(void);
 
 /// Ciclo de vida de la escena, como el SceneDelegate de main.m:
 /// 0 resign active, 1 segundo plano, 2 primer plano, 3 activa.
@@ -130,23 +140,33 @@ void *pn_arranque_vista_raiz(void);
 /// suspendido, reloj guest congelado, dm_gfx_suspend y guardado en la
 /// nube antes de que iOS suspenda. Sin ventana aún, front_ios lo
 /// ignora (g_layer NULL) y aquí queda registrado el último evento.
-void pn_arranque_evento_foco(int evento);
+PN_PUENTE_API void pn_arranque_evento_foco(int evento);
+
+/// Batería para el companion (@device.battery_pct/charging), como
+/// Bridge.battery en Android: percent 0..100 o -1 sin batería.
+PN_PUENTE_API void pn_host_battery_set(int percent, int charging);
 
 /// Nota del launcher en el log del host, como Native.note de Android.
-void pn_arranque_nota(const char *linea);
+PN_PUENTE_API void pn_arranque_nota(const char *linea);
 
 /// Hz que front_ios ha leído de la pantalla del juego
 /// (front_screen_max_fps; 60 en Low Power Mode, 0 hasta que la
 /// ventana existe). Es el dato que el display link de nvn_mtl.m usa
 /// para su preferredFrameRateRange (120 solo si la pantalla da 120).
-int pn_arranque_hz_pantalla(void);
+PN_PUENTE_API int pn_arranque_hz_pantalla(void);
 
 /// Parada segura: la salida limpia del host (dm_host_shutdown:
 /// suspende audio/gráficos, drena GPU y _exit(0) con red de 1,5 s).
 /// No vuelve. Sin juego en marcha devuelve PN_ARRANQUE_NO_PREPARADO
 /// y no mata nada. La confirmación «se pierde lo no guardado» es de
 /// la UI, como el diálogo del original.
-pn_arranque_resultado_t pn_arranque_parar(char *error, size_t capacidad_error);
+PN_PUENTE_API pn_arranque_resultado_t pn_arranque_parar(char *error, size_t capacidad_error);
+
+/// r205 (01-10): ruta del log del host ya abierto, o NULL si aún no
+/// se abrió. Uso interno puente<->arranque; declarada aquí, junto a
+/// su definición, y no a mano en PeanutsMotor.c: si la firma
+/// derivara, ningún archivo lo notaba al compilar.
+PN_PUENTE_API const char *pn_arranque_ruta_registro(void);
 
 #ifdef __cplusplus
 }

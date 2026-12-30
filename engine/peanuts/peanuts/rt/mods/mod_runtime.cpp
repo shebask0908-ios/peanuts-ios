@@ -30,6 +30,17 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <ios> // r130 (05-5): std::ios below, not via transitive headers
+#include <atomic> // r130 (05-5): std::memory_order below, not via transitive headers
+#include <chrono> // r128 (05-6): std::chrono below, not via transitive headers
+#include <mutex> // r128 (05-6): std::scoped_lock below, not via transitive headers
+#include <optional> // r128 (05-6): std::optional below, not via transitive headers
+#include <span> // r128 (05-6): std::span below, not via transitive headers
+#include <string> // r128 (05-6): std::string below, not via transitive headers
+#include <string_view> // r177 (05-5): BoundedForLog
+#include <utility> // r128 (05-6): std::move below, not via transitive headers
+#include <vector> // r128 (05-6): std::vector below, not via transitive headers
+#include <stddef.h> // r131 (05-7): size_t below, not via transitive headers
 #include "common/fs/fs_util.h"
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
@@ -55,6 +66,21 @@
 namespace Core::Mods {
 
 namespace {
+// r177 (05-5): texto del paquete/modulo sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 constexpr auto ModTickNs = std::chrono::nanoseconds{1000000000 / ModTickHz};
 } // namespace
 
@@ -273,12 +299,24 @@ void ModRuntime::Initialize() {
                 ReadAssetBytes(AssetSources::PrefixOf(what).empty() ? "romfs:" + what : what);
             const auto out = text.substr(split + 1);
             if (bytes.empty()) {
-                LOG_ERROR(Core, "DSMod: '{}' not found in the game's romfs", text.substr(0, split));
+                LOG_ERROR(Core, "DSMod: '{}' not found in the game's romfs",
+                          BoundedForLog(std::string_view{text}.substr(0, split)));
             } else if (std::ofstream file{out, std::ios::binary}; file) {
                 file.write(reinterpret_cast<const char*>(bytes.data()),
                            static_cast<std::streamsize>(bytes.size()));
-                LOG_INFO(Core, "DSMod: wrote {} ({} bytes) from the game's romfs", out,
-                         bytes.size());
+                // r219 (05-3): the write/close result was
+                // dropped and "wrote" logged over a partial
+                // file (disk full mid-dump). Only a closed,
+                // good stream is a dump that landed.
+                file.close();
+                if (file) {
+                    LOG_INFO(Core, "DSMod: wrote {} ({} bytes) from the game's romfs",
+                             BoundedForLog(out),
+                             bytes.size());
+                } else {
+                    LOG_ERROR(Core, "DSMod: writing {} from the game's romfs failed; the file is partial",
+                              BoundedForLog(out));
+                }
             }
         }
     }
@@ -291,7 +329,7 @@ void ModRuntime::Initialize() {
         const size_t restored = flag_persistence.Restore(flags);
         LOG_INFO(Core, "DSMod: {} persisted flag(s), {} restored from {}",
                  manifest.persist_flags.size(), restored,
-                 Common::FS::PathToUTF8String(flag_persistence.File()));
+                 BoundedForLog(Common::FS::PathToUTF8String(flag_persistence.File())));
     }
     if (manifest.poll_hz != ModTickHz) {
         LOG_DEBUG(Core,
@@ -310,7 +348,7 @@ void ModRuntime::Initialize() {
     // Search tools and headless input drivers (dev-tools builds only).
     if (const char* const heap = Common::DSMod::DevEnvironment("EDEN_DSMOD_HEAPDUMP"); heap != nullptr) {
         dev.heapdump_path = heap;
-        LOG_INFO(Core, "DSMod: will snapshot the heap to '{}'", dev.heapdump_path);
+        LOG_INFO(Core, "DSMod: will snapshot the heap to '{}'", BoundedForLog(dev.heapdump_path));
     }
     // The manifest can carry these too. An Android app inherits no environment, so a search that
     // can only be configured by an environment variable can only ever run on a desktop -- and the
@@ -320,7 +358,7 @@ void ModRuntime::Initialize() {
     }
     dev.trace_target = manifest.trace_target;
     if (!dev.trace_target.empty()) {
-        LOG_INFO(Core, "DSMod: will trace a static route to '{}'", dev.trace_target);
+        LOG_INFO(Core, "DSMod: will trace a static route to '{}'", BoundedForLog(dev.trace_target));
     }
     if (const char* const find = Common::DSMod::DevEnvironment("EDEN_DSMOD_FIND"); find != nullptr) {
         dev.find_spec = find;
@@ -334,7 +372,7 @@ void ModRuntime::Initialize() {
         LOG_INFO(Core, "DSMod: the value search will match float encodings only");
     }
     if (!dev.find_spec.empty()) {
-        LOG_INFO(Core, "DSMod: looking for the value cluster '{}'", dev.find_spec);
+        LOG_INFO(Core, "DSMod: looking for the value cluster '{}'", BoundedForLog(dev.find_spec));
     }
     dev.auto_start = Common::DSMod::DevEnvironment("EDEN_DSMOD_AUTOSTART") != nullptr;
     if (const char* const path = Common::DSMod::DevEnvironment("EDEN_DSMOD_INPUT"); path != nullptr) {
@@ -344,7 +382,8 @@ void ModRuntime::Initialize() {
             dev.input_script.push_back(token);
         }
         dev.input_script_loaded = !dev.input_script.empty();
-        LOG_INFO(Core, "DSMod: loaded {} input step(s) from {}", dev.input_script.size(), path);
+        LOG_INFO(Core, "DSMod: loaded {} input step(s) from {}", dev.input_script.size(),
+                 BoundedForLog(path));
     }
     if (const char* const ms = Common::DSMod::DevEnvironment("EDEN_DSMOD_MOTION"); ms != nullptr) {
         dev.motion_spec = ms;
@@ -352,11 +391,11 @@ void ModRuntime::Initialize() {
     }
     if (const char* const ad = Common::DSMod::DevEnvironment("EDEN_DSMOD_ARRAY"); ad != nullptr) {
         dev.arraydump_spec = ad;
-        LOG_INFO(Core, "DSMod: will map value arrays of class '{}'", dev.arraydump_spec);
+        LOG_INFO(Core, "DSMod: will map value arrays of class '{}'", BoundedForLog(dev.arraydump_spec));
     }
     if (const char* const cd = Common::DSMod::DevEnvironment("EDEN_DSMOD_CLASSDUMP"); cd != nullptr) {
         dev.classdump_spec = cd;
-        LOG_INFO(Core, "DSMod: will dump objects of class '{}'", dev.classdump_spec);
+        LOG_INFO(Core, "DSMod: will dump objects of class '{}'", BoundedForLog(dev.classdump_spec)); // r178 (05-1)
     }
     if (const char* const pm = Common::DSMod::DevEnvironment("EDEN_DSMOD_PAIRMAX"); pm != nullptr) {
         dev.range_pair_max = std::strtof(pm, nullptr);
@@ -364,27 +403,27 @@ void ModRuntime::Initialize() {
     }
     if (const char* const rw = Common::DSMod::DevEnvironment("EDEN_DSMOD_RANGE"); rw != nullptr) {
         dev.range_spec = rw;
-        LOG_INFO(Core, "DSMod: watching whole-numbered floats in '{}'", dev.range_spec);
+        LOG_INFO(Core, "DSMod: watching whole-numbered floats in '{}'", BoundedForLog(dev.range_spec)); // r178 (05-1)
     }
     if (const char* const fp = Common::DSMod::DevEnvironment("EDEN_DSMOD_FIELD"); fp != nullptr) {
         dev.field_spec = fp;
-        LOG_INFO(Core, "DSMod: field probe '{}'", dev.field_spec);
+        LOG_INFO(Core, "DSMod: field probe '{}'", BoundedForLog(dev.field_spec)); // r178 (05-1)
     }
     if (const char* const hf = Common::DSMod::DevEnvironment("EDEN_DSMOD_HEAPFIND"); hf != nullptr) {
         dev.heapfind_spec = hf;
-        LOG_INFO(Core, "DSMod: heap search for '{}'", dev.heapfind_spec);
+        LOG_INFO(Core, "DSMod: heap search for '{}'", BoundedForLog(dev.heapfind_spec)); // r178 (05-1)
     }
     if (const char* const diff = Common::DSMod::DevEnvironment("EDEN_DSMOD_DIFF"); diff != nullptr) {
         dev.diff_spec = diff;
-        LOG_INFO(Core, "DSMod: fire/rest differential search around '{}'", dev.diff_spec);
+        LOG_INFO(Core, "DSMod: fire/rest differential search around '{}'", BoundedForLog(dev.diff_spec)); // r178 (05-1)
     }
     if (const char* const scan = Common::DSMod::DevEnvironment("EDEN_DSMOD_SCAN"); scan != nullptr) {
         dev.scan_spec = scan;
-        LOG_INFO(Core, "DSMod: scanning for moving floats '{}'", dev.scan_spec);
+        LOG_INFO(Core, "DSMod: scanning for moving floats '{}'", BoundedForLog(dev.scan_spec)); // r178 (05-1)
     }
     if (const char* const spec = Common::DSMod::DevEnvironment("EDEN_DSMOD_DUMP"); spec != nullptr) {
         dev.dump_spec = spec;
-        LOG_INFO(Core, "DSMod: watching memory '{}'", dev.dump_spec);
+        LOG_INFO(Core, "DSMod: watching memory '{}'", BoundedForLog(dev.dump_spec)); // r178 (05-1)
     }
 #endif
     {
@@ -410,7 +449,7 @@ void ModRuntime::Initialize() {
             LOG_INFO(Core, "DSMod: CPU raster path");
         }
     }
-    LOG_INFO(Core, "DSMod: runtime started for '{}'", manifest.name);
+    LOG_INFO(Core, "DSMod: runtime started for '{}'", BoundedForLog(manifest.name));
 }
 
 void ModRuntime::DumpWatchedMemory() {
@@ -593,7 +632,10 @@ void ModRuntime::Tick() {
                 std::vector<std::string> parsed;
                 const char* const spec = Common::DSMod::DevEnvironment("EDEN_DSMOD_AUTOSTART");
                 if (spec != nullptr && std::strchr(spec, ',') != nullptr) {
+                    // r139 (05-2): a lo sumo un token por coma, más uno.
+                    parsed.reserve(static_cast<size_t>(std::count(spec, spec + std::strlen(spec), ',')) + 1);
                     std::string token;
+                    token.reserve(std::strlen(spec)); // r141 (05-5): token dentro del spec
                     for (const char* c = spec;; ++c) {
                         if (*c == ',' || *c == '\0') {
                             if (!token.empty())
@@ -739,18 +781,42 @@ void ModRuntime::Tick() {
             const Widget* const widget = FindWidgetByKey(key);
             snapshot.ints[view_custom_keys(key)] =
                 (widget ? ViewAwayFromHome(view, *widget) : ViewAwayFromHome(view)) ? 1 : 0;
+            // r176 (05-4): las claves de vista (prefijo + id sin
+            // cota) se construian por vista y tick; buffer
+            // reutilizado y asignacion en el sitio, mismas
+            // claves y valores.
+            static thread_local std::string view_key;
+            const auto publish_float = [&snapshot, &key](const char* prefix, f64 value) {
+                view_key.assign(prefix);
+                view_key += key;
+                if (const auto slot = snapshot.floats.find(view_key);
+                    slot != snapshot.floats.end()) {
+                    slot->second = value;
+                } else {
+                    snapshot.floats.emplace(view_key, value);
+                }
+            };
+            const auto publish_int = [&snapshot, &key](const char* prefix, s64 value) {
+                view_key.assign(prefix);
+                view_key += key;
+                if (const auto slot = snapshot.ints.find(view_key); slot != snapshot.ints.end()) {
+                    slot->second = value;
+                } else {
+                    snapshot.ints.emplace(view_key, value);
+                }
+            };
             // The view itself, for pages and (through PanZoomViewHostValue) modules.
-            snapshot.floats["@view_zoom:" + key] = view.zoom;
-            snapshot.floats["@view_pan_x:" + key] = view.pan_x;
-            snapshot.floats["@view_pan_y:" + key] = view.pan_y;
+            publish_float("@view_zoom:", view.zoom);
+            publish_float("@view_pan_x:", view.pan_x);
+            publish_float("@view_pan_y:", view.pan_y);
             // Runtime 25 (rt25 addition): the gesture's live finger, same publication. Absent
             // (no "@view_touch_x/y:" key) while no finger is down, like PanZoomViewHostValue;
             // "@view_touch_down:" always answers so a page/module can tell "no finger" from
             // "finger at 0,0".
-            snapshot.ints["@view_touch_down:" + key] = view.touch_down ? 1 : 0;
+            publish_int("@view_touch_down:", view.touch_down ? 1 : 0);
             if (view.touch_down) {
-                snapshot.floats["@view_touch_x:" + key] = view.touch_x;
-                snapshot.floats["@view_touch_y:" + key] = view.touch_y;
+                publish_float("@view_touch_x:", view.touch_x);
+                publish_float("@view_touch_y:", view.touch_y);
             }
         }
     }
@@ -824,14 +890,14 @@ void ModRuntime::Tick() {
             // marker's player_x/y come from the minimap-grid tracker), so report the value
             // whenever one exists and say "unresolved" only when there is neither.
             if (const auto number = snapshot.floats.find(name); number != snapshot.floats.end()) {
-                summary += std::format("{}={:g} ", name, number->second);
+                summary += std::format("{}={:g} ", BoundedForLog(name), number->second); // r178 (05-2)
             } else if (const auto whole = snapshot.ints.find(name); whole != snapshot.ints.end()) {
-                summary += std::format("{}={} ", name, whole->second);
+                summary += std::format("{}={} ", BoundedForLog(name), whole->second); // r178 (05-2)
             } else if (const auto address = snapshot.addresses.find(name);
                        address == snapshot.addresses.end() || address->second == 0) {
-                summary += std::format("{}=unresolved ", name);
+                summary += std::format("{}=unresolved ", BoundedForLog(name)); // r178 (05-2)
             } else {
-                summary += std::format("{}=? ", name);
+                summary += std::format("{}=? ", BoundedForLog(name)); // r178 (05-2)
             }
         }
         // PNRT: the module's gates, so a page stuck on its standby screen says why in the log.

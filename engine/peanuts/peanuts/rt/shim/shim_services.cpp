@@ -7,10 +7,18 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ios> // r130 (06-9): std::ios/std::streamsize below, not via transitive headers
 #include <map>
 #include <string>
 #include <utility>
 #include <vector>
+#include <functional> // r127 (06-10): direct, not via transitive headers
+#include <memory>
+#include <string_view>
+#include <system_error>
+#include <cstddef> // r129 (06-1): direct, not via transitive headers
+#include <stddef.h> // r129 (06-1): direct, not via transitive headers
+#include <stdint.h> // r129 (06-1): direct, not via transitive headers
 
 #include "common/logging.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -34,14 +42,51 @@ constexpr std::array<u8, 4> StoredKey{0x49, 0x62, 0x18, 0x06};    // the XOR key
 constexpr std::array<u8, 4> StoredMagic{0x36, 0xF8, 0x1A, 0x1E};  // the first stored word (0x18029A7F under the key)
 constexpr u64 MaxFontBytes = u64{64} << 20;
 
-bool LooksLikeFont(const std::filesystem::path& path) {
-    std::ifstream f{path, std::ios::binary};
-    std::array<char, 4> tag{};
-    if (!f.read(tag.data(), 4)) {
+// r103: the host's own font_unusable criterion (hle_sdk16.c), not just the sfnt tag: a
+// truncated/corrupt firmware extraction passed the tag check and was served as a good
+// .bfttf, where the game side refuses the same file. A plain single TrueType font: sfnt
+// header (0x00010000 or 'true', not a 'ttcf' collection, not CFF 'OTTO'), a table
+// directory inside the file, every table inside the file, and head/cmap/glyf/loca/maxp.
+bool FontUsable(const std::filesystem::path& path, u64 size) {
+    if (size < 12) {
         return false;
     }
-    static constexpr std::array<std::array<char, 4>, 4> known{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 't', 'c', 'f'}}};
-    return std::find(known.begin(), known.end(), tag) != known.end();
+    std::ifstream f{path, std::ios::binary};
+    std::array<unsigned char, 12> head{};
+    if (!f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()))) {
+        return false;
+    }
+    const bool sfnt = (head[0] == 0 && head[1] == 1 && head[2] == 0 && head[3] == 0) ||
+                      (head[0] == 't' && head[1] == 'r' && head[2] == 'u' && head[3] == 'e');
+    if (!sfnt) {
+        return false; // 'ttcf' collection, 'OTTO' CFF, or not a font at all
+    }
+    const unsigned tables = (static_cast<unsigned>(head[4]) << 8) | head[5];
+    if (tables == 0 || 12 + 16 * static_cast<u64>(tables) > size) {
+        return false;
+    }
+    static constexpr std::array<std::array<char, 4>, 5> need{
+        {{'h', 'e', 'a', 'd'}, {'c', 'm', 'a', 'p'}, {'g', 'l', 'y', 'f'}, {'l', 'o', 'c', 'a'}, {'m', 'a', 'x', 'p'}}};
+    unsigned seen = 0;
+    for (unsigned i = 0; i < tables; i++) {
+        std::array<unsigned char, 16> rec{};
+        if (!f.read(reinterpret_cast<char*>(rec.data()), static_cast<std::streamsize>(rec.size()))) {
+            return false;
+        }
+        const auto word = [&rec](size_t at) {
+            return (static_cast<u64>(rec[at]) << 24) | (static_cast<u64>(rec[at + 1]) << 16) |
+                   (static_cast<u64>(rec[at + 2]) << 8) | rec[at + 3];
+        };
+        if (word(8) + word(12) > size) {
+            return false; // a table lies outside the file: truncated extraction
+        }
+        for (size_t j = 0; j < need.size(); j++) {
+            if (std::memcmp(rec.data(), need[j].data(), 4) == 0) {
+                seen |= 1u << j;
+            }
+        }
+    }
+    return seen == 31;
 }
 
 class StoredFontFile final : public FileSys::VfsFile {
@@ -124,7 +169,7 @@ public:
         std::error_code ec;
         const auto size = std::filesystem::file_size(it->second, ec);
         // A font of a believable size (the firmware's largest is under 8 MiB; the lifted source reads the whole file into memory)
-        if (ec || size < 12 || size > MaxFontBytes || !LooksLikeFont(it->second)) {
+        if (ec || size < 12 || size > MaxFontBytes || !FontUsable(it->second, size)) {
             return nullptr;
         }
         return std::make_shared<StoredFontFile>(it->first, it->second, size);
@@ -195,26 +240,45 @@ bool IsStandIn(const std::filesystem::path& file) {
 } // namespace
 
 FileSys::VirtualDir SysfontRootOf(const std::string& standard_ttf, const std::string& extension_ttf) {
-    if (standard_ttf.empty()) {
-        return nullptr;
-    }
-    const std::filesystem::path standard{standard_ttf};
-    const std::filesystem::path beside = standard.parent_path();
+    // r103: the extension font used to be lost when the standard one was missing (this
+    // returned nullptr before looking at it), while the game still used it for type 5.
+    // Serve whichever of the two the firmware extraction actually produced; the CJK fonts
+    // beside the standard one only come with it, as before.
     std::map<std::string, std::filesystem::path, std::less<>> files;
-    if (IsStandIn(standard)) {
-        LOG_INFO(Core, "peanuts_rt: sysfont: DM_SHARED_FONT is in the stand-in fonts' folder (DM_FONT_DIR): not served as firmware fonts");
-    } else {
-        files = {
-            {"nintendo_udsg-r_std_003.bfttf", standard},
-            {"nintendo_udsg-r_org_zh-cn_003.bfttf", beside / "cjk_sc.ttf"},
-            {"nintendo_udsg-r_ext_zh-cn_003.bfttf", beside / "cjk_sc_ext.ttf"},
-            {"nintendo_udjxh-db_zh-tw_003.bfttf", beside / "cjk_tc.ttf"},
-            {"nintendo_udsg-r_ko_003.bfttf", beside / "cjk_kr.ttf"},
-            // (nintendo_ext2_003 is not among the fonts the host has: it reads as missing, as on a console without it)
-        };
+    const auto usable = [](const std::filesystem::path& path, const char* what) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec) {
+            return false; // not there: reads as missing, as before
+        }
+        if (size < 12 || size > MaxFontBytes || !FontUsable(path, size)) {
+            LOG_INFO(Core, "peanuts_rt: sysfont: {} font '{}' is not a usable TrueType font: not served", what, path.string());
+            return false;
+        }
+        return true;
+    };
+    if (!standard_ttf.empty()) {
+        const std::filesystem::path standard{standard_ttf};
+        const std::filesystem::path beside = standard.parent_path();
+        if (IsStandIn(standard)) {
+            LOG_INFO(Core, "peanuts_rt: sysfont: DM_SHARED_FONT is in the stand-in fonts' folder (DM_FONT_DIR): not served as firmware fonts");
+        } else if (usable(standard, "standard")) {
+            files = {
+                {"nintendo_udsg-r_std_003.bfttf", standard},
+                {"nintendo_udsg-r_org_zh-cn_003.bfttf", beside / "cjk_sc.ttf"},
+                {"nintendo_udsg-r_ext_zh-cn_003.bfttf", beside / "cjk_sc_ext.ttf"},
+                {"nintendo_udjxh-db_zh-tw_003.bfttf", beside / "cjk_tc.ttf"},
+                {"nintendo_udsg-r_ko_003.bfttf", beside / "cjk_kr.ttf"},
+                // (nintendo_ext2_003 is not among the fonts the host has: it reads as missing, as on a console without it)
+            };
+        }
     }
-    if (!extension_ttf.empty() && !IsStandIn(extension_ttf)) {
+    if (!extension_ttf.empty() && !IsStandIn(extension_ttf) &&
+        usable(std::filesystem::path{extension_ttf}, "extension")) {
         files.emplace("nintendo_ext_003.bfttf", std::filesystem::path{extension_ttf});
+    }
+    if (files.empty()) {
+        return nullptr;
     }
     return std::make_shared<SysfontDir>(std::move(files));
 }
@@ -222,11 +286,11 @@ FileSys::VirtualDir SysfontRootOf(const std::string& standard_ttf, const std::st
 FileSys::VirtualDir SysfontRoot() {
     const char* const standard = std::getenv("DM_SHARED_FONT");
     const char* const extension = std::getenv("DM_SHARED_FONT_EXT");
-    if (standard == nullptr || standard[0] == 0) {
+    if ((standard == nullptr || standard[0] == 0) && (extension == nullptr || extension[0] == 0)) {
         LOG_INFO(Core, "peanuts_rt: sysfont: no DM_SHARED_FONT (no firmware fonts in the app): \"sysfont:\" reads as missing");
         return nullptr;
     }
-    return SysfontRootOf(standard, extension != nullptr ? extension : "");
+    return SysfontRootOf(standard != nullptr ? standard : "", extension != nullptr ? extension : "");
 }
 
 FileSys::VirtualDir AocRoot(u64 program_id) {

@@ -37,6 +37,7 @@ typedef struct {
     int in;                   // a drain into the latch is under way or holding
     unsigned stand, held;     // its ticks that still show a frame that stood, and the frames latched in a row since it
     uint64_t drains, entries; // drains asked for, and of them drains into the latch (statistics for the log)
+    double last_now;          // r231 (03-4): when the previous take was judged (0 = none yet)
 } nvn_link_drain;
 
 // Whole link ticks a frame that waited `age` seconds in the queue could have been presented later and still be taken on the same tick
@@ -85,11 +86,17 @@ static inline int nvn_link_drain_next(nvn_link_drain *d, double now, double age,
     if (d->back > LINK_LATCH_BACK_MAX) d->back = LINK_LATCH_BACK_MAX;   // r32: 1u << back was UB past 31
     if (d->run < 0) d->run = 0;
     if (d->erun < 0) d->erun = 0;
-    if (!isfinite(now) || !isfinite(age) || !isfinite(tick) || !isfinite(blocked) || tick <= 0) { d->run = d->erun = 0; return 0; }   // r32/r80: a NaN/no-tick reading started a run that never aged
+    if (!isfinite(now) || now < 0 || !isfinite(age) || !isfinite(tick) || !isfinite(blocked) || tick <= 0) { d->run = d->erun = 0; return 0; }   /* r195 (03-9): now negativo / since negativo maduraban la racha al instante */   // r32/r80: a NaN/no-tick reading started a run that never aged
     if (d->in != 0 && d->in != 1) d->in = 0;   // r80: a corrupt in/stand/held held the backoff verdict forever
     if (d->stand > 1048576 || d->held > LINK_LATCH_KEEP) { d->in = 0; d->stand = 0; d->held = 0; }
-    if (d->in) {   // after a drain into the latch: a latched frame holds, a frame that stood past the drain's own ticks is a fallback
-        if (room <= 0) d->in = 0;   // the latch stopped running for these frames (another link rate, a present interval of 2): no verdict
+    /* r231 (03-4): una pausa entre takes maduraba la racha sola
+     * (now-since >= LINK_DRAIN_SECS con frames de antes y despues):
+     * un hueco mayor que toda la ventana de evidencia, o el reloj
+     * hacia atras, reinicia las rachas; esta toma cuenta de nuevo. */
+    if (d->last_now > 0 && (now < d->last_now || now - d->last_now > LINK_DRAIN_SECS)) d->run = d->erun = 0;
+    d->last_now = now;
+    if (d->in && ok == 1) {   /* r116 (03-9): ok!=1 no juzga el veredicto (ni held ni fallback), como no alimenta las rachas */   // after a drain into the latch: a latched frame holds, a frame that stood past the drain's own ticks is a fallback
+        if (!isfinite(room) || room <= 0) d->in = 0;   /* r137 (02-1): room NaN contaba como latch vivo y sumaba held */   // the latch stopped running for these frames (another link rate, a present interval of 2): no verdict
         else if (age < 0) { d->stand = 0; if (++d->held == LINK_LATCH_KEEP) d->back = 0; }
         else if (!d->held && d->stand) d->stand--;
         else { if (d->held < LINK_LATCH_KEEP && d->back < LINK_LATCH_BACK_MAX) d->back++; d->in = 0; }
@@ -97,17 +104,18 @@ static inline int nvn_link_drain_next(nvn_link_drain *d, double now, double age,
     double need = LINK_DRAIN_BLOCKED * tick > 0.002 ? LINK_DRAIN_BLOCKED * tick : 0.002;
     int good = ok == 1 && blocked >= need,   /* r80: ok=2 counted as a clean take */ as = good ? nvn_link_drain_spare(age, tick) : 0, ls = good ? nvn_link_latch_spare(age, lead, gpu_lead, room, tick) : 0;
     if (as < 1) d->run = 0;
-    else if (!d->run || now < d->since) { d->run = 1; d->since = now; d->min_age = age; }   // r80: clock back, the run aged from the future
+    else if (!d->run || !isfinite(d->since) || d->since < 0 || now < d->since) { d->run = 1; d->since = now; d->min_age = age; }   /* r195 (03-9) */   /* r137 (02-1): since NaN, la racha nunca maduraba ni se reiniciaba */   // r80: clock back, the run aged from the future
     else { if (d->run < 1000000) d->run++; if (!isfinite(d->min_age) || d->min_age <= LINK_DRAIN_MARGIN || age < d->min_age) d->min_age = age; }   // r32/r80
     if (ls < 1) d->erun = 0;
-    else if (!d->erun || now < d->esince) { d->erun = 1; d->esince = now; d->min_woke = ls; }
+    else if (!d->erun || !isfinite(d->esince) || d->esince < 0 || now < d->esince) { d->erun = 1; d->esince = now; d->min_woke = ls; }   /* r195 (03-9) */   /* r137 (02-1): idem esince */
     else { if (d->erun < 1000000) d->erun++; if (d->min_woke < 1 || ls < d->min_woke) d->min_woke = ls; }   // r80: min_woke<=0 drained k<=0 with a huge stand
     if (d->erun >= LINK_DRAIN_TAKES && now - d->esince >= LINK_DRAIN_SECS * (double)(1u << d->back)) {   // by the frame that came closest to its wake: none would miss its tick
-        int k = d->min_woke;
+        int k = d->min_woke > 255 ? 255 : d->min_woke;   /* r107 (03-7): k/spare acotados a <256; con 256 el resultado era exactamente LINK_DRAIN_LATCH (0 ticks) y un spare sin latch se leia con flag */
         d->run = d->erun = 0; d->drains++; d->entries++; d->in = 1; d->stand = (unsigned)k; d->held = 0;
         return k | LINK_DRAIN_LATCH;
     }
     int spare = d->run >= LINK_DRAIN_TAKES && now - d->since >= LINK_DRAIN_SECS ? nvn_link_drain_spare(d->min_age, tick) : 0;   // by the frame that waited least
+    if (spare > 255) spare = 255;   /* r107 (03-7): idem, el flag 0x100 no colisiona con los ticks */
     if (spare < 1) return 0;
     d->run = d->erun = 0; d->drains++;   // the frames that stay early after it count again from here, a tick closer to their wake
     return spare;

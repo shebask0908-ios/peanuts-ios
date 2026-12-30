@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <string.h>   /* r129 (02-1): strlen/strncmp de cap_layout_matches */
 #include "nvn_obj.h"
 
 #define CAP_MAGIC "NVNCAP\0\0"
@@ -72,7 +73,8 @@ typedef struct { uint32_t index, nstage; uint64_t serial; uint8_t key[6][8]; uin
 typedef struct { uint32_t index; int32_t n; uint64_t pool; int64_t off; int32_t tex_base, samp_base; } cap_dpol;   // pool: CAP_OBJ(CAP_K_POOL)
 // gone: the ID stays registered but its memory pool was finalized (treg_drop_pool_views): t keeps neither its pool nor its storage address, which name memory the game has since reused
 typedef struct { int32_t tid; uint8_t ok, has_v, gone, pad; tex_t t; view_t v; } cap_treg;
-typedef struct { int32_t sid, pad; samp_par p; } cap_sreg;
+// gone (r102, in what was padding, 0 in older rows): the sampler ID was unregistered since the last written entry; the replayer must drop it, as cap_treg ok=0 does for textures (p then carries the last written params and is ignored)
+typedef struct { int32_t sid, gone; samp_par p; } cap_sreg;
 // per texture the frame reaches: live = initialized and not finalized (mtl_tex_init); cpu = its host texture is uploaded from its pool (CPU-written, or a texture the
 // flush or dirty-page tracking made packaged): the replay marks it CPU-written so it takes the same path
 enum { CAP_TK_LIVE = 1, CAP_TK_CPU = 2 };
@@ -94,11 +96,18 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
 int cap_tex_fields(tex_t *t, const cap_ops *ops, void *ctx);
 // Layout fingerprint of every payload struct the walk knows (text): stored in the capture, compared by the replayer
 const char *cap_layout(void);
-int cap_layout_matches(const char *layout, size_t n);
+/* r129 (02-1): declarada sin definicion en ningun sitio (la TU
+ * que define cap_layout, peanuts nvn_capture.c, compila con la
+ * copia gemela que no la declara): un llamante no enlazaba.
+ * Inline sobre cap_layout, misma comparacion exacta. */
+static inline int cap_layout_matches(const char *layout, size_t n) {
+    const char *mine = cap_layout();
+    return layout && mine && strlen(mine) == n && !strncmp(layout, mine, n);
+}
 // Version 1 records physical submission order, not logical queues or wait dependencies.
 // Keep this separate from cap_rec_fields: the scheduler also uses that generic field walk.
 const char *cap_record_unsupported(uint32_t op);
-typedef struct { _Atomic uint64_t first; _Atomic unsigned unsupported; } cap_queue_state;
+typedef struct { _Atomic uint64_t first; _Atomic unsigned unsupported; _Atomic int seen; } cap_queue_state;   /* r134 (03-1): mismo ABI que peanuts/nvn_capture.h (r133 anadio seen solo alli; cabia en el padding de esta copia, 16 B en las dos, pero la divergencia quedaba a merced del layout) */
 enum { CAP_QUEUE_MULTIPLE = 1, CAP_QUEUE_WAIT = 2 };
 void cap_queue_note(cap_queue_state *state, uint64_t serial, int waits);
 const char *cap_queue_unsupported(const cap_queue_state *state);
@@ -114,12 +123,13 @@ int cap_load(cap_reader *r, const char *path);
 int cap_next(cap_reader *r, cap_chunk *c, uint8_t **data);   // 1 = a chunk (*data malloc'd, free it), 0 = end, -1 = corrupt
 void cap_unload(cap_reader *r);
 // A growable byte buffer for building chunk payloads
-typedef struct { uint8_t *p; size_t n, cap; } cap_buf;
+typedef struct { uint8_t *p; size_t n, cap; int oom; } cap_buf;   /* r106: mismo ABI que peanuts/nvn_capture.h; sin oom, cap_buf_put (compilado con aquella) escribia pasado este struct */
 void cap_buf_put(cap_buf *b, const void *data, size_t n);
-static inline void cap_buf_free(cap_buf *b) { if (!b) return; free(b->p); b->p = NULL; b->n = b->cap = 0; }   // r32
+static inline void cap_buf_free(cap_buf *b) { if (!b) return; free(b->p); b->p = NULL; b->n = b->cap = 0; b->oom = 0; }   // r32
 
 // Host hooks (nvn_capture.inc, in nvn_mtl.m): hle_nvn.c calls them at each submit (under the submit lock, before the replay) and each present (before it is queued)
 void nvn_cap_submit(int n, const uint64_t *handles);
 void nvn_cap_present(const tex_t *t, const int crop[4]);
 // Called at logical enqueue, before the scheduler removes waits. Thread-safe; never waits for GPU work.
 void nvn_cap_queue(uint64_t serial, int waits);
+int nvn_cap_enabled(void);   /* r123 (03-8): la cola pregunta esto, no la env en crudo */

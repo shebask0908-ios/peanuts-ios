@@ -40,7 +40,7 @@ static inline uint8_t *nvn_cmdarena_take(nvn_cmdarena *a, int lane, size_t room)
 }
 // A new chunk [mem, mem + n) for the lane: what was left of its old one is dropped
 static inline void nvn_cmdarena_add(nvn_cmdarena *a, int lane, uint8_t *mem, size_t n) {
-    if (!a || lane < 0 || lane >= NVN_CMDARENA_LANES) return;   // r32
+    if (!a || lane < 0 || lane >= NVN_CMDARENA_LANES || a->l[lane].room) return;   /* r193 (03-4): sustituir el chunk con una room abierta perdia su seguimiento y su cola nunca volvia */
     if (!mem || !n || n > (size_t)(UINTPTR_MAX - (uintptr_t)mem)) {   /* r79 */ a->l[lane] = (nvn_cmdarena_lane){NULL, NULL, NULL, a->l[lane].seq}; return; }   // r32: mem+n wrapped, the lane handed out past the chunk
     a->l[lane] = (nvn_cmdarena_lane){mem, mem + n, NULL, a->l[lane].seq};
 }

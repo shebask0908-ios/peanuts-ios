@@ -30,12 +30,26 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view> // r178 (05-6): BoundedForLog
 #include <vector>
 #include <span>
 #include <utility>
 
 #include <cstdlib>
 #include <fstream>
+#include <ios> // r130 (05-5): std::ios below, not via transitive headers
+#include <atomic> // r130 (05-5): std::memory_order below, not via transitive headers
+#include <chrono> // r127 (05-9): direct, not via transitive headers
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <ranges>
+#include <stop_token>
+#include <thread>
+#include <unordered_map>
+#include <stddef.h> // r131 (05-6): size_t below, not via transitive headers
+#include <cstddef> // r131 (05-6): std::ptrdiff_t below, not via transitive headers
+#include <ratio> // r131 (05-6): std::milli below, not via transitive headers
 #include "common/cityhash.h"
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
@@ -51,6 +65,21 @@
 namespace Core::Mods {
 
 namespace {
+// r178 (05-6): texto del paquete/consola sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 
 /// murmur3-style finalizer, shared by UiSignature and ModRuntime::WidgetDependencyHash
 /// (dirty-region redraw) -- hoisted out of UiSignature's own local lambda so both hashes mix bits
@@ -228,7 +257,15 @@ u64 UncoveredDrawInputsHash(const StateSnapshot& s) {
     }
     const auto uncovered_key = [](const std::string& k) {
         // "@nav.": the controller focus frame (runtime 17) is a highlight, not a widget.
-        return k.starts_with("@drag") || k.starts_with("@scroll_on:") || k.starts_with("@nav.");
+        // r164 (05-2): tres starts_with por clave en
+        // cada hash; la segunda letra (d/s/n) deja uno.
+        if (k.size() < 2 || k[0] != '@') {
+            return false;
+        }
+        return k[1] == 'd'   ? k.starts_with("@drag")
+               : k[1] == 's' ? k.starts_with("@scroll_on:")
+               : k[1] == 'n' ? k.starts_with("@nav.")
+                             : false;
     };
     for (const auto& [k, v] : s.ints) {
         if (uncovered_key(k)) {
@@ -312,7 +349,16 @@ u64 ModRuntime::WidgetDependencyHash(const Widget& w, const StateSnapshot& s,
     // mod_ui_widget_state.cpp) plus the select-group highlight (RenderPage's highlight pass,
     // mod_ui.cpp; a drag's own hover highlight is not tracked here -- snapshot.drag.active forces
     // the full-page path instead, enforced explicitly in PublishUi's own `partial` condition). ---
-    add(w.need_bind.starts_with("!") ? w.need_bind.substr(1) : w.need_bind);
+    // r166 (05-3): substr(1) copiaba el need_bind por widget y
+    // escaneo; buffer reutilizado como sel_key/chart_key, y sin
+    // «!» se firma el campo tal cual, mismo hash.
+    if (w.need_bind.starts_with("!")) {
+        static thread_local std::string need_key;
+        need_key.assign(w.need_bind, 1, std::string::npos);
+        add(need_key);
+    } else {
+        add(w.need_bind);
+    }
     add(w.hide_bind);
     if (w.anim) {
         add(w.anim->gate.point);
@@ -522,32 +568,76 @@ u64 ModRuntime::WidgetDependencyHash(const Widget& w, const StateSnapshot& s,
             add(label.show.point);
             add(label.hide.point);
         }
+        // r147 (05-9): mismo presupuesto de slots que
+        // DrawDynamicMarkers, en el mismo orden.
+        s64 slots_left = 262144;
         for (const auto& dm : geo->second.dynamic_markers) {
+            if (slots_left <= 0) {
+                break;
+            }
+            const s64 slots_take = std::min<s64>({dm.count, 4096, slots_left});
+            slots_left -= std::min<s64>(dm.count, 4096);
             add(dm.show.point);
             add(dm.hide.point);
             if (!dm.group.empty()) {
-                add("@map_sel:" + dm.group);
+                // r166 (05-3): temporal por marcador dinámico y
+                // escaneo; buffer reutilizado, misma clave.
+                static thread_local std::string map_sel_key;
+                map_sel_key.assign("@map_sel:");
+                map_sel_key += dm.group;
+                add(map_sel_key);
             }
-            const auto substitute = [](std::string field, s64 i) {
-                const std::string index = std::to_string(i);
-                for (size_t at = field.find("{i}"); at != std::string::npos;
-                     at = field.find("{i}", at)) {
-                    field.replace(at, 3, index);
-                    at += index.size();
+            // r147 (05-4): se copiaba el campo por slot y
+            // replace desplazaba la cola por ocurrencia:
+            // count x campos x longitud, en cada firma.
+            // Sin «{i}» se firma el campo tal cual; con él,
+            // una pasada. Las claves firmadas son las mismas.
+            // r165 (05-6): find("{i}") se hacía dos
+            // veces por campo y to_string(i) por campo
+            // con «{i}» (nueve por slot, 4096 slots);
+            // la primera aparición se reusa y el
+            // índice se hace una vez por slot, solo
+            // si algún campo lo pide. Mismas claves.
+            const auto substitute = [](const std::string& field, s64 i,
+                                       std::string& out, std::string& index,
+                                       bool& index_ready) -> const std::string& {
+                size_t at = field.find("{i}");
+                if (at == std::string::npos) {
+                    return field;
                 }
-                return field;
+                if (!index_ready) {
+                    index = std::to_string(i);
+                    index_ready = true;
+                }
+                out.clear();
+                out.reserve(field.size());
+                size_t pos = 0;
+                while (true) {
+                    out.append(field, pos, at - pos);
+                    out += index;
+                    pos = at + 3;
+                    at = field.find("{i}", pos);
+                    if (at == std::string::npos) {
+                        out.append(field, pos, std::string::npos);
+                        break;
+                    }
+                }
+                return out;
             };
-            for (s64 i = 0; i < dm.count; ++i) {
-                add(substitute(dm.x, i));
-                add(substitute(dm.y, i));
-                add(substitute(dm.kind, i));
+            std::string scratch;
+            for (s64 i = 0; i < slots_take; ++i) {
+                std::string index;
+                bool index_ready = false;
+                add(substitute(dm.x, i, scratch, index, index_ready));
+                add(substitute(dm.y, i, scratch, index, index_ready));
+                add(substitute(dm.kind, i, scratch, index, index_ready));
                 // Runtime 14 per-slot picture / bar / dim / frame / tint.
-                add(substitute(dm.icon_src_bind, i));
-                add(substitute(dm.bar_bind, i));
-                add(substitute(dm.bar_max_bind, i));
-                add(substitute(dm.dim_bind, i));
-                add(substitute(dm.frame_color_bind, i));
-                add(substitute(dm.tint_bind, i));
+                add(substitute(dm.icon_src_bind, i, scratch, index, index_ready));
+                add(substitute(dm.bar_bind, i, scratch, index, index_ready));
+                add(substitute(dm.bar_max_bind, i, scratch, index, index_ready));
+                add(substitute(dm.dim_bind, i, scratch, index, index_ready));
+                add(substitute(dm.frame_color_bind, i, scratch, index, index_ready));
+                add(substitute(dm.tint_bind, i, scratch, index, index_ready));
             }
         }
     }
@@ -672,9 +762,13 @@ void ModRuntime::RebuildRepeatState(size_t index, const StateSnapshot& s, u32 cw
     st.level = repeat_hash_level;
     st.idx.assign(repeat_hash_last_idx.begin(), repeat_hash_last_idx.end());
     st.hash = repeat_hash_elem;
-    st.rect.resize(repeat_hash_last.size());
+    // r134 (05-2): reserva+push_back; resize ponia a cero cada
+    // rect que el bucle sobrescribe entero.
+    st.rect.clear();
+    st.rect.reserve(repeat_hash_last.size());
     for (size_t k = 0; k < repeat_hash_last.size(); ++k) {
-        st.rect[k] = WidgetEffectiveRect(repeat_hash_last[k], cw, ch, s, manifest, text_font, true);
+        st.rect.push_back(
+            WidgetEffectiveRect(repeat_hash_last[k], cw, ch, s, manifest, text_font, true));
     }
 }
 
@@ -1344,7 +1438,7 @@ void ModRuntime::PublishUi(const StateSnapshot& snapshot) {
                     std::format("DSMod anim group '{}' {} after {} frame(s): {} redraw avg {:.2f} "
                                 "ms max {:.2f} ms "
                                 "(box {}x{})",
-                                rg.key, g->second.open ? "shown" : "hidden", g->second.frames,
+                                BoundedForLog(rg.key), g->second.open ? "shown" : "hidden", g->second.frames, // r178 (05-6)
                                 partial ? "box" : "page",
                                 g->second.frame_ms / std::max<u32>(1, g->second.frames),
                                 g->second.frame_max_ms, rg.box[2], rg.box[3]);
@@ -1500,15 +1594,43 @@ void ModRuntime::DispatchRedraw(RedrawJob&& job) {
                 } else {
                     other.insert(other.end(), old.extras.other_clips.begin(),
                                  old.extras.other_clips.end());
+                    // r182 (05-2): index job candidates by index once when the
+                    // merge would otherwise scan them per dirty old candidate
+                    // (first match wins, as the linear find_if did); short
+                    // lists and few dirty candidates stay linear.
+                    size_t dirty_old = 0;
+                    for (const auto& om : old.extras.maps) {
+                        dirty_old += om.dirty ? 1 : 0;
+                    }
+                    std::unordered_map<size_t, size_t> merge_index;
+                    const bool use_merge_index = job.extras.maps.size() > 32 && dirty_old > 4;
+                    if (use_merge_index) {
+                        merge_index.reserve(job.extras.maps.size());
+                        for (size_t k = 0; k < job.extras.maps.size(); ++k) {
+                            merge_index.emplace(job.extras.maps[k].index, k);
+                        }
+                    }
                     for (const auto& om : old.extras.maps) {
                         if (!om.dirty) {
                             continue;
                         }
-                        const auto it = std::ranges::find_if(
-                            job.extras.maps,
-                            [&om](const RenderMapCandidate& m) { return m.index == om.index; });
-                        if (it != job.extras.maps.end()) {
-                            it->dirty = true;
+                        RenderMapCandidate* match = nullptr;
+                        if (use_merge_index) {
+                            const auto it = merge_index.find(om.index);
+                            if (it != merge_index.end()) {
+                                match = &job.extras.maps[it->second];
+                            }
+                        } else {
+                            const auto it = std::ranges::find_if(
+                                job.extras.maps, [&om](const RenderMapCandidate& m) {
+                                    return m.index == om.index;
+                                });
+                            if (it != job.extras.maps.end()) {
+                                match = &*it;
+                            }
+                        }
+                        if (match != nullptr) {
+                            match->dirty = true;
                         } else {
                             other.push_back(om.rect);
                         }
@@ -1599,13 +1721,32 @@ struct WorkerMapMemo {
     std::shared_ptr<const Page> page;
     u32 w{}, h{};
     std::vector<DrawnMapState> maps;
+    // r182 (05-3): index -> position, maintained beside maps (first entry per
+    // index wins, as the linear Find did) and cleared with it, so the three
+    // per-candidate passes of a job are not O(candidates x memo). Short memos
+    // stay linear.
+    std::unordered_map<size_t, size_t> pos;
     DrawnMapState* Find(size_t index) {
+        if (maps.size() > 32) {
+            const auto it = pos.find(index);
+            return it == pos.end() ? nullptr : &maps[it->second];
+        }
         for (auto& m : maps) {
             if (m.index == index) {
                 return &m;
             }
         }
         return nullptr;
+    }
+    void Clear() {
+        maps.clear();
+        pos.clear();
+    }
+    DrawnMapState* Append(size_t index) {
+        DrawnMapState* const st = &maps.emplace_back();
+        st->index = index;
+        pos.emplace(index, maps.size() - 1);
+        return st;
     }
 };
 thread_local WorkerMapMemo worker_map_memo;
@@ -1639,6 +1780,32 @@ const MapDrawRecord* FindRecord(const MapDrawRecords& records, size_t index) {
     }
     return found;
 }
+
+/// r182 (05-3): index -> latest record, built once for one pass over the
+/// candidates (the records change between render passes, so each pass builds
+/// its own; the last record per index wins, as FindRecord's scan did). Few
+/// expected lookups or few records stay linear.
+struct RecordIndex {
+    const MapDrawRecords& records;
+    std::unordered_map<size_t, const MapDrawRecord*> last;
+    bool indexed = false;
+    RecordIndex(const MapDrawRecords& records_, size_t expected_lookups) : records{records_} {
+        if (expected_lookups > 4 && records.size() > 32) {
+            indexed = true;
+            last.reserve(records.size());
+            for (const auto& r : records) {
+                last[r.widget_index] = &r;
+            }
+        }
+    }
+    const MapDrawRecord* Find(size_t index) const {
+        if (!indexed) {
+            return FindRecord(records, index);
+        }
+        const auto it = last.find(index);
+        return it == last.end() ? nullptr : it->second;
+    }
+};
 
 /// Counters of the worker's marker-only redraw and of EDEN_DSMOD_VERIFY_REDRAW, logged every 5 s.
 #if EDEN_DSMOD_BUILD_DEV_TOOLS
@@ -1687,7 +1854,7 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
         memo.page = job.page_copy;
         memo.w = job.target_w;
         memo.h = job.target_h;
-        memo.maps.clear();
+        memo.Clear();
     }
     const u64 serial_start = CurrentRenderSerial();
     const auto refreshed = [&](const MapDrawRecord* r) {
@@ -1705,6 +1872,7 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
         size_t index;
         std::array<s32, 4> predicted;
         const Widget* widget;
+        std::array<s32, 4> rect; // r185 (05-1): el rect del candidato viaja con el estrechado
     };
     std::vector<Narrowed> narrowed;
     MapFollowState follow_before;
@@ -1721,6 +1889,9 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
     if (marker_redraw && job.partial && !job.gpu_composite && job.has_extras &&
         touches_map_candidates && job.page_copy != nullptr) {
         std::vector<std::array<s32, 4>> clips = job.extras.other_clips;
+        // r137 (05-7): a lo sumo dos clips por mapa candidato
+        clips.reserve(clips.size() + job.extras.maps.size() * 2);
+        narrowed.reserve(job.extras.maps.size());
         const auto& pw = job.page_copy->widgets;
         save_follow();
         for (const auto& cand : job.extras.maps) {
@@ -1751,7 +1922,7 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
                     if (old_box[2] > 0 && old_box[3] > 0) {
                         clips.push_back(old_box);
                     }
-                    narrowed.push_back({cand.index, predicted, &pw[cand.index]});
+                    narrowed.push_back({cand.index, predicted, &pw[cand.index], cand.rect}); // r185 (05-1)
                 }
             }
             if (!ok) {
@@ -1851,8 +2022,10 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
     bool ok = render_passes(job.extras, job.has_extras, animating);
     // Check each marker-only map against its own record (see above).
     std::vector<std::array<s32, 4>> repaint;
+    repaint.reserve(narrowed.size() * 4); // r137 (05-8): hasta 4 rects por mapa
+    const RecordIndex verify_records{worker_map_draw_records, narrowed.size()};
     for (const auto& n : narrowed) {
-        const MapDrawRecord* const r = FindRecord(worker_map_draw_records, n.index);
+        const MapDrawRecord* const r = verify_records.Find(n.index);
         const DrawnMapState* const st = memo.Find(n.index);
         const bool good = refreshed(r) && st != nullptr && SameMapView(*r, st->rec) &&
                           !r->clock_dependent && RectInside(r->marker_box, n.predicted);
@@ -1862,9 +2035,9 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
 #if EDEN_DSMOD_BUILD_DEV_TOOLS
         ++nstats.failed_maps;
 #endif
-        const auto rect = std::ranges::find_if(job.extras.maps, [&n](const RenderMapCandidate& m) {
-                              return m.index == n.index;
-                          })->rect;
+        // r185 (05-1): find_if lineal sobre todos los mapas por
+        // estrechado fallido (cuadratico); el rect ya viene en n.
+        const auto rect = n.rect;
         // The whole map, and every marker box this job or the last draw may have painted (the
         // diamond is not clipped to the widget, so it can reach outside `rect`).
         repaint.push_back(rect);
@@ -1879,11 +2052,20 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
         // step and pan correction are taken again by the repaint) -- unless another thread reset
         // or consumed follow state meanwhile (a manifest reload, a page transition's
         // ApplyViewCorrections): then the repaint steps on from what is there now.
-        const std::string vkey = n.widget->id.empty()
-                                     ? job.page_copy->id + "#" + std::to_string(n.index)
-                                     : n.widget->id;
-        const auto mine = [&vkey](const std::string& key) {
-            return key == vkey + "#pan" ||
+        // r165 (05-7): vkey copiaba el id y
+        // vkey+"#pan" se construía por clave
+        // comparada al borrar/restaurar el follow
+        // state; vista sobre el id (o la clave
+        // page#índice construida) y «#pan» una vez.
+        const std::string owned_key =
+            n.widget->id.empty() ? job.page_copy->id + "#" + std::to_string(n.index)
+                                 : std::string{};
+        const std::string_view vkey =
+            n.widget->id.empty() ? std::string_view{owned_key}
+                                 : std::string_view{n.widget->id};
+        const std::string pan_key = std::string{vkey} + "#pan";
+        const auto mine = [&vkey, &pan_key](const std::string& key) {
+            return key == pan_key ||
                    (key.size() > vkey.size() && key.compare(0, vkey.size(), vkey) == 0 &&
                     key[vkey.size()] == '@');
         };
@@ -1911,24 +2093,37 @@ void ModRuntime::RunRedrawJob(RedrawJob& job) {
     }
     render_snapshot = nullptr;
     // What worker_canvas now holds of each candidate map.
+    const RecordIndex final_records{worker_map_draw_records, job.extras.maps.size()};
+    // r185 (05-2): none_of+any_of sobre narrowed por candidato
+    // (cuadratico); indices ordenados y busqueda binaria si hay
+    // muchos, lineal si son pocos, mismo veredicto.
+    std::vector<size_t> narrowed_idx;
+    if (narrowed.size() > 32) {
+        narrowed_idx.reserve(narrowed.size());
+        for (const auto& n : narrowed) {
+            narrowed_idx.push_back(n.index);
+        }
+        std::sort(narrowed_idx.begin(), narrowed_idx.end());
+    }
+    const auto is_narrowed = [&](size_t index) {
+        return narrowed_idx.empty()
+                   ? std::ranges::any_of(narrowed,
+                                         [&](const Narrowed& n) { return n.index == index; })
+                   : std::binary_search(narrowed_idx.begin(), narrowed_idx.end(), index);
+    };
     for (const auto& cand : job.extras.maps) {
-        const MapDrawRecord* const r = FindRecord(worker_map_draw_records, cand.index);
+        const MapDrawRecord* const r = final_records.Find(cand.index);
         DrawnMapState* st = memo.Find(cand.index);
         if (st == nullptr) {
-            st = &memo.maps.emplace_back();
-            st->index = cand.index;
+            st = memo.Append(cand.index);
         }
         // Painted whole this job: a page draw, its rect was dirty (and not narrowed, or repainted
         // after a failed check), or narrowed and checked.
-        const bool whole = !job.partial || !ok ||
-                           (cand.dirty && std::ranges::none_of(narrowed, [&](const Narrowed& n) {
-                                return n.index == cand.index;
-                            })) ||
+        const bool checked_narrow = is_narrowed(cand.index); // r185 (05-2)
+        const bool whole = !job.partial || !ok || (cand.dirty && !checked_narrow) ||
                            std::ranges::any_of(repaint, [&](const auto& rr) {
                                return RectInside(cand.rect, rr);
                            });
-        const bool checked_narrow =
-            std::ranges::any_of(narrowed, [&](const Narrowed& n) { return n.index == cand.index; });
         if (!ok) {
             st->valid = false;
         } else if (whole || checked_narrow) {
@@ -2288,6 +2483,23 @@ void MergeDirtyRects(std::vector<std::array<s32, 4>>& rects, s32 canvas_w, s32 c
         const s32 by1 = std::max(a[1] + a[3], b[1] + b[3]);
         return Rect{bx0, by0, bx1 - bx0, by1 - by0};
     };
+    // r151 (05-1): the merge below rescans every pair after each
+    // single merge -- cubic in the rect count, and clips arrive
+    // two per dirty widget/element (8192 widgets, 262144
+    // elements), so a crafted page froze the redraw in pair
+    // scans. Past a small count the bounding box is one pass:
+    // it covers every rect, so the repainted image is exact and
+    // only the disjoint-pass optimisation is partial (declared;
+    // 128 is a defensive bound, not verified against the
+    // largest legitimate page).
+    if (rects.size() > 128) {
+        Rect box = rects.front();
+        for (const Rect& r : rects) {
+            box = bbox(box, r);
+        }
+        rects.assign(1, box);
+        return;
+    }
     const auto area = [](const Rect& r) { return static_cast<s64>(r[2]) * r[3]; };
     const auto near = [](const Rect& a, const Rect& b) {
         return a[0] < b[0] + b[2] + Gap && b[0] < a[0] + a[2] + Gap && a[1] < b[1] + b[3] + Gap &&
@@ -2313,9 +2525,17 @@ void MergeDirtyRects(std::vector<std::array<s32, 4>>& rects, s32 canvas_w, s32 c
         }
         size_t bi = 0, bj = 1;
         s64 best = std::numeric_limits<s64>::max();
+        // r186 (05-10): area(rects[i]) se recalculaba
+        // por cada j y area(rects[j]) por pareja
+        // (hasta 128 rects); áreas una vez por pasada
+        // en pila, mismo grow y misma pareja.
+        std::array<s64, 128> areas{};
+        for (size_t i = 0; i < rects.size(); ++i) {
+            areas[i] = area(rects[i]);
+        }
         for (size_t i = 0; i < rects.size(); ++i) {
             for (size_t j = i + 1; j < rects.size(); ++j) {
-                const s64 grow = area(bbox(rects[i], rects[j])) - area(rects[i]) - area(rects[j]);
+                const s64 grow = area(bbox(rects[i], rects[j])) - areas[i] - areas[j];
                 if (grow < best) {
                     best = grow;
                     bi = i;
@@ -2340,23 +2560,29 @@ std::array<s32, 4> RepeatTemplateUnionRect(const Widget& w, const Page& page) {
         }
     }
     // PNRT: the union in 64 bits, then clamped to +-(1 << 29), so the width fits too (the s32 products of a count and a step wrapped)
-    s64 x0 = w.rect[0], y0 = w.rect[1];
-    s64 x1 = s64{w.rect[0]} + w.rect[2], y1 = s64{w.rect[1]} + w.rect[3];
-    for (s64 i = 0; i < w.repeat; ++i) {
-        s64 ox, oy; // PNRT: 64 bits
-        if (w.repeat_cols > 0) {
-            const s64 col = i % w.repeat_cols, row = i / w.repeat_cols;
-            ox = col * w.repeat_dx; // PNRT: 64 bits
-            oy = row * w.repeat_row_dy;
-        } else {
-            ox = i * w.repeat_dx; // PNRT: 64 bits
-            oy = i * w.repeat_dy;
-        }
-        x0 = std::min(x0, w.rect[0] + ox);
-        y0 = std::min(y0, w.rect[1] + oy);
-        x1 = std::max(x1, w.rect[0] + ox + w.rect[2]);
-        y1 = std::max(y1, w.rect[1] + oy + w.rect[3]);
+    // r183 (05-1): el bucle recorría las hasta 65.536
+    // instancias por plantilla sucia para un mínimo/máximo
+    // de progresiones aritméticas; los extremos salen de
+    // la primera/última columna y fila (o del último i),
+    // mismos x0/y0/x1/y1 en s64.
+    s64 ox_lo = 0, ox_hi = 0, oy_lo = 0, oy_hi = 0;
+    if (w.repeat_cols > 0) {
+        const s64 last_col = std::min<s64>(w.repeat, w.repeat_cols) - 1;
+        const s64 last_row = (w.repeat - 1) / w.repeat_cols;
+        ox_lo = std::min<s64>(0, last_col * w.repeat_dx);
+        ox_hi = std::max<s64>(0, last_col * w.repeat_dx);
+        oy_lo = std::min<s64>(0, last_row * w.repeat_row_dy);
+        oy_hi = std::max<s64>(0, last_row * w.repeat_row_dy);
+    } else {
+        const s64 last = w.repeat - 1;
+        ox_lo = std::min<s64>(0, last * w.repeat_dx);
+        ox_hi = std::max<s64>(0, last * w.repeat_dx);
+        oy_lo = std::min<s64>(0, last * w.repeat_dy);
+        oy_hi = std::max<s64>(0, last * w.repeat_dy);
     }
+    const s64 x0 = w.rect[0] + ox_lo, y0 = w.rect[1] + oy_lo;
+    const s64 x1 = s64{w.rect[0]} + ox_hi + w.rect[2];
+    const s64 y1 = s64{w.rect[1]} + oy_hi + w.rect[3];
     static constexpr s64 Lim = s64{1} << 29; // PNRT
     const auto fit = [](s64 v) { return static_cast<s32>(std::clamp(v, -Lim, Lim)); };
     return {fit(x0), fit(y0), fit(x1) - fit(x0), fit(y1) - fit(y0)};
@@ -2409,13 +2635,32 @@ std::array<s32, 4> ModRuntime::BuildRenderExtras(const StateSnapshot& snapshot,
     // Rects of the marker-only candidate Map widgets (RenderExtras::maps) that are dirty: kept
     // apart from `clips` until the end, so `other_clips` can be everything else.
     std::vector<std::array<s32, 4>> map_rects;
-    const auto candidate = [this](size_t i) -> RenderMapCandidate* {
-        for (auto& m : render_extras.maps) {
-            if (m.index == i) {
-                return &m;
+    // r151 (05-3): candidate() scanned every map candidate per
+    // dirty widget (8192 widgets x 8192 candidates a tick).
+    // Index by widget index on first use; maps is not appended
+    // to after the first candidate() call in this function, and
+    // the first candidate per index wins, as the scan did.
+    std::unordered_map<size_t, size_t> candidate_index;
+    bool candidate_index_ready = false;
+    const auto candidate = [this, &candidate_index,
+                            &candidate_index_ready](size_t i) -> RenderMapCandidate* {
+        if (render_extras.maps.size() <= 32) {
+            for (auto& m : render_extras.maps) {
+                if (m.index == i) {
+                    return &m;
+                }
+            }
+            return nullptr;
+        }
+        if (!candidate_index_ready) {
+            candidate_index_ready = true;
+            candidate_index.reserve(render_extras.maps.size());
+            for (size_t k = 0; k < render_extras.maps.size(); ++k) {
+                candidate_index.emplace(render_extras.maps[k].index, k);
             }
         }
-        return nullptr;
+        const auto it = candidate_index.find(i);
+        return it == candidate_index.end() ? nullptr : &render_extras.maps[it->second];
     };
     bool rebased = false;
     s32 x0 = std::numeric_limits<s32>::max(), y0 = x0;
@@ -2531,23 +2776,37 @@ std::array<s32, 4> ModRuntime::BuildRenderExtras(const StateSnapshot& snapshot,
         if (page_changed || assets_landed) {
             static thread_local RuntimeStageStats rebaseline_stats;
             const RuntimeStageTimer rebaseline_timer{rebaseline_stats, "widget-dirty-scan"};
-            widget_sig.assign(widgets.size(), 0);
-            widget_last_rect.assign(widgets.size(), std::array<s32, 4>{});
+            // r134 (05-3): reserva+push_back en el bucle; assign
+            // ponia a cero firmas/rects que se sobrescriben enteros.
+            widget_sig.clear();
+            widget_sig.reserve(widgets.size());
+            widget_last_rect.clear();
+            widget_last_rect.reserve(widgets.size());
+            // r180 (05-9): tres vectores por widget de la
+            // pagina aunque ninguno repita (o repitan solo
+            // los primeros); hasta el ultimo repeat, los
+            // accesos ya van por indice con guarda.
+            size_t repeat_slots = 0;
+            for (size_t i = 0; i < widgets.size(); ++i) {
+                if (widgets[i].repeat > 0) {
+                    repeat_slots = i + 1;
+                }
+            }
             repeat_hash_elements.clear();
             repeat_hash_indices.clear();
-            repeat_hash_elements.resize(widgets.size());
-            repeat_hash_indices.resize(widgets.size());
+            repeat_hash_elements.resize(repeat_slots);
+            repeat_hash_indices.resize(repeat_slots);
             repeat_state.clear();
-            repeat_state.resize(widgets.size());
+            repeat_state.resize(repeat_slots);
             for (size_t i = 0; i < widgets.size(); ++i) {
-                widget_sig[i] = widgets[i].repeat > 0
-                                    ? RepeatTemplateDependencyHash(page, i, snapshot)
-                                    : WidgetDependencyHash(widgets[i], snapshot, page.id, i);
-                widget_last_rect[i] =
+                widget_sig.push_back(widgets[i].repeat > 0
+                                         ? RepeatTemplateDependencyHash(page, i, snapshot)
+                                         : WidgetDependencyHash(widgets[i], snapshot, page.id, i));
+                widget_last_rect.push_back(
                     widgets[i].repeat > 0
                         ? RepeatTemplateRect(widgets[i], page)
                         : WidgetEffectiveRect(widgets[i], target_w, target_h, snapshot, manifest,
-                                              text_font, false);
+                                              text_font, false));
                 if (widgets[i].repeat > 0) {
                     RebuildRepeatState(i, snapshot, target_w, target_h);
                 }
@@ -2705,6 +2964,20 @@ std::array<s32, 4> ModRuntime::BuildRenderExtras(const StateSnapshot& snapshot,
     return {x0, y0, x1 - x0, y1 - y0};
 }
 
+namespace {
+// r191 (05-1): Valid() solo dice w/h y algun pixel; el
+// composite publicaba pixels con w/h de imagenes
+// truncadas (composite/prev, extremos del mapa, pulso y
+// atlas) y el transporte indexa w*h. Entera, como
+// WholeImage del resto de entradas.
+bool ImagenEntera(const Image& image) {
+    return image.Valid() && image.w <= 0x7FFFFFFFu &&
+           image.h <= 0x7FFFFFFFu &&
+           static_cast<u64>(image.pixels.size()) >=
+               static_cast<u64>(image.w) * image.h;
+}
+} // namespace
+
 void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
                                      const std::array<s32, 4>* hud_dirty) {
     static thread_local RuntimeStageStats stats;
@@ -2732,14 +3005,14 @@ void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
         const std::shared_ptr<const Image> current = GetImage(dl.map_key);
         std::shared_ptr<const Image> prev = GetImage(dl.map_key + "#prev");
         if (current != nullptr && prev != nullptr &&
-            (!prev->Valid() || prev->w != current->w || prev->h != current->h)) {
+            (!ImagenEntera(*prev) || prev->w != current->w || prev->h != current->h)) {
             prev = nullptr;
         }
         const float fade = CompositeFade(dl.map_key.substr(10));
         const u32 weight =
             prev == nullptr ? 255u
                             : static_cast<u32>(std::lround(std::clamp(fade, 0.0f, 1.0f) * 255.0f));
-        if (current != nullptr && current->Valid() &&
+        if (current != nullptr && ImagenEntera(*current) &&
             (dl.map_key != last_map_key || composite_epoch != last_map_composite_epoch)) {
             map_fade_weights.assign(1, 0xFF000000u | (weight << 16));
             aux.PublishMapFadeTextures(current->w, current->h, current->pixels,
@@ -2767,12 +3040,17 @@ void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
 
         if (map_content_changed || fade_epoch != last_map_fade_epoch) {
             const u64 fade_ticks = std::max<u64>(1, manifest.map_style.fade_ticks);
-            map_fade_weights.resize(static_cast<size_t>(VisitedGrid::Cols) * VisitedGrid::Rows);
+            // r134 (05-4): reserva+push_back; resize ponia a cero
+            // los pesos que el bucle sobrescribe enteros.
+            map_fade_weights.clear();
+            map_fade_weights.reserve(static_cast<size_t>(VisitedGrid::Cols) *
+                                     VisitedGrid::Rows);
             // MarkVisitedAt can run on the other thread (tick thread or redraw worker) -- same
             // cross-thread pair as UiSignature's, guarded.
             std::scoped_lock lk{map_state_mutex};
             const auto grid = map_visited.find(map_area);
-            for (size_t i = 0; i < map_fade_weights.size(); ++i) {
+            for (size_t i = 0;
+                 i < static_cast<size_t>(VisitedGrid::Cols) * VisitedGrid::Rows; ++i) {
                 u64 numerator = fade_ticks;
                 if (grid != map_visited.end()) {
                     const u32 changed = grid->second.change_tick[i];
@@ -2784,7 +3062,7 @@ void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
                 const u32 weight =
                     static_cast<u32>(std::min<u64>(255, numerator * 255 / fade_ticks));
                 // Aux textures use BGRA8 and pixels are 0xAARRGGBB, so this stores weight in R.
-                map_fade_weights[i] = 0xFF000000u | (weight << 16);
+                map_fade_weights.push_back(0xFF000000u | (weight << 16)); // r134 (05-4)
             }
         }
 
@@ -2793,8 +3071,9 @@ void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
                 GetImage(dl.map_key, MapFadeEndpoint::Previous);
             const std::shared_ptr<const Image> current =
                 GetImage(dl.map_key, MapFadeEndpoint::Current);
-            if (previous != nullptr && current != nullptr && previous->Valid() &&
-                current->Valid() && previous->w == current->w && previous->h == current->h) {
+            if (previous != nullptr && current != nullptr && ImagenEntera(*previous) &&
+                ImagenEntera(*current) && previous->w == current->w &&
+                previous->h == current->h) {
                 // A reveal changes a few cells of the map, yet both endpoints used to be copied
                 // whole (~26 MB at 3072x1052) into the routing buffer under the lock the render
                 // thread takes every frame, and then whole into staging on the render thread.
@@ -2844,7 +3123,7 @@ void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
         const std::string stamped = dl.pulse_key + StampKey(map_stamp);
         if (stamped != last_pulse_key) {
             const std::shared_ptr<const Image> p = GetImage(dl.pulse_key, MapFadeEndpoint::Current);
-            last_pulse_present = p != nullptr && p->Valid();
+            last_pulse_present = p != nullptr && ImagenEntera(*p);
             if (last_pulse_present) {
                 aux.PublishAuxTexture(3, p->w, p->h, p->pixels);
             }
@@ -2859,7 +3138,7 @@ void ModRuntime::PublishGpuComposite(AuxDrawList& dl, Canvas& hud_canvas,
     // key decoded again. A constant sheet uploads once.
     if (!dl.atlas_key.empty()) {
         if (const std::shared_ptr<const Image> a = GetImage(dl.atlas_key);
-            a != nullptr && a->Valid() &&
+            a != nullptr && ImagenEntera(*a) &&
             (a != last_atlas_image || dl.atlas_key != last_atlas_key)) {
             aux.PublishAuxTexture(1, a->w, a->h, a->pixels);
             last_atlas_key = dl.atlas_key;

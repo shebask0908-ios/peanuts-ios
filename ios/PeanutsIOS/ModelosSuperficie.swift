@@ -1,6 +1,85 @@
 import Foundation
 
+/// Valor guardado acotado a su rango (r225-07.1):
+/// un NaN guardado caía al mínimo con min/max
+/// (max(mínimo, NaN) da el mínimo en Swift), no
+/// al defecto, como ya se corrigió para el panel
+/// en r151-07.5. ±∞ sigue al extremo cercano.
+private func acotadoGuardado(
+    _ valor: Double?, defecto: Double,
+    minimo: Double, maximo: Double) -> Double {
+    guard let valor, !valor.isNaN else {
+        return defecto
+    }
+    return min(maximo, max(minimo, valor))
+}
+
+/// Al paso que declara su deslizador (r239-07.1/2/3,
+/// como el panel y la atenuación de r228): un valor
+/// importado/restaurado fuera de la rejilla (opacidad
+/// 47 %, sensibilidad 123 %) se enseñaba redondeado,
+/// se aplicaba exacto y el primer toque del
+/// deslizador lo saltaba al paso vecino. Cuantizado
+/// al leer/importar, lo enseñado es lo aplicado.
+func alPasoEditor(_ valor: Double, minimo: Double,
+                  maximo: Double, paso: Double) -> Double {
+    guard valor.isFinite else {
+        return min(maximo, max(minimo, valor.isNaN
+                               ? minimo : valor))
+    }
+    let acotado = min(maximo, max(minimo, valor))
+    return min(maximo, max(minimo, minimo
+        + ((acotado - minimo) / paso).rounded() * paso))
+}
+
+/// Id de fila guardado (r227, 06-1): truncarlo a 128 bytes
+/// hacia colisionar dos ids que solo difieren tras el byte
+/// 128 (y todos los vacios entre si), y sinDuplicados tiraba
+/// la segunda fila antes del saneado; en mods el id truncado
+/// ademas nombra la carpeta de staging compartida. Vacio o
+/// de mas de 128 bytes: UUID nuevo, la fila se conserva.
+/// Usuario no pasa por aqui: su saneado remapea foto y
+/// referencias desde el id truncado.
+private func idFilaGuardado(_ id: String?) -> String {
+    guard let id, !id.isEmpty,
+          id.utf8.prefix(129).count <= 128 else {
+        return UUID().uuidString
+    }
+    return id
+}
+
 // MARK: - Mando táctil (touch/* del original)
+
+/// Un paso de macro de un botón `.pnc` (macro del original):
+/// botones que pulsa a la vez, cuánto los mantiene y la pausa
+/// tras soltarlos, en ms. Nombres de pulsación del `.pnc`
+/// («a», «zl», «plus»…), los mismos que lee FormatoPncV2.
+struct PasoMacroTactil: Codable, Equatable {
+    var pulsa: [String]
+    var mantiene: Int = 80
+    var pausa: Int = 50
+
+    init(pulsa: [String], mantiene: Int = 80, pausa: Int = 50) {
+        self.pulsa = pulsa
+        self.mantiene = mantiene
+        self.pausa = pausa
+    }
+
+    // Tolerante y en los topes del `.pnc`: un paso guardado
+    // fuera de rango no deja la macro pulsando minutos.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pulsa = Array(sinDuplicados(
+            c.decodeListaTolerante(String.self, forKey: .pulsa)
+                .filter {
+                    DocumentoControles.pulsaciones.contains($0)
+                }).prefix(16))
+        mantiene = min(10_000, max(10,
+            c.decodeTolerante(Int.self, forKey: .mantiene) ?? 80))
+        pausa = min(10_000, max(0,
+            c.decodeTolerante(Int.self, forKey: .pausa) ?? 50))
+    }
+}
 
 /// Un botón, stick o cruceta del mando en pantalla. Posición relativa
 /// (0…1) sobre la zona de juego, como los layouts del original.
@@ -18,15 +97,37 @@ struct ElementoTactil: Codable, Equatable, Identifiable {
     /// propia que el editor enseñaba.
     var opacidadPropia: Double? = nil
     var color: String = "Blanco"
+    /// Turbo de un `.pnc`: pulsaciones repetidas mientras el
+    /// dedo sigue puesto, `turbo` en `turboSegundos` (0 = sin
+    /// turbo). Interruptor: un toque enclava y el siguiente
+    /// suelta. Macro: secuencia de pasos al pulsar; como en
+    /// el `.pnc`, una macro deja fuera turbo e interruptor.
+    var turbo: Int = 0
+    var turboSegundos: Int = 1
+    var interruptor: Bool = false
+    var macro: [PasoMacroTactil]? = nil
+    /// Reasignación de un `.pnc` (`presses` distinto del
+    /// propio botón): lo que pulsa de verdad, en nombres
+    /// del `.pnc`. nil = pulsa por su id, como siempre.
+    /// Sin esto el turbo/interruptor repetía el botón
+    /// dibujado y no el asignado.
+    var pulsa: [String]? = nil
 
     init(id: String, etiqueta: String, x: Double, y: Double,
          escala: Double = 1.0, visible: Bool = true,
          opacidad: Double = 1.0, color: String = "Blanco",
-         opacidadPropia: Double? = nil) {
+         opacidadPropia: Double? = nil,
+         turbo: Int = 0, turboSegundos: Int = 1,
+         interruptor: Bool = false,
+         macro: [PasoMacroTactil]? = nil,
+         pulsa: [String]? = nil) {
         self.id = id; self.etiqueta = etiqueta; self.x = x; self.y = y
         self.escala = escala; self.visible = visible
         self.opacidad = opacidad; self.color = color
         self.opacidadPropia = opacidadPropia
+        self.turbo = turbo; self.turboSegundos = turboSegundos
+        self.interruptor = interruptor; self.macro = macro
+        self.pulsa = pulsa
     }
 
     // Tolerante: un JSON de una tanda anterior no pierde el elemento
@@ -46,26 +147,59 @@ struct ElementoTactil: Codable, Equatable, Identifiable {
         // En los rangos del editor: un valor guardado fuera
         // (importado o de otra versión) dejaba el botón
         // fuera de pantalla o con tamaño imposible.
-        x = min(0.98, max(0.02,
-            c.decodeTolerante(Double.self, forKey: .x) ?? 0.5))
-        y = min(0.96, max(0.04,
-            c.decodeTolerante(Double.self, forKey: .y) ?? 0.5))
-        escala = min(4, max(0.5,
-            c.decodeTolerante(Double.self, forKey: .escala) ?? 1.0))
+        x = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .x),
+            defecto: 0.5, minimo: 0.02, maximo: 0.98)
+        y = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .y),
+            defecto: 0.5, minimo: 0.04, maximo: 0.96)
+        escala = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .escala),
+            defecto: 1.0, minimo: 0.5, maximo: 4)
         visible = c.decodeTolerante(Bool.self, forKey: .visible) ?? true
         // Mínimo 0,1 como el editor/importación: el 0,2
         // subía un botón al 10 % a 20 al reabrir (r60).
-        opacidad = min(1, max(0.1,
-            c.decodeTolerante(Double.self, forKey: .opacidad) ?? 1.0))
+        opacidad = alPasoEditor(acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .opacidad),
+            defecto: 1.0, minimo: 0.1, maximo: 1),
+            minimo: 0.1, maximo: 1, paso: 0.1)
+        // NaN como no guardada (r225-07.2): caía a
+        // 0,1 expresa en vez de seguir a la global.
         opacidadPropia = c.decodeTolerante(
             Double.self, forKey: .opacidadPropia)
-            .map { min(1, max(0.1, $0)) }
+            .flatMap { $0.isNaN ? nil
+                : alPasoEditor($0, minimo: 0.1,
+                               maximo: 1, paso: 0.1) }
             ?? (opacidad < 1 ? opacidad : nil)
         color = opcionValida(
             c.decodeTolerante(String.self, forKey: .color)
                 ?? "Blanco",
             en: ["Blanco", "Amarillo", "Verde", "Azul", "Rosa"],
             defecto: "Blanco")
+        // Turbo/macro/interruptor en los topes que el `.pnc`
+        // valida al importar (0–30 pulsaciones/s, macro de
+        // 1–32 pasos que pulsan algo): lo guardado tocado no
+        // repite ni secuencía fuera de eso al jugar.
+        turboSegundos = min(60, max(1,
+            c.decodeTolerante(Int.self, forKey: .turboSegundos) ?? 1))
+        turbo = min(30 * turboSegundos, max(0,
+            c.decodeTolerante(Int.self, forKey: .turbo) ?? 0))
+        if turbo == 0 { turboSegundos = 1 }
+        interruptor = c.decodeTolerante(
+            Bool.self, forKey: .interruptor) ?? false
+        let pasos = Array(c.decodeListaTolerante(
+            PasoMacroTactil.self, forKey: .macro)
+            .filter { !$0.pulsa.isEmpty }.prefix(32))
+        macro = pasos.isEmpty ? nil : pasos
+        if macro != nil {
+            turbo = 0; turboSegundos = 1; interruptor = false
+        }
+        let asignadas = Array(sinDuplicados(
+            c.decodeListaTolerante(String.self, forKey: .pulsa)
+                .filter {
+                    DocumentoControles.pulsaciones.contains($0)
+                }).prefix(16))
+        pulsa = asignadas.isEmpty ? nil : asignadas
     }
 }
 
@@ -101,8 +235,24 @@ enum SensacionVibracion {
     }
     static func pasosPropios(_ texto: String) -> [Paso] {
         var salida: [Paso] = []
-        for parte in texto.split(separator: ",") {
+        // Comas por índices (r177-07.5): split
+        // materializaba cada parte de un texto propio
+        // artesanal de megas aunque solo viajan 4
+        // pasos. Mismas partes, mismo orden y parada.
+        var inicioParte = texto.startIndex
+        var quedanPartes = true
+        while quedanPartes {
             if salida.count == 4 { break }
+            let corteParte = texto[inicioParte...]
+                .firstIndex(of: ",")
+            let parte = corteParte.map {
+                texto[inicioParte..<$0]
+            } ?? texto[inicioParte...]
+            if let corteParte {
+                inicioParte = texto.index(after: corteParte)
+            } else {
+                quedanPartes = false
+            }
             // PressFeel.parse: trim() de Java (con
             // .whitespaces un NBSP delante sonaba y un
             // U+0001 no), split(":") con vacíos de en
@@ -111,15 +261,20 @@ enum SensacionVibracion {
             // Java) y la espera del primer paso ni se
             // lee: «click:100:abc» suena allí y aquí el
             // paso se perdía. parseInt lee dígitos Nd.
-            var campos = ModKits.recortarJava(String(parte))
+            // Campos por trozo (r177-07.5):
+            // recortar copiando y map(String.init)
+            // copiaban cada campo de una parte de
+            // megas antes de juzgarla.
+            var campos = ModKits.recortarJavaTrozo(parte)
                 .split(separator: ":",
                        omittingEmptySubsequences: false)
-                .map(String.init)
             while campos.count > 1, campos.last == "" {
                 campos.removeLast()
             }
             guard campos.count == 3,
-                  tipos.contains(where: { $0.0 == campos[0] }),
+                  tipos.contains(where: {
+                      $0.0[...] == campos[0]
+                  }),
                   let fuerza = ModKits.enteroJava(
                       campos[1], bits: 32),
                   let espera = salida.isEmpty
@@ -127,7 +282,7 @@ enum SensacionVibracion {
                           campos[2], bits: 32)
             else { continue }
             salida.append(Paso(
-                tipo: campos[0],
+                tipo: String(campos[0]),
                 fuerza: min(100, max(1, Int(fuerza))),
                 espera: min(300, max(0, Int(espera)))))
         }
@@ -270,31 +425,43 @@ struct DisposicionTactil: Codable, Equatable {
             c.decodeListaTolerante(ElementoTactil.self,
                                    forKey: .elementos))
             .prefix(239))
+        // Ids en conjunto y sin segunda
+        // pasada (r174-07.9): cada defecto
+        // (17) escaneaba los hasta 239
+        // decodificados y sinDuplicados
+        // los volvía a filtrar/copiar,
+        // aunque ya venían sin duplicados
+        // y los defectos añadidos no
+        // estaban y son únicos entre sí.
+        // Mismos elementos y orden.
+        let idsDecodificados = Set(
+            elementosDecodificados.map(\.id))
         for defecto in DisposicionTactil.elementosPorDefecto
-        where !elementosDecodificados.contains(where: { $0.id == defecto.id }) {
+        where !idsDecodificados.contains(defecto.id) {
             elementosDecodificados.append(defecto)
         }
-        elementos = sinDuplicados(elementosDecodificados)
+        elementos = elementosDecodificados
         opacidadGlobalFijada = c.decodeTolerante(
             Bool.self, forKey: .opacidadGlobalFijada) ?? false
-        let opacidadGuardada = min(1, max(0.1,
-            c.decodeTolerante(Double.self, forKey: .opacidadGlobal)
-                ?? 0.45))
+        let opacidadGuardada = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .opacidadGlobal),
+            defecto: 0.45, minimo: 0.1, maximo: 1)
         opacidadGlobal = !opacidadGlobalFijada
             && opacidadGuardada == 0.85 ? 0.45 : opacidadGuardada
         vibracion = c.decodeTolerante(Bool.self, forKey: .vibracion) ?? true
-        fuerzaVibracion = min(1, max(0.1,
-            c.decodeTolerante(Double.self, forKey: .fuerzaVibracion)
-                ?? 1.0))
+        fuerzaVibracion = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .fuerzaVibracion),
+            defecto: 1.0, minimo: 0.1, maximo: 1)
         crucetaSeparada = c.decodeTolerante(Bool.self, forKey: .crucetaSeparada) ?? false
         sticksNacenBajoPulgar = c.decodeTolerante(Bool.self, forKey: .sticksNacenBajoPulgar) ?? false
         stickDerechoCamara = c.decodeTolerante(Bool.self, forKey: .stickDerechoCamara) ?? false
         invertirStickDerecho = c.decodeTolerante(Bool.self, forKey: .invertirStickDerecho) ?? false
         // Sin clamp, una sensibilidad enorme importada daba
         // un eje NaN en modo cámara y Int32(NaN) crasheaba.
-        sensibilidadDeslizar = min(3, max(0.25,
+        sensibilidadDeslizar = acotadoGuardado(
             c.decodeTolerante(Double.self,
-                              forKey: .sensibilidadDeslizar) ?? 1.0))
+                              forKey: .sensibilidadDeslizar),
+            defecto: 1.0, minimo: 0.25, maximo: 3)
         let ocultarGuardado = c.decodeTolerante(
             Int.self, forKey: .ocultarTrasSegundos) ?? 0
         // AutoHide.AFTER (0, 5, 10, 30); el 3 guardado por
@@ -304,24 +471,24 @@ struct DisposicionTactil: Codable, Equatable {
         botonMostrarOcultar = c.decodeTolerante(Bool.self, forKey: .botonMostrarOcultar) ?? true
         rejilla = c.decodeTolerante(Bool.self, forKey: .rejilla) ?? true
         snap = c.decodeTolerante(Bool.self, forKey: .snap) ?? true
-        espaciado = min(2.5, max(0.6,
-            c.decodeTolerante(Double.self, forKey: .espaciado)
-                ?? 1.0))
-        espaciadoX = min(0.2, max(-0.2,
-            c.decodeTolerante(Double.self, forKey: .espaciadoX)
-                ?? 0))
-        espaciadoY = min(0.2, max(-0.2,
-            c.decodeTolerante(Double.self, forKey: .espaciadoY)
-                ?? 0))
+        espaciado = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .espaciado),
+            defecto: 1.0, minimo: 0.6, maximo: 2.5)
+        espaciadoX = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .espaciadoX),
+            defecto: 0, minimo: -0.2, maximo: 0.2)
+        espaciadoY = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .espaciadoY),
+            defecto: 0, minimo: -0.2, maximo: 0.2)
         // Guardado en unidades de 5 %: el rango nuevo
         // ±4 llega al ±20 % del original sin mover lo
         // ya guardado (±1 era ±5 %).
-        desplazamientoX = min(4, max(-4,
-            c.decodeTolerante(Double.self, forKey: .desplazamientoX)
-                ?? 0))
-        desplazamientoY = min(4, max(-4,
-            c.decodeTolerante(Double.self, forKey: .desplazamientoY)
-                ?? 0))
+        desplazamientoX = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .desplazamientoX),
+            defecto: 0, minimo: -4, maximo: 4)
+        desplazamientoY = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .desplazamientoY),
+            defecto: 0, minimo: -4, maximo: 4)
         let rejillaGuardada = c.decodeTolerante(
             Int.self, forKey: .tamanoRejilla) ?? 16
         tamanoRejilla = [8, 12, 16, 24, 32]
@@ -348,20 +515,22 @@ struct DisposicionTactil: Codable, Equatable {
                 c.decodeTolerante(String.self,
                                   forKey: .vibracionPropia)
                     ?? "click:100:0"))
-        espaciadoXVertical = min(0.2, max(-0.2,
+        espaciadoXVertical = acotadoGuardado(
             c.decodeTolerante(Double.self,
-                              forKey: .espaciadoXVertical) ?? 0))
-        espaciadoYVertical = min(0.2, max(-0.2,
+                              forKey: .espaciadoXVertical),
+            defecto: 0, minimo: -0.2, maximo: 0.2)
+        espaciadoYVertical = acotadoGuardado(
             c.decodeTolerante(Double.self,
-                              forKey: .espaciadoYVertical) ?? 0))
-        desplazamientoXVertical = min(4, max(-4,
+                              forKey: .espaciadoYVertical),
+            defecto: 0, minimo: -0.2, maximo: 0.2)
+        desplazamientoXVertical = acotadoGuardado(
             c.decodeTolerante(Double.self,
-                              forKey: .desplazamientoXVertical)
-                ?? 0))
-        desplazamientoYVertical = min(4, max(-4,
+                              forKey: .desplazamientoXVertical),
+            defecto: 0, minimo: -4, maximo: 4)
+        desplazamientoYVertical = acotadoGuardado(
             c.decodeTolerante(Double.self,
-                              forKey: .desplazamientoYVertical)
-                ?? 0))
+                              forKey: .desplazamientoYVertical),
+            defecto: 0, minimo: -4, maximo: 4)
         skin = opcionValida(
             c.decodeTolerante(String.self, forKey: .skin) ?? "Plano",
             en: ["Plano", "Negrita"], defecto: "Plano")
@@ -374,12 +543,84 @@ struct DisposicionTactil: Codable, Equatable {
         // un «» guardado salía como píldora sin texto que
         // robaba toques sin pulsar nada, y 128 repetidos
         // empujaban los combinados reales fuera del tope.
-        botonesCombinados = Array(sinDuplicados(
+        // Etiqueta canónica en mayúsculas
+        // ASCII (r224-07.5): «zl+zr» y
+        // «ZL+ZR» guardados eran dos
+        // píldoras que pulsan lo mismo,
+        // porque el dedup casaba exacto y
+        // bitsCombinado sube la etiqueta.
+        botonesCombinados = primerosUnicos(
             c.decodeListaTolerante(String.self,
-                                   forKey: .botonesCombinados)
-                .map { textoAcotado($0, maximo: 64) }
-                .filter { !$0.isEmpty })
-            .prefix(128))
+                                   forKey: .botonesCombinados),
+            maximo: 128) { texto in
+                let acotado = mayusculasASCII(
+                    textoAcotado(texto, maximo: 64))
+                return acotado.isEmpty ? nil : acotado
+            }
+        normalizarRejillaEditor()
+    }
+
+    /// Todos los deslizadores de la disposición a su
+    /// rejilla (r239-07.1/2): al decodificar y al
+    /// importar un .pnc, que asigna los campos sin
+    /// pasar por el decode. Sin tocar el editor, un
+    /// valor ya en rejilla no cambia.
+    mutating func normalizarRejillaEditor() {
+        opacidadGlobal = alPasoEditor(
+            opacidadGlobal, minimo: 0.1, maximo: 1,
+            paso: 0.05)
+        fuerzaVibracion = alPasoEditor(
+            fuerzaVibracion, minimo: 0.1, maximo: 1,
+            paso: 0.05)
+        sensibilidadDeslizar = alPasoEditor(
+            sensibilidadDeslizar, minimo: 0.25,
+            maximo: 3, paso: 0.05)
+        espaciado = alPasoEditor(
+            espaciado, minimo: 0.6, maximo: 2.5,
+            paso: 0.05)
+        espaciadoX = alPasoEditor(
+            espaciadoX, minimo: -0.2, maximo: 0.2,
+            paso: 0.01)
+        espaciadoY = alPasoEditor(
+            espaciadoY, minimo: -0.2, maximo: 0.2,
+            paso: 0.01)
+        espaciadoXVertical = alPasoEditor(
+            espaciadoXVertical, minimo: -0.2,
+            maximo: 0.2, paso: 0.01)
+        espaciadoYVertical = alPasoEditor(
+            espaciadoYVertical, minimo: -0.2,
+            maximo: 0.2, paso: 0.01)
+        desplazamientoX = alPasoEditor(
+            desplazamientoX, minimo: -4, maximo: 4,
+            paso: 0.2)
+        desplazamientoY = alPasoEditor(
+            desplazamientoY, minimo: -4, maximo: 4,
+            paso: 0.2)
+        desplazamientoXVertical = alPasoEditor(
+            desplazamientoXVertical, minimo: -4,
+            maximo: 4, paso: 0.2)
+        desplazamientoYVertical = alPasoEditor(
+            desplazamientoYVertical, minimo: -4,
+            maximo: 4, paso: 0.2)
+        for indice in elementos.indices {
+            if let propia = elementos[indice]
+                .opacidadPropia {
+                elementos[indice].opacidadPropia =
+                    alPasoEditor(propia, minimo: 0.1,
+                                 maximo: 1, paso: 0.1)
+            }
+            elementos[indice].opacidad = alPasoEditor(
+                elementos[indice].opacidad,
+                minimo: 0.1, maximo: 1, paso: 0.1)
+            // La escala también (r246-07.1): era el
+            // único deslizador del elemento fuera de
+            // esta rejilla; un 1,25 guardado/importado
+            // se enseñaba «1,3×», se aplicaba 1,25 y
+            // el primer toque saltaba a 1,2/1,3.
+            elementos[indice].escala = alPasoEditor(
+                elementos[indice].escala,
+                minimo: 0.5, maximo: 4, paso: 0.1)
+        }
     }
 
     /// Nombre visible de un elemento, en español: los id
@@ -461,13 +702,42 @@ extension Usuario {
     /// Nombre de color guardado, ya en la lista de 8: los
     /// nombres de la versión anterior se traducen al fondo
     /// más cercano (Amarillo→Ámbar, Naranja→Óxido).
+    // Fondos por nombre una vez
+    // (r173-07.9): colorValido() recorria
+    // los ocho colores y el avatar los
+    // volvia a recorrer para el fondo, por
+    // avatar y render. El primero gana,
+    // como contains/first.
+    static let fondoPorNombre:
+        [String: (rojo: Double, verde: Double,
+                  azul: Double)] = {
+        var salida: [String: (rojo: Double,
+                              verde: Double,
+                              azul: Double)] = [:]
+        for color in colores
+        where salida[color.nombre] == nil {
+            salida[color.nombre] = (color.rojo,
+                                    color.verde,
+                                    color.azul)
+        }
+        return salida
+    }()
+
     static func colorValido(_ guardado: String) -> String {
-        if colores.contains(where: { $0.nombre == guardado }) {
+        if fondoPorNombre[guardado] != nil {
             return guardado
         }
-        switch guardado {
-        case "Amarillo": return "Ámbar"
-        case "Naranja": return "Óxido"
+        // En otra caja ASCII (r224-07.2):
+        // «azul» caía al Ámbar por defecto
+        // en vez de a su fondo.
+        let canonico = opcionValida(
+            guardado, en: colores.map(\.nombre),
+            defecto: "")
+        if !canonico.isEmpty { return canonico }
+        switch guardado.utf8.prefix(65).count <= 64
+            ? minusculasASCII(guardado) : "" {
+        case "amarillo": return "Ámbar"
+        case "naranja": return "Óxido"
         default: return "Ámbar"
         }
     }
@@ -503,14 +773,27 @@ extension Usuario {
             // «no vacío» y se pintaba vacío en «¿Quién
             // juega?» y en la sala, y un U+202E disfrazaba
             // el nombre de otro jugador.
-            let trozo = CharacterSet.controlCharacters
-                    .contains(escalar)
-                    || ModsYTrucosAplicados.esInvisible(escalar)
-                ? " " : String(escalar)
-            if limpio.isEmpty, trozo == " " { continue }
-            if bytes + trozo.utf8.count > 32 { break }
-            limpio += trozo
-            bytes += trozo.utf8.count
+            // Sin String por escalar (r175-07.9):
+            // se asignaba un String y se contaba
+            // dos veces por escalar (hasta 8 192)
+            // en cada pantalla que enseña el
+            // nombre. Coste por rango, como el
+            // resto; mismo limpio.
+            let esEspacio = CharacterSet
+                    .controlCharacters.contains(escalar)
+                || ModsYTrucosAplicados.esInvisible(escalar)
+            if limpio.isEmpty, esEspacio { continue }
+            let coste = esEspacio ? 1
+                : escalar.value < 0x80 ? 1
+                : escalar.value < 0x800 ? 2
+                : escalar.value < 0x10000 ? 3 : 4
+            if bytes + coste > 32 { break }
+            if esEspacio {
+                limpio += " "
+            } else {
+                limpio.unicodeScalars.append(escalar)
+            }
+            bytes += coste
         }
         return ModKits.recortarJava(limpio)
     }
@@ -529,7 +812,26 @@ extension Usuario {
     // (r69).
     private static func caracteresNombre(
         _ texto: String) -> Int {
-        ModKits.recortarJava(texto).unicodeScalars.count
+        // Sin copia del recorte (r176-07.2):
+        // recortarJava copiaba el pegado de
+        // megas con blancos en los bordes y
+        // se contaba entero, dos veces por
+        // render (contador y largo). Cuenta
+        // de escalares entre el primer y el
+        // último > U+0020, como el trim de
+        // Java; mismo número.
+        var desdePrimero = 0
+        var hastaUltimo = 0
+        for escalar in texto.unicodeScalars {
+            if desdePrimero == 0, escalar.value <= 0x20 {
+                continue
+            }
+            desdePrimero += 1
+            if escalar.value > 0x20 {
+                hastaUltimo = desdePrimero
+            }
+        }
+        return hastaUltimo
     }
 
     static func contadorNombre(_ texto: String) -> String {
@@ -537,7 +839,20 @@ extension Usuario {
     }
 
     static func nombreLargoParaJuegos(_ texto: String) -> Bool {
-        caracteresNombre(texto) > 10
+        // Parada al pasar de 10 (r176-07.2):
+        // el largo contaba el pegado entero
+        // solo para mirar si pasaba de 10.
+        var desdePrimero = 0
+        for escalar in texto.unicodeScalars {
+            if desdePrimero == 0, escalar.value <= 0x20 {
+                continue
+            }
+            desdePrimero += 1
+            if escalar.value > 0x20, desdePrimero > 10 {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -583,9 +898,8 @@ struct Mii: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = textoAcotado(
-            c.decodeTolerante(String.self, forKey: .id)
-                ?? UUID().uuidString, maximo: 128)
+        id = idFilaGuardado(
+            c.decodeTolerante(String.self, forKey: .id))
         nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Mii"
         // Campos de la vista previa ya en sus opciones,
         // como colorFavorito abajo: un valor guardado fuera
@@ -626,11 +940,12 @@ struct Mii: Codable, Equatable, Identifiable {
             c.decodeTolerante(String.self, forKey: .barba)
                 ?? "Sin barba",
             en: ["Sin barba", "Bigote", "Barba corta", "Barba larga"], defecto: "Sin barba")
-        altura = min(1, max(0,
-            c.decodeTolerante(Double.self, forKey: .altura) ?? 0.5))
-        complexion = min(1, max(0,
-            c.decodeTolerante(Double.self, forKey: .complexion)
-                ?? 0.5))
+        altura = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .altura),
+            defecto: 0.5, minimo: 0, maximo: 1)
+        complexion = acotadoGuardado(
+            c.decodeTolerante(Double.self, forKey: .complexion),
+            defecto: 0.5, minimo: 0, maximo: 1)
         // Los 12 del CharInfo; los nombres viejos eran los
         // 8 fondos de avatar y se traducen al favorito
         // cercano (sin esto, «Rojo» guardado volvía «Ámbar»
@@ -689,14 +1004,16 @@ struct AmiiboVirtual: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = textoAcotado(
-            c.decodeTolerante(String.self, forKey: .id)
-                ?? UUID().uuidString, maximo: 128)
+        id = idFilaGuardado(
+            c.decodeTolerante(String.self, forKey: .id))
         nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "amiibo"
         serie = c.decodeTolerante(String.self, forKey: .serie) ?? ""
         origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Por nombre"
         nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
-        bookmark = c.decodeTolerante(Data.self, forKey: .bookmark)
+        // r148 (06-8): gemelo de bookmarkAcotado; uno de
+        // MiB no resuelve y viajaba entero en cada guardado.
+        bookmark = bookmarkAcotado(
+            c.decodeTolerante(Data.self, forKey: .bookmark))
         tieneFoto = c.decodeTolerante(Bool.self, forKey: .tieneFoto) ?? false
         amiiboID = c.decodeTolerante(String.self, forKey: .amiiboID)
         uid = c.decodeTolerante(String.self, forKey: .uid)
@@ -735,9 +1052,8 @@ struct CopiaPartida: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = textoAcotado(
-            c.decodeTolerante(String.self, forKey: .id)
-                ?? UUID().uuidString, maximo: 128)
+        id = idFilaGuardado(
+            c.decodeTolerante(String.self, forKey: .id))
         juegoID = textoAcotado(
             c.decodeTolerante(String.self, forKey: .juegoID) ?? "",
             maximo: 128)
@@ -755,7 +1071,10 @@ struct CopiaPartida: Codable, Equatable, Identifiable {
         nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Copia"
         origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Importada"
         nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
-        bookmark = c.decodeTolerante(Data.self, forKey: .bookmark)
+        // r148 (06-8): gemelo de bookmarkAcotado; uno de
+        // MiB no resuelve y viajaba entero en cada guardado.
+        bookmark = bookmarkAcotado(
+            c.decodeTolerante(Data.self, forKey: .bookmark))
         tamanoBytes = c.decodeTolerante(Int.self, forKey: .tamanoBytes)
             .map { max(0, $0) }
         restauradaEl = fechaAcotada(
@@ -792,9 +1111,8 @@ struct ModJuego: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = textoAcotado(
-            c.decodeTolerante(String.self, forKey: .id)
-                ?? UUID().uuidString, maximo: 128)
+        id = idFilaGuardado(
+            c.decodeTolerante(String.self, forKey: .id))
         juegoID = textoAcotado(
             c.decodeTolerante(String.self, forKey: .juegoID) ?? "",
             maximo: 128)
@@ -802,7 +1120,10 @@ struct ModJuego: Codable, Equatable, Identifiable {
         tipo = c.decodeTolerante(String.self, forKey: .tipo) ?? "Carpeta"
         activado = c.decodeTolerante(Bool.self, forKey: .activado) ?? true
         nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
-        bookmark = c.decodeTolerante(Data.self, forKey: .bookmark)
+        // r148 (06-8): gemelo de bookmarkAcotado; uno de
+        // MiB no resuelve y viajaba entero en cada guardado.
+        bookmark = bookmarkAcotado(
+            c.decodeTolerante(Data.self, forKey: .bookmark))
         disposicion = c.decodeTolerante(String.self, forKey: .disposicion)
         kitPort = c.decodeTolerante(String.self, forKey: .kitPort)
         kitVersion = c.decodeTolerante(String.self, forKey: .kitVersion)
@@ -830,9 +1151,8 @@ struct TrucoJuego: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = textoAcotado(
-            c.decodeTolerante(String.self, forKey: .id)
-                ?? UUID().uuidString, maximo: 128)
+        id = idFilaGuardado(
+            c.decodeTolerante(String.self, forKey: .id))
         juegoID = textoAcotado(
             c.decodeTolerante(String.self, forKey: .juegoID) ?? "",
             maximo: 128)
@@ -908,6 +1228,28 @@ struct EstadoSuperficie: Codable, Equatable {
     var trucos: [TrucoJuego] = []
     var local = AjustesLocal()
 
+    /// Ids de usuario remapeados al decodificar
+    /// (viejo → nuevo), solo en memoria y fuera de
+    /// CodingKeys, como salaPreparada: la foto vive en
+    /// un archivo nombrado por el id viejo y la Tienda
+    /// lo renombra al cargar (r103, 06-9); sin esto el
+    /// usuario conservaba tieneFoto y perdía su foto
+    /// en silencio, con el archivo huérfano para
+    /// siempre.
+    struct RemapeoFoto: Equatable {
+        var viejo: String
+        var nuevo: String
+    }
+    var fotosRemapeadas: [RemapeoFoto] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case disposicionGlobal, disposicionesPorJuego
+        case usuarios, usuarioActivoID, usuarioPorJuego
+        case preguntarQuienJuega, miis, amiibos
+        case amiiboPorJuego, amiiboCuando, copiasPartida
+        case mods, trucos, local
+    }
+
     init() {}
 
     /// Diccionario por juego acotado a 10k claves en orden
@@ -915,8 +1257,57 @@ struct EstadoSuperficie: Codable, Equatable {
     private static func acotado<V>(_ dict: [String: V])
         -> [String: V] {
         guard dict.count > 10_000 else { return dict }
+        // r147 (06-7): ordenar todas las claves (millones
+        // en un estado artesanal de 64 MiB, con prefijo
+        // común largo) para quedarse con 10.000 era
+        // n log n comparaciones caras al arrancar.
+        // Selección parcial (quickselect) de las 10.000
+        // menores y ordenación solo de esas: el conjunto
+        // retenido es el mismo.
+        var claves = Array(dict.keys)
+        var lo = 0
+        var hi = claves.count - 1
+        let corte = 10_000
+        // r149 (06-7, sospecha): pivote central sobre el
+        // orden del diccionario -- ese orden depende de la
+        // semilla hash del proceso, así que un estado
+        // artesanal no puede forzar el peor caso de forma
+        // fiable; aun así, si las particiones se degradan
+        // se ordena entero y el conjunto retenido es el
+        // mismo. Sin verificar en dispositivo.
+        var particiones = 0
+        while lo < hi {
+            particiones += 1
+            if particiones > 64 {
+                claves.sort(by: antesUTF16)
+                break
+            }
+            let pivote = claves[(lo + hi) / 2]
+            var i = lo
+            var j = hi
+            while i <= j {
+                while antesUTF16(claves[i], pivote) { i += 1 }
+                while antesUTF16(pivote, claves[j]) { j -= 1 }
+                if i <= j {
+                    claves.swapAt(i, j)
+                    i += 1
+                    j -= 1
+                }
+            }
+            if corte <= j {
+                hi = j
+            } else if corte >= i {
+                lo = i
+            } else {
+                break
+            }
+        }
+        // r151 (06-1): las 10.000 retenidas se ordenaban para
+        // insertarlas en un diccionario, donde el orden de
+        // inserción no es el veredicto (gemelo de r150 06-7 en
+        // acotadoIDs). Mismo conjunto retenido, sin ordenar.
         return Dictionary(uniqueKeysWithValues:
-            dict.keys.sorted(by: antesUTF16).prefix(10_000).map {
+            claves.prefix(corte).map {
                 ($0, dict[$0]!)
             })
     }
@@ -932,19 +1323,60 @@ struct EstadoSuperficie: Codable, Equatable {
     /// justo al title ID real y le asignaba el usuario/
     /// amiibo de otra fila—, como ya hacía
     /// diccionarioAcotado con los interruptores (r53).
+    /// Clave de juego canónica (r221-07.1): el id de la
+    /// biblioteca normaliza el hex16 a mayúsculas al
+    /// decodificar, pero estos diccionarios por juego
+    /// guardaban la clave tal cual; una clave en
+    /// minúsculas de un estado viejo/restaurado no casaba
+    /// nunca con `juego.id` y la disposición/usuario/
+    /// amiibo de ese juego se perdía en silencio (y al
+    /// guardar otra vez nacía la clave gemela en
+    /// mayúsculas, con la vieja colgando). Como los
+    /// huérfanos de r220-07.2. Un SINID-… no se toca.
+    private static func claveJuegoCanonica(
+        _ clave: String) -> String {
+        clave.utf8.prefix(17).count == 16
+            && clave.utf8.allSatisfy({
+                (48...57).contains($0)
+                    || (65...70).contains($0)
+                    || (97...102).contains($0)
+            }) ? mayusculasASCII(clave) : clave
+    }
+
     private static func acotadoIDs(
         _ dict: [String: String]) -> [String: String] {
         var salida: [String: String] = [:]
+        // r150 (06-7): sin ordenar las claves (hasta 10.000, con
+        // prefijo común largo, en cada arranque) para insertarlas
+        // en un diccionario: el orden de inserción no es el
+        // veredicto y el conjunto retenido es el mismo que
+        // acotado ya eligió. Reserva por la misma cota.
+        salida.reserveCapacity(min(dict.count, 10_000))
         // Tope de clave 1024, el del id de juego al
         // decodificar (un SINID-<nombre largo> pasa de
         // 128 y su fila se perdía al recargar); el valor
         // largo también fuera sin recortar: «<UUID>» más
         // un grafema enorme recortaba justo al UUID real.
-        for clave in acotado(dict).keys.sorted(by: antesUTF16)
-        where !clave.isEmpty && clave.utf8.count <= 1024 {
-            let valor = dict[clave] ?? ""
-            if valor.utf8.count <= 128 {
-                salida[clave] = valor
+        // Por pares y topes por prefijo
+        // (r174-07.10): se hasheaba la
+        // clave otra vez en dict[clave]
+        // por entrada (hasta 10 000) y
+        // utf8.count recorría claves y
+        // valores de megas enteros al
+        // arrancar solo para rechazarlos
+        // por largo. Mismo conjunto.
+        for (clave, valor) in acotado(dict)
+        where !clave.isEmpty
+            && clave.utf8.prefix(1025).count <= 1024
+            && valor.utf8.prefix(129).count <= 128 {
+            // La canónica manda si vienen las dos
+            // formas (r221-07.1): el orden del
+            // diccionario no decide qué usuario/
+            // amiibo queda asignado al juego.
+            let canonica = claveJuegoCanonica(clave)
+            if canonica == clave
+                || salida[canonica] == nil {
+                salida[canonica] = valor
             }
         }
         return salida
@@ -961,11 +1393,27 @@ struct EstadoSuperficie: Codable, Equatable {
             c.decodeTolerante(
                 [String: ValorTolerante<DisposicionTactil>].self,
                 forKey: .disposicionesPorJuego) ?? [:]) {
+            // Topes por prefijo (r175-07.6):
+            // utf8.count recorría enteros clave,
+            // createID, hex de amiibo y código de
+            // truco de megas para rechazarlos por
+            // largo al decodificar. Mismos veredictos.
             // Clave larga fuera, no recortada a otra
             // clave (ver acotadoIDs, r53).
             if let disposicion = disposicion.valor,
-               !clave.isEmpty, clave.utf8.count <= 1024 {
-                disposicionesPorJuego[clave] = disposicion
+               !clave.isEmpty,
+               clave.utf8.prefix(1025).count <= 1024 {
+                // Canónica como acotadoIDs
+                // (r221-07.1), y manda si vienen
+                // las dos formas.
+                let canonica =
+                    Self.claveJuegoCanonica(clave)
+                if canonica == clave
+                    || disposicionesPorJuego[canonica]
+                        == nil {
+                    disposicionesPorJuego[canonica] =
+                        disposicion
+                }
             }
         }
         // Máximo 8 y nunca cero: sin primer usuario no hay
@@ -1036,22 +1484,30 @@ struct EstadoSuperficie: Codable, Equatable {
             // estado guardado los dejaba tal cual y
             // renombrar a cualquiera de los dos
             // chocaba con el otro (r73).
-            if nombresVistos.contains(nombre.lowercased()) {
+            // Bajado una vez (r178-07.8): el
+            // mismo nombre se bajaba para mirar
+            // y otra vez para guardar, y el
+            // candidato aceptado una tercera.
+            var nombreBajado = nombre.lowercased()
+            if nombresVistos.contains(nombreBajado) {
                 var n = 2
                 while true {
                     let sufijo = " \(n)"
                     let candidato = Usuario.nombreLimpio(
                         textoAcotado(nombre, maximo:
                             32 - sufijo.utf8.count) + sufijo)
+                    let candidatoBajado =
+                        candidato.lowercased()
                     if !nombresVistos.contains(
-                        candidato.lowercased()) {
+                        candidatoBajado) {
                         nombre = candidato
+                        nombreBajado = candidatoBajado
                         break
                     }
                     n += 1
                 }
             }
-            nombresVistos.insert(nombre.lowercased())
+            nombresVistos.insert(nombreBajado)
             usuarios[i].nombre = nombre
             usuarios[i].color = Usuario.colorValido(usuarios[i].color)
             // Un ID que no es UUID ni 32 hex no tiene carpeta
@@ -1067,8 +1523,17 @@ struct EstadoSuperficie: Codable, Equatable {
             // primer usuario en otro que no sea el primero
             // (su partida es la base, la del primero).
             let id = usuarios[i].id
-            let hex32 = id.replacingOccurrences(of: "-", with: "")
-                .lowercased()
+            // r151 (06-7): un id guardado de megas se copiaba sin
+            // guiones y se bajaba entero para rechazarlo por
+            // largo (y quedaba retenido en uidsVistos). Un hex32
+            // válido sale de a lo sumo 32 escalares (cada uno
+            // baja a al menos uno), 128 bytes sin guiones; más
+            // que eso no puede casar. Mismo veredicto.
+            let hex32 = id.utf8.lazy.filter { $0 != 0x2D }
+                    .prefix(129).count <= 128
+                ? id.replacingOccurrences(of: "-", with: "")
+                    .lowercased()
+                : ""
             let canonicoValido = hex32.count == 32
                 && hex32.allSatisfy({ $0.isASCII && $0.isHexDigit })
                 && hex32 != String(repeating: "0", count: 32)
@@ -1078,6 +1543,15 @@ struct EstadoSuperficie: Codable, Equatable {
             if !canonicoValido {
                 let nuevo = UUID().uuidString
                 usuarios[i].id = nuevo
+                // Su foto se renombra con él (06-9),
+                // salvo que otro usuario conserve el id
+                // viejo (repetido en otra forma): esa
+                // foto es de quien lo conserva y
+                // renombrarla se la quitaba.
+                if !usuarios.contains(where: { $0.id == id }) {
+                    fotosRemapeadas.append(
+                        RemapeoFoto(viejo: id, nuevo: nuevo))
+                }
                 if usuarioActivoID == id { usuarioActivoID = nuevo }
                 for clave in usuarioPorJuego.keys
                 where usuarioPorJuego[clave] == id {
@@ -1090,6 +1564,64 @@ struct EstadoSuperficie: Codable, Equatable {
                 uidsVistos.insert(nuevo.replacingOccurrences(
                     of: "-", with: "").lowercased())
             }
+        }
+        // Referencia en otra forma del mismo UUID
+        // (r221-07.2): el id de usuario se acepta como
+        // hex32 con o sin guiones y en cualquier caja
+        // (arriba), pero las referencias se casaban por
+        // texto exacto; un usuarioActivoID/usuarioPorJuego/
+        // copia guardados en minúsculas o sin guiones no
+        // casaban con el id conservado y mandaba el
+        // primer usuario (otra partida) o la referencia
+        // se filtraba como colgante. Igual miiID y
+        // amiiboPorJuego. Solo si el equivalente es
+        // único: con dos ids equivalentes no se adivina.
+        func hex32Equivalente(_ id: String) -> String? {
+            guard id.utf8.prefix(129).count <= 128
+            else { return nil }
+            let hex = id.replacingOccurrences(
+                of: "-", with: "").lowercased()
+            return hex.count == 32
+                && hex.allSatisfy({
+                    $0.isASCII && $0.isHexDigit
+                }) ? hex : nil
+        }
+        func remapear(_ referencia: String?,
+                      entre ids: [String]) -> String? {
+            guard let referencia,
+                  !ids.contains(referencia),
+                  let hex = hex32Equivalente(referencia)
+            else { return referencia }
+            let equivalentes = ids.filter {
+                hex32Equivalente($0) == hex
+            }
+            return equivalentes.count == 1
+                ? equivalentes[0] : referencia
+        }
+        let idsDeUsuarios = usuarios.map(\.id)
+        usuarioActivoID = remapear(
+            usuarioActivoID, entre: idsDeUsuarios)
+        for clave in usuarioPorJuego.keys {
+            usuarioPorJuego[clave] = remapear(
+                usuarioPorJuego[clave],
+                entre: idsDeUsuarios)
+        }
+        for j in copiasPartida.indices {
+            copiasPartida[j].usuarioID = remapear(
+                copiasPartida[j].usuarioID,
+                entre: idsDeUsuarios)
+                ?? copiasPartida[j].usuarioID
+        }
+        let idsDeMiis = miis.map(\.id)
+        for i in usuarios.indices {
+            usuarios[i].miiID = remapear(
+                usuarios[i].miiID, entre: idsDeMiis)
+        }
+        let idsDeAmiibos = amiibos.map(\.id)
+        for clave in amiiboPorJuego.keys {
+            amiiboPorJuego[clave] = remapear(
+                amiiboPorJuego[clave],
+                entre: idsDeAmiibos)
         }
         let idsUsuarios = Set(usuarios.map(\.id))
         usuarioPorJuego = usuarioPorJuego.filter {
@@ -1118,7 +1650,12 @@ struct EstadoSuperficie: Codable, Equatable {
             // nuevo en cada escritura y el motor veía otro
             // Mii cada vez; duplicado, el segundo se borraba
             // de la lista en vez de ganar ID propio.
-            let create = miis[i].createID.lowercased()
+            // r151 (06-7): como el id de usuario, un createID de
+            // megas se bajaba entero para rechazarlo por largo;
+            // más de 128 bytes no puede bajar a 32 hex ASCII.
+            let create = miis[i].createID.utf8
+                    .prefix(129).count <= 128
+                ? miis[i].createID.lowercased() : ""
             if create.count == 32,
                create.allSatisfy({ $0.isASCII && $0.isHexDigit }),
                createIDs.insert(create).inserted {
@@ -1142,8 +1679,18 @@ struct EstadoSuperficie: Codable, Equatable {
             // en el estado aunque la descripción lo rechace.
             func hexValido(_ texto: String?, _ largo: Int)
                 -> String? {
-                guard let texto, texto.count == largo,
-                      texto.allSatisfy({ $0.isASCII && $0.isHexDigit })
+                // r151 (06-6): count segmentaba grafemas de un
+                // areaHex artesanal de megas para rechazarlo por
+                // largo. Un hex válido es ASCII: bytes y grafemas
+                // cuentan igual en él y lo no ASCII no es hex.
+                guard let texto,
+                      texto.utf8.prefix(largo + 1).count
+                          == largo,
+                      texto.utf8.allSatisfy({
+                          ($0 >= 48 && $0 <= 57)
+                              || ($0 >= 65 && $0 <= 70)
+                              || ($0 >= 97 && $0 <= 102)
+                      })
                 else { return nil }
                 return texto.lowercased()
             }
@@ -1153,8 +1700,21 @@ struct EstadoSuperficie: Codable, Equatable {
             // « 0x0101… » perdía aquí su amiiboID (sin
             // foto ni colocar) y allí se normaliza y
             // la figura sigue siendo la suya (r69).
-            var idCrudo = amiibos[i].amiiboID.map {
-                ModKits.recortarJava($0).lowercased()
+            // Tope antes de bajar (r177-07.2): un
+            // amiiboID guardado de megas se recortaba
+            // copiando y se bajaba entero para que
+            // hexValido lo rechazara por no medir 16.
+            // Válido son 16 hex y un «0x» opcional:
+            // 18 escalares como mucho, 72 bytes
+            // recortados; lowercased no borra
+            // escalares, así que más ya era nil.
+            var idCrudo = amiibos[i].amiiboID.flatMap {
+                crudo -> String? in
+                let recortado = ModKits
+                    .recortarJavaTrozo(crudo[...])
+                guard recortado.utf8.prefix(73).count
+                        <= 72 else { return nil }
+                return String(recortado).lowercased()
             }
             if idCrudo?.hasPrefix("0x") == true {
                 idCrudo = String(idCrudo!.dropFirst(2))
@@ -1168,6 +1728,36 @@ struct EstadoSuperficie: Codable, Equatable {
             if amiibos[i].areaAccess == nil {
                 amiibos[i].areaHex = nil
             }
+        }
+        // r224 (06-3): dos filas con el mismo ID+UID (id de
+        // fila distinto) pasaban sinDuplicados, que mira
+        // solo el id de fila: comparten carpeta propia, y
+        // borrar una borraba la carpeta de la otra, que
+        // quedaba sin areas. La importacion ya da el
+        // repetido por yaEstaba; al decodificar manda la
+        // primera y amiiboPorJuego se remapea a ella. Sin
+        // ID o sin UID no hay identidad que repetir.
+        do {
+            var vistos: [String: String] = [:]
+            var unicos: [AmiiboVirtual] = []
+            unicos.reserveCapacity(amiibos.count)
+            for amiibo in amiibos {
+                if let idAmiibo = amiibo.amiiboID,
+                   let uid = amiibo.uid {
+                    let clave = idAmiibo + "-" + uid
+                    if let guardado = vistos[clave] {
+                        for juego in amiiboPorJuego.keys
+                        where amiiboPorJuego[juego]
+                            == amiibo.id {
+                            amiiboPorJuego[juego] = guardado
+                        }
+                        continue
+                    }
+                    vistos[clave] = amiibo.id
+                }
+                unicos.append(amiibo)
+            }
+            amiibos = unicos
         }
         // Textos y marcadores con su largo de verdad: las
         // filas tenían tope, pero un nombre/código/marcador
@@ -1216,15 +1806,35 @@ struct EstadoSuperficie: Codable, Equatable {
             miis[i].origen = cortoSeguro(miis[i].origen, 32)
         }
         for i in amiibos.indices {
+            // Vacío es el defecto de al decodificar
+            // (r227-07.5): nombre «» salía fila en blanco
+            // y asignado sin nombre en vez de «Ninguno»,
+            // origen «» abría el detalle con « · » y
+            // nombreArchivo «» lo cerraba igual.
             amiibos[i].nombre = cortoSeguro(amiibos[i].nombre, 64)
+            if amiibos[i].nombre.isEmpty {
+                amiibos[i].nombre = "amiibo"
+            }
             amiibos[i].serie = cortoSeguro(amiibos[i].serie, 64)
             amiibos[i].origen = cortoSeguro(amiibos[i].origen, 64)
+            if amiibos[i].origen.isEmpty {
+                amiibos[i].origen = "Por nombre"
+            }
             amiibos[i].nombreArchivo = cortoOpcional(
                 amiibos[i].nombreArchivo, 256)
+                .flatMap { $0.isEmpty ? nil : $0 }
             amiibos[i].bookmark = marcadorValido(
                 amiibos[i].bookmark)
         }
+        // juegoID canónico como las claves por juego
+        // (r222-07.1, gemelo de r221-07.1): un hex16 en
+        // minúsculas guardado no casaba con juego.id y
+        // la copia/mod/truco quedaba invisible y sin
+        // aplicar, colgando de un juego que sí está.
         for i in copiasPartida.indices {
+            copiasPartida[i].juegoID =
+                Self.claveJuegoCanonica(
+                    copiasPartida[i].juegoID)
             copiasPartida[i].nombre = cortoSeguro(
                 copiasPartida[i].nombre, 128)
             copiasPartida[i].origen = cortoSeguro(
@@ -1235,6 +1845,8 @@ struct EstadoSuperficie: Codable, Equatable {
                 copiasPartida[i].bookmark)
         }
         for i in mods.indices {
+            mods[i].juegoID = Self.claveJuegoCanonica(
+                mods[i].juegoID)
             mods[i].nombre = cortoSeguro(mods[i].nombre, 128)
             mods[i].tipo = corto(mods[i].tipo, 32)
             mods[i].nombreArchivo = cortoOpcional(
@@ -1249,12 +1861,16 @@ struct EstadoSuperficie: Codable, Equatable {
                 mods[i].catalogoID, 64)
         }
         for i in trucos.indices {
+            trucos[i].juegoID = Self.claveJuegoCanonica(
+                trucos[i].juegoID)
             trucos[i].nombre = cortoSeguro(trucos[i].nombre, 128)
             trucos[i].valorNumerico = corto(
                 trucos[i].valorNumerico, 128)
             trucos[i].nombreArchivo = cortoOpcional(
                 trucos[i].nombreArchivo, 256)
-            if (trucos[i].codigo?.utf8.count ?? 0) > 256 * 1024 {
+            if (trucos[i].codigo?.utf8
+                        .prefix(256 * 1024 + 1).count ?? 0)
+                        > 256 * 1024 {
                 trucos[i].codigo = nil
             }
         }
@@ -1358,6 +1974,7 @@ enum TamanoImagen {
 /// previa y el panel sobre el juego real.
 enum PanelCompanionSuperficie {
     static func fraccionValida(_ valor: Double) -> Double {
-        min(0.7, max(0.25, valor))
+        // NaN al defecto, no al mínimo (r225-07.10).
+        valor.isNaN ? 0.38 : min(0.7, max(0.25, valor))
     }
 }

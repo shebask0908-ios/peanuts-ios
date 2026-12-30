@@ -3,7 +3,7 @@
 Fork de `crates/android-pack-jni` de Peanuts Native 0.2.3-1 sin JNI, sobre
 los crates `pnk`/`pnk-format`/`pnk-profile` (pnk-crates, GPL-3.0-only),
 siguiendo `audit/kits-packer.md` §2: Rust puro a `aarch64-apple-ios`, capa
-C ABI en vez de JNI, mismos JSON que `PnkNative`. Autorización expresa de
+C ABI en vez de JNI, JSON de `PnkNative` salvo las desviaciones declaradas abajo. Autorización expresa de
 Sebastián a copiar el código upstream (2026-12-27).
 
 Reglas del original intactas: un kit es **solo datos, nunca código** (un
@@ -31,8 +31,8 @@ engine/kits/
     Cargo.toml              staticlib+rlib, libpeanuts_kits.a
     src/lib.rs              lógica del original sin JNI + FEATURES iOS
     src/ffi.rs              la C ABI pnk_* (nuevo)
-    src/trust.rs            copiado tal cual del original
-    src/oldkit.rs           copiado tal cual del original
+    src/trust.rs            del original + endurecimiento iOS declarado abajo
+    src/oldkit.rs           del original + denylist zero-game-data declarada abajo
     src/feed.rs             copiado tal cual del original
     examples/pnk_ops_json.rs  el del original, crate renombrado
   CI.md                     pasos exactos para CI/proyecto (no tocados)
@@ -43,6 +43,10 @@ ios/PeanutsIOS/KitsPnk.swift  puente Swift veraz (ver abajo)
   `pnk_version`, `pnk_caracteristicas`, `pnk_verificar` (probe),
   `pnk_instalar`, `pnk_compilar_perfil`, `pnk_diferencia`,
   `pnk_desde_carpeta`, `pnk_fijar_confianza`, `pnk_verificar_feed`,
+  `pnk_verificar_feed_con_confianza` (candidata sin activar,
+  r108-08.11), `pnk_tomar_cerrojo_confianza` /
+  `pnk_soltar_cerrojo_confianza` (cerrojo de transacción que
+  también excluye al packer por ctypes, r108-08.12),
   `pnk_gpu_metal`, `pnk_liberar`. JSON UTF-8 propio del llamante, liberado
   con `pnk_liberar`; NULL es error JSON, un pánico responde
   `{"ok":false,"code":"panic",…}` y nunca cruza la frontera.
@@ -57,7 +61,36 @@ ios/PeanutsIOS/KitsPnk.swift  puente Swift veraz (ver abajo)
   Android solo salía sin confianza cargada y Java leía el hueco como «no
   falta nada»); (2) `pnk_instalar` rechaza un kit con `missing` aunque el
   jugador acepte sus datos; (3) `pnk_gpu_metal` nombra Apple/Metal en vez
-  de Adreno/Turnip.
+  de Adreno/Turnip; (4) las FEATURES `gfx.metal`/`companion.panel` son
+  nombres nuevos que ningún kit publicado pide todavía y los del original
+  (`gfx.vulkan`, `driver.turnip`, `gfx.lsfg`, `companion.second-screen`)
+  salen en `missing`: Metal y el panel son lo que iOS obliga, pero el
+  catálogo de features de peanuts-kits aún no registra los nombres iOS
+  (hueco 6; decisión de Sebastián pendiente, no se finge equivalencia);
+  (5) `trust.rs` no es copia tal cual: topes (64 raíces, 10 000
+  revocaciones/delegaciones, 1 000 de scope), rotación de raíz solo con
+  la app, memoria de la confianza tras limpiarla y reloj fuera de
+  [2026, 2100) como centinela que deja todo kit en tier 2. Es
+  endurecimiento fail-closed, no obligación de iOS: queda declarado y
+  pendiente de decisión de Sebastián, no se revierte en silencio;
+  (6) el feed solo lo firman raíces no revocadas y delegaciones
+  `official_catalog`/`trusted_ci` sin scope, y una clave pública
+  explícita solo vale si ya es de confianza activa (pasarla a mano no
+  resucita revocadas); la app Swift siempre pasa clave vacía;
+  (7) la conversión oldkit rechaza por denylist amplia
+  (código/datos del juego y también media/documentos/config) y el
+  `kit.toml` generado fija `min_app`/`core_api`/`profile_schema`/
+  `shader_chain` y solo `runtime_tuning`, sin autores/licencia/fecha;
+  lo que descarta ahora se nombra en el campo `descartados` de la
+  respuesta y la app lo enseña al importar. Invertir la denylist a
+  allowlist es decisión de Sebastián (residual r100);
+  (8) los errores JSON que salen a Swift van saneados y truncados a
+  2048 bytes (sin rutas ni hex/base64 largos del jugador), hay códigos
+  que el original no emite (`no_enlazado`, `argumento_invalido`,
+  `respuesta_enorme`, `sin_respuesta`, `panic`), `pnk_caracteristicas`
+  es una operación extra sin equivalente JNI y la versión del workspace
+  es `0.1.0`, no la de la app 0.2.3-1: es la versión de esta librería
+  iOS y así se enseña, no se finge la del original.
 - **Puente Swift** (`KitsPnk.swift`): busca los símbolos con `dlsym`, así
   la app compila hoy sin la `.a` y cada llamada responde
   `{"ok":false,"code":"no_enlazado",…}` en español sin fingir; cuando CI

@@ -10,6 +10,10 @@
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>   /* r140 (04-5): strlen del recorte */
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r194 (04-1): -std=c11 estricto no la declara sin feature macros */
+#endif
 
 #ifndef DM_SWITCH_APP_POOL
 #define DM_SWITCH_APP_POOL UINT64_C(0xCD500000)   // the application pool of a 4 GB Switch (3285 MiB), game.py's app_pool default
@@ -22,7 +26,14 @@ enum { ML_FROM_HOST, ML_FROM_PROFILE, ML_FROM_ENV };
 // platform keeps the profile's pool. *from (may be NULL): which decided
 static inline int map_limit_mode(int profile_on, const char *env, int ios, int *from) {
     int m, f;
-    if (env && (env[0] == '0' || env[0] == '1' || env[0] == '2') && !env[1]) { m = env[0] - '0'; f = ML_FROM_ENV; }
+    /* r140 (04-5): " 0 " de un env.txt no decidia y el limite
+     * quedaba el del host en silencio; recortar. */
+    if (env && strnlen(env, 257) > 256) env = NULL;   /* r196 (04-1): el recorte de cabeza escaneaba un env enorme de espacios antes del strnlen de r194 (como sa_align r195) */
+    if (env) { while (*env == ' ' || *env == '\t' || *env == '\r' || *env == '\n') env++; }   /* r154 (04-4): CRLF inicial de env.txt no decidia */
+    size_t en = env ? strnlen(env, 257) : 0;   /* r194 (04-1): strlen escaneaba un env enorme entero por un 0/1/2 (como sa_align r193); mas de 256 = no puesto */
+    if (en > 256) en = 0;
+    while (en && (env[en - 1] == ' ' || env[en - 1] == '\t' || env[en - 1] == '\r' || env[en - 1] == '\n')) en--;
+    if ((en == 1 || (en == 2 && env[0] == '+')) && env[en - 1] >= '0' && env[en - 1] <= '2') { m = env[en - 1] - '0'; f = ML_FROM_ENV; }   /* r232 (04-3): "+1" no decidia; el resto de lectores numericos acepta el signo (aniso r191, deadzone r228, guest r229) */
     else if (!profile_on) { m = ML_OFF; f = ML_FROM_PROFILE; }
     else { m = ios ? ML_PROFILE : ML_SWITCH; f = ML_FROM_HOST; }
     if (from) *from = f;
@@ -30,7 +41,7 @@ static inline int map_limit_mode(int profile_on, const char *env, int ios, int *
 }
 // The pool the limit counts against (mode ML_OFF: the profile's, which the lift of GetInfo's reported total still uses)
 static inline uint64_t map_limit_pool(int mode, uint64_t app_pool) {
-    return mode != ML_OFF && mode != ML_PROFILE && app_pool < DM_SWITCH_APP_POOL ? DM_SWITCH_APP_POOL : app_pool;   // r79
+    return mode == ML_SWITCH && app_pool < DM_SWITCH_APP_POOL ? DM_SWITCH_APP_POOL : app_pool;   // r79; r192 (04-10): un mode corrupto (99) contaba como ML_SWITCH y subia el limite
 }
 // The total GetInfo reports after a memory read (hle_svc.c GetInfo TotalMemorySize): rt the total reported so far, used the used memory this read reports, margin
 // REP_LIFT_MARGIN (64 MiB), app_pool the profile's, limit_pool the limit's (map_limit_pool). A reported total below the profile's pool (DM_APP_POOL_MB)

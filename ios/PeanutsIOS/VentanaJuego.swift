@@ -1,4 +1,6 @@
+import Combine // r216 (01-5): receive(on:) de los onReceive de abajo
 import Darwin
+import Foundation // r134 (06-10): FileManager/Date/JSONDecoder/Data abajo, no via SwiftUI/UIKit
 import Metal
 import SwiftUI
 import UIKit
@@ -71,17 +73,23 @@ enum RutasJuego {
     /// escritura, porque el archivo nuevo no la hereda.
     /// Sin seguir enlaces: marcar a través de uno
     /// excluiría de la copia la carpeta apuntada.
-    static func excluirDeCopia(_ url: URL) {
-        guard FileManager.default.fileExists(atPath: url.path),
-              !PartidasJuegoView.esEnlace(url),
+    /// Devuelve si la ruta existia (r192, 06-8): quien
+    /// crea la carpeta despues solo repite la exclusion
+    /// si no existia en esta primera pasada.
+    @discardableResult
+    static func excluirDeCopia(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path)
+        else { return false }
+        guard !PartidasJuegoView.esEnlace(url),
               (try? url.resourceValues(
                   forKeys: [.isExcludedFromBackupKey]))?
                   .isExcludedFromBackup != true
-        else { return }
+        else { return true }
         var valores = URLResourceValues()
         valores.isExcludedFromBackup = true
         var mutable = url
         try? mutable.setResourceValues(valores)
+        return true
     }
 
     static func pack(titleID: String) -> URL? {
@@ -113,8 +121,15 @@ enum RutasJuego {
         guard let usuarioID else { return raiz }
         let uid = usuarioID.replacingOccurrences(of: "-", with: "")
             .lowercased()
-        guard uid.count == 32, uid.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-              uid != String(repeating: "0", count: 32) else { return nil }
+        guard uid.count == 32, uid.allSatisfy({ $0.isASCII && $0.isHexDigit })
+        else { return nil }
+        // r198 (01-7): el uid todo ceros es el invalido de
+        // nn::account (coop_ldn.c parse_uid lo rechaza) y
+        // uidHex ya no lo emite en DM_USERS; devolver nil
+        // aqui bloqueaba el arranque entero con el motivo
+        // de la carpeta de partidas. Sin usuario valido se
+        // juega con la partida base, como sin usuario.
+        if uid == String(repeating: "0", count: 32) { return raiz }
         if uid == LocalRed.primerUID { return raiz }
         return URL(fileURLWithPath: raiz.path + "_user_" + uid,
                    isDirectory: true)
@@ -170,6 +185,413 @@ enum RutasJuego {
         return (try? fm.moveItem(at: apartada, to: objetivo)) != nil
     }
 
+    // Diario de restauración (r102, 06-2): el intercambio
+    // main/+device/ son renombrados secuenciales y si la
+    // app moría entre uno y otro quedaba la partida
+    // mezclada (main nuevo, device viejo) sin que
+    // recuperarApartada lo viera, porque el destino ya
+    // existía. Antes de mover nada se escribe un diario
+    // interno junto a las vivas con los nombres ya
+    // decididos de cada parte (escenificada, destino y
+    // apartada); la recuperación (antes de jugar y antes
+    // de copiar/restaurar) completa el intercambio o lo
+    // revierte según lo que haya en disco, y solo
+    // entonces se juega. Sin textos ni menús nuevos: el
+    // diario vive lo que dura el intercambio.
+    private struct ParteDiarioRestauracion: Codable {
+        var destino: String
+        var nueva: String
+        var vieja: String
+        var habiaDestino: Bool
+    }
+
+    private struct DiarioRestauracion: Codable {
+        var destinoPrincipal: String
+        var marca: String
+        var fase: String
+        var partes: [ParteDiarioRestauracion]
+    }
+
+    static func escribirDiarioRestauracion(
+        destinoPrincipal: URL, marca: URL,
+        partes: [(nueva: URL, destino: URL, vieja: URL,
+                  habiaDestino: Bool)]) throws -> URL {
+        let padre = destinoPrincipal.deletingLastPathComponent()
+        guard partes.allSatisfy({
+            $0.nueva.deletingLastPathComponent().path == padre.path
+                && $0.destino.deletingLastPathComponent().path
+                    == padre.path
+                && $0.vieja.deletingLastPathComponent().path
+                    == padre.path
+        }) else {
+            throw NSError(domain: "Partidas", code: 13, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "las partes de la restauración no comparten "
+                    + "carpeta: no se ha restaurado nada"])
+        }
+        let diario = DiarioRestauracion(
+            destinoPrincipal: destinoPrincipal.lastPathComponent,
+            marca: marca.lastPathComponent,
+            fase: "completando",
+            partes: partes.map {
+                ParteDiarioRestauracion(
+                    destino: $0.destino.lastPathComponent,
+                    nueva: $0.nueva.lastPathComponent,
+                    vieja: $0.vieja.lastPathComponent,
+                    habiaDestino: $0.habiaDestino)
+            })
+        let url = padre.appendingPathComponent(
+            ".restaurar-diario-\(UUID().uuidString)")
+        try JSONEncoder().encode(diario).write(to: url,
+                                               options: .atomic)
+        return url
+    }
+
+    /// Pasa el diario a «revirtiendo» antes de la vuelta
+    /// atrás en proceso: sin esto, morir a mitad de la
+    /// vuelta dejaba un diario «completando» que la
+    /// recuperación acababa de completar hacia delante,
+    /// resucitando la restauración que había fallado.
+    static func marcarDiarioRevirtiendo(_ url: URL) -> Bool {
+        marcarFaseDiario(url, fase: "revirtiendo")
+    }
+
+    private static func marcarFaseDiario(_ url: URL,
+                                         fase: String) -> Bool {
+        guard var diario = leerDiarioRestauracion(url)
+        else { return false }
+        diario.fase = fase
+        guard let datos = try? JSONEncoder().encode(diario)
+        else { return false }
+        return (try? datos.write(to: url, options: .atomic)) != nil
+    }
+
+    private static func esNombreDiario(_ nombre: String) -> Bool {
+        let prefijo = ".restaurar-diario-"
+        return nombre.hasPrefix(prefijo)
+            && UUID(uuidString: String(
+                nombre.dropFirst(prefijo.count))) != nil
+    }
+
+    /// Diario leído y validado: un diario plantado en
+    /// Archivos no puede mandar mover ni borrar carpetas
+    /// que no sean la viva principal, su device/, las
+    /// escenificadas «.restaurar-<uuid>» y las apartadas
+    /// «.antes-<destino>-<uuid>» de esa restauración.
+    private static func leerDiarioRestauracion(
+        _ url: URL) -> DiarioRestauracion? {
+        guard esNombreDiario(url.lastPathComponent),
+              !PartidasJuegoView.esEnlace(url),
+              (try? url.resourceValues(
+                  forKeys: [.isRegularFileKey]))?
+                  .isRegularFile == true,
+              let datos = url.datosSiNoPasaDe(16 << 10),
+              let diario = try? JSONDecoder().decode(
+                  DiarioRestauracion.self, from: datos),
+              ["completando", "revirtiendo", "completado",
+               "revertido"].contains(diario.fase),
+              PartidasJuegoView.componenteSeguro(
+                  diario.destinoPrincipal),
+              diario.marca
+                  == diario.destinoPrincipal + ".migracion-ok",
+              (1...2).contains(diario.partes.count),
+              Set(diario.partes.map(\.destino)).count
+                  == diario.partes.count,
+              // Ni la escenificada ni la apartada se
+              // comparten entre partes (r103, 06-3): con
+              // la misma .restaurar-<uuid> para main/ y
+              // device/, completar movía una, la otra
+              // fallaba y el siguiente intento podía dar
+              // por buena una partida mezclada. El
+              // escritor real genera UUID distintos.
+              Set(diario.partes.map(\.nueva)).count
+                  == diario.partes.count,
+              Set(diario.partes.map(\.vieja)).count
+                  == diario.partes.count
+        else { return nil }
+        let principal = diario.destinoPrincipal
+        let titulo: String
+        if let rango = principal.range(of: "_user_") {
+            let sufijo = principal[rango.upperBound...]
+            guard sufijo.count == 32,
+                  sufijo.allSatisfy({
+                      $0.isASCII && $0.isHexDigit
+                  }) else { return nil }
+            titulo = String(principal[..<rango.lowerBound])
+        } else {
+            titulo = principal
+        }
+        guard PartidasJuegoView.componenteSeguro(titulo)
+        else { return nil }
+        for parte in diario.partes {
+            let prefijoNueva = ".restaurar-"
+            let prefijoVieja = ".antes-\(parte.destino)-"
+            guard parte.destino == principal
+                    || parte.destino == titulo + "_device",
+                  parte.nueva.hasPrefix(prefijoNueva),
+                  UUID(uuidString: String(
+                      parte.nueva.dropFirst(
+                          prefijoNueva.count))) != nil,
+                  parte.vieja.hasPrefix(prefijoVieja),
+                  UUID(uuidString: String(
+                      parte.vieja.dropFirst(
+                          prefijoVieja.count))) != nil
+            else { return nil }
+        }
+        return diario
+    }
+
+    /// 1 carpeta de verdad, 0 ausente, -1 otra cosa
+    /// (archivo, enlace —también roto— o especial).
+    private static func estadoCarpetaDiario(_ url: URL) -> Int {
+        if PartidasJuegoView.esEnlace(url) { return -1 }
+        var esCarpeta: ObjCBool = false
+        guard FileManager.default.fileExists(
+                  atPath: url.path, isDirectory: &esCarpeta)
+        else { return 0 }
+        return esCarpeta.boolValue ? 1 : -1
+    }
+
+    /// Completa o revierte cada restauración cortada que
+    /// haya en `padre` (saves/). Falso si alguna no se
+    /// pudo dejar entera: quien llama no juega ni copia
+    /// encima de una partida mezclada, y el diario se
+    /// queda para reintentarlo.
+    /// `destinoPrincipal`: la viva de este título y
+    /// usuario. Solo un diario suyo bloquea (r103,
+    /// 06-3): antes un diario inválido de otro juego
+    /// impedía jugar, copiar y restaurar en todos
+    /// hasta quitarlo en Archivos. Los demás se
+    /// intentan completar/revertir igual si son
+    /// válidos, pero su fallo no bloquea a este juego;
+    /// un diario que ni se puede leer no dice de quién
+    /// es y tampoco bloquea a quien no es su dueño
+    /// conocido. Sin destinoPrincipal, todo diario
+    /// bloquea, como antes.
+    static func recuperarDiariosRestauracion(
+        en padre: URL,
+        destinoPrincipal: String? = nil) -> Bool {
+        let fm = FileManager.default
+        guard !PartidasJuegoView.esEnlace(padre) else {
+            return false
+        }
+        if !fm.fileExists(atPath: padre.path) { return true }
+        guard let listado = hijosSuperficiales(
+                  padre, maximo: 100_000),
+              !listado.truncado else { return false }
+        var bien = true
+        for hijo in listado.hijos
+        where esNombreDiario(hijo.lastPathComponent) {
+            // Por claveAPFS, como el resto del frente
+            // (r104, 06-4): la viva renombrada en
+            // Archivos solo en caja o forma Unicode
+            // («<title>_USER_<uid>», uid en mayúsculas)
+            // es la misma carpeta en APFS, pero su
+            // diario cortado ya no casaba por cadena
+            // exacta y, si recuperarlo fallaba, se
+            // jugaba/copiaba encima de la mezcla que
+            // el diario existía para impedir.
+            let esSuyo = destinoPrincipal == nil
+                || leerDiarioRestauracion(hijo).map {
+                    ModKits.claveAPFS($0.destinoPrincipal)
+                        == ModKits.claveAPFS(
+                            destinoPrincipal ?? "")
+                } ?? false
+            if !recuperarDiarioRestauracion(hijo, en: padre),
+               esSuyo {
+                bien = false
+            }
+        }
+        return bien
+    }
+
+    private static func recuperarDiarioRestauracion(
+        _ url: URL, en padre: URL) -> Bool {
+        let fm = FileManager.default
+        guard let diario = leerDiarioRestauracion(url)
+        else { return false }
+        if diario.fase == "completado"
+            || diario.fase == "revertido" {
+            return (try? fm.removeItem(at: url)) != nil
+        }
+        // Estado de cada parte según el disco: el diario
+        // se escribió antes de mover nada, así que cada
+        // combinación dice en qué punto murió la app.
+        enum Estado {
+            case inicial, apartada, entrada, limpia, rota,
+                 ambigua
+        }
+        var estados: [Estado] = []
+        for parte in diario.partes {
+            let d = estadoCarpetaDiario(
+                padre.appendingPathComponent(parte.destino))
+            let n = estadoCarpetaDiario(
+                padre.appendingPathComponent(parte.nueva))
+            let v = estadoCarpetaDiario(
+                padre.appendingPathComponent(parte.vieja))
+            let habia = parte.habiaDestino
+            let estado: Estado
+            if d < 0 || v < 0 {
+                estado = .ambigua
+            } else if n == 1, v == 0, d == (habia ? 1 : 0) {
+                estado = .inicial
+            } else if n == 1, v == 1, d == 0, habia {
+                estado = .apartada
+            } else if n == 0, d == 1, v == (habia ? 1 : 0) {
+                estado = .entrada
+            } else if n == 0, d == 1, v == 0, habia {
+                estado = .limpia
+            } else if n != 1, d == 0 {
+                // La escenificada se perdió o no es carpeta
+                // y lo nuevo no entró: se revierte.
+                estado = .rota
+            } else if n < 0, d == 1, v == 0, habia {
+                estado = .rota
+            } else {
+                estado = .ambigua
+            }
+            estados.append(estado)
+        }
+        guard !estados.contains(.ambigua) else { return false }
+        let revertir = diario.fase == "revirtiendo"
+            || estados.contains(.rota)
+        do {
+            if revertir {
+                // Con la apartada ya borrada no hay vuelta
+                // atrás posible: no se finge revertido.
+                // r195 (01-1): en fase «revirtiendo» una parte
+                // .limpia es la ya revertida (la app murió tras
+                // completar la vuelta atrás, antes de borrar el
+                // diario): bloquearla dejaba el juego sin abrir
+                // para siempre. Solo bloquea si se revierte por
+                // una parte .rota en plena compleción, donde
+                // .limpia sí es mezcla sin vuelta atrás.
+                guard diario.fase == "revirtiendo"
+                    || !estados.contains(.limpia) else {
+                    return false
+                }
+                for (parte, estado) in zip(diario.partes,
+                                           estados) {
+                    let destino = padre.appendingPathComponent(
+                        parte.destino)
+                    let nueva = padre.appendingPathComponent(
+                        parte.nueva)
+                    let vieja = padre.appendingPathComponent(
+                        parte.vieja)
+                    switch estado {
+                    case .entrada:
+                        try fm.removeItem(at: destino)
+                        if parte.habiaDestino {
+                            try fm.moveItem(at: vieja,
+                                            to: destino)
+                        }
+                    case .apartada:
+                        try fm.moveItem(at: vieja, to: destino)
+                        // r217 (01-2): con try? el diario se
+                        // marcaba revertido y se borraba aunque
+                        // la escenificada .restaurar-<uuid>
+                        // quedara huerfana para siempre (una
+                        // copia entera de la partida). Como en
+                        // .inicial/.rota, si no se borra la
+                        // recuperacion devuelve falso y el
+                        // diario queda para reintentar.
+                        try fm.removeItem(at: nueva)
+                    case .inicial, .rota:
+                        if estadoCarpetaDiario(destino) == 0,
+                           estadoCarpetaDiario(vieja) == 1 {
+                            try fm.moveItem(at: vieja,
+                                            to: destino)
+                        }
+                        if fm.fileExists(atPath: nueva.path)
+                            || PartidasJuegoView.esEnlace(nueva) {
+                            try fm.removeItem(at: nueva)
+                        }
+                    case .limpia:
+                        break  // r195 (01-1): ya revertida
+                    case .ambigua:
+                        return false
+                    }
+                }
+                _ = marcarFaseDiario(url, fase: "revertido")
+            } else {
+                for (parte, estado) in zip(diario.partes,
+                                           estados) {
+                    let destino = padre.appendingPathComponent(
+                        parte.destino)
+                    let nueva = padre.appendingPathComponent(
+                        parte.nueva)
+                    let vieja = padre.appendingPathComponent(
+                        parte.vieja)
+                    if estado == .inicial
+                        || estado == .apartada {
+                        if estadoCarpetaDiario(destino) == 1 {
+                            try fm.moveItem(at: destino,
+                                            to: vieja)
+                        }
+                        try fm.moveItem(at: nueva, to: destino)
+                    }
+                }
+                // La marca, como en la restauración: sin
+                // ella prepararSaves mezclaría la raíz
+                // antigua con lo restaurado.
+                let marca = padre.appendingPathComponent(
+                    diario.marca)
+                if fm.fileExists(atPath: marca.path)
+                    || PartidasJuegoView.esEnlace(marca) {
+                    guard !PartidasJuegoView.esEnlace(marca),
+                          (try? marca.resourceValues(
+                              forKeys: [.isRegularFileKey]))?
+                              .isRegularFile == true
+                    else { return false }
+                } else {
+                    try Data().write(to: marca, options: .atomic)
+                }
+                // r242 (06-1): completar una restauración
+                // cortada también supersede el pull de nube
+                // pendiente (r241, 06-10, solo en la vía en
+                // proceso): morir entre el intercambio y
+                // retirar <DM_SAVE>.sync-pull dejaba el
+                // marcador, la recuperación completaba lo
+                // restaurado y el próximo mount bajaba la
+                // nube entera encima. Solo la raíz que
+                // sincroniza (principal sin sufijo de
+                // usuario); una carpeta con ese nombre no
+                // se borra recursiva, como allí. Si el
+                // marcador archivo/enlace no se deja
+                // retirar, el diario se queda y la
+                // recuperación reintenta antes de jugar.
+                if diario.destinoPrincipal
+                    .range(of: "_user_") == nil {
+                    let marcadorPull = padre
+                        .appendingPathComponent(
+                            diario.destinoPrincipal
+                                + ".sync-pull")
+                    let valoresMarcador = try?
+                        marcadorPull.resourceValues(
+                            forKeys: [.isRegularFileKey,
+                                      .isSymbolicLinkKey])
+                    if valoresMarcador?.isRegularFile == true
+                        || valoresMarcador?
+                            .isSymbolicLink == true {
+                        try fm.removeItem(at: marcadorPull)
+                    }
+                }
+                for parte in diario.partes {
+                    let vieja = padre.appendingPathComponent(
+                        parte.vieja)
+                    if fm.fileExists(atPath: vieja.path) {
+                        try fm.removeItem(at: vieja)
+                    }
+                }
+                _ = marcarFaseDiario(url, fase: "completado")
+            }
+            try fm.removeItem(at: url)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Crea la carpeta de partidas del usuario y, solo para el
     /// primer usuario, migra por COPIA lo
     /// que hubiera en la carpeta antigua `saves/<titleID>/` (antes de
@@ -212,7 +634,15 @@ enum RutasJuego {
         } catch { return nil }
         let dispositivo = URL(fileURLWithPath: antigua.path + "_device",
                                isDirectory: true)
-        guard recuperarApartada(destino), recuperarApartada(dispositivo)
+        // Primero el diario de una restauración cortada
+        // (r102, 06-2): completar o revertir el
+        // intercambio main/+device/ antes de crear la
+        // carpeta o migrar encima de una partida mezclada.
+        guard recuperarDiariosRestauracion(
+                  en: padre,
+                  destinoPrincipal: destino.lastPathComponent),
+              recuperarApartada(destino),
+              recuperarApartada(dispositivo)
         else { return nil }
         try? fm.createDirectory(at: destino, withIntermediateDirectories: true)
         // La carpeta tiene que existir de verdad y ser
@@ -228,6 +658,41 @@ enum RutasJuego {
                   forKeys: [.isSymbolicLinkKey]))?
                   .isSymbolicLink != true
         else { return nil }
+        // r246 (06-1): morir copiando un hijo de la
+        // migración dejaba su «.parcial-<uuid>» dentro
+        // de la viva (el catch que lo retira no corre
+        // si el proceso muere): el reintento completaba
+        // y sellaba la marca con el parcial dentro, y
+        // el motor lo clonaba/comprometía y la nube lo
+        // empaquetaba como parte de la partida para
+        // siempre. Se barre el patrón exacto antes de
+        // jugar, protegiendo un hijo con ese nombre
+        // que venga de la carpeta antigua (ese sí se
+        // migró de verdad); con un listado truncado no
+        // se sabe qué proteger y no se barre.
+        if antigua.path != destino.path,
+           let listadoDestino = hijosSuperficiales(
+               destino, maximo: 100_000),
+           !listadoDestino.truncado {
+            let listadoAntigua = hijosSuperficiales(
+                antigua, maximo: 100_000)
+            if listadoAntigua?.truncado != true {
+                let protegidos = Set(
+                    (listadoAntigua?.hijos ?? []).map(
+                        \.lastPathComponent))
+                for hijo in listadoDestino.hijos {
+                    let nombre = hijo.lastPathComponent
+                    guard nombre.hasPrefix(".parcial-"),
+                          UUID(uuidString: String(
+                              nombre.dropFirst(9))) != nil,
+                          !protegidos.contains(nombre)
+                    else { continue }
+                    guard (try? fm.removeItem(
+                        at: hijo)) != nil
+                    else { return nil }
+                }
+            }
+        }
         // Igual que carpetaVivaExistente en Partidas: la partida
         // anterior a las cuentas solo pertenece al primer usuario.
         guard let usuarioID, antigua.path != destino.path
@@ -400,6 +865,18 @@ enum RutasJuego {
                 if PartidasJuegoView.esEnlace(hijo) {
                     return -1
                 }
+                // r199 (01-10): un FIFO/socket/dispositivo
+                // dentro del pack pasaba por exportable y
+                // compartirlo entero se colgaba leyendolo;
+                // el constructor solo deja archivos y
+                // carpetas de verdad.
+                let valoresHijo = try? hijo.resourceValues(
+                    forKeys: [.isRegularFileKey,
+                              .isDirectoryKey])
+                if valoresHijo?.isRegularFile != true
+                    && valoresHijo?.isDirectory != true {
+                    return -1
+                }
                 return 1
             }
             if veredicto == 0 { break }
@@ -440,7 +917,22 @@ enum RutasJuego {
                     + "de verdad.")
                 continue
             }
-            try? fm.createDirectory(at: destino, withIntermediateDirectories: true)
+            // r194 (01-9): createDirectory con try? en silencio:
+            // sin hijos que mover no habia aviso y la carpeta no
+            // aparecia en Archivos. Avisar si no queda carpeta.
+            do {
+                try fm.createDirectory(at: destino,
+                                       withIntermediateDirectories: true)
+            } catch {
+                var esCarpeta: ObjCBool = false
+                if !(fm.fileExists(atPath: destino.path,
+                                   isDirectory: &esCarpeta)
+                     && esCarpeta.boolValue), avisos.count < 50 {
+                    avisos.append(
+                        "No se pudo crear \(nombre)/ en Archivos: "
+                        + motivoErrorArchivo(error))
+                }
+            }
             guard let base else { continue }
             let origen = base.appendingPathComponent(nombre, isDirectory: true)
             // El origen interno enlazado (o su padre): el
@@ -483,7 +975,21 @@ enum RutasJuego {
             }
         }
         let leeme = visible.appendingPathComponent("LEEME.txt")
-        if !fm.fileExists(atPath: leeme.path) {
+        // r195 (01-2): un LEEME.txt que es carpeta o enlace se
+        // saltaba en silencio y en Archivos no había LEEME que
+        // leer ni aviso de por qué.
+        if fm.fileExists(atPath: leeme.path),
+           PartidasJuegoView.esEnlace(leeme)
+            || (try? leeme.resourceValues(
+                forKeys: [.isRegularFileKey]))?
+                .isRegularFile != true {
+            if avisos.count < 50 {
+                avisos.append(
+                    "LEEME.txt en Archivos no es un archivo: "
+                    + "no se ha escrito el LEEME. Quita la "
+                    + "carpeta o el enlace con ese nombre.")
+            }
+        } else if !fm.fileExists(atPath: leeme.path) {
             let texto = """
             Peanuts Native — tus archivos
 
@@ -497,7 +1003,17 @@ enum RutasJuego {
             Todo esto es tuyo y vive en la carpeta de documentos de la app,
             visible en Archivos. Nada sale del iPhone.
             """
-            try? Data(texto.utf8).write(to: leeme, options: .atomic)
+            // r194 (01-9): el LEEME tampoco se escribia en
+            // silencio si la escritura fallaba.
+            do {
+                try Data(texto.utf8).write(to: leeme, options: .atomic)
+            } catch {
+                if avisos.count < 50 {
+                    avisos.append(
+                        "No se pudo escribir LEEME.txt en Archivos: "
+                        + motivoErrorArchivo(error))
+                }
+            }
         }
         return avisos
     }
@@ -554,17 +1070,48 @@ enum RutasJuego {
            let construido = juego.archivos.first(where: { $0.tipo == .construido }) {
             let ruta = carpetaJuegos
                 .appendingPathComponent(construido.rutaRelativa).path
-            if FileManager.default.fileExists(atPath: ruta) {
+            // r197 (01-6): bastaba que existiera: una carpeta
+            // «juego.nup» o un .nup vacio se servia como RomFS
+            // construido y el host fallaba al montar en vez de
+            // caer a la carpeta volcada/candidatas.
+            let valoresConstruido = try? URL(fileURLWithPath: ruta)
+                .resourceValues(forKeys: [.isRegularFileKey,
+                                          .fileSizeKey])
+            if valoresConstruido?.isRegularFile == true,
+               (valoresConstruido?.fileSize ?? 0) > 0 {
                 if ruta.lowercased().hasSuffix(".nup") {
                     // La versión del pack manda: construido con la
                     // actualización, su RomFS es update/<versión>,
                     // no el del base (Pack.romfsSelector).
-                    let version = (packReal
+                    // r193 (01-5): Int() de una versión de dígitos
+                    // enormes daba nil -> 0 y se montaba el base en
+                    // silencio; la forma update/<versión> lleva el
+                    // número tal cual (sin ceros a la izquierda,
+                    // como el %u que crea la carpeta).
+                    let versionCruda = packReal
                         ? filaPackTSV(pack: pack, clave: "version")
-                        : nil)
-                        .flatMap { Int($0) } ?? 0
-                    return ruta + (version > 0
-                        ? ":update/\(version)/romfs" : ":base/romfs")
+                        : nil
+                    let version = versionCruda.flatMap { texto -> String? in
+                        guard !texto.isEmpty,
+                              texto.allSatisfy({ $0.isASCII && $0.isNumber })
+                        else { return nil }
+                        let sinCeros = texto.drop(while: { $0 == "0" })
+                        // r199 (01-4): una version pasada de
+                        // u32 se emitia tal cual en
+                        // update/<version>/romfs y el host la
+                        // rechazaba al montar (nup_image.h,
+                        // como el selector de r198 (01-2) ya
+                        // acota); sin version valida, base.
+                        guard !sinCeros.isEmpty,
+                              sinCeros.count <= 10,
+                              (UInt64(sinCeros) ?? .max)
+                                  <= 4294967295
+                        else { return nil }
+                        return String(sinCeros)
+                    }
+                    return ruta + (version.map {
+                        ":update/\($0)/romfs"
+                    } ?? ":base/romfs")
                 }
                 return ruta
             }
@@ -574,24 +1121,60 @@ enum RutasJuego {
             let carpeta = carpetaJuegos
                 .appendingPathComponent(volcada.rutaRelativa)
                 .appendingPathComponent("romfs", isDirectory: true)
-            if FileManager.default.fileExists(atPath: carpeta.path) {
+            // r197 (01-6): un archivo llamado «romfs» en el
+            // volcado se servia como carpeta RomFS (gemelo de
+            // las candidatas de r196 (01-4), que si exigen
+            // carpeta); la carpeta de juegos es del usuario y
+            // un enlace suyo sigue valiendo.
+            var esCarpetaVolcada: ObjCBool = false
+            if FileManager.default.fileExists(
+                    atPath: carpeta.path,
+                    isDirectory: &esCarpetaVolcada),
+               esCarpetaVolcada.boolValue {
                 return carpeta.path
             }
         }
         var candidatas = packReal
             ? [pack.appendingPathComponent("romfs", isDirectory: true)]
             : []
-        if let base {
+        // r198 (01-8): solo se miraba el enlace de la carpeta
+        // romfs final; con trabajo/ o trabajo/<title ID> como
+        // enlace, una romfs/ real a traves de el servia el
+        // RomFS de otra carpeta (gemelo de r197 (01-10) en
+        // las fuentes de firmware).
+        // r199 (01-7): la propia base (peanuts/) enlazada
+        // escapaba a la guarda de ancestros de r198 (01-8):
+        // trabajo/ real a traves de ella servia el RomFS de
+        // otra carpeta. Gemelos en manifiestoDirecto,
+        // montarAOC y fuenteFirmware.
+        if let base,
+           !PartidasJuegoView.esEnlace(base),
+           !PartidasJuegoView.esEnlace(
+               base.appendingPathComponent("trabajo")),
+           !PartidasJuegoView.esEnlace(
+               base.appendingPathComponent("trabajo/\(titleID)")) {
             let trabajo = base.appendingPathComponent(
                 "trabajo/\(titleID)", isDirectory: true)
-            candidatas.append(trabajo.appendingPathComponent(
-                "importado/romfs", isDirectory: true))
+            if !PartidasJuegoView.esEnlace(
+                trabajo.appendingPathComponent("importado")) {
+                candidatas.append(trabajo.appendingPathComponent(
+                    "importado/romfs", isDirectory: true))
+            }
             candidatas.append(trabajo.appendingPathComponent(
                 "romfs", isDirectory: true))
         }
-        for carpeta in candidatas
-        where FileManager.default.fileExists(atPath: carpeta.path) {
-            return carpeta.path
+        for carpeta in candidatas {
+            // r196 (01-4): la carpeta romfs/ del pack o del
+            // trabajo como enlace (o archivo) se servia tal
+            // cual: el RomFS salia de otra carpeta, contra la
+            // guarda de enlaces del resto del pack.
+            var esCarpeta: ObjCBool = false
+            if !PartidasJuegoView.esEnlace(carpeta),
+               FileManager.default.fileExists(
+                   atPath: carpeta.path, isDirectory: &esCarpeta),
+               esCarpeta.boolValue {
+                return carpeta.path
+            }
         }
         return nil
     }
@@ -612,6 +1195,12 @@ enum RutasJuego {
                   pack.appendingPathComponent("pack.tsv")),
               let datos = pack.appendingPathComponent("pack.tsv")
                 .datosSiNoPasaDe(1 << 20),
+              // r203 (01-10): un NUL en pack.tsv lo rechaza
+              // entero el host (leer_pack_tsv, memchr) y el
+              // arranque dice pack danado; aqui las filas
+              // se leian igual y la pagina/overlays daban
+              // por bueno un pack que no arranca.
+              !datos.contains(0),
               let texto = String(data: datos, encoding: .utf8)
         else { return [] }
         var valores: [String] = []
@@ -637,9 +1226,17 @@ enum RutasJuego {
                    .lowercased() == clave {
                 valores.append(
                     ModKits.recortarJava(String(campos[1])))
-            } else if limpia.lowercased().hasPrefix(clave + "=") {
+            } else if let igual = limpia.firstIndex(of: "="),
+                      // r201 (01-1): el host (leer_pack_tsv)
+                      // recorta clave y valor tambien en la
+                      // rama clave=valor: «romfs = /ruta» o
+                      // « romfs=/ruta» casaba alli y aqui no,
+                      // y la fila se perdia en silencio.
+                      ModKits.recortarJava(
+                          String(limpia[..<igual]))
+                          .lowercased() == clave {
                 valores.append(ModKits.recortarJava(
-                    String(limpia.dropFirst(clave.count + 1))))
+                    String(limpia[limpia.index(after: igual)...])))
             }
         }
         return valores
@@ -738,11 +1335,29 @@ enum RutasJuego {
             if vigente { return valor }
         }
         var resultado = OverlaysPack()
+        // r200 (01-5): la revalidacion de la cache solo
+        // comprueba lo que la cache afirma que existe; una
+        // escena/UI declarada cuya carpeta aun no estaba
+        // (construccion a medias, carpeta restaurada en
+        // Archivos) quedaba fuera para siempre sin tocar
+        // pack.tsv, aunque la carpeta apareciera despues.
+        // Si algo declarado no resolvio, no se cachea: la
+        // pagina relee y la carpeta nueva entra sola. La
+        // variante ya se revalida por su lista/main.
+        var incompleto = false
         func nombreValido(_ nombre: String) -> Bool {
-            !nombre.isEmpty && nombre.count <= 64
-                && nombre.allSatisfy {
-                    $0.isLetter || $0.isNumber
-                        || $0 == "_" || $0 == "-"
+            // r197 (01-7): isLetter/isNumber aceptan Unicode
+            // («variante-ñ», digitos arabes) y count cuenta
+            // grafemas, contra el alfabeto ASCII de 64 bytes
+            // que el catalogo exige a las variantes
+            // (Modelos.swift): una fila asi nunca casa con la
+            // eleccion y su carpeta se servia igual.
+            !nombre.isEmpty && nombre.utf8.count <= 64
+                && nombre.utf8.allSatisfy {
+                    (65...90).contains($0)
+                        || (97...122).contains($0)
+                        || (48...57).contains($0)
+                        || $0 == 95 || $0 == 45
                 }
         }
         // Carpeta del overlay dentro del pack, como
@@ -788,9 +1403,19 @@ enum RutasJuego {
             // Pack.scenes del original, también si su
             // carpeta no está: conservar la anterior
             // aplicaba un overlay que allí no se aplica.
-            resultado.escenas.removeAll { $0.nombre == campos[0] }
+            // r197 (01-7): «Foo»/«foo» son la misma carpeta
+            // en APFS y el catalogo las trata como gemelas;
+            // aqui quedaban las dos y la eleccion cogia la
+            // primera, no la ultima fila.
+            resultado.escenas.removeAll {
+                minusculasASCII($0.nombre)
+                    == minusculasASCII(campos[0])
+            }
             if let carpeta = carpetaValida(campos[1]) {
                 resultado.escenas.append((campos[0], carpeta))
+            } else if !ModKits.recortarJava(campos[1]).isEmpty,
+                      ModKits.recortarJava(campos[1]) != "-" {
+                incompleto = true   // r200 (01-5)
             }
         }
         for fila in filasPackTSV(pack: pack, clave: "variant") {
@@ -807,25 +1432,41 @@ enum RutasJuego {
                 .appendingPathComponent("main.patched.bin")
             // «-» significa que la variante solo cambia el código.
             // Si el pack declara datos, el código los necesita.
+            // r200 (01-9): carpetaValida recorta como Java
+            // (« -» es «-» y no declara datos) pero la lista
+            // comparaba crudo: una variante de solo codigo
+            // con espacios alrededor del guion nunca estaba
+            // lista y no arrancaba.
             let overlay = carpetaValida(campos[1])
-            let lista = (campos[1] == "-" || overlay != nil)
+            let lista = (ModKits.recortarJava(campos[1]) == "-"
+                         || overlay != nil)
                 && !PartidasJuegoView.esEnlace(carpetaVariante)
                 && !PartidasJuegoView.esEnlace(mainVariante)
                 && ((try? mainVariante.resourceValues(
                     forKeys: [.fileSizeKey, .isRegularFileKey]))
                     .map { ($0.fileSize ?? 0) > 0
                         && $0.isRegularFile == true } ?? false)
-            resultado.variantes.removeAll { $0.nombre == campos[0] }
+            resultado.variantes.removeAll {
+                minusculasASCII($0.nombre)
+                    == minusculasASCII(campos[0])
+            }   // r197 (01-7): gemelas por caja, como escenas
             resultado.variantes.append(
                 (campos[0], overlay, lista))
         }
         if let fila = filaPackTSV(pack: pack, clave: "ui_shape") {
             resultado.uiForma = carpetaValida(fila)
+            if resultado.uiForma == nil,
+               !ModKits.recortarJava(fila).isEmpty,
+               ModKits.recortarJava(fila) != "-" {
+                incompleto = true   // r200 (01-5)
+            }
         }
-        cerrojoOverlays.lock()
-        if cacheOverlays.count > 64 { cacheOverlays.removeAll() }
-        cacheOverlays[titleID] = (sello, resultado)
-        cerrojoOverlays.unlock()
+        if !incompleto {
+            cerrojoOverlays.lock()
+            if cacheOverlays.count > 64 { cacheOverlays.removeAll() }
+            cacheOverlays[titleID] = (sello, resultado)
+            cerrojoOverlays.unlock()
+        }
         return resultado
     }
 
@@ -848,7 +1489,13 @@ enum RutasJuego {
           overlay: String?)? {
         func fila(_ nombre: String)
             -> (nombre: String, overlay: String?, lista: Bool)? {
-            overlays.variantes.first(where: { $0.nombre == nombre })
+            // r198 (01-5): tras r197 (01-7) las gemelas por
+            // caja son una fila; la eleccion/manual con otra
+            // caja que la fila («Foo» contra «foo», misma
+            // carpeta en APFS) no casaba y se decia ausente.
+            overlays.variantes.first(where: {
+                minusculasASCII($0.nombre) == minusculasASCII(nombre)
+            })
         }
         if let limiteFps, limiteFps > 0 {
             if let v = catalogo?.variantes.first(where: {
@@ -895,8 +1542,21 @@ enum RutasJuego {
                                      titleID: String,
                                      carpetaJuegos: URL?,
                                      juego: JuegoBiblioteca?) -> String? {
-        let spec = ModKits.recortarJava(valor)
+        var spec = ModKits.recortarJava(valor)
         guard !spec.isEmpty, !spec.utf8.contains(0) else { return nil }
+        // r195 (01-3): pelar «nup:»/«xci:» en bucle, no por
+        // recursión: una fila de pack.tsv con el prefijo
+        // repetido decenas de miles de veces desbordaba la
+        // pila al arrancar.
+        while true {
+            let cabeza = minusculasASCII(
+                String(spec.prefix(4)))
+            guard cabeza == "nup:" || cabeza == "xci:"
+            else { break }
+            spec = ModKits.recortarJava(
+                String(spec.dropFirst(4)))
+            guard !spec.isEmpty else { return nil }
+        }
         let minusculas = minusculasASCII(spec)
         if minusculas.hasPrefix("nsp:") {
             // Cada archivo se rebasa por su nombre contra lo
@@ -913,45 +1573,86 @@ enum RutasJuego {
             }
             return "nsp:" + resueltas.joined(separator: "|")
         }
-        if minusculas.hasPrefix("nup:")
-            || minusculas.hasPrefix("xci:") {
-            // No es una forma que el host monte: tal cual
-            // bloqueaba los demás candidatos y arrancaba
-            // contra una ruta inexistente. Se resuelve el
-            // archivo que nombra, como una ruta guardada.
-            return resolverSpec(String(spec.dropFirst(4)),
-                                pack: pack, titleID: titleID,
-                                carpetaJuegos: carpetaJuegos,
-                                juego: juego)
-        }
-        if let rango = rangoMarcadorASCII(
-            "nsp-direct.tsv:romfs", en: spec) {
-            let rutaManifiesto = String(spec[..<rango.upperBound]
-                .dropLast(":romfs".count))
+        // «nup:»/«xci:» ya pelados arriba (r195 (01-3)): no
+        // es una forma que el host monte; se resuelve el
+        // archivo que nombra, como una ruta guardada.
+        // r196 (01-2): la marca en medio («...:romfsXYZ» o
+        // basura delante rebasada por nombre) montaba el
+        // manifiesto igual; la forma emitida es sufijo exacto.
+        if minusculas.hasSuffix("nsp-direct.tsv:romfs") {
+            let rutaManifiesto = String(
+                spec.dropLast(":romfs".count))
             let manifiesto = leerManifiestoDirecto(
                     ruta: resolverRuta(rutaManifiesto, pack: pack,
                                        titleID: titleID,
                                        carpetaJuegos: carpetaJuegos,
-                                       juego: juego) ?? rutaManifiesto)
+                                       juego: juego) ?? rutaManifiesto,
+                    titleID: titleID)
                 ?? manifiestoDirecto(titleID: titleID)
             guard let manifiesto else { return nil }
             return specDesdeManifiesto(manifiesto, juego: juego,
                                        carpetaJuegos: carpetaJuegos)
         }
-        // «<ruta>:base/romfs» y hermanas: se resuelve la ruta y se
-        // conserva el sufijo de montaje.
-        for marca in [":base/", ":update/", ":addon/", ":aoc/"] {
-            if let rango = rangoMarcadorASCII(marca, en: spec) {
-                let ruta = String(spec[..<rango.lowerBound])
-                let sufijo = String(spec[rango.lowerBound...])
-                if let resuelta = resolverRuta(ruta, pack: pack,
-                                               titleID: titleID,
-                                               carpetaJuegos: carpetaJuegos,
-                                               juego: juego) {
-                    return resuelta + sufijo
-                }
-                return nil
+        // «<ruta>.nup:base/romfs» y hermanas: se resuelve la
+        // ruta y se conserva el sufijo de montaje.
+        // r198 (01-2): bastaba que la marca apareciera en
+        // cualquier sitio y con cualquier cola («:base/basura»,
+        // «:update/abc/romfs», una carpeta «x:base/romfs»): la
+        // spec se devolvia tal cual y el host la rechazaba al
+        // montar en vez de caer al siguiente candidato. La
+        // forma que nup_image.h monta es archivo .nup/.nsp y
+        // selector exacto (base, update/<version>,
+        // addon/<title ID>, aoc/<indice> o
+        // program/<n>/base|update/<version>, con /romfs
+        // opcional); el selector de programa ni se reconocia.
+        if let rango = minusculas.range(
+            of: ":(base|update/[0-9]{1,10}|addon/[0-9a-f]{16}"
+                + "|aoc/[0-9]{1,4}"
+                + "|program/([1-9]|1[0-5])/(base|update/[0-9]{1,10}))"
+                + "(/romfs)?/?\\z",
+            options: .regularExpression) {
+            let ruta = String(spec[..<rango.lowerBound])
+            let sufijo = String(spec[rango.lowerBound...])
+            let selector = minusculas[rango]
+                .dropFirst().split(separator: "/")
+                .map(String.init)
+            let numeroOK = selector.enumerated()
+                .allSatisfy { indice, parte in
+                // Solo la version de update y el indice de
+                // aoc tienen cota: el title ID de addon (16
+                // hex, puede ser todo digitos) y el numero de
+                // programa (ya 1...15 por la forma) no.
+                let esVersion = parte.count > 4
+                    && (selector.first == "update"
+                        || (selector.first == "program"
+                            && indice == 3))
+                let esIndice = selector.first == "aoc"
+                    && indice == 1
+                guard parte.allSatisfy({
+                    $0.isASCII && $0.isNumber
+                }), esVersion || esIndice
+                else { return true }
+                // update/<version> cabe en u32 y aoc/<indice>
+                // en 12 bits, como exige nup_image.h.
+                return (UInt64(parte) ?? .max)
+                    <= (selector.first == "aoc" ? 4095 : 4294967295)
             }
+            // r199 (01-5): la extension se miraba en la
+            // ruta cruda y «JUEGO.NUP:base/romfs» se
+            // rechazaba, aunque sin selector la misma ruta
+            // si se acepta (minuscula.hasSuffix abajo).
+            guard numeroOK,
+                  minusculasASCII(ruta).hasSuffix(".nup")
+                      || minusculasASCII(ruta).hasSuffix(".nsp"),
+                  let resuelta = resolverRuta(
+                      ruta, pack: pack, titleID: titleID,
+                      carpetaJuegos: carpetaJuegos, juego: juego)
+            else { return nil }
+            return resuelta + sufijo
+        }
+        if [":base/", ":update/", ":addon/", ":aoc/", ":program/"]
+            .contains(where: { minusculas.contains($0) }) {
+            return nil
         }
         guard let ruta = resolverRuta(spec, pack: pack, titleID: titleID,
                                       carpetaJuegos: carpetaJuegos,
@@ -975,19 +1676,29 @@ enum RutasJuego {
     private static func rebasarVolcado(_ ruta: String,
                                        juego: JuegoBiblioteca?,
                                        carpetaJuegos: URL?) -> String? {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: ruta) { return ruta }
+        // r198 (01-3): bastaba que existiera: una carpeta
+        // «juego.nsp» o un archivo vacio se servia como base/
+        // actualizacion/DLC y el host fallaba al montar en
+        // vez de rebasar al archivo de verdad o decirlo.
+        func archivoDeVerdad(_ ruta: String) -> Bool {
+            let valores = try? URL(fileURLWithPath: ruta)
+                .resourceValues(forKeys: [.isRegularFileKey,
+                                          .fileSizeKey])
+            return valores?.isRegularFile == true
+                && (valores?.fileSize ?? 0) > 0
+        }
+        if archivoDeVerdad(ruta) { return ruta }
         let nombre = URL(fileURLWithPath: ruta).lastPathComponent
         if let carpetaJuegos, let juego {
             for archivo in juego.archivos where archivo.nombre == nombre {
                 let candidata = carpetaJuegos
                     .appendingPathComponent(archivo.rutaRelativa)
-                if fm.fileExists(atPath: candidata.path) {
+                if archivoDeVerdad(candidata.path) {
                     return candidata.path
                 }
             }
             let suelta = carpetaJuegos.appendingPathComponent(nombre)
-            if fm.fileExists(atPath: suelta.path) { return suelta.path }
+            if archivoDeVerdad(suelta.path) { return suelta.path }
         }
         return nil
     }
@@ -1001,14 +1712,39 @@ enum RutasJuego {
         // al directorio de trabajo incidental del proceso.
         guard !ruta.isEmpty, !ruta.utf8.contains(0),
               !ruta.split(separator: "/").contains("..") else { return nil }
-        if ruta.hasPrefix("/"), fm.fileExists(atPath: ruta) { return ruta }
+        // r198 (01-10): «.» (o «./», «romfs/.») resolvia al
+        // propio pack/trabajo y se montaba entero como RomFS.
+        // Los componentes «.» no nombran nada: fuera, y si no
+        // queda ruta no hay spec que resolver.
+        let componentesRuta = ruta.split(separator: "/")
+            .map(String.init).filter { $0 != "." }
+        guard !componentesRuta.isEmpty else { return nil }
+        let rutaLimpia = (ruta.hasPrefix("/") ? "/" : "")
+            + componentesRuta.joined(separator: "/")
+        // r199 (01-6): bastaba que existiera: un FIFO, un
+        // socket o un archivo vacio nombrado por la spec
+        // se servia como RomFS/manifiesto/DLC y el host
+        // fallaba (o se colgaba abriendo el FIFO) en vez
+        // de caer al siguiente candidato. Carpeta de
+        // verdad o archivo regular no vacio, como ya
+        // exigen rebasarVolcado y archivoEnPack.
+        func esServible(_ ruta: String) -> Bool {
+            let valores = try? URL(fileURLWithPath: ruta)
+                .resourceValues(forKeys: [.isDirectoryKey,
+                                          .isRegularFileKey,
+                                          .fileSizeKey])
+            return valores?.isDirectory == true
+                || (valores?.isRegularFile == true
+                    && (valores?.fileSize ?? 0) > 0)
+        }
+        if rutaLimpia.hasPrefix("/"), esServible(rutaLimpia) { return rutaLimpia }
         var candidatas: [URL] = []
-        if ruta.hasPrefix("/") {
+        if rutaLimpia.hasPrefix("/") {
             // Ruta guardada de otro contenedor (LiveContainer cambia
             // el UUID): se rebasa por el tramo conocido que traiga.
             for marca in ["/packs/\(titleID)/", "/trabajo/\(titleID)/"] {
-                if let rango = ruta.range(of: marca) {
-                    let resto = String(ruta[rango.upperBound...])
+                if let rango = rutaLimpia.range(of: marca) {
+                    let resto = String(rutaLimpia[rango.upperBound...])
                     candidatas.append(pack.appendingPathComponent(resto))
                     if let base {
                         candidatas.append(base.appendingPathComponent(
@@ -1018,7 +1754,7 @@ enum RutasJuego {
                     }
                 }
             }
-            let nombre = URL(fileURLWithPath: ruta).lastPathComponent
+            let nombre = URL(fileURLWithPath: rutaLimpia).lastPathComponent
             candidatas.append(pack.appendingPathComponent(nombre))
             if let base {
                 candidatas.append(base.appendingPathComponent(
@@ -1037,16 +1773,16 @@ enum RutasJuego {
                 }
             }
         } else {
-            candidatas.append(pack.appendingPathComponent(ruta))
+            candidatas.append(pack.appendingPathComponent(rutaLimpia))
             if let base {
                 candidatas.append(base.appendingPathComponent(
-                    "trabajo/\(titleID)/\(ruta)"))
+                    "trabajo/\(titleID)/\(rutaLimpia)"))
                 candidatas.append(base.appendingPathComponent(
-                    "trabajo/\(titleID)/importado/\(ruta)"))
-                candidatas.append(base.appendingPathComponent(ruta))
+                    "trabajo/\(titleID)/importado/\(rutaLimpia)"))
+                candidatas.append(base.appendingPathComponent(rutaLimpia))
             }
             if let carpetaJuegos {
-                candidatas.append(carpetaJuegos.appendingPathComponent(ruta))
+                candidatas.append(carpetaJuegos.appendingPathComponent(rutaLimpia))
                 // Las filas de un volcado en carpeta son relativas
                 // a ESA carpeta (updates/<v>/romfs, dlc/<id>/0/romfs),
                 // no a la raíz de la carpeta de juegos.
@@ -1054,14 +1790,14 @@ enum RutasJuego {
                     for archivo in juego.archivos {
                         candidatas.append(carpetaJuegos
                             .appendingPathComponent(archivo.rutaRelativa)
-                            .appendingPathComponent(ruta))
+                            .appendingPathComponent(rutaLimpia))
                     }
                 }
             }
             // Relativa guardada con su prefijo de carpeta incluido.
             for prefijo in ["packs/\(titleID)/", "trabajo/\(titleID)/",
-                            "importado/"] where ruta.hasPrefix(prefijo) {
-                let resto = String(ruta.dropFirst(prefijo.count))
+                            "importado/"] where rutaLimpia.hasPrefix(prefijo) {
+                let resto = String(rutaLimpia.dropFirst(prefijo.count))
                 candidatas.append(pack.appendingPathComponent(resto))
                 if let base {
                     candidatas.append(base.appendingPathComponent(
@@ -1071,7 +1807,7 @@ enum RutasJuego {
                 }
             }
         }
-        for candidata in candidatas where fm.fileExists(atPath: candidata.path) {
+        for candidata in candidatas where esServible(candidata.path) {
             return candidata.path
         }
         return nil
@@ -1088,7 +1824,8 @@ enum RutasJuego {
         var aoc: [Int: String] = [:]
     }
 
-    private static func leerManifiestoDirecto(ruta: String)
+    private static func leerManifiestoDirecto(ruta: String,
+                                              titleID: String)
         -> ManifiestoDirecto? {
         guard !PartidasJuegoView.esEnlace(
                   URL(fileURLWithPath: ruta)),
@@ -1098,27 +1835,84 @@ enum RutasJuego {
         else { return nil }
         var manifiesto = ManifiestoDirecto()
         var formatoOK = false
+        var formatoVisto = false
+        var actualizacionVista = false
+        // r197 (01-3): la fila title_id que nx_direct.c escribe
+        // se ignoraba: un manifiesto de otro juego dejado en
+        // trabajo/<title ID> (o nombrado por una spec) montaba
+        // su base/actualizacion como las de este juego. Si la
+        // fila viene y no es este title ID, no es su manifiesto.
+        var tituloAjeno = false
+        var tituloVisto = false
+        let baseNumerica = UInt64(titleID, radix: 16)
         for linea in ModKits.lineasFisicas(texto) {
             let campos = linea.split(separator: "\t",
                                      omittingEmptySubsequences: false)
                 .map { String($0).trimmingCharacters(
                     in: CharacterSet(charactersIn: "\r")) }
             guard campos.count >= 2 else { continue }
+            // r193 (01-10): duplicados de format/base/update
+            // ganaba el último, al revés que las filas aoc
+            // (r192: primera válida gana); un base vacío tumbaba
+            // el manifiesto entero aunque otra fila lo trajera.
+            // r194 (01-4): la ruta puede llevar tabuladores; partir
+            // sin maxSplits la truncaba a campos[1] (base/update) o
+            // campos[3] (aoc). Se reconstruye uniendo el resto.
             switch campos[0] {
-            case "format": formatoOK = campos[1] == "1"
+            case "format":
+                if !formatoVisto {
+                    formatoVisto = true
+                    formatoOK = campos[1] == "1"
+                }
+            case "title_id":
+                if !tituloVisto {
+                    tituloVisto = true
+                    tituloAjeno = minusculasASCII(campos[1])
+                        != minusculasASCII(titleID)
+                }
             case "base":
-                guard !campos[1].isEmpty else { return nil }
-                manifiesto.base = campos[1]
+                let ruta = campos[1...].joined(separator: "\t")
+                if manifiesto.base == nil, !ruta.isEmpty {
+                    manifiesto.base = ruta
+                }
             case "update":
-                manifiesto.actualizacion = campos[1].isEmpty ? nil : campos[1]
+                if !actualizacionVista {
+                    actualizacionVista = true
+                    let ruta = campos[1...].joined(separator: "\t")
+                    manifiesto.actualizacion = ruta.isEmpty
+                        ? nil : ruta
+                }
             case "aoc":
-                if campos.count >= 4, let indice = Int(campos[1]) {
-                    manifiesto.aoc[indice] = campos[3]
+                // r192 (01-1): archivo vacío montaba el propio
+                // pack como «<índice>.nsp» (rebasarVolcado("")
+                // cae en la carpeta del pack, que existe).
+                // r192 (01-2): duplicados ganaba el último y se
+                // guardaban índices fuera de 1...2000 que el
+                // montaje nunca busca; primera fila válida gana,
+                // como en aoc.txt/pack.tsv.
+                let rutaAOC = campos.count >= 4
+                    ? campos[3...].joined(separator: "\t") : ""
+                // r197 (01-4): el title ID del DLC (campos[2],
+                // nx_direct.c) se ignoraba: una fila con el DLC
+                // de otro juego (o de otro indice) se montaba en
+                // este indice. El de este DLC es base + 0x1000 +
+                // indice (hle_misc.c); si no casa, la fila no es
+                // de este DLC.
+                if campos.count >= 4, let indice = Int(campos[1]),
+                   (1...2000).contains(indice),
+                   baseNumerica.map({
+                       UInt64(campos[2], radix: 16)
+                           == $0 &+ 0x1000 &+ UInt64(indice)
+                   }) ?? true,
+                   !rutaAOC.isEmpty,
+                   manifiesto.aoc[indice] == nil {
+                    manifiesto.aoc[indice] = rutaAOC
                 }
             default: break
             }
         }
-        return formatoOK && manifiesto.base != nil ? manifiesto : nil
+        return formatoOK && !tituloAjeno
+            && manifiesto.base != nil ? manifiesto : nil
     }
 
     /// El manifiesto directo de este juego en el trabajo de
@@ -1144,10 +1938,31 @@ enum RutasJuego {
             }
             return fecha($0) > fecha($1)
         }
-        for candidata in candidatas {
-            if let manifiesto = leerManifiestoDirecto(ruta: candidata.path) {
-                return manifiesto
-            }
+        // r196 (01-1): si el manifiesto mas reciente existe
+        // pero no se puede leer, caer al anterior resucitaba
+        // la actualizacion/DLC que la importacion nueva quito.
+        // El mas reciente que existe manda, tambien roto.
+        for candidata in candidatas
+        where FileManager.default.fileExists(atPath: candidata.path)
+            || PartidasJuegoView.esEnlace(candidata) {
+            // r198 (01-8): solo se miraba el enlace del propio
+            // manifiesto; con trabajo/, trabajo/<title ID> o
+            // importado/ como enlace, el manifiesto real de
+            // otra carpeta montaba su base/DLC como de este
+            // juego. El mas reciente manda tambien asi: no se
+            // cae al anterior.
+            let ancestros = [
+                base,   // r199 (01-7): la base enlazada, idem
+                base.appendingPathComponent("trabajo"),
+                trabajo,
+                trabajo.appendingPathComponent("importado"),
+                candidata.deletingLastPathComponent(),
+            ]
+            guard ancestros.allSatisfy({
+                !PartidasJuegoView.esEnlace($0)
+            }) else { return nil }
+            return leerManifiestoDirecto(ruta: candidata.path,
+                                         titleID: titleID)
         }
         return nil
     }
@@ -1212,7 +2027,8 @@ enum RutasJuego {
                 "aoc/\(titleID)", isDirectory: true),
             base.appendingPathComponent(
                 "aoc-real/\(titleID)", isDirectory: true),
-        ] where !PartidasJuegoView.esEnlace(
+        ] where !PartidasJuegoView.esEnlace(base)
+                && !PartidasJuegoView.esEnlace(
                     candidato.deletingLastPathComponent())
                 && !PartidasJuegoView.esEnlace(candidato) {
             try? fm.createDirectory(
@@ -1257,8 +2073,15 @@ enum RutasJuego {
                                   isDirectory: &esCarpeta)
                 if !esEnlace && esCarpeta.boolValue {
                     carpetasReales.insert(nombre)
-                } else {
-                    try? fm.removeItem(at: hijo)
+                } else if (try? fm.removeItem(at: hijo)) == nil {
+                    // r230 (01-1): el borrado fallido se tragaba:
+                    // un enlace viejo de un indice que el pack ya
+                    // no nombra seguia montado sin decirlo (si el
+                    // indice seguia, el createSymbolicLink lo
+                    // decia). Se dice como la limpieza truncada.
+                    resultado.saltados.append(
+                        "DLC: no se pudo quitar \(nombre) de la "
+                        + "carpeta de montaje; puede seguir montado")
                 }
             }
         } else {
@@ -1325,8 +2148,12 @@ enum RutasJuego {
         // duplicados en 1 MiB reintentaban el mismo enlace
         // y acumulaban mensajes con la spec entera.
         var indicesVistos: Set<Int> = []
+        // r193 (01-7): una primera fila con spec vacía ganaba el
+        // índice y la válida posterior se descartaba sin decirlo;
+        // la primera válida gana, como en el manifiesto (r192).
         filas = filas.filter {
             (1...2000).contains($0.indice)
+                && !ModKits.recortarJava($0.spec).isEmpty
                 && indicesVistos.insert($0.indice).inserted
         }.map { ($0.indice, textoAcotado($0.spec, maximo: 4096)) }
         let manifiesto = manifiestoDirecto(titleID: titleID)
@@ -1341,21 +2168,60 @@ enum RutasJuego {
             var destino: String?
             let spec = fila.spec
             let minusculas = minusculasASCII(spec)
-            if minusculas.contains("nsp-direct.tsv:aoc/"),
+            // r194 (01-2): contains sin forma emitida ni indice:
+            // una spec con la marca en medio, o :aoc/7 en la fila
+            // 3, montaba manifiesto.aoc[indice] igualmente. Sufijo
+            // exacto de esta fila, como el overlay de r193 (01-6).
+            if minusculas.hasSuffix("nsp-direct.tsv:aoc/\(indice)"),
                let archivo = manifiesto?.aoc[indice] {
                 destino = rebasarVolcado(archivo, juego: juego,
                                          carpetaJuegos: carpetaJuegos)
                 nombreEnlace = "\(indice).nsp"
+            // r194 (01-3): el primer |aoc/ sin mirar el sufijo:
+            // nsp:/x.nsp|aoc/7 en la fila 3 montaba x como DLC 3.
+            // Sufijo exacto |aoc/<indice> de esta fila.
             } else if minusculas.hasPrefix("nsp:"),
-                      let rango = rangoMarcadorASCII("|aoc/", en: spec) {
-                let archivo = String(spec[spec.index(spec.startIndex,
-                                                      offsetBy: 4)
-                                          ..<rango.lowerBound])
+                      minusculas.hasSuffix("|aoc/\(indice)") {
+                let archivo = String(spec.dropFirst(4).dropLast(
+                    "|aoc/\(indice)".count))
                 destino = rebasarVolcado(archivo, juego: juego,
                                          carpetaJuegos: carpetaJuegos)
                 nombreEnlace = "\(indice).nsp"
-            } else if let rango = rangoMarcadorASCII(":addon/", en: spec) {
-                let archivo = String(spec[..<rango.lowerBound])
+            } else if let archivoAddon = {
+                // r196 (01-3): el primer «:addon/» sin mirar el
+                // sufijo montaba el archivo como DLC de esta
+                // fila aunque la spec nombrara otra cosa tras
+                // la marca. Forma emitida: ultimo marcador y
+                // sufijo «:addon/<title ID 16 hex>/romfs» exacto.
+                guard let rango = minusculas.range(
+                        of: ":addon/", options: .backwards)
+                else { return nil as String? }
+                let resto = minusculas[rango.upperBound...]
+                let partes = resto.split(
+                    separator: "/", omittingEmptySubsequences: false)
+                guard partes.count == 2, partes[1] == "romfs",
+                      partes[0].count == 16,
+                      partes[0].allSatisfy({
+                          $0.isASCII && $0.isHexDigit
+                      }),
+                      // r197 (01-5): cualquier title ID de 16 hex
+                      // valia: la spec de un DLC de otro juego (o
+                      // de otro indice) montaba su archivo en
+                      // esta fila. El de esta fila es base +
+                      // 0x1000 + indice (hle_misc.c).
+                      UInt64(titleID, radix: 16).map({
+                          UInt64(partes[0], radix: 16)
+                              == $0 &+ 0x1000 &+ UInt64(indice)
+                      }) ?? true
+                else { return nil as String? }
+                // minusculasASCII conserva el numero de
+                // caracteres: el corte vale en la spec.
+                let corte = minusculas.distance(
+                    from: minusculas.startIndex,
+                    to: rango.lowerBound)
+                return String(spec.prefix(corte)) as String?
+            }() {
+                let archivo = archivoAddon
                 destino = resolverRuta(archivo, pack: pack,
                                        titleID: titleID,
                                        carpetaJuegos: carpetaJuegos,
@@ -1405,7 +2271,16 @@ enum RutasJuego {
         // Carpetas reales de índices que el pack no nombra: el
         // motor las contará como DLC que tienes; se dicen igual.
         for nombre in carpetasReales.sorted(by: antesUTF16) {
+            // r192 (01-3): una carpeta «-5» o «99999» se
+            // reportaba como DLC montado aunque las filas
+            // AOC sí se limitan a 1...2000.
+            // r198 (01-9): Int() acepta «01» y «+1», pero el
+            // host solo busca el nombre canonico %d
+            // (hle_fs.c aoc_dir): esa carpeta se reportaba
+            // como DLC montado que el juego nunca ve.
             if let indice = Int(nombre),
+               nombre == String(indice),
+               (1...2000).contains(indice),
                !resultado.montados.contains(indice) {
                 resultado.montados.append(indice)
             }
@@ -1510,6 +2385,18 @@ enum ArranqueJuego {
                          lineasLocal: [String] = [],
                          consumirLocal: () -> Void = {})
         -> Resultado {
+        // Una operación de partidas en segundo plano
+        // (r102, 06-1): arrancar encima montaba la viva
+        // mientras se copiaba o se intercambiaba al
+        // restaurar. Antes la operación era síncrona en
+        // el hilo principal y esto no podía pasar.
+        if PartidasJuegoView.operacionEnCurso {
+            return Resultado(
+                correcto: false,
+                mensaje: "Hay una operación con las partidas "
+                    + "en marcha: espera a que termine y "
+                    + "vuelve a tocar Jugar.")
+        }
         // Un juego por proceso: preparar un segundo encima
         // del ya preparado corrompía el estado del host y
         // la ventana enseñaba un juego con el motor en otro.
@@ -1562,7 +2449,15 @@ enum ArranqueJuego {
         if romfs.hasPrefix("nsp:") {
             for (posicion, archivo) in romfs.dropFirst(4)
                 .split(separator: "|").enumerated() {
-                if !FileManager.default.fileExists(atPath: String(archivo)) {
+                // r198 (01-3): una carpeta «juego.nsp» o un
+                // archivo vacio existia y se arrancaba igual;
+                // el host fallaba al montar sin decir cual.
+                let valoresArchivo = try? URL(
+                    fileURLWithPath: String(archivo))
+                    .resourceValues(forKeys: [.isRegularFileKey,
+                                              .fileSizeKey])
+                if valoresArchivo?.isRegularFile != true
+                    || (valoresArchivo?.fileSize ?? 0) == 0 {
                     return Resultado(correcto: false,
                         mensaje: "Falta el archivo "
                             + (posicion == 0 ? "del juego base"
@@ -1600,9 +2495,19 @@ enum ArranqueJuego {
                                  + sonda.texto)
         }
 
-        let hz = UIApplication.shared.connectedScenes
+        // r102 (01-10): la escena activa de la app (no la
+        // primera, que con varias escenas puede ser otra) y
+        // el mismo tope de bajo consumo que screen_refresh
+        // en front_ios.m: con Low Power Mode un ProMotion
+        // va a 60 Hz y las líneas de arranque decían 120.
+        let escenasVentana = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first?.screen.maximumFramesPerSecond ?? 0
+        let hzCrudo = (escenasVentana.first {
+                $0.activationState == .foregroundActive
+            } ?? escenasVentana.first)?
+            .screen.maximumFramesPerSecond ?? 0
+        let hz = ProcessInfo.processInfo.isLowPowerModeEnabled
+            && hzCrudo > 60 ? 60 : hzCrudo
 
         // Cadena DM_* completa: primero los ajustes amables
         // traducidos (settingsEnv del original, ver
@@ -1634,7 +2539,15 @@ enum ArranqueJuego {
             + base.appendingPathComponent("sdcard/\(titleID)").path)
         previas.append("DM_ALBUM_DIR="
             + base.appendingPathComponent("album").path)
-        if let mii = MiiCharInfo.lineaEntorno() { previas.append(mii) }
+        // La lista viva, no la del archivo: el estado
+        // se guarda con 400 ms de pausa y sincronizar
+        // desde disco revertía un Mii recién editado
+        // cuya base ya se había volcado (06-7).
+        if let mii = MiiCharInfo.lineaEntorno(
+            miis: Tienda.compartida?.superficie.miis
+                ?? superficieGuardada()?.miis) {
+            previas.append(mii)
+        }
         previas += lineasLocal
         previas += CatalogoInterruptores.lineasAjustes(
             juego: juego.ajustes, catalogo: juego.catalogo,
@@ -1662,17 +2575,28 @@ enum ArranqueJuego {
                 for linea in texto.split(
                     separator: "\n",
                     omittingEmptySubsequences: false) {
-                    // trim() de Java (r69): un valor con
-                    // NBSP alrededor no es la variante/
-                    // overlay que el motor lee, y con
-                    // .whitespaces se reconocía aquí.
-                    let limpia = ModKits.recortarJava(
-                        String(linea))
+                    // r199 (01-9): recortarJava quitaba
+                    // tambien VT/FF/controles y los espacios
+                    // del valor, que ArranqueHost no quita
+                    // (solo espacio/tab/CR al principio y al
+                    // final de la linea): una linea con VT
+                    // delante contaba aqui como manual y el
+                    // host la saltaba por clave no valida, y
+                    // «DM_COOP= auto» contaba como auto
+                    // cuando el motor lee « auto». El recorte
+                    // es el del host; quien lee con recorte
+                    // propio (fps/aspecto) recorta al parsear.
+                    let limpia = String(linea)
+                        .trimmingCharacters(
+                            in: CharacterSet(
+                                charactersIn: " \t\r"))
                     if limpia.hasPrefix(clave + "=") {
                         let crudo = String(limpia.dropFirst(
                             clave.count + 1))
                         encontrado = recortarValor
-                            ? ModKits.recortarJava(crudo)
+                            ? crudo.trimmingCharacters(
+                                in: CharacterSet(
+                                    charactersIn: "\t\r"))
                             : crudo
                     }
                 }
@@ -1689,8 +2613,18 @@ enum ArranqueJuego {
             // entorno extra o env del juego, en envTxt) manda;
             // sin ella dispara el límite/aspecto elegido.
             var varianteOverlay: String?
+            // r200 (01-4): el loader lee la variante con
+            // env_view (loader.c), que recorta espacio/tab/
+            // CR/LF de ambos extremos: «DM_PATCH_VARIANT= 60»
+            // cargaba la variante en el motor pero aqui no
+            // casaba con la fila, se descartaba la clave y
+            // salia la nota de variante inexistente. El
+            // recorte es solo para casarla; el resto de
+            // claves crudas (DM_COOP...) no se toca.
             let manualVariante = ultimoValor(
-                "DM_PATCH_VARIANT", en: [envTxt])
+                "DM_PATCH_VARIANT", en: [envTxt])?
+                .trimmingCharacters(in: CharacterSet(
+                    charactersIn: " \t\r\n"))
             // El fps/aspecto manual del jugador va tras
             // las líneas amables y gana: la variante que
             // dispara sigue a ese valor efectivo, no a la
@@ -1707,12 +2641,17 @@ enum ArranqueJuego {
             // como si la línea no existiera.
             let lineaManualLimite = ultimoValor(
                 "DM_FPS_LIMIT", en: [envTxt])
-            // Como atoi del host: «60fps» pacea a 60 y la
-            // variante de fps debe seguir a ese valor, no
-            // quedarse sin disparar por no ser un Int.
+            // r199 (01-8): fps_env_int es entero exacto
+            // (r113): «60fps» no pacea a 60, deja el limite
+            // en 0 con RED. Leer el prefijo como atoi
+            // disparaba la variante de fps sin limite que
+            // la pacee. Solo signo y digitos, con el
+            // recorte que fps_env_int hace.
             let manualLimite = lineaManualLimite.flatMap {
                 texto -> Int? in
-                var resto = Substring(texto)
+                var resto = Substring(texto.trimmingCharacters(
+                    in: CharacterSet(
+                        charactersIn: " \t\r\n")))
                 var signo = 1
                 if resto.hasPrefix("-") {
                     signo = -1
@@ -1728,15 +2667,49 @@ enum ArranqueJuego {
                     $0.isASCII && $0.isNumber
                 }
                 guard !digitos.isEmpty,
-                      let valor = Int(digitos) else { return nil }
-                return signo * valor
+                      digitos.count == resto.count
+                else { return nil }
+                // r193 (01-4): un límite de dígitos enormes daba
+                // Int nil y la variante seguía como sin límite
+                // manual; satura, como partesVersion (r192).
+                // r196 (01-5): «000...060» con mas digitos que
+                // Int daba nil -> Int.max y la variante de fps
+                // no seguia al 60 que atoi lee; ceros fuera
+                // antes de convertir, saturando lo enorme.
+                let sinCeros = digitos.drop(while: { $0 == "0" })
+                let valor = sinCeros.isEmpty ? 0
+                    : sinCeros.count > 9 ? Int.max
+                    : Int(sinCeros) ?? Int.max
+                return signo < 0 ? -valor : valor
             }
             let lineaManualAspecto = ultimoValor(
                 "DM_VK_PICTURE_ASPECT", en: [envTxt])
             let manualAspecto = lineaManualAspecto.flatMap {
-                $0.range(of: "^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}\\z",
-                         options: .regularExpression) != nil
-                    ? $0 : nil
+                texto -> String? in
+                let recortado = texto.trimmingCharacters(
+                    in: CharacterSet(
+                        charactersIn: " \t\r\n"))
+                // r202 (01-4): el lector del motor
+                // (asp_shape) acepta lados de hasta 100000
+                // («2560:1080»); la regex de 1-3 digitos lo
+                // leia ausente y la variante/UI no seguian
+                // al aspecto que el motor si aplica.
+                guard recortado.range(
+                    of: "^[1-9][0-9]{0,5}:[1-9][0-9]{0,5}\\z",
+                    options: .regularExpression) != nil
+                else { return nil }
+                let lados = recortado.split(separator: ":")
+                    .compactMap { Int($0) }
+                // r203 (01-1): asp_shape tambien rechaza la
+                // razon fuera de (0.4, 4) («100:1», «1:100»);
+                // aqui se aceptaba y la variante/UI seguian
+                // a un aspecto que el motor no aplica.
+                guard lados.count == 2,
+                      lados.allSatisfy({ $0 <= 100000 })
+                else { return nil }
+                let razon = Double(lados[0]) / Double(lados[1])
+                return razon > 0.4 && razon < 4.0
+                    ? recortado : nil
             }
             let aspectoEfectivo = lineaManualAspecto != nil
                 ? manualAspecto
@@ -1745,21 +2718,35 @@ enum ArranqueJuego {
             if let manualVariante {
                 if !manualVariante.isEmpty,
                    let fila = overlays.variantes.first(
-                       where: { $0.nombre == manualVariante }) {
+                       where: {
+                           minusculasASCII($0.nombre)
+                               == minusculasASCII(manualVariante)
+                       }) {
                     if fila.lista {
                         varianteOverlay = fila.overlay
                         // La de fps va a un fotograma por tick
                         // de pantalla, como el original; una
                         // línea suya del jugador va después y
                         // gana.
+                        // r196 (01-6): todo nombre numerico contaba
+                        // de fps: la variante manual de aspecto
+                        // «43» (4:3) sin catalogo recibia el
+                        // intervalo de pantalla de la de fps.
                         let esDeFps = juego.catalogo.variantes
                             .contains(where: {
                                 $0.nombre == fila.nombre
                                     && $0.etiqueta.hasSuffix("fps")
-                            }) || Int(fila.nombre) != nil
+                            }) || (juego.catalogo.variantes.isEmpty
+                                && [15, 20, 30, 40, 45, 60, 90, 120]
+                                    .contains(Int(fila.nombre) ?? -1))
+                        // r198 (01-6): una linea manual vacia
+                        // deshace la clave al arrancar
+                        // (ArranqueHost), pero contaba como
+                        // linea presente y la variante de fps
+                        // se quedaba sin intervalo de pantalla.
                         if esDeFps,
-                           ultimoValor("DM_PRESENT_INTERVAL",
-                                       en: [envTxt]) == nil {
+                           (ultimoValor("DM_PRESENT_INTERVAL",
+                                        en: [envTxt]) ?? "").isEmpty {
                             previas.append(
                                 "DM_PRESENT_INTERVAL=display")
                         }
@@ -1807,7 +2794,8 @@ enum ArranqueJuego {
                     previas.append(
                         "DM_PATCH_VARIANT=\(disparada.nombre)")
                     if disparada.esFps,
-                       ultimoValor("DM_PRESENT_INTERVAL", en: [envTxt]) == nil {
+                       (ultimoValor("DM_PRESENT_INTERVAL",
+                                    en: [envTxt]) ?? "").isEmpty {
                         previas.append(
                             "DM_PRESENT_INTERVAL=display")
                     }
@@ -1841,7 +2829,10 @@ enum ArranqueJuego {
             var escenaOverlay: String?
             if let eleccion = juego.ajustes.escenaResolucion {
                 if let escena = overlays.escenas.first(
-                    where: { $0.nombre == eleccion }) {
+                    where: {
+                        minusculasASCII($0.nombre)
+                            == minusculasASCII(eleccion)
+                    }) {
                     escenaOverlay = escena.carpeta
                     notasPack.append(
                         "Escena 3D «\(eleccion)» del pack en "
@@ -1867,9 +2858,16 @@ enum ArranqueJuego {
                 : aspectoEfectivo
             if let uiForma = overlays.uiForma,
                let aspecto = aspectoUI {
-                let lados = aspecto.split(separator: ":")
-                    .compactMap { Double($0) }
-                if lados.count == 2, lados[1] > 0,
+                // r192 (01-4): Double("inf") y lados negativos
+                // («-16:9») cumplían la diferencia y activaban
+                // el overlay UI; ambos lados finitos y > 0, y
+                // exactamente dos campos («16:9:x» no vale).
+                let camposAspecto = aspecto.split(
+                    separator: ":", omittingEmptySubsequences: false)
+                let lados = camposAspecto.compactMap { Double($0) }
+                if camposAspecto.count == 2, lados.count == 2,
+                   lados[0].isFinite, lados[1].isFinite,
+                   lados[0] > 0, lados[1] > 0,
                    abs(lados[0] / lados[1] - 16.0 / 9.0) > 0.01 {
                     uiOverlay = uiForma
                     notasPack.append(
@@ -1886,11 +2884,36 @@ enum ArranqueJuego {
             var dirsMods: [String] = []
             var manualOverlay = false
             if let overlayEnEnv {
-                let dirs = overlayEnEnv.split(separator: ":")
+                // r193 (01-6): bastaba que la marca cayera dentro
+                // de un componente («copiaroot/mods-stage/…») o
+                // fuera de otro juego/zona para contar una línea
+                // manual como mods escenificados y añadirle los
+                // overlays del pack encima. Solo la forma emitida
+                // de este juego: …/root/mods-stage/<title ID>/
+                // <mod>/romfs, como juzga emitir (PartidasMods).
+                let dirs = overlayEnEnv.split(
+                    separator: ":", omittingEmptySubsequences: false)
                     .map(String.init)
-                    .filter { !$0.isEmpty }
-                if !dirs.isEmpty, dirs.allSatisfy({
-                    $0.contains("root/mods-stage/")
+                if !dirs.isEmpty, dirs.allSatisfy({ dir in
+                    guard let marca = dir.range(
+                        of: "/root/mods-stage/\(titleID)/")
+                        ?? (dir.hasPrefix(
+                            "root/mods-stage/\(titleID)/")
+                            ? dir.range(of: "root/mods-stage/"
+                                        + "\(titleID)/")
+                            : nil)
+                    else { return false }
+                    let resto = dir[marca.upperBound...]
+                        .split(separator: "/",
+                               omittingEmptySubsequences: false)
+                    // r197 (01-8): «<mod>» podia ser «..» o «.»:
+                    // …/mods-stage/<title ID>/../romfs resuelve
+                    // a mods-stage/romfs, fuera de este juego, y
+                    // contaba como mods escenificados con los
+                    // overlays del pack encima.
+                    return resto.count == 2 && !resto[0].isEmpty
+                        && resto[0] != "." && resto[0] != ".."
+                        && resto[1] == "romfs"
                 }) {
                     dirsMods = dirs
                 } else {
@@ -2077,8 +3100,14 @@ enum ArranqueJuego {
                             + "un menú.")
                 }
             }
-        } else if ((try? destinoFuente.resourceValues(
-                        forKeys: [.fileSizeKey]))?.fileSize ?? 0) == 0 {
+        } else if PartidasJuegoView.esEnlace(destinoFuente)
+            || (try? destinoFuente.resourceValues(
+                    forKeys: [.isRegularFileKey, .fileSizeKey]))
+                .map({ $0.isRegularFile != true
+                    || ($0.fileSize ?? 0) == 0 }) ?? true {
+            // r197 (01-9): una carpeta «standard.ttf» (su
+            // fileSize no es 0) o un enlace pasaba por fuente
+            // puesta a mano y se arrancaba sin fuente real.
             // Ni en el bundle ni puesta a mano: arrancar es
             // el mismo cierre sin motivo.
             return Resultado(
@@ -2091,6 +3120,47 @@ enum ArranqueJuego {
         let fuentesTexto = carpetaFuentes.path as NSString
         textos.append(fuentesTexto)
         params.directorio_fuentes = fuentesTexto.utf8String
+        // Fuentes del firmware del jugador (r102): el
+        // constructor las extrae a trabajo/<title>/fuentes
+        // (PackerBackend) y nadie las fijaba al arrancar:
+        // el juego degradaba a la standard.ttf del bundle
+        // y el «sysfont:» del companion leía ausente, a
+        // diferencia del original. Solo si existen de
+        // verdad y sin enlaces de por medio (misma guarda
+        // que fonts/); si esta construcción no trajo
+        // firmware, nil y se sigue como antes.
+        let carpetaFirmware = base.appendingPathComponent(
+            "trabajo/\(titleID)/fuentes", isDirectory: true)
+        func fuenteFirmware(_ nombre: String) -> NSString? {
+            let url = carpetaFirmware
+                .appendingPathComponent(nombre)
+            // r197 (01-10): solo se miraban fuentes/ y el
+            // archivo; con trabajo/ o trabajo/<title ID> como
+            // enlace, fuentes/ real a traves de el servia las
+            // fuentes de otra carpeta como las del firmware
+            // extraido (misma guarda que packs/).
+            guard !PartidasJuegoView.esEnlace(base),
+                  !PartidasJuegoView.esEnlace(
+                      base.appendingPathComponent("trabajo")),
+                  !PartidasJuegoView.esEnlace(
+                      carpetaFirmware.deletingLastPathComponent()),
+                  !PartidasJuegoView.esEnlace(carpetaFirmware),
+                  !PartidasJuegoView.esEnlace(url),
+                  let valores = try? url.resourceValues(
+                    forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  valores.isRegularFile == true,
+                  (valores.fileSize ?? 0) > 0
+            else { return nil }
+            return url.path as NSString
+        }
+        if let standard = fuenteFirmware("standard.ttf") {
+            textos.append(standard)
+            params.ruta_fuente_firmware = standard.utf8String
+        }
+        if let ext = fuenteFirmware("nintendo_ext.ttf") {
+            textos.append(ext)
+            params.ruta_fuente_firmware_ext = ext.utf8String
+        }
         params.directorio_casa = textos[8].utf8String
         params.directorio_tmp = textos[9].utf8String
         params.ruta_registro = textos[10].utf8String
@@ -2109,11 +3179,19 @@ enum ArranqueJuego {
         // proceso queda comprometido con el juego y puede no volver
         // a la biblioteca en este proceso.
         Tienda.compartida?.guardarEstadoAhora()
-        var error = [CChar](repeating: 0, count: 512)
-        let codigo = withExtendedLifetime(textos) {
-            error.withUnsafeMutableBufferPointer { bufer in
-                pn_arranque_preparar(&params, bufer.baseAddress, bufer.count)
+        // r135 (06-2): sin poner a cero los 512; primer byte
+        // a cero e inicializados hasta el NUL del puente.
+        var codigo = PN_ARRANQUE_OK
+        let error = [CChar](unsafeUninitializedCapacity: 512) {
+            puntero, inicializados in
+            puntero[0] = 0
+            codigo = withExtendedLifetime(textos) {
+                pn_arranque_preparar(&params, puntero.baseAddress,
+                                     puntero.count)
             }
+            var n = 0
+            while n < puntero.count && puntero[n] != 0 { n += 1 }
+            inicializados = min(n + 1, puntero.count)
         }
         let mensaje = textoDeBufferC(error)
         if codigo == PN_ARRANQUE_OK {
@@ -2174,17 +3252,38 @@ enum ArranqueJuego {
     /// prod.keys del jugador (bookmark de la configuración
     /// inicial) si existe hoy; nil si no hay o ya no está.
     private static func resolverClaves() -> URL? {
-        guard let tienda = Tienda.compartida,
-              let marca = tienda.configuracion.bookmarkClaves
+        guard let tienda = Tienda.compartida
         else { return nil }
+        // r241 (01-10): sin bookmark guardado ya no hay claves
+        // que resolver; el acceso cacheado de un bookmark
+        // anterior quedaba abierto todo el proceso.
+        guard let marca = tienda.configuracion.bookmarkClaves
+        else {
+            if let anterior = accesoClaves {
+                anterior.url
+                    .stopAccessingSecurityScopedResource()
+                accesoClaves = nil
+            }
+            return nil
+        }
         // La caché va ligada al bookmark vigente: elegir
         // otro prod.keys en Importar cambiaba el guardado
         // pero el arranque directo seguía con el acceso
         // viejo abierto hasta reiniciar la app, si el
         // archivo anterior aún existía (r55).
+        // r196 (01-7): bastaba que la ruta existiera: el
+        // prod.keys sustituido por una carpeta o un archivo
+        // vacio pasaba como claves y el host fallaba al
+        // montar; y al cambiar de bookmark el acceso viejo
+        // quedaba abierto todo el proceso.
+        func clavesValidas(_ url: URL) -> Bool {
+            let valores = try? url.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey])
+            return valores?.isRegularFile == true
+                && (valores?.fileSize ?? 0) > 0
+        }
         if let accesoClaves, accesoClaves.marca == marca,
-           FileManager.default.fileExists(
-               atPath: accesoClaves.url.path) {
+           clavesValidas(accesoClaves.url) {
             return accesoClaves.url
         }
         var caducado = false
@@ -2192,7 +3291,18 @@ enum ArranqueJuego {
                                  options: [.withoutUI],
                                  relativeTo: nil,
                                  bookmarkDataIsStale: &caducado)
-        else { return nil }
+        else {
+            // r241 (01-10): este fallo quedaba fuera del cierre
+            // de r239 (01-9): bookmark cambiado e irresoluble,
+            // el acceso anterior seguia abierto y cacheado.
+            if let anterior = accesoClaves,
+               anterior.marca != marca {
+                anterior.url
+                    .stopAccessingSecurityScopedResource()
+                accesoClaves = nil
+            }
+            return nil
+        }
         // El acceso se abre ANTES de mirar si existe: fuera
         // del contenedor, fileExists sin acceso dice que no
         // existe aunque el bookmark sea bueno (como en el
@@ -2201,9 +3311,26 @@ enum ArranqueJuego {
         // las claves ya añadidas. Queda abierto todo el
         // proceso, como la carpeta de juegos.
         let abierto = url.startAccessingSecurityScopedResource()
-        guard FileManager.default.fileExists(atPath: url.path)
+        // r239 (01-9): si el bookmark vigente ya no es el del
+        // acceso cacheado y este intento falla (archivo no
+        // valido o reapertura tras refrescar), el acceso
+        // anterior quedaba abierto todo el proceso y la cache
+        // desincronizada de la marca guardada. Al fallar con
+        // bookmark distinto, cerrar y olvidar el anterior: el
+        // reintento resuelve de cero. Con el mismo bookmark no
+        // se toca (sigue siendo el acceso bueno).
+        func cerrarAnteriorSiCambioBookmark() {
+            if let anterior = accesoClaves,
+               anterior.marca != marca {
+                anterior.url
+                    .stopAccessingSecurityScopedResource()
+                accesoClaves = nil
+            }
+        }
+        guard clavesValidas(url)
         else {
             if abierto { url.stopAccessingSecurityScopedResource() }
+            cerrarAnteriorSiCambioBookmark()
             return nil
         }
         // Caducado: se refresca el bookmark guardado, como
@@ -2218,7 +3345,20 @@ enum ArranqueJuego {
                 tienda.configuracion.bookmarkClaves = nueva
                 marcaVigente = nueva
             }
-            _ = url.startAccessingSecurityScopedResource()
+            // r194 (01-10): la reapertura tras refrescar no se
+            // miraba: si fallaba se devolvia la URL sin acceso y
+            // el motor leia las claves fuera de scope.
+            guard url.startAccessingSecurityScopedResource() else {
+                cerrarAnteriorSiCambioBookmark() // r239 (01-9)
+                return nil
+            }
+        }
+        // r205 (01-8): con la misma ruta pero otro bookmark se
+        // abría un acceso nuevo y el anterior no se cerraba: el
+        // conteo de scope crecía en cada cambio así. El acceso
+        // nuevo ya está abierto; cerrar el anterior deja uno.
+        if let anterior = accesoClaves {
+            anterior.url.stopAccessingSecurityScopedResource()
         }
         accesoClaves = (marcaVigente, url)
         return url
@@ -2233,12 +3373,33 @@ enum ArranqueJuego {
                                              activo: Usuario?) -> [String] {
         var entradas: [String] = []
         var uidActivo: String? = nil
+        // r194 (01-5): dos usuarios con el mismo id (o solo
+        // difiriendo en mayusculas: uidHex pasa a minusculas)
+        // emitian el mismo UID dos veces en DM_USERS; primera
+        // entrada gana, como en el manifiesto (r192/r193).
+        var uidsVistos: Set<String> = []
         for usuario in superficie.usuarios {
             guard let uid = uidHex(usuario.id) else { continue }
-            entradas.append(uid + ":" + nombreCodificado(usuario.nombre))
             if usuario.id == activo?.id { uidActivo = uid }
+            guard uidsVistos.insert(uid).inserted else { continue }
+            entradas.append(uid + ":" + nombreCodificado(usuario.nombre))
         }
         guard !entradas.isEmpty else { return [] }
+        // r202 (01-6): el motor lee como mucho 8 usuarios
+        // (USERS_MAX, hle_account.c) y descarta el resto;
+        // un estado restaurado con mas dejaba al activo
+        // fuera, DM_USER no casaba y arrancaba el primero
+        // con la partida preparada para el activo. El
+        // activo entra siempre; el resto, en su orden.
+        if entradas.count > 8 {
+            if let uidActivo,
+               let i = entradas.firstIndex(where: {
+                   $0.hasPrefix(uidActivo + ":")
+               }), i >= 8 {
+                entradas.insert(entradas.remove(at: i), at: 0)
+            }
+            entradas = Array(entradas.prefix(8))
+        }
         var lineas = ["DM_USERS=" + entradas.joined(separator: ",")]
         if let uidActivo { lineas.append("DM_USER=" + uidActivo) }
         return lineas
@@ -2247,14 +3408,30 @@ enum ArranqueJuego {
     private static func uidHex(_ id: String) -> String? {
         let limpio = id.replacingOccurrences(of: "-", with: "").lowercased()
         guard limpio.count == 32,
-              limpio.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+              limpio.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              // r198 (01-7): el uid todo ceros es el invalido
+              // de nn::account; emitirlo en DM_USERS/DM_USER
+              // dejaba al motor con otro uid (el fijo) y la
+              // partida separada de la que se preparo.
+              limpio != String(repeating: "0", count: 32)
+        else { return nil }
         return limpio
     }
 
     private static func nombreCodificado(_ nombre: String) -> String {
+        // r200 (01-3): un control en el nombre guardado
+        // (tabulador, salto, U+0001...) se percent-codificaba
+        // y users_load (hle_account.c) marca bad_name todo
+        // byte decodificado < 0x20 o 0x7f: la entrada entera
+        // salia de DM_USERS y, si era el activo, arrancaba
+        // el primer usuario con la partida de otro. Fuera
+        // antes de codificar; sin nombre queda «Jugador».
+        let limpio = String(nombre.unicodeScalars.filter {
+            $0.value >= 0x20 && $0.value != 0x7f
+        })
         var recortado = ""
         var bytes = 0
-        for caracter in nombre {
+        for caracter in limpio {
             let n = String(caracter).utf8.count
             if bytes + n > 32 { break }
             recortado.append(caracter)
@@ -2270,7 +3447,8 @@ enum ArranqueJuego {
             if esSeguro {
                 salida.append(Character(UnicodeScalar(byte)))
             } else {
-                salida += String(format: "%%%02X", byte)
+                salida += String(format: "%%%02X",
+                                 UInt32(byte))  // r226 (01-2): %X lee UInt32, byte es UInt8
             }
         }
         return salida
@@ -2377,7 +3555,6 @@ struct VentanaJuegoView: View {
     @Environment(\.dismiss) private var cerrar
     @Environment(\.scenePhase) private var faseEscena
     @State private var faseAnterior: ScenePhase = .active
-    @State private var textoTermico = ""
     /// Pausa manual del menú de sesión (ver EnJuegoRealView).
     @State private var pausado = false
 
@@ -2421,6 +3598,24 @@ struct VentanaJuegoView: View {
             .ignoresSafeArea()
             .statusBarHidden(true)
             .persistentSystemOverlays(.hidden)
+            .onAppear {
+                // r102 (01-4): si la ventana nace ya en fondo o
+                // inactiva, onChange no dispara y el foco inicial
+                // se perdía; se registra y front_ios_boot lo
+                // repite al crear la capa (o se aplica ya si
+                // existe). En activa no hace falta: es el estado
+                // de arranque del host.
+                if faseEscena == .background {
+                    pn_arranque_evento_foco(1)
+                    faseAnterior = .background
+                } else if faseEscena == .inactive {
+                    pn_arranque_evento_foco(0)
+                }
+            }
+            // r107-17: el aviso de memoria vive en la raiz
+            // (PeanutsIOSApp), no solo con la ventana de
+            // juego montada: en biblioteca/construyendo
+            // tambien suelta presion y lo anota, una vez.
             .onChange(of: faseEscena) { _, nueva in
                 // Como el SceneDelegate de main.m: 0 resign, 1 fondo,
                 // 2 primer plano, 3 activa. SwiftUI pasa
@@ -2445,9 +3640,10 @@ struct VentanaJuegoView: View {
                 // Los hilos guest y el reloj seguían congelados
                 // por sus motivos propios, pero el juego recibía
                 // foco en plena pausa. Se reaplica la pausa
-                // entera tras el evento de foco; sus
-                // interruptores son booleanos y repetirla no
-                // cambia nada más.
+                // entera tras el evento de foco; r246 (01-1):
+                // no todo es booleano (dm_gfx_suspend es un
+                // contador), así que PuenteMotor guarda su
+                // propio suspend y reaplicar no lo suma.
                 // «Pausa al volver» (r72): nadie lo leía y
                 // al volver de segundo plano el juego
                 // seguía solo aunque viniera encendido
@@ -2469,19 +3665,28 @@ struct VentanaJuegoView: View {
                 }
                 faseAnterior = nueva
             }
+            // r216 (01-5): NotificationCenter entrega en el
+            // hilo que publica y el contrato no garantiza
+            // main para estos avisos del sistema; el
+            // @State se toca en main, como el resto.
             .onReceive(NotificationCenter.default.publisher(
-                for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+                for: ProcessInfo.thermalStateDidChangeNotification)
+                .receive(on: RunLoop.main)) { _ in
                 // El host ya lee dm_thermal_now() y aplica DM_THERMAL_CAP
                 // si el perfil lo pide; aquí solo queda en el log, sin
                 // inventar un recorte de fps que el original no hace.
+                // r240 (01-2): textoTermico era un @State que
+                // nadie pintaba; asignarlo invalidaba el body
+                // entero (overlay incluido) en cada cambio
+                // térmico solo para componer esta nota.
                 let estado = ProcessInfo.processInfo.thermalState
-                textoTermico = Self.texto(estado)
-                "estado térmico: \(textoTermico)".withCString {
+                "estado térmico: \(Self.texto(estado))".withCString {
                     pn_arranque_nota($0)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(
-                for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+                for: Notification.Name.NSProcessInfoPowerStateDidChange)
+                .receive(on: RunLoop.main)) { _ in
                 // Low Power Mode baja la pantalla a 60 Hz: front_ios lo
                 // relee (screen_refresh) y el display link se ajusta.
                 let bajo = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -2515,21 +3720,33 @@ private enum ChequeoDispositivo {
     // cual, sin fingir aislamiento que el callback C no tiene.
     nonisolated(unsafe) static var mensaje: UnsafeMutablePointer<CChar>?
     nonisolated(unsafe) static var comprobado = false
+    static let cerrojo = NSLock()
 }
 
 @_cdecl("front_ios_device_check")
 func frontIosDeviceCheck() -> UnsafePointer<CChar>? {
+    // r104 (01-8): una sola comprobación bajo lock; el mensaje se
+    // publica antes que la bandera.
+    ChequeoDispositivo.cerrojo.lock()
+    defer { ChequeoDispositivo.cerrojo.unlock() }
     if ChequeoDispositivo.comprobado {
         return ChequeoDispositivo.mensaje.map { UnsafePointer($0) }
     }
-    ChequeoDispositivo.comprobado = true
     let gpu = MTLCreateSystemDefaultDevice()
-    if let gpu, gpu.supportsBCTextureCompression { return nil }
+    if let gpu, gpu.supportsBCTextureCompression {
+        ChequeoDispositivo.comprobado = true
+        return nil
+    }
     let nombre = gpu?.name ?? "sin dispositivo Metal"
     let texto = "La GPU de este dispositivo (\(nombre)) no puede leer "
         + "las texturas BC que usan los juegos. Hace falta un iPhone "
         + "15 Pro o más nuevo (A17 Pro o posterior) o un iPad con M1 "
         + "o posterior."
     ChequeoDispositivo.mensaje = strdup(texto)
+    // r105 (01-6): strdup fallido no se cachea como
+    // «compatible» (mensaje nil): se reintenta al volver.
+    if ChequeoDispositivo.mensaje != nil {
+        ChequeoDispositivo.comprobado = true
+    }
     return ChequeoDispositivo.mensaje.map { UnsafePointer($0) }
 }

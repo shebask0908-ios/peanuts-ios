@@ -16,11 +16,15 @@
 // In the host, malformed entries are logged with [RED] and skipped while valid entries still apply.
 // input_map_valid() runs the same parser silently so the Mac launcher only applies saved choices the host accepts whole.
 #pragma once
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include "dm_input.h"
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r196 (04-9): -std=c11 estricto no la declara sin feature macros */
+#endif
 
 enum {
     IM_BUTTONS = 16,
@@ -48,6 +52,7 @@ static inline int im_name(const char *s, size_t n) {
 }
 
 static inline int im_pad_source(const char *s, size_t n) {
+    if (!s) return -1;   /* r192 (04-7): strncasecmp(NULL, "GL", 2) tras im_name */
     int f = im_name(s, n);
     if (f >= 0 && f < IM_BUTTONS) return f;
     if (n == 2 && !strncasecmp(s, "GL", 2)) return IM_PAD_GL;
@@ -99,19 +104,99 @@ static inline void pad_map_default(pad_map *m) {
 // Walks "<name>=<value>,...", calling one(ctx, fn, value, len) for each entry; returns the count of malformed entries.
 static inline int im_parse(const char *spec, int (*lookup)(const char *, size_t), int (*one)(void *, int, const char *, size_t), void *ctx, int log) {
     if (!lookup || !one) return 1;
+    if (spec && strnlen(spec, 4097) > 4096) return 1;   /* r196 (04-9): strlen/strchr escaneaban un spec enorme entero (el mapa entero cabe en unos cientos de bytes) */
     /* r30: a trailing comma ("A=40,") parsed as a whole valid map:
-     * the empty last entry was never visited. */
-    if (spec && *spec && spec[strlen(spec) - 1] == ',') return 1;
-    int bad = 0; uint32_t seen = 0;   // r76: a function named twice took the last entry in silence
+     * the empty last entry was never visited. r114-14: but
+     * returning 1 before parsing applied NO entry, against
+     * the header contract (malformed skipped, valid still
+     * apply) and unlike a leading/double comma, whose empty
+     * entry counts bad and the valid one applies. Count the
+     * trailing empty entry bad and parse the rest. */
+    int bad = (spec && *spec && spec[strlen(spec) - 1] == ',') ? 1 : 0;
+    uint32_t seen = 0;   // r76: a function named twice took the last entry in silence
     for (const char *p = spec; p && *p; ) {
         const char *end = strchr(p, ',');
         size_t n = end ? (size_t)(end - p) : strlen(p);
+        /* r139 (04-4): "A=40, B=38" de un env.txt rechazaba B por
+         * el espacio tras la coma (y " GL = A " entero); recortar
+         * la entrada y alrededor del '=' como los demas lectores. */
+        while (n && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; n--; }   /* r192 (04-7): CRLF de cabeza de la entrada (la cola ya se recortaba) */
+        while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\r' || p[n - 1] == '\n')) n--;
         const char *eq = (const char *)memchr(p, '=', n);
-        int f = eq ? lookup(p, (size_t)(eq - p)) : -1;
-        if (f >= 0 && f < 32 && (seen >> f & 1u)) f = -1; else if (f >= 0 && f < 32) seen |= 1u << f;
-        if (f < 0 || !one(ctx, f, eq + 1, n - (size_t)(eq + 1 - p))) {
-            if (log) fprintf(stderr, "[dm] [RED] input map: '%.*s' is not <name>=<value>, left out\n", (int)(n > 200 ? 200 : n), p);
-            bad++;
+        size_t name_n = eq ? (size_t)(eq - p) : 0;
+        while (name_n && (p[name_n - 1] == ' ' || p[name_n - 1] == '\t' || p[name_n - 1] == '\r' || p[name_n - 1] == '\n')) name_n--;   /* r192 (04-7) */
+        const char *val = eq ? eq + 1 : NULL;
+        size_t val_n = eq ? n - (size_t)(eq + 1 - p) : 0;
+        while (val_n && (*val == ' ' || *val == '\t' || *val == '\r' || *val == '\n')) { val++; val_n--; }   /* r192 (04-7) */
+        while (val_n && (val[val_n - 1] == ' ' || val[val_n - 1] == '\t')) val_n--;
+        int f = eq ? lookup(p, name_n) : -1;
+        if (f >= 0 && f < 32 && (seen >> f & 1u)) f = -1;
+        /* r113: una entrada malformada marcaba la funcion como vista
+         * y la valida siguiente se rechazaba como duplicada
+         * ("A=999,A=40" no aplicaba ninguna). Solo marca la que aplica. */
+        int applied = f >= 0 && one(ctx, f, val, val_n);   // r139 (04-4)
+        if (applied && f < 32) seen |= 1u << f;
+        if (!applied) {
+            /* r117-14: la entrada se logueaba cruda: un
+             * salto/ESC en el spec (env.txt o asignacion)
+             * inyectaba lineas/ANSI en el log. Copia
+             * acotada con controles a espacio. */
+            /* r118-19: cada entrada mala logueaba: un
+             * spec de MB con comas inundaba el log con
+             * cientos de miles de lineas [RED] (y bad++
+             * desbordaba int con entradas sin fin).
+             * Loguear las 20 primeras; contar saturando. */
+            if (log && bad < 20) {
+                char limpia[201];
+                size_t ln = n > 200 ? 200 : n;
+                for (size_t i = 0; i < ln; i++)
+                    limpia[i] = (unsigned char)p[i] < 0x20 || (unsigned char)p[i] == 0x7f ? ' ' : p[i];
+                /* r119-19: cortar a 200 partia un UTF-8
+                 * y el invalido viajaba tal cual: el log
+                 * quedaba no UTF-8 (gemelo de r118-18).
+                 * Retroceder la secuencia incompleta e
+                 * invalido a '?'. */
+                { size_t k = ln;
+                  while (k > 0 && ln - k < 3
+                         && ((unsigned char)limpia[k - 1] & 0xC0) == 0x80) k--;
+                  if (k > 0 && ((unsigned char)limpia[k - 1] & 0xC0) == 0xC0) {
+                      unsigned char lead = (unsigned char)limpia[k - 1];
+                      size_t want = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+                      if (ln - (k - 1) < want) ln = k - 1;
+                  } }
+                for (size_t i = 0; i < ln;) {
+                    unsigned char c = (unsigned char)limpia[i];
+                    if (c < 0x80) { i++; continue; }
+                    size_t want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3
+                                : c >= 0xC2 ? 2 : 0;
+                    int ok = want && i + want <= ln;
+                    for (size_t j = 1; ok && j < want; j++)
+                        ok = ((unsigned char)limpia[i + j] & 0xC0) == 0x80;
+                    /* r121-17: solo se miraban continuaciones:
+                     * overlong, surrogates y >U+10FFFF
+                     * viajaban tal cual y el log quedaba no
+                     * UTF-8 (r119-19 no los cazaba). */
+                    if (ok && want == 3) {
+                        unsigned v = ((c & 0x0F) << 12)
+                            | (((unsigned char)limpia[i + 1] & 0x3F) << 6)
+                            | ((unsigned char)limpia[i + 2] & 0x3F);
+                        ok = v >= 0x800
+                            && !(v >= 0xD800 && v <= 0xDFFF);
+                    }
+                    if (ok && want == 4) {
+                        unsigned v = ((c & 0x07) << 18)
+                            | (((unsigned char)limpia[i + 1] & 0x3F) << 12)
+                            | (((unsigned char)limpia[i + 2] & 0x3F) << 6)
+                            | ((unsigned char)limpia[i + 3] & 0x3F);
+                        ok = v >= 0x10000 && v <= 0x10FFFF;
+                    }
+                    if (!ok) { limpia[i] = '?'; i++; }
+                    else i += want;
+                }
+                limpia[ln] = 0;
+                fprintf(stderr, "[dm] [RED] input map: '%s' is not <name>=<value>, left out\n", limpia);
+            }
+            if (bad < INT_MAX) bad++;
         }
         p = end ? end + 1 : NULL;
     }
@@ -218,7 +303,7 @@ static inline uint64_t pad_map_apply_back(const pad_map *m, uint64_t btn) {
 // Remaps the 16 standard controller buttons (DM_BTN_* bits 0..15) and assigns GL / GR back buttons (DM_BTN_GL / DM_BTN_GR);
 // other high bits (rail buttons, DM_BTN_SHAKE) pass through.
 static inline uint64_t pad_map_apply(const pad_map *m, uint64_t btn) {
-    if (!m) return btn;
+    if (!m) return btn & ~(DM_BTN_GL | DM_BTN_GR);   /* r194 (04-6): sin mapa GL/GR quedan sin asignar (como pad_map_apply_back), no pasan al guest */
     uint64_t out = btn & ~(0xffffull | DM_BTN_GL | DM_BTN_GR);
     for (int b = 0; b < IM_BUTTONS; b++) if ((btn >> b & 1ull) && m->to[b] >= 0 && m->to[b] < IM_BUTTONS) out |= 1ull << m->to[b];   // r30: a corrupt destination shifted into high bits / UB
     if ((btn & DM_BTN_GL) && m->to[IM_PAD_GL] >= 0 && m->to[IM_PAD_GL] < IM_BUTTONS) out |= 1ull << m->to[IM_PAD_GL];

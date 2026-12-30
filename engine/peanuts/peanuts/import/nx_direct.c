@@ -5,6 +5,11 @@
 #define _GNU_SOURCE
 #endif
 #include "nximport.h"
+/* r208 (06-1): buscados por ctypes/dlsym sobre el binario (pack_ios.py) y raices -exported_symbol; sin visibilidad por defecto quedaban private-extern con -fvisibility=hidden y ctypes no los encontraba. */
+/* r209 (06-1): si nximport.h ya lo define (otra expansion), redefinirlo sin guarda era aviso de macro redefinida en cada TU. */
+#ifndef NXIMPORT_API
+#define NXIMPORT_API __attribute__((visibility("default")))
+#endif
 #include "nx_internal.h"
 #include <dirent.h>
 #include <errno.h>
@@ -12,11 +17,14 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h> /* r213 (06-1): size_t/NULL abajo, no de rebote por nx_internal.h */
+#include <stdint.h> /* r213 (06-1): uint8_t/uint64_t/UINT32_MAX abajo */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/types.h> /* r213 (06-1): ssize_t abajo */
 #include <unistd.h>
 
 #define DIRECT_MAX_FILES 4
@@ -150,6 +158,21 @@ static void rm_tree_best_effort(const char *path) {
 // and a file that will not move either is copied (synced) and its source removed.
 // how: NX_MOVE_ANY the whole thing by one rename when the system allows it, as before; NX_MOVE_FILES no rename of a folder; NX_MOVE_COPY no rename at all. The last
 // two are what the fallback does, for the unit test to run it where every rename works
+// r217 (06-3): rename over the destination first; unlinking it first
+// (for Windows) destroyed the file that was there when the rename then
+// failed, and the partial was unlinked too -- neither old nor new left.
+// Only where rename cannot replace (Windows) is the old name cleared,
+// and only after the plain rename has already refused.
+static int rename_replacing(const char *tmp, const char *dst) {
+    if (!rename(tmp, dst)) return 0;
+#ifdef _WIN32
+    if (errno == EEXIST || errno == EACCES) {
+        unlink(dst);
+        return rename(tmp, dst);
+    }
+#endif
+    return -1;
+}
 static int copy_file_synced(const char *src, const char *dst) {
     char tmp[1400];
     if (snprintf(tmp, sizeof tmp, "%s.partial", dst) >= (int)sizeof tmp) { nx_err("output path too long"); return -1; }
@@ -173,11 +196,13 @@ static int copy_file_synced(const char *src, const char *dst) {
     }
     free(buf);
     if (!rc && fsync(out)) { nx_err("fsync %s failed: %s", tmp, strerror(errno)); rc = -1; }
-    close(out);
+    // r217 (06-2): a failing close after the fsync was dropped and the
+    // partial renamed into place as whole, as save_sync/mod_persist
+    // already judge their closes.
+    if (close(out) && !rc) { nx_err("close %s failed: %s", tmp, strerror(errno)); rc = -1; }
     close(in);
     if (rc) { unlink(tmp); return -1; }
-    unlink(dst);
-    if (rename(tmp, dst)) { nx_err("rename %s -> %s failed: %s", tmp, dst, strerror(errno)); unlink(tmp); return -1; }
+    if (rename_replacing(tmp, dst)) { nx_err("rename %s -> %s failed: %s", tmp, dst, strerror(errno)); unlink(tmp); return -1; }   /* r217 (06-3) */
     return 0;
 }
 
@@ -186,8 +211,11 @@ int nx_move_tree(const char *src, const char *dst, int how) {
     if (stat(src, &st) != 0) { nx_err("cannot move %s: %s", src, strerror(errno)); return -1; }
     int is_dir = S_ISDIR(st.st_mode);
     if (how == NX_MOVE_ANY || (how == NX_MOVE_FILES && !is_dir)) {
-        if (!is_dir) unlink(dst);   // a file replaces the one there (Windows does not rename over a file)
-        if (!rename(src, dst)) return 0;
+        // r217 (06-3): no unlink(dst) before the rename -- when the
+        // rename and then the copy fallback both failed, the file that
+        // was at dst was already gone. rename_replacing clears it only
+        // where rename cannot replace.
+        if (!(is_dir ? rename(src, dst) : rename_replacing(src, dst))) return 0;
         // a folder in the way (one the earlier version left) is not a refused move: never mix files into it
         if (is_dir && (errno == ENOTEMPTY || errno == EEXIST)) { nx_err("rename %s -> %s failed: %s", src, dst, strerror(errno)); return -1; }
     }
@@ -248,10 +276,9 @@ static int write_node_file(const NxNode *f, const char *dst, long long *done, lo
     }
     free(buf);
     if (!rc && fsync(fd)) { nx_err("fsync %s failed: %s", tmp, strerror(errno)); rc = -1; }
-    close(fd);
+    if (close(fd) && !rc) { nx_err("close %s failed: %s", tmp, strerror(errno)); rc = -1; }   /* r217 (06-2) */
     if (rc) { unlink(tmp); return -1; }
-    unlink(dst);
-    if (rename(tmp, dst)) { nx_err("rename %s -> %s failed: %s", tmp, dst, strerror(errno)); unlink(tmp); return -1; }
+    if (rename_replacing(tmp, dst)) { nx_err("rename %s -> %s failed: %s", tmp, dst, strerror(errno)); unlink(tmp); return -1; }   /* r217 (06-3) */
     return 0;
 }
 
@@ -323,7 +350,7 @@ static int cmp_aoc(const void *a, const void *b) {
     return x->index < y->index ? -1 : x->index > y->index ? 1 : 0;
 }
 
-int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_inputs, const char *base_title_id,
+NXIMPORT_API int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_inputs, const char *base_title_id,
                            void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
     DirectSrc *src = NULL;
     DirectAoc *aocs = NULL;
@@ -523,8 +550,7 @@ int nximport_extract_exefs(const char *out_dir, const char **inputs, int n_input
             if (snprintf(old, sizeof old, "%s/updates", out_dir) >= (int)sizeof old || mkdirs_p(old)) { unlink(mtmp); NX_FAIL("cannot create %s/updates", out_dir); }
         }
         if (nx_move_tree(ver_dir, final_dir, NX_MOVE_ANY)) { unlink(mtmp); goto fail; }   // file by file where the folder will not move (#2524)
-        unlink(mdst);
-        if (rename(mtmp, mdst)) { unlink(mtmp); NX_FAIL("rename %s -> %s failed: %s", mtmp, mdst, strerror(errno)); }
+        if (rename_replacing(mtmp, mdst)) { unlink(mtmp); NX_FAIL("rename %s -> %s failed: %s", mtmp, mdst, strerror(errno)); }   /* r217 (06-3): the old manifest stays until the new one lands */
     }
 
     rc = 0;
@@ -619,7 +645,7 @@ static int build_flat_index(NxRomfs *r, const NxNode *root) {
     return 0;
 }
 
-void nximport_romfs_close(NxRomfs *r) {
+NXIMPORT_API void nximport_romfs_close(NxRomfs *r) {
     if (!r) return;
     if (r->has_upd) nx_nca_close(&r->upd);
     if (r->has_base) nx_nca_close(&r->base);
@@ -633,7 +659,7 @@ void nximport_romfs_close(NxRomfs *r) {
     free(r);
 }
 
-NxRomfs *nximport_romfs_open(const char *spec) {
+NXIMPORT_API NxRomfs *nximport_romfs_open(const char *spec) {
     NxRomfs *r = NULL;
     NxNode *tree = NULL;
     char parts[2048];
@@ -722,14 +748,14 @@ fail:
     return NULL;
 }
 
-uint64_t nximport_romfs_count(const NxRomfs *r) { return r ? r->n : 0; }
-const NxRomfsEnt *nximport_romfs_entries(const NxRomfs *r) { return r ? r->e : NULL; }
-const char *nximport_romfs_names(const NxRomfs *r, uint64_t *pool_size) {
+NXIMPORT_API uint64_t nximport_romfs_count(const NxRomfs *r) { return r ? r->n : 0; }
+NXIMPORT_API const NxRomfsEnt *nximport_romfs_entries(const NxRomfs *r) { return r ? r->e : NULL; }
+NXIMPORT_API const char *nximport_romfs_names(const NxRomfs *r, uint64_t *pool_size) {
     if (pool_size) *pool_size = r ? r->pool_size : 0;
     return r ? r->names : NULL;
 }
 
-int64_t nximport_romfs_find(const NxRomfs *r, const char *rel_path) {
+NXIMPORT_API int64_t nximport_romfs_find(const NxRomfs *r, const char *rel_path) {
     if (!r || !r->n) return -1;
     if (!rel_path) return 0;
     uint64_t k = 0;
@@ -759,7 +785,7 @@ int64_t nximport_romfs_find(const NxRomfs *r, const char *rel_path) {
     return (int64_t)k;
 }
 
-int64_t nximport_romfs_read(const NxRomfs *r, uint64_t idx, uint64_t off, void *buf, size_t len) {
+NXIMPORT_API int64_t nximport_romfs_read(const NxRomfs *r, uint64_t idx, uint64_t off, void *buf, size_t len) {
     if (!r || idx >= r->n || r->e[idx].is_dir) { nx_err("invalid RomFS file entry"); return -1; }
     uint64_t sz = r->e[idx].size;
     if (off >= sz || !len) return 0;

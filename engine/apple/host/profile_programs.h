@@ -51,7 +51,16 @@ static inline uint64_t pn_pp_le64(const uint8_t *p) {
 static inline int pn_pp_shape(const uint8_t *buf, size_t len, size_t *rec,
                               size_t *off, size_t *n, int *is_v3) {
     if (is_v3) *is_v3 = 0;
+    if (rec) *rec = 0;
+    if (off) *off = 0;
+    if (n) *n = 0;   /* r195 (04-6): un fallo dejaba rec/off/n de la lista anterior */
     if (!buf || !len || !rec || !off || !n) return 0;
+    /* r239 (04-1): un PNTPGRP4 (formato futuro) no es legacy: con
+     * cabecera de 16 y registros de 144 su largo puede ser multiplo
+     * de 64 (3 registros: 448) y se parseaba como 7 registros legacy
+     * desde el magic. Magic de la familia que no es el 3: nada, como
+     * un v3 con rec_size ajeno. */
+    if (len >= 8 && !memcmp(buf, "PNTPGRP", 7) && buf[7] != '3') return 0;
     int v3 = len >= 8 && !memcmp(buf, "PNTPGRP3", 8);
     if (v3) {
         if (len < 16 || pn_pp_le64(buf + 8) != 144 ||
@@ -69,9 +78,13 @@ static inline int pn_pp_shape(const uint8_t *buf, size_t len, size_t *rec,
     if (is_v3) *is_v3 = v3;
     return 1;
 }
-static inline void pn_pp_decode(const uint8_t *r, size_t rec,
+static inline void pn_pp_decode(const uint8_t *r_, size_t rec,
                                 pn_profile_program *d) {
     if (!d) return;
+    /* r230 (04-8): d sobre el registro: el memset lo borraba antes
+     * de decodificarlo. Foto del registro (144 como mucho). */
+    uint8_t rv[144]; const uint8_t *r = NULL;
+    if (r_ && (rec == 64 || rec == 144)) { memcpy(rv, r_, rec); r = rv; }
     memset(d, 0, sizeof *d);
     if (!r || (rec != 64 && rec != 144)) return;   // r76
     memcpy(d->md, r, sizeof d->md);
@@ -113,6 +126,7 @@ static inline int pn_profile_programs_parse(const uint8_t *buf, size_t len,
 static inline int pn_profile_program_at(const uint8_t *buf, size_t len,
                                         size_t i, pn_profile_program *dst) {
     size_t rec, off, n;
+    if (dst) memset(dst, 0, sizeof *dst);   /* r195 (04-6): un fallo dejaba el registro anterior en dst */
     if (!dst || !pn_pp_shape(buf, len, &rec, &off, &n, NULL) || i >= n)
         return 0;
     pn_pp_decode(buf + off + i * rec, rec, dst);
@@ -127,6 +141,7 @@ static inline int pn_profile_program_base_state(const pn_profile_program *r) {
         r->vin_u || r->vin_s || !memcmp(r->md[0], zero, 8) ||
         !memcmp(r->md[1], zero, 8) || !memcmp(r->md[0], r->md[1], 8))
         return 0;
+    for (int k = 2; k < 6; k++) if (memcmp(r->md[k], zero, 8)) return 0;   /* r113: claves de etapas extra con n=2 se trataban como base exacta */
     for (int k = 0; k < 5; k++)
         if (r->tex_u[k] || r->tex_s[k]) return 0;
     return 1;
@@ -134,11 +149,13 @@ static inline int pn_profile_program_base_state(const pn_profile_program *r) {
 
 // A stage key as shader_map.tsv spells it: 16 lowercase hex digits.
 static inline void pn_profile_program_key(const uint8_t md[8], char out[17]) {
-    if (!md || !out) return;
+    if (!out) return;
+    if (!md) { out[0] = '\0'; return; }   /* r193 (04-3): out quedaba con la clave anterior sin terminar */
     static const char hex[] = "0123456789abcdef";
+    uint8_t mv[8]; memcpy(mv, md, sizeof mv);   /* r230 (04-8): out sobre md escribe 2 por byte y pisa md[4..] sin leer */
     for (int i = 0; i < 8; i++) {
-        out[2 * i] = hex[md[i] >> 4];
-        out[2 * i + 1] = hex[md[i] & 15];
+        out[2 * i] = hex[mv[i] >> 4];
+        out[2 * i + 1] = hex[mv[i] & 15];
     }
     out[16] = '\0';
 }

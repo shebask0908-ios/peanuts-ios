@@ -8,20 +8,25 @@
 extern "C" {
 #endif
 
+/* r208 (05-2): estas funciones son raices -Wl,-u/-exported_symbol
+ * del generador, pero sin visibilidad por defecto quedaban
+ * private-extern con -fvisibility=hidden y el enlazador no las
+ * exportaba (como los nxhost_peanuts_* de r207). */
+#ifndef PN_PUENTE_API
+#define PN_PUENTE_API __attribute__((visibility("default")))
+#endif
+
 /// Puente Swift <-> motor de Peanuts Native para iOS.
 ///
 /// Esta cabecera es la frontera estable entre la app (SwiftUI, en español)
 /// y el motor reunido (núcleo C de Peanuts 0.2.3 + mitad Apple/Metal de
-/// nxnative). El motor entero ya enlaza en la app; lo que aún no está
-/// cableado es el arranque del host/packer desde este puente, así que el
-/// estado veraz es PN_MOTOR_ESTADO_ENLAZADO_SIN_ARRANQUE (enlazado sí,
-/// en marcha no) y construir/lanzar devuelven PN_MOTOR_SIN_ARRANQUE
-/// con el motivo en español, sin fingir resultados. El arranque real
-/// va por ArranqueHost (pn_arranque_preparar), que recibe el env.txt
-/// en sus parámetros; no hay un aplicar-env suelto en este puente
-/// (r27: pn_motor_aplicar_env solo guardaba en una lista muerta y se
-/// retiró). Versión, estado, env guardado por ámbito, registro y la
-/// sonda JIT/memoria sí son reales.
+/// nxnative). El motor entero enlaza en la app y el arranque real va por
+/// ArranqueHost (pn_arranque_preparar, con el env.txt en sus parámetros)
+/// y la construcción por el constructor (PackerBackend); este puente da
+/// versión, estado, parada, registro y la sonda JIT/memoria, todo real.
+/// No hay construir/lanzar/aplicar-env sueltos aquí: solo guardaban el
+/// env en una lista muerta y devolvían «sin arranque» ya falso, y se
+/// retiraron (r27 aplicar-env; r102 construir/lanzar).
 ///
 /// Convenciones:
 /// - Las cadenas son UTF-8 terminadas en NUL.
@@ -29,18 +34,12 @@ extern "C" {
 ///   español (siempre terminado en NUL si capacidad_error > 0).
 /// - Ninguna función retiene los punteros recibidos tras volver.
 /// - Las claves internas DM_* y el formato env.txt son los del original.
-/// - El env.txt se guarda por ámbito: global (title_id NULL o vacío) y
-///   uno por title ID; guardar en un ámbito no pisa los demás. Un
-///   env_txt NULL limpia solo su ámbito.
 
 typedef enum {
     PN_MOTOR_ESTADO_NO_ENLAZADO = 0,
     PN_MOTOR_ESTADO_LISTO = 1,
     PN_MOTOR_ESTADO_EN_MARCHA = 2,
-    PN_MOTOR_ESTADO_ERROR = 3,
-    /// Motor enlazado en la app, pero el arranque del host/packer
-    /// desde el puente aún no está cableado.
-    PN_MOTOR_ESTADO_ENLAZADO_SIN_ARRANQUE = 4
+    PN_MOTOR_ESTADO_ERROR = 3
 } pn_motor_estado_t;
 
 typedef enum {
@@ -48,52 +47,29 @@ typedef enum {
     /// Ya no se devuelve (el motor enlaza); se conserva por ABI.
     PN_MOTOR_NO_ENLAZADO = -1,
     PN_MOTOR_ARGUMENTO_INVALIDO = -2,
-    PN_MOTOR_NO_EN_MARCHA = -3,
-    /// Enlazado, pero sin arranque cableado: no se ha hecho el trabajo.
-    PN_MOTOR_SIN_ARRANQUE = -4
+    PN_MOTOR_NO_EN_MARCHA = -3
 } pn_motor_resultado_t;
 
 /// Versión del original que se está traduciendo ("0.2.3-1").
-const char *pn_motor_version_original(void);
+PN_PUENTE_API const char *pn_motor_version_original(void);
 
 /// Versión de esta frontera Swift<->motor (no del original).
-const char *pn_motor_version_puente(void);
+PN_PUENTE_API const char *pn_motor_version_puente(void);
 
 /// Estado actual del motor enlazado en la app.
-pn_motor_estado_t pn_motor_estado(void);
+PN_PUENTE_API pn_motor_estado_t pn_motor_estado(void);
 
 /// Estado en palabras, en español, listo para mostrar.
-const char *pn_motor_estado_texto(void);
-
-/// Construir un juego en el propio iPhone (importar -> reescribir ->
-/// shaders Metal -> pack), como el Build del original.
-/// `title_id` NULL o vacío significa «Construir todo» (Build all) y el
-/// env_txt se guarda en el ámbito global; con title_id, en el suyo.
-/// `directorio_pack` puede ser NULL mientras el arranque no esté
-/// cableado; con el arranque real será la carpeta del pack.
-pn_motor_resultado_t pn_motor_construir(const char *title_id,
-                                        const char *directorio_pack,
-                                        const char *env_txt,
-                                        char *error,
-                                        size_t capacidad_error);
-
-/// Lanzar un juego ya construido. `title_id` es obligatorio y se
-/// valida antes de guardar el env_txt (un lanzamiento inválido no
-/// pisa el env guardado de ningún ámbito).
-pn_motor_resultado_t pn_motor_lanzar(const char *title_id,
-                                     const char *directorio_pack,
-                                     const char *env_txt,
-                                     char *error,
-                                     size_t capacidad_error);
+PN_PUENTE_API const char *pn_motor_estado_texto(void);
 
 /// Parar el juego en marcha (Stop del menú de sesión).
-pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error);
+PN_PUENTE_API pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error);
 
 /// Registro del motor en español/inglés tal cual lo emite el host.
 /// Copia como máximo capacidad-1 bytes y termina en NUL si capacidad > 0.
 /// Devuelve los bytes que harían falta sin el NUL final, para poder
 /// pedir el tamaño con pn_motor_registro(NULL, 0).
-size_t pn_motor_registro(char *buffer, size_t capacidad);
+PN_PUENTE_API size_t pn_motor_registro(char *buffer, size_t capacidad);
 
 /// Sonda JIT/memoria: prueba de verdad, sin matar el proceso si algo
 /// falla (cada paso deja su veredicto y el motivo en `detalle`).
@@ -102,6 +78,9 @@ typedef struct {
     int mprotect_rx;        ///< mprotect a RX de esa página: 1 si sí
     int ejecutar;           ///< el `ret` escrito se ejecutó y volvió: 1 si sí
     int alias_rw;           ///< alias vm_remap RW del mismo contenido: 1 si sí
+    int arena_ok;           ///< miniatura del loader: reserva PROT_NONE, MAP_FIXED RW dentro, sellado RX y ejecución: 1 si sí
+    int resellado_ok;       ///< reabrir ese texto sellado a RW, cambiarlo y volver a sellarlo RX ejecutando: 1 si sí
+    int alias_rx_rw;        ///< alias vm_remap RW de una página RX (cheats/hooks): 1 si sí
     uint64_t memoria_disponible;  ///< os_proc_available_memory (0 si no aplica)
     uint64_t huella_fisica;       ///< phys_footprint del proceso (0 si no se pudo leer)
     char detalle[256];            ///< veredicto en español, listo para mostrar
@@ -110,7 +89,17 @@ typedef struct {
 /// Rellena `salida` con la sonda. Devuelve PN_MOTOR_OK si la sonda se
 /// hizo (aunque el JIT falle: eso va en los campos), o
 /// PN_MOTOR_ARGUMENTO_INVALIDO si `salida` es NULL.
-pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida);
+PN_PUENTE_API pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida);
+
+/// Huella física actual, sin sonda ni línea en el registro:
+/// la píldora del overlay la pide cada pocos segundos y la
+/// sonda completa le borraba el registro al llenarlo.
+PN_PUENTE_API uint64_t pn_motor_huella_fisica(void);
+
+/// Suelta presión del asignador (malloc_zone_pressure_relief):
+/// tras cargar módulos y cuando iOS avisa de memoria baja,
+/// para que el pico transitorio no quede en la huella.
+PN_PUENTE_API void pn_motor_soltar_presion_memoria(void);
 
 #ifdef __cplusplus
 }

@@ -62,6 +62,54 @@ enum EscaneoBiblioteca {
     private static let nombresCaratula: Set<String> = [
         "cover", "caratula", "carátula", "icon", "icono", "banner", "artwork", "front"
     ]
+    // Regex compiladas una vez (r166-07.2,
+    // r166-07.3, r166-07.4): titleID, version
+    // y nombreLimpio compilaban la suya (una,
+    // hasta cuatro y tres) en cada llamada,
+    // y se llaman por archivo y carpeta del
+    // escaneo (hasta 200.000 entradas); de lo
+    // más caro de Foundation, como el
+    // DateFormatter de las tarjetas. Los
+    // patrones son los mismos, en su orden;
+    // uno que no compilara se salta igual que
+    // antes (try? por patrón).
+    private static let regexTitleID = try? NSRegularExpression(
+        pattern: "(?<![0-9A-Fa-f])[0-9A-Fa-f]{16}(?![0-9A-Fa-f])")
+    private static let regexVersiones: [NSRegularExpression?] = [
+        "\\[v([0-9]+(?:\\.[0-9]+)+)\\]",
+        "\\[v([0-9]+)\\]",
+        // Boundary ASCII, no \\b de ICU (Unicode):
+        // «v1.2é» no tenía versión y «év1.2»
+        // tampoco, por la é pegada (r53).
+        "(?<![0-9A-Za-z_])v([0-9]+(?:\\.[0-9]+)+)"
+            + "(?![0-9A-Za-z_])",
+        "\\[([0-9]+(?:\\.[0-9]+)+)\\]",
+    ].map { try? NSRegularExpression(pattern: $0) }
+    private static let regexNombreLimpio:
+        [(prefijo: String, regex: NSRegularExpression)] = [
+        ("[", "\\[[0-9A-Fa-f]{16}\\]"),
+        ("[", "\\[v?[0-9]+(?:\\.[0-9]+)*\\]"),
+        ("(", "\\((?:USA|EUR|JPN|World|En|Es)[^)]*\\)"),
+    ].compactMap { prefijo, patron in
+        (try? NSRegularExpression(pattern: patron))
+            .map { (prefijo: prefijo, regex: $0) }
+    }
+    private static let formatosJuego: [String: String] = [
+        "nsp": "NSP", "xci": "XCI", "nsz": "NSZ",
+        "xcz": "XCZ", "nup": "NUP"]
+    // Extensión ya en minúsculas sin copiar
+    // (r167-07.2): lowercased copiaba la
+    // extensión de cada entrada del escaneo
+    // (hasta 200.000) aunque ya fuera la de
+    // juego/imagen en minúsculas, que es lo
+    // normal; fuera de los conjuntos manda
+    // el lowercased de siempre.
+    private static func extensionEnMinusculas(
+        _ cruda: String) -> String {
+        extensionesJuego.contains(cruda)
+            || extensionesImagen.contains(cruda)
+            ? cruda : cruda.lowercased()
+    }
     private static let profundidadMaxima = 6
     private static let tamanoMaximoCaratula = 5 * 1024 * 1024
 
@@ -230,17 +278,58 @@ enum EscaneoBiblioteca {
             // Orden fijo, no el del sistema de archivos:
             // cover.jpg e icon.png en la misma carpeta
             // ganaban según el listado (r55).
-            for entrada in entradas.sorted(by: {
-                antesUTF16($0.lastPathComponent,
-                           $1.lastPathComponent)
-            }) {
-                let ext = entrada.pathExtension.lowercased()
-                let base = entrada.deletingPathExtension().lastPathComponent.lowercased()
+            // Ordenadas una vez (r166-07.1): la
+            // carátula y el recorrido ordenaban
+            // las mismas entradas dos veces por
+            // carpeta (hasta 200.000), con
+            // lastPathComponent en cada
+            // comparación de las dos.
+            // Nombres una vez (r167-07.1): el
+            // comparador pedía lastPathComponent
+            // en cada comparación (n log n
+            // asignaciones por carpeta, hasta
+            // 200.000 entradas). sorted es
+            // estable y los índices parten en
+            // el mismo orden: misma lista.
+            let nombresEntradas = entradas.map {
+                $0.lastPathComponent
+            }
+            // Índices y extensiones una vez
+            // (r168-07.1): ordenadas copiaba el
+            // array de URL por carpeta y el
+            // recorrido pedía otra vez
+            // lastPathComponent y pathExtension
+            // de cada entrada, ya pedidos para
+            // ordenar y para la carátula.
+            let extensionesEntradas = entradas.map {
+                extensionEnMinusculas($0.pathExtension)
+            }
+            let ordenadas = entradas.indices.sorted {
+                antesUTF16(nombresEntradas[$0],
+                           nombresEntradas[$1])
+            }
+            for indice in ordenadas {
+                let entrada = entradas[indice]
+                // Extensión antes que la base
+                // (r166-07.5): deletingPathExtension
+                // y el lowercased de la base se
+                // pagaban en cada entrada aunque
+                // no fuera imagen, que es lo
+                // normal; la base solo manda si
+                // la extensión es de imagen.
+                let ext = extensionesEntradas[indice]
+                guard extensionesImagen.contains(ext)
+                else { continue }
+                let baseCruda = entrada
+                    .deletingPathExtension()
+                    .lastPathComponent
+                let base = nombresCaratula
+                    .contains(baseCruda)
+                    ? baseCruda : baseCruda.lowercased()
                 // Solo archivo regular: una carpeta
                 // «cover.jpg» tapaba la carátula real
                 // (icon.png) y dejaba su ruta muerta (r56).
-                if extensionesImagen.contains(ext),
-                   nombresCarpetaEsCaratula(base),
+                if nombresCarpetaEsCaratula(base),
                    (try? entrada.resourceValues(
                        forKeys: [.isRegularFileKey]))?
                        .isRegularFile == true {
@@ -249,10 +338,11 @@ enum EscaneoBiblioteca {
                 }
             }
 
-            for entrada in entradas.sorted(by: { antesUTF16($0.lastPathComponent, $1.lastPathComponent) }) {
+            for indice in ordenadas {
+                let entrada = entradas[indice]
                 let esCarpeta = (try? entrada.resourceValues(forKeys: [.isDirectoryKey]))?
                     .isDirectory ?? false
-                let nombre = entrada.lastPathComponent
+                let nombre = nombresEntradas[indice]
                 if esCarpeta {
                     let idCarpeta = titleID(en: nombre)
                     // Carpeta de volcado del original (base/,
@@ -307,7 +397,7 @@ enum EscaneoBiblioteca {
                     continue
                 }
 
-                let ext = entrada.pathExtension.lowercased()
+                let ext = extensionesEntradas[indice]
                 guard extensionesJuego.contains(ext) else {
                     if !extensionesImagen.contains(ext) { resultado.archivosIgnorados += 1 }
                     continue
@@ -327,7 +417,15 @@ enum EscaneoBiblioteca {
                 // DLC, aunque el ID del nombre sea el del base. El
                 // importador confirma por contenido al construir;
                 // aquí solo se agrupa con su juego.
-                if tipo == .base {
+                // Sin «[» ni «(» no hay marcador
+                // (r166-07.6): uppercased copiaba
+                // el nombre de cada archivo base
+                // para buscar cinco marcadores que
+                // empiezan por corchete o
+                // paréntesis.
+                if tipo == .base,
+                   nombre.contains("[")
+                    || nombre.contains("(") {
                     let mayusculas = nombre.uppercased()
                     if mayusculas.contains("[UPD]")
                         || mayusculas.contains("(UPD)")
@@ -341,7 +439,8 @@ enum EscaneoBiblioteca {
                 let archivo = ArchivoJuego(
                     nombre: nombre,
                     rutaRelativa: relativa(entrada, desde: carpeta),
-                    formato: ext.uppercased(),
+                    formato: formatosJuego[ext]
+                        ?? ext.uppercased(),
                     tipo: tipo,
                     versionDetectada: version(en: nombre))
                 // Carátula con el mismo nombre que el juego, si existe.
@@ -379,14 +478,31 @@ enum EscaneoBiblioteca {
         guard let entradas = hijosSuperficiales(
             carpetaJuego, maximo: 4096,
             saltarOcultos: true)?.hijos else { return nil }
-        for entrada in entradas.sorted(by: {
-            antesUTF16($0.lastPathComponent,
-                       $1.lastPathComponent)
+        // Nombres una vez (r167-07.1), como
+        // en recorrer.
+        let nombresEntradas = entradas.map {
+            $0.lastPathComponent
+        }
+        // Sin copiar las URL ordenadas
+        // (r168-07.1), como en recorrer.
+        for indice in entradas.indices.sorted(by: {
+            antesUTF16(nombresEntradas[$0],
+                       nombresEntradas[$1])
         }) {
-            let ext = entrada.pathExtension.lowercased()
-            let base = entrada.deletingPathExtension().lastPathComponent.lowercased()
-            if extensionesImagen.contains(ext),
-               nombresCaratula.contains(base),
+            let entrada = entradas[indice]
+            // Como en recorrer (r166-07.5): la
+            // base solo si la extensión es de
+            // imagen.
+            let ext = extensionEnMinusculas(
+                entrada.pathExtension)
+            guard extensionesImagen.contains(ext)
+            else { continue }
+            let baseCruda = entrada
+                .deletingPathExtension()
+                .lastPathComponent
+            let base = nombresCaratula.contains(baseCruda)
+                ? baseCruda : baseCruda.lowercased()
+            if nombresCaratula.contains(base),
                (try? entrada.resourceValues(
                    forKeys: [.isRegularFileKey]))?
                    .isRegularFile == true {
@@ -471,8 +587,13 @@ enum EscaneoBiblioteca {
         -> String {
         func relativa(_ destino: [String],
                       _ base: [String]) -> String? {
+            // Sin copiar el prefijo (r166-07.7):
+            // Array(prefix) copiaba los
+            // componentes de la raíz por archivo
+            // escaneado para compararlos;
+            // starts(with:) compara en sitio.
             guard destino.count > base.count,
-                  Array(destino.prefix(base.count)) == base
+                  destino.starts(with: base)
             else { return nil }
             return destino.dropFirst(base.count)
                 .joined(separator: "/")
@@ -497,34 +618,76 @@ enum EscaneoBiblioteca {
         // (programa 1 de una edición Switch 2, ver
         // tipoPorTitleID): exigir 01 dejaba esa rama muerta
         // y su carpeta/archivo nunca se detectaba (r59).
-        let patron = "(?<![0-9A-Fa-f])[0-9A-Fa-f]{16}(?![0-9A-Fa-f])"
-        guard let regex = try? NSRegularExpression(
-            pattern: patron) else { return nil }
-        for m in regex.matches(
+        // Sin «01» ni «04» no hay title ID
+        // (r168-07.2): la coincidencia que
+        // vale empieza por uno de los dos y
+        // la regex escaneaba cada nombre de
+        // archivo/carpeta aunque no llevara
+        // ninguno.
+        guard texto.contains("01")
+                || texto.contains("04"),
+              let regex = regexTitleID else { return nil }
+        // Sin materializar todas las
+        // coincidencias ni subir cada una
+        // (r167-07.5): matches construía el
+        // array entero y uppercased copiaba
+        // cada hash de 16 hex del nombre por
+        // archivo/carpeta, también tras dar
+        // con el title ID. Se para en el
+        // primero 01/04 y solo ese se sube;
+        // el prefijo son dígitos, iguales
+        // antes y después de uppercased.
+        var encontrado: String?
+        regex.enumerateMatches(
             in: texto,
-            range: NSRange(texto.startIndex..., in: texto)) {
-            guard let rango = Range(m.range, in: texto)
-            else { continue }
-            let id = String(texto[rango]).uppercased()
-            if id.hasPrefix("01") || id.hasPrefix("04") {
-                return id
+            range: NSRange(texto.startIndex...,
+                           in: texto)) { m, _, parar in
+            guard let m,
+                  let rango = Range(m.range, in: texto)
+            else { return }
+            let trozo = texto[rango]
+            if trozo.hasPrefix("01")
+                || trozo.hasPrefix("04") {
+                encontrado = String(trozo).uppercased()
+                parar.pointee = true
             }
         }
-        return nil
+        return encontrado
     }
 
     /// Versión en el nombre: `[v1.2.0]`, `[v65536]` (número de versión
     /// de Switch tal cual), `v1.2.0` o `[1.2.0]`.
     static func version(en texto: String) -> String? {
-        for patron in ["\\[v([0-9]+(?:\\.[0-9]+)+)\\]",
-                       "\\[v([0-9]+)\\]",
-                       // Boundary ASCII, no \\b de ICU (Unicode):
-                       // «v1.2é» no tenía versión y «év1.2»
-                       // tampoco, por la é pegada (r53).
-                       "(?<![0-9A-Za-z_])v([0-9]+(?:\\.[0-9]+)+)"
-                           + "(?![0-9A-Za-z_])",
-                       "\\[([0-9]+(?:\\.[0-9]+)+)\\]"] {
-            if let regex = try? NSRegularExpression(pattern: patron),
+        // Despacho por lo que cada patrón
+        // exige (r168-07.3): las cuatro regex
+        // escaneaban cada nombre por archivo/
+        // carpeta aunque no llevara «[» ni
+        // «v» seguida de dígito. El orden de
+        // prioridad 1-4 no cambia; un patrón
+        // sin su arranque no puede casar.
+        var hayCorcheteV = false
+        var hayVNumero = false
+        var hayCorcheteNumero = false
+        var previo: Character?
+        for caracter in texto {
+            if previo == "[" {
+                if caracter == "v" { hayCorcheteV = true }
+                if caracter.isASCII, caracter.isNumber {
+                    hayCorcheteNumero = true
+                }
+            }
+            if previo == "v", caracter.isASCII,
+               caracter.isNumber {
+                hayVNumero = true
+            }
+            previo = caracter
+        }
+        let posibles = [hayCorcheteV, hayCorcheteV,
+                        hayVNumero, hayCorcheteNumero]
+        for (indice, regex) in regexVersiones.enumerated()
+        where indice >= posibles.count
+            || posibles[indice] {
+            if let regex,
                let m = regex.firstMatch(in: texto,
                                         range: NSRange(texto.startIndex..., in: texto)),
                m.numberOfRanges > 1,
@@ -588,15 +751,48 @@ enum EscaneoBiblioteca {
     /// Nombre visible sin title ID, versión ni corchetes de volcado.
     static func nombreLimpio(_ texto: String) -> String {
         var nombre = texto
-        for patron in ["\\[[0-9A-Fa-f]{16}\\]", "\\[v?[0-9]+(?:\\.[0-9]+)*\\]",
-                       "\\((?:USA|EUR|JPN|World|En|Es)[^)]*\\)"] {
-            nombre = nombre.replacingOccurrences(of: patron, with: "",
-                                                 options: .regularExpression)
+        // Prefiltro por el primer carácter
+        // del patrón (r167-07.6): las tres
+        // sustituciones copiaban el nombre
+        // por juego aunque no llevara «[» ni
+        // «(», que es lo normal; sin ese
+        // carácter la regex no puede casar.
+        for (prefijo, regex) in regexNombreLimpio
+        where nombre.contains(prefijo) {
+            nombre = regex.stringByReplacingMatches(
+                in: nombre,
+                range: NSRange(nombre.startIndex..., in: nombre),
+                withTemplate: "")
         }
-        nombre = nombre.replacingOccurrences(of: "_", with: " ")
-            .trimmingCharacters(in: .whitespaces)
-        while nombre.contains("  ") {
-            nombre = nombre.replacingOccurrences(of: "  ", with: " ")
+        // Sin «_» no se copia (r166-07.4):
+        // replacingOccurrences copiaba el
+        // nombre aunque no llevara guion bajo.
+        if nombre.contains("_") {
+            nombre = nombre.replacingOccurrences(of: "_", with: " ")
+        }
+        nombre = nombre.trimmingCharacters(in: .whitespaces)
+        // Colapso en una pasada por escalares
+        // (r167-07.6): el while copiaba el
+        // nombre por cada nivel de la racha
+        // de espacios. Repetir «  » -> « »
+        // deja un espacio por racha de
+        // U+0020, que es lo que hace esto;
+        // por escalares, como la sustitución
+        // (un espacio con marca combinada
+        // sigue contando como espacio).
+        if nombre.contains("  ") {
+            var vista = String.UnicodeScalarView()
+            var espacioPrevio = false
+            for escalar in nombre.unicodeScalars {
+                if escalar == " " {
+                    if espacioPrevio { continue }
+                    espacioPrevio = true
+                } else {
+                    espacioPrevio = false
+                }
+                vista.append(escalar)
+            }
+            nombre = String(vista)
         }
         // Invisibles/bidi fuera, como el nombre de
         // usuario/Mii: una carpeta «Juego\u{202E}[UPD]»

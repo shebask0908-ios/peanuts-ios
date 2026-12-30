@@ -8,8 +8,14 @@
 // as on the console without a recenter.
 #pragma once
 #include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846   /* r190 (04-6): no es C11; -std=c11 estricto no lo declara */
+#endif
 #include <string.h>
 #include <stdlib.h>
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r196 (04-6): -std=c11 estricto no la declara sin feature macros */
+#endif
 
 typedef struct { int src[3]; float sign[3]; float acc_sign; float det; } motion_map;
 typedef struct {
@@ -24,15 +30,17 @@ static inline int motion_map_parse(motion_map *m, const char *s) {
     if (!m) return 0;   // r29
     motion_map id = {{0, 1, 2}, {1, 1, 1}, 1, 1};
     *m = id;
-    if (!s || !*s) return 1;
+    if (!s) return 1;
+    if (strnlen(s, 257) > 256) return 0;   /* r196 (04-6): los recortes escaneaban un env enorme de espacios por un "x,y,z" */
+    { const char *q = s; while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++; if (!*q) return 1; }   /* r192 (04-8): solo-espacios es no puesto (identidad valida), no malformado */
     motion_map r = id; int used = 0;
     for (int i = 0; i < 3; i++) {
-        while (*s == ' ') s++;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;   // r139 (04-3): tabuladores de env.txt; r172 (04-3): el CRLF de cabeza (tras la entrada ya se saltaba) rechazaba el mapa y quedaba identidad
         float sg = 1; if (*s == '-') { sg = -1; s++; } else if (*s == '+') s++;
         int a = *s == 'x' || *s == 'X' ? 0 : *s == 'y' || *s == 'Y' ? 1 : *s == 'z' || *s == 'Z' ? 2 : -1;
         if (a < 0 || used >> a & 1) return 0;
         used |= 1 << a; r.src[i] = a; r.sign[i] = sg; s++;
-        while (*s == ' ') s++;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;   // r139 (04-3)
         if (i < 2) { if (*s != ',') return 0; s++; }
     }
     if (*s) return 0;
@@ -63,9 +71,19 @@ static inline void m3_orthonormalize(float R[3][3]) {   // Gram-Schmidt on the c
     if (!R) return;   // r77
     float c[3][3]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) c[j][i] = R[i][j];
     for (int k = 0; k < 3; k++) {
+        /* r196 (04-7): una columna enorme (1e30) desbordaba el cuadrado a inf y salia cero; una minuscula (1e-30) caia al eje base perdiendo su direccion. Escalar por el maximo antes de proyectar (la direccion no cambia). */
+        { float mx = 0; for (int i = 0; i < 3; i++) { if (!isfinite(c[k][i])) mx = -1; else if (mx >= 0 && fabsf(c[k][i]) > mx) mx = fabsf(c[k][i]); }
+          if (mx > 0) { for (int i = 0; i < 3; i++) c[k][i] /= mx; } else if (mx < 0) { for (int i = 0; i < 3; i++) c[k][i] = 0; } }
         for (int p = 0; p < k; p++) { float d = c[k][0] * c[p][0] + c[k][1] * c[p][1] + c[k][2] * c[p][2]; for (int i = 0; i < 3; i++) c[k][i] -= d * c[p][i]; }
         float n = sqrtf(c[k][0] * c[k][0] + c[k][1] * c[k][1] + c[k][2] * c[k][2]);
-        if (!(n >= 1e-6f)) { for (int i = 0; i < 3; i++) c[k][i] = i == k; continue; }   // r77
+        if (!(n >= 1e-6f)) {   /* r77; r190 (04-1): e_k puede coincidir con una columna anterior ya fijada (c0=e1, c1 degenerada -> e1 otra vez) y R dejaba de ser ortonormal. Eje base menos alineado con las anteriores, proyectado fuera de ellas. */
+            int best = 0; float bestd = 2;
+            for (int a = 0; a < 3; a++) { float md = 0; for (int q = 0; q < k; q++) { float d = c[q][a] < 0 ? -c[q][a] : c[q][a]; if (d > md) md = d; } if (md < bestd) { bestd = md; best = a; } }
+            for (int i = 0; i < 3; i++) c[k][i] = i == best;
+            for (int q = 0; q < k; q++) { float d = c[k][0] * c[q][0] + c[k][1] * c[q][1] + c[k][2] * c[q][2]; for (int i = 0; i < 3; i++) c[k][i] -= d * c[q][i]; }
+            n = sqrtf(c[k][0] * c[k][0] + c[k][1] * c[k][1] + c[k][2] * c[k][2]);
+            if (!(n >= 1e-6f)) { for (int i = 0; i < 3; i++) c[k][i] = i == k; continue; }
+        }
         for (int i = 0; i < 3; i++) c[k][i] /= n;
     }
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = c[j][i];
@@ -81,6 +99,13 @@ static inline void motion_shape(float w[3], float sens, float dz) {
         w[0] = w[1] = w[2] = 0;
         return;
     }
+    /* r238 (10-3): una sensibilidad extrema aceptada (env o
+     * panel, hasta FLT_MAX) desbordaba cada componente a inf
+     * y el gyro moria a 0 en silencio; se satura a 10, muy
+     * por encima de los pasos de la UI (0,10-1,50), sin tocar
+     * ningun valor normal. Las entradas (motion_env y
+     * dm_motion_sens) acotan igual y lo dicen. */
+    if (sens > 10) sens = 10;
     float n = hypotf(hypotf(w[0], w[1]), w[2]);   // r28: squares overflowed to inf for huge finite rates
     float f = isfinite(n) && n > dz && n > 0 ? (n - dz) / n : 0;
     for (int i = 0; i < 3; i++) {
@@ -103,6 +128,7 @@ static inline void motion_update(motion_state *s, const motion_map *m, const flo
     float a[3], w[3];
     motion_map_apply(m, acc_raw, a, m->acc_sign);
     motion_map_apply(m, rot_raw, w, m->det);           // rad/s in the Switch frame
+    int era_primed = s->primed;   /* r135 (04-2): ver el angulo abajo */
     if (!s->primed || dt <= 0 || dt > 0.25f) {         // first sample or a gap: no integration step
         if (!s->primed) {                              // start level with the measured gravity, facing forward
             float n = hypotf(hypotf(a[0], a[1]), a[2]);   // r28: huge finite acc overflowed the squares to inf/NaN and poisoned R
@@ -148,7 +174,10 @@ static inline void motion_update(motion_state *s, const motion_map *m, const flo
     float wraw[3]; motion_map_apply(m, rot_raw, wraw, m->det / (2 * (float)M_PI));
     for (int i = 0; i < 3; i++) {
         s->gyro[i] = isfinite(wraw[i]) ? wraw[i] : 0; s->acc[i] = isfinite(a[i]) ? a[i] : 0;   // r75: a huge sign/scale overflowed to inf
-        if (dt > 0 && dt <= 0.25f) {
+        /* r135 (04-2): la primera muestra no integra R pero si integraba
+         * el angulo con un dt que no cubre (el hueco desde ninguna
+         * muestra): angulo y orientacion se desalineaban desde el inicio. */
+        if (era_primed && dt > 0 && dt <= 0.25f) {
             float next = s->angle[i] + wraw[i] * dt;
             if (isfinite(next)) s->angle[i] = next;   // r28: a huge finite rate made angle inf for good
         }
@@ -157,8 +186,12 @@ static inline void motion_update(motion_state *s, const motion_map *m, const flo
 // The SixAxisSensorState fields from the state: acc[3], gyro[3], angle[3], dir[9] (rows = the controller's x, y, z axes in the world)
 static inline void motion_fill(const motion_state *s, float acc[3], float gyro[3], float angle[3], float dir[9]) {
     if (!s || !acc || !gyro || !angle || !dir) return;
-    for (int i = 0; i < 3; i++) { acc[i] = s->acc[i]; gyro[i] = s->gyro[i]; angle[i] = s->angle[i]; }
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) dir[3 * i + j] = s->R[j][i];
+    /* r230 (04-9): una salida sobre el estado (acc==s->R[0]) pisaba
+     * R antes de volcar dir. Foto del estado antes de escribir. */
+    motion_state sv = *s; s = &sv;
+    for (int i = 0; i < 3; i++) { acc[i] = isfinite(s->acc[i]) ? s->acc[i] : 0; gyro[i] = isfinite(s->gyro[i]) ? s->gyro[i] : 0; angle[i] = isfinite(s->angle[i]) ? s->angle[i] : 0; }   /* r194 (04-4): estado corrupto no finito llegaba crudo al guest */
+    int rok = 1; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) rok &= isfinite(s->R[j][i]) != 0;
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) dir[3 * i + j] = rok ? s->R[j][i] : (i == j ? 1.f : 0.f);
 }
 // The phone's own sensors (CoreMotion: x to the right of the screen in portrait, y to its top, z out of the screen) in the Switch frame for how the screen is turned, so a phone
 // held like a Switch in handheld (or mounted in a controller) is the console: x to the right of the picture, y to its top, z toward the player. orient = UIInterfaceOrientation:

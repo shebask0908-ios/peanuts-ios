@@ -48,11 +48,39 @@ typedef struct { uint8_t set_levels : 1, set_layers : 1, set_format : 1, set_tar
                  uint8_t target, base_level, nlevels; uint16_t format, min_layer, nlayers; uint8_t swz[4]; uint16_t _rsv; } view_t;
 FITS(view_t, NVNtextureView);
 _Static_assert(sizeof(view_t) <= 16, "view_t exceeds the newer SDKs' NVNtextureView (16 bytes)");
+/* r220 (03-4): los setters acotan target 0..10, swizzle 0..7 y
+ * dsmode a DEPTH/STENCIL, pero la view mutada a mano llegaba cruda
+ * al record (copy_view), a RegisterTexture/Image y a los getters.
+ * Campo fuera de dominio = campo no puesto, como si el setter lo
+ * hubiera descartado. */
+static inline void view_sanitize(view_t *v) {
+    if (!v) return;
+    if (v->target > 10) v->set_target = 0;
+    for (int c = 0; c < 4; c++) if (v->swz[c] > 7) v->set_swizzle = 0;
+    if (v->dsmode != (uint8_t)NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH &&
+        v->dsmode != (uint8_t)NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL) v->set_dsmode = 0;
+}
 
 // Sampler parameters (one copy shared by builder and object).
 // Real NVN puts an 8-byte header at offset 0 of NVNsampler and agl hashes bytes [0x08..0x60) to deduplicate pool slots;
 // keeping samp_par at +8 ensures minf/magf/ws/wt are included in the hash while still fitting in NVNsampler's 0x30 bytes on newer SDKs.
 typedef struct { uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction; float lod_min, lod_max, lod_bias, aniso, border[4]; } samp_par;   // Enum values are all < 256; reduction takes the padding byte
+/* r179 (03-9): los setters del builder validan los floats (r178 03-5),
+ * pero el builder/objeto guest mutado a mano llegaba crudo a
+ * SamplerInitialize y a los RegisterSampler*: la misma regla (finitos,
+ * lod_min <= lod_max, aniso no negativa) al consumirlos. */
+static inline int samp_par_ok(const samp_par *p) {
+    if (!p) return 0;
+    /* r220 (03-1): los setters acotan min 0..5 / mag 0..1 (r206) y
+     * reduction 0..2, pero el builder/objeto mutado a mano los
+     * saltaba y RegisterSampler*/Initialize los registraban crudos.
+     * Mismo dominio al consumir. Wrap/compare quedan fuera: su
+     * dominio completo no consta en el arbol (sospecha r220 03-2). */
+    if (p->minf > 5 || p->magf > 1 || p->reduction > 2) return 0;
+    const float *f[8] = {&p->lod_min, &p->lod_max, &p->lod_bias, &p->aniso, &p->border[0], &p->border[1], &p->border[2], &p->border[3]};
+    for (int i = 0; i < 8; i++) { uint32_t b; memcpy(&b, f[i], 4); if ((b & 0x7f800000u) == 0x7f800000u) return 0; }
+    return p->lod_min <= p->lod_max && p->aniso >= 0;
+}
 typedef struct { NVNdevice *dev; samp_par p; } samp_builder_t;                                FITS(samp_builder_t, NVNsamplerBuilder);
 typedef struct { uint32_t magic, pad; samp_par p; } samp_t;                                   FITS(samp_t, NVNsampler);   // NVNsampler layout for agl, #521 (0.1.8)
 
@@ -66,10 +94,13 @@ typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;   /* fenced 2
  * (already complete) and ran while the new work was still in flight.
  * QueueFenceSync and WindowAcquireTexture even wrote kind first. */
 static inline void sync_publish(sync_t *s, uint32_t kind, uint64_t fence) {
+    if (!s) return;   /* r195 (03-10): sync nulo desreferenciaba (el resto de helpers guarda) */
     __atomic_store_n(&s->fence, fence, __ATOMIC_RELAXED);
     __atomic_store_n(&s->fenced, kind, __ATOMIC_RELEASE);
 }
 static inline uint32_t sync_snapshot(const sync_t *s, uint64_t *fence) {
+    if (fence) *fence = 0;   /* r195 (03-10): idem, y fence no queda del sync anterior */
+    if (!s || !fence) return 0;
     uint32_t kind = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
     *fence = __atomic_load_n(&s->fence, __ATOMIC_RELAXED);
     return kind;
@@ -161,7 +192,11 @@ typedef struct { int32_t first, n; NVNbufferRange r[16]; } p_bind_vbuf;
 typedef struct { uint32_t index, size; uint64_t addr; } p_bind_vbuf1;
 static inline const p_bind_vbuf *vbuf_rec(uint32_t op, const void *a, p_bind_vbuf *t) {
     if (op != OP_BIND_VBUF1) return a;
+    if (!a || !t) { if (t) { t->first = 0; t->n = 0; t->r[0] = (NVNbufferRange){0, 0}; } return t; }   /* r196 (03-4): record/storage nulo desreferenciaba (draw_rec ya guarda) */
     const p_bind_vbuf1 *b = a;
+    /* r191 (03-3): index forjado >= 16 (o con el bit alto, first
+     * negativo) bindeaba un stream que NVN no tiene; sin bind. */
+    if (b->index >= 16) { t->first = 0; t->n = 0; t->r[0] = (NVNbufferRange){0, 0}; return t; }
     t->first = (int32_t)b->index; t->n = 1; t->r[0] = (NVNbufferRange){b->addr, b->size}; return t;
 }
 typedef struct { int32_t stage, index; uint64_t addr, size; } p_bind_buf;  // UBO / SSBO
@@ -169,7 +204,11 @@ typedef struct { int32_t stage, index; uint64_t addr, size; } p_bind_buf;  // UB
 typedef struct { uint16_t stage, index; uint32_t size; uint64_t addr; } p_bind_ubo_small;
 static inline const p_bind_buf *bind_buf_rec(uint32_t op, const void *a, p_bind_buf *t) {
     if (op != OP_BIND_UBO_SMALL) return a;
+    if (!a || !t) { if (t) *t = (p_bind_buf){-1, -1, 0, 0}; return t; }   /* r196 (03-4): idem */
     const p_bind_ubo_small *b = a;
+    /* r191 (03-3): stage/slot forjados fuera de 6x16 llegaban al
+     * replay como un bind que el grabador descarta (r169). */
+    if (b->stage >= 6 || b->index >= 16) { *t = (p_bind_buf){-1, -1, 0, 0}; return t; }
     *t = (p_bind_buf){b->stage, b->index, b->addr, b->size}; return t;
 }
 // defer / src: the handles of BindTexturesDeferred are read from src at execution time (h at recording time is only a fallback); the replay layer refreshes them before reading the record (vka_draw.c)
@@ -184,10 +223,16 @@ typedef struct { int32_t stage, slot; uint64_t h; int32_t tbase, sbase; } p_bind
 #define BIND_TEX1_NOBASE 0x100
 static inline const p_bind_handles *bind_rec(uint32_t op, const void *a, p_bind_handles *t) {
     if (op != OP_BIND_TEX1) return a;
+    if (!a || !t) { if (t) { memset(t, 0, sizeof *t); t->stage = -1; } return t; }   /* r196 (03-4): idem */
     const p_bind_tex1 *b = a; uint64_t tid = b->h & 0xfffff, sid = (uint32_t)b->h >> 20;
     int nobase = b->stage & BIND_TEX1_NOBASE; int32_t tb = nobase ? 0 : b->tbase, sb = nobase ? 0 : b->sbase;
+    /* r196 (03-5): stage/slot forjados fuera de 0..5 / 0..SEPTEX+127 llegaban al replay como un bind que el grabador descarta (r107; bind_buf_rec ya valida, r191). Sin bind. */
+    if ((b->stage & ~BIND_TEX1_NOBASE) < 0 || (b->stage & ~BIND_TEX1_NOBASE) > 5 || b->slot < 0 || b->slot >= NVN_SEPTEX_SLOT0 + 128) { memset(t, 0, sizeof *t); t->stage = -1; return t; }
     t->stage = b->stage & ~BIND_TEX1_NOBASE; t->first = b->slot; t->n = 1; t->defer = 0; t->src = 0;
-    t->h[0] = (tid ? tid + (uint64_t)tb : 0) | (sid ? sid + (uint64_t)sb : 0) << 20; return t;
+    /* r191 (03-2): una base negativa forjada envolvia a un id
+     * ajeno (tid 2 + base -1 = id 1); esa mitad no bindea nada. */
+    /* r194 (03-9): tid+base pasado los 20 bits del handle combinado se solapaba con el campo del sampler: textura y sampler ajenos. Esa mitad no bindea. */
+    t->h[0] = (tid && tb >= 0 && tid + (uint64_t)tb <= 0xfffff ? tid + (uint64_t)tb : 0) | (sid && sb >= 0 ? sid + (uint64_t)sb : 0) << 20; return t;
 }
 // Texture slots of a stage: 0-127 nvnCommandBufferBindTexture's (combined handles), 128-255 the separate texture binds. The driver keeps the two in tables of their own (c2 DMSH_C2_TEX + 8 r and
 // DMSH_C2_SEPTEX + 8 r, dmsh_abi.h), which the shaders' reflection names as these slots, so a game may bind both kinds in the same frame (Monster Hunter Rise: BindTexture slot 0 beside separate slots 0-4)
@@ -203,8 +248,10 @@ typedef struct { int32_t prim, itype, count, base_vertex, base_instance, instanc
 // Games size command memory by what nvnCommandBufferGetCommandMemoryUsed reports, so a plain draw must not take more of it than the real driver's commands do. Breath of the Wild
 // records each mesh's draw into a scratch command buffer and reserves that many bytes per mesh for the model's prerecorded draws, in the heap its resource size table sizes:
 // at 0x50 bytes per recorded draw (0x30 now, with its END) three models needed one 4 KB page more than their table entry, and loading them crashed (main+0x155a7a4)
-static inline const p_draw *draw_rec(const void *a, uint32_t size, p_draw *t) { if (size - 8 >= sizeof *t) return a; memset(t, 0, sizeof *t); memcpy(t, a, size - 8); return t; }
-static inline const p_draw_idx *draw_idx_rec(const void *a, uint32_t size, p_draw_idx *t) { if (size - 8 >= sizeof *t) return a; memset(t, 0, sizeof *t); memcpy(t, a, size - 8); return t; }
+/* r120 (03-10): size < 8 envolvia size-8 a casi 4 GiB y el record
+ * corto se leia entero como si trajera todos los campos. */
+static inline const p_draw *draw_rec(const void *a, uint32_t size, p_draw *t) { if (!a || !t) { if (t) memset(t, 0, sizeof *t); return t; } if (size >= 8 && size - 8 >= sizeof *t) return a; memset(t, 0, sizeof *t); if (size > 8) memcpy(t, a, size - 8 < sizeof *t ? size - 8 : sizeof *t); return t; }
+static inline const p_draw_idx *draw_idx_rec(const void *a, uint32_t size, p_draw_idx *t) { if (!a || !t) { if (t) memset(t, 0, sizeof *t); return t; } if (size >= 8 && size - 8 >= sizeof *t) return a; memset(t, 0, sizeof *t); if (size > 8) memcpy(t, a, size - 8 < sizeof *t ? size - 8 : sizeof *t); return t; }
 typedef struct { int32_t x, y, z; uint64_t caller, ind; } p_dispatch;   // caller: return address of the game call site (to locate the dispatcher); ind != 0: DispatchComputeIndirect, the group counts are read by the GPU from that address
 typedef struct { const dpool_t *pool; } p_set_pool;
 typedef struct { uint64_t src; const tex_t *tex; view_t view; uint8_t has_view; NVNcopyRegion r; int32_t flags; } p_copy_b2t;

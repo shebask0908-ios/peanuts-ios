@@ -11,9 +11,9 @@ enum { DBND_OFF, DBND_TEST, DBND_EMPTY };   // the test is off or cannot reject 
 
 // b receives the bounds for the encoder: (0, 1) unless DBND_TEST
 static inline int dbnd_resolve(int enable, float lo, float hi, float b[2]) {
+    if (!enable) { if (b) { b[0] = 0; b[1] = 1; } return DBND_OFF; }   /* r193 (03-10): test apagado sin b salia EMPTY y el replay saltaba el draw */
     if (!b) return DBND_EMPTY;   // r32: nowhere to write the bounds is not a pass
     b[0] = 0; b[1] = 1;
-    if (!enable) return DBND_OFF;
     if (!(lo <= hi) || !(lo <= 1) || !(hi >= 0)) return DBND_EMPTY;   // written so that a NaN on either side lands here
     b[0] = lo > 0 ? lo : 0; b[1] = hi >= 1 ? 1 : hi > 0 ? hi : 0;   // -0 becomes 0
     return b[0] == 0 && b[1] == 1 ? DBND_OFF : DBND_TEST;

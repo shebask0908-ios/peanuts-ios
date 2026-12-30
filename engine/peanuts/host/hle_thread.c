@@ -31,6 +31,23 @@
 #define WAITERS_BIT   0x40000000u
 #define H_CUR_THREAD  0xFFFF8000u
 
+/* r119 (04-10): atoi/atol de env aceptaban prefijos y desbordaban
+ * (UB) antes de acotar. Solo digitos con cota; invalido = -1. */
+/* r146 (04-8): recorte de env.txt, como svc_env_u64. */
+static int64_t thr_env_u64(const char *e, uint64_t cap) {
+    if (!e) return -1;
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+    if (!*e) return -1;
+    size_t n = strlen(e);
+    while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (e[i] < '0' || e[i] > '9') return -1;
+        v = v * 10 + (uint64_t)(e[i] - '0');
+        if (v > cap) return -1;
+    }
+    return (int64_t)v;
+}
 enum { O_FREE, O_THREAD, O_EVENT_R, O_EVENT_W, O_RESERVED };   /* O_RESERVED: hueco reclamado por un CreateThread en curso (r20) */
 // Service-layer SystemEvent bindings (see hle_bind_system_event): guest SystemEventType address → the write-end handle of its kernel event.
 // An entry lives as long as that handle: CloseHandle on it removes the entry (se_unbind), so a SystemEvent destroyed and created again at the same address gets a new kernel event.
@@ -56,12 +73,14 @@ static void se_unbind(uint32_t wh) {   // caller holds G
     for (int i = 0; i < g_nse; ) if (g_se[i].wh == wh) g_se[i] = g_se[--g_nse]; else i++;
     pthread_mutex_unlock(&g_se_lock);
 }
-typedef struct event { int signaled; int refs; } event_t;
+typedef struct event { int signaled; int refs; uint64_t id; } event_t;   /* r221 (04-4): identidad del evento, no su numero de handle */
+static _Atomic uint64_t g_next_event_id = 1;   /* r221 (04-4) */
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
     uint64_t born_ns, exit_ns; uint32_t born_tick, exit_tick;   // Time of creation / exit and the game tick at that time (for the state dump: did the job worker exit before the stall)
-    int started, entered, exited, cancel;   // entered: its pthread has been dispatched and goes on to guest code
+    int started, entered, exited, cancel;
+    void *tls_own;   /* r148 (04-1): bloque TLS/TLR preasignado en CreateThread, adoptado en thread_main */   // entered: its pthread has been dispatched and goes on to guest code
     pthread_t pt; pthread_cond_t cv;
     // Current wait: kind 0=none 1=lock 2=condition 3=address 4=synchronization object
     int wkind, woke; uint64_t waddr, wkey; uint32_t wtag; int64_t wres;
@@ -132,15 +151,19 @@ static int g_core_preempt;   // also check already-runnable peers after every th
 // gives it up too; the lock is taken again at the thread's next SVC exit (taking it at the wait's end would order it after the HLE's own mutex)
 // A ticket lock (first come, first served): a thread that gives its core up at an SVC and takes it again on the way out queues behind the threads already waiting, as a
 // yield hands the core to the others on Horizon. A plain mutex let the giver take it straight back: Xenoblade's resource_creater ran 100 ms on core 0 while the main thread waited
-static int g_core_lock = -1;
+static _Atomic int g_core_lock = -1;   /* r152 (04-2): cache plana entre hilos */
 // A thread of higher priority (a lower number) that waits for its core preempts the holder, as on Horizon: it signals the holder (SIGURG), whose handler, when the holder is
 // in guest code, gives the core up and queues for it again. In host code (an HLE function, which may hold host locks) the holder is not stopped; the waiter signals again
 static struct { pthread_mutex_t m; pthread_cond_t c; uint64_t next, serving; struct thr *owner; } g_core_lk[4] = {
     {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0},
     {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0}};
 static uint64_t g_core_lock_end;   // the lock applies until then (DM_CORE_LOCK_SECS from the main thread's start, default 20; 0 = for good): Xenoblade's heap race is at boot, and the lock's waits cost 2-3 hitches of 70-100 ms in 5 min of play
-static int core_preempt_env(void) { const char *e = getenv("DM_CORE_PREEMPT"); if (!e) return -1; return !strcmp(e, "lock") ? 2 : atoi(e); }   // DM_CORE_PREEMPT: 0 off, 1 the peer check, 2 or lock the core lock; -1 unset (the profile's core_preempt)
-static int core_lock_on(void) { if (g_core_lock < 0) { int v = core_preempt_env(); g_core_lock = v >= 0 ? v == 2 : DM_GAME_CORE_PREEMPT == 2; } return g_core_lock; }   // the profile's core_preempt lock, DM_CORE_PREEMPT overrides
+static int core_preempt_env(void) { const char *e = getenv("DM_CORE_PREEMPT");
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }   /* r146 (04-8): " lock\r\n" caia al perfil */
+    if (!e || !*e) return -1;
+    { size_t n = strlen(e); while (n && (e[n - 1] == ' ' || e[n - 1] == '\t' || e[n - 1] == '\r' || e[n - 1] == '\n')) n--; if (n == 4 && !strncmp(e, "lock", 4)) return 2; }
+    int64_t v = thr_env_u64(e, 2); if (v < 0) { LOG("[RED] DM_CORE_PREEMPT: 0, 1, 2 or lock, the profile's is used")   /* r138 (04-9): sin ecoar el valor */; return -1; } return (int)v; }   // DM_CORE_PREEMPT: 0 off, 1 the peer check, 2 or lock the core lock; -1 unset (the profile's core_preempt)
+static int core_lock_on(void) { int cur = atomic_load_explicit(&g_core_lock, memory_order_acquire); if (cur < 0) { int v = core_preempt_env(); int nv = v >= 0 ? v == 2 : DM_GAME_CORE_PREEMPT == 2, expect = -1; cur = atomic_compare_exchange_strong_explicit(&g_core_lock, &expect, nv, memory_order_acq_rel, memory_order_acquire) ? nv : expect; } return cur; }   /* r152 (04-2) */   // the profile's core_preempt lock, DM_CORE_PREEMPT overrides
 static void core_lock_take(struct thr *t);
 static void core_lock_give(struct thr *t);
 // A departing peer can notify waiters in dm_yield_to_core_peers on its same-core handoff.
@@ -158,21 +181,59 @@ static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
+/* r148 (04-3): asignar un handle escaneaba la tabla desde 1 y
+ * h_free_slots la contaba entera, bajo G: crear k handles era
+ * O(k*4096) y crear/destruir con la tabla casi llena, 4096
+ * comparaciones por operacion. Monton minimo de huecos libres
+ * (el mismo handle mas bajo que daba el escaneo, sin cambiar la
+ * numeracion que ve el guest) y conteo O(1). */
+static int g_hfree[MAX_H]; static int g_nhfree = -1;   // caller holds G; -1 = sin inicializar
+static void h_free_init(void) {
+    if (g_nhfree >= 0) return;
+    g_nhfree = 0;
+    for (int i = 1; i < MAX_H; i++) g_hfree[g_nhfree++] = i;   // 1..MAX_H-1 ya es un monton minimo
+}
+static int h_slot_take(void) {   // caller holds G; 0 si llena
+    h_free_init();
+    if (!g_nhfree) return 0;
+    int top = g_hfree[0], last = g_hfree[--g_nhfree];
+    if (g_nhfree) {
+        int i = 0;
+        for (;;) {
+            int l = 2 * i + 1, r = l + 1, m = i;
+            if (l < g_nhfree && g_hfree[l] < last) m = l;
+            if (r < g_nhfree && g_hfree[r] < (m == l ? g_hfree[l] : last)) m = r;
+            if (m == i) break;
+            g_hfree[i] = g_hfree[m]; i = m;
+        }
+        g_hfree[i] = last;
+    }
+    return top;
+}
+static void h_slot_release(int i) {   // caller holds G; i ocupado -> libre
+    h_free_init();
+    g_h[i].type = O_FREE; g_h[i].obj = NULL;
+    int at = g_nhfree++;
+    while (at > 0 && g_hfree[(at - 1) / 2] > i) { g_hfree[at] = g_hfree[(at - 1) / 2]; at = (at - 1) / 2; }
+    g_hfree[at] = i;
+}
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
-    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
-    die("handle table full");
+    int i = h_slot_take();
+    if (!i) die("handle table full");
+    g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i;
 }
 /* r20: saturación cara al guest = error, no die. El precheck de r18 en
  * CreateThread no reservaba: dos creadores con un hueco pasaban ambos y
  * el segundo moría en h_new con el pthread ya creado (huérfano). Y
  * CreateEvent con un hueco asignaba el write end y moría en el read. */
 static uint32_t h_try_new(int type, void *obj) {   // Caller holds G; 0 si llena
-    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
-    return 0;
+    int i = h_slot_take();
+    if (!i) return 0;
+    g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i;
 }
 static int h_free_slots(void) {   // Caller holds G
-    int n = 0; for (int i = 1; i < MAX_H; i++) n += !g_h[i].type;
-    return n;
+    h_free_init();
+    return g_nhfree;
 }
 static void *h_peek(uint32_t h, int type) {      // Lookup only, no report
     if (h == H_CUR_THREAD && type == O_THREAD) return pthread_getspecific(g_keythr);
@@ -621,7 +682,7 @@ static void lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
 __attribute__((weak)) uint64_t peanuts_lock_spin_ns(void) {   // (t_lockspin overrides it)
     static _Atomic int us = -1;
     int v = atomic_load_explicit(&us, memory_order_relaxed);
-    if (v < 0) { const char *e = getenv("PN_LOCK_SPIN"); v = e && *e ? atoi(e) : 0; v = v < 0 ? 0 : v > 200 ? 200 : v;
+    if (v < 0) { const char *e = getenv("PN_LOCK_SPIN"); int64_t pv = thr_env_u64(e, 200); if (e && *e && pv < 0) LOG("[RED] PN_LOCK_SPIN: 0..200 µs, off")   /* r138 (04-9) */; v = pv > 0 ? (int)pv : 0;
                  int was = -1; if (atomic_compare_exchange_strong(&us, &was, v) && v) LOG("ArbitrateLock spin: up to %d µs while the owner runs (PN_LOCK_SPIN)", v); }
     return (uint64_t)v * 1000;
 }
@@ -712,16 +773,31 @@ static int lock_spin(thr_t *t, uint32_t tag, uint64_t addr, uint64_t spin) {
 extern void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp);   // entry.S
 uint32_t (*dm_thread_tick_fn)(void);   // Gets the current game tick; registered when diag.c initializes (unit tests do not register it, the tick number is recorded as 0)
 void crash_thread_init(void);
-void guest_thread_init(void);   // thread.c: the single place that sets the per-thread TSD slots (x18, TLS, TLR)
+void guest_thread_init(void); void *guest_tls_alloc(void); void guest_tls_free(void *); void guest_thread_init_own(void *);   // thread.c: the single place that sets the per-thread TSD slots (x18, TLS, TLR); r148 (04-1) preasignacion
 void guest_thread_set_id(uint64_t id);   // thread.c: the thread's ID in its TLR
-void guest_gate_stack(int own_stack);   // thread.c: the thread's gate slot and the stack its SVCs run on
+void guest_gate_stack(int own_stack, int reserved); int guest_gate_reserve(void); void guest_gate_unreserve(void);   // thread.c: gate slot reservation (r147 04-1)
 // Switch priority → QoS class (DM_QOS_MAP=1; off by default until a phone A/B shows it saves power without dropping frames). Otherwise every guest thread runs at user-interactive
 // whatever its priority, and the performance controller keeps all of them on fast cores at high clocks. Bands: priority <= e1 (the main thread is 44) user-interactive, <= e2 user-initiated,
 // above that utility; DM_QOS_EDGES=e1,e2 moves them (default 44,59). Read once in svc_thread_main_init, before any other guest thread exists
 static int g_qos_map, g_qos_e1 = 44, g_qos_e2 = 59;
 static void qos_map_init(void) {
-    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES"); g_qos_map = e && atoi(e);
-    if (d) sscanf(d, "%d,%d", &g_qos_e1, &g_qos_e2);
+    const char *e = getenv("DM_QOS_MAP"), *d = getenv("DM_QOS_EDGES");
+    /* r153 (04-9): strcmp crudo: "1\r\n" apagaba con [RED] de
+     * basura; DM_QOS_EDGES igual con strtol/end. Recorte. */
+    if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+    size_t en = e ? strlen(e) : 0;
+    while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+    g_qos_map = en == 1 && e[0] == '1';
+    if (en && !(en == 1 && (e[0] == '0' || e[0] == '1'))) LOG("[RED] DM_QOS_MAP: 0 or 1, off")   /* r138 (04-9) */;
+    if (d) { while (*d == ' ' || *d == '\t' || *d == '\r' || *d == '\n') d++; }
+    char dbuf[32]; size_t dn = d ? strlen(d) : 0;
+    while (dn && (d[dn - 1] == ' ' || d[dn - 1] == '\t' || d[dn - 1] == '\r' || d[dn - 1] == '\n')) dn--;
+    if (dn && dn < sizeof dbuf) { memcpy(dbuf, d, dn); dbuf[dn] = 0; d = dbuf; } else if (dn) d = "?"; else d = NULL;
+    if (d && *d) { char *c1 = NULL, *c2 = NULL; long e1 = strtol(d, &c1, 10), e2 = c1 && *c1 == ',' ? strtol(c1 + 1, &c2, 10) : -1;
+        /* r138 (04-9): sscanf %d con un numero enorme es UB y el
+         * valor se ecoaba crudo. Exacto y sin eco. */
+        if (c1 != d && c2 && !*c2 && e1 >= 0 && e1 <= e2 && e2 <= 63) { g_qos_e1 = (int)e1; g_qos_e2 = (int)e2; }
+        else LOG("[RED] DM_QOS_EDGES: e1,e2 with 0<=e1<=e2<=63, the defaults are used"); }
     if (g_qos_map) LOG("DM_QOS_MAP=1: guest threads get QoS by priority (≤%d interactive, ≤%d user-initiated, the rest utility)", g_qos_e1, g_qos_e2);
 }
 static plat_qos_t prio_qos(int prio) {
@@ -773,9 +849,9 @@ static void *thread_main(void *p) {
     t->mport = plat_thread_of(pthread_self()); t->host_work = &dm_host_work;
     pthread_mutex_unlock(&G);
     crash_thread_init();
-    guest_thread_init(); guest_thread_set_id(t->id);
+    guest_thread_init_own(t->tls_own); t->tls_own = NULL; guest_thread_set_id(t->id);   /* r148 (04-1) */
     t->clk = -1;   // core lock, no core lock held yet
-    guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
+    guest_gate_stack(1, 1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
     pthread_mutex_lock(&G); while (!t->started && !t->exited) pthread_cond_wait(&t->cv, &G);
     if (!t->started) { pthread_setspecific(g_keythr, NULL); thr_free(t); pthread_mutex_unlock(&G); return NULL; }   // closed before StartThread (CloseHandle)
     t->entered = 1; pthread_mutex_unlock(&G);
@@ -891,7 +967,10 @@ void thr_svc_leave(void) {
 static void pause_install(void) {
     struct sigaction sa = {.sa_sigaction = on_pause_sig, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGUSR2, &sa, NULL);
+    /* r200 (04-4): sigaction sin comprobar: sin handler, el SIGUSR2
+     * de pausa/stop mata el proceso (accion por defecto) en vez de
+     * parar el hilo guest. Parar aqui con motivo. */
+    if (sigaction(SIGUSR2, &sa, NULL)) die("pause signal handler");
 }
 // every game thread stopped, for the companion runtime's writes "with the guest stopped" (engine/peanuts: a package's write batch checks values and stores several
 // words; Eden suspends the emulated threads around it). Built on the pause above (SetThreadActivity), so a stopped thread is where that leaves it:
@@ -1059,8 +1138,14 @@ static void hitch_log(const hitch_t *h) {
 }
 static void *hitch_main(void *arg) {
     plat_thread_set_name("dm hitch dump");
-    const char *e = arg; uint64_t lim = (uint64_t)atoi(e) * 1000000ull, seen = 0, skip = 0; int n = 0;
-    if (strchr(e, ':')) skip = (uint64_t)atoi(strchr(e, ':') + 1) * 1000000000ull;
+    const char *e = arg; uint64_t seen = 0; int n = 0;
+    char ms[32] = {0}; const char *colon = strchr(e, ':');
+    size_t ml = colon ? (size_t)(colon - e) : strlen(e);
+    if (ml >= sizeof ms) return NULL;
+    memcpy(ms, e, ml);
+    int64_t lim_ms = thr_env_u64(ms, 3600000), skip_s = colon ? thr_env_u64(colon + 1, 86400) : 0;
+    if (lim_ms <= 0 || skip_s < 0) return NULL;
+    uint64_t lim = (uint64_t)lim_ms * 1000000ull, skip = (uint64_t)skip_s * 1000000000ull;
     extern uint64_t g_t0_ns;
     static hitch_t hs[256];
     while (n < 24) {
@@ -1076,16 +1161,44 @@ static void *hitch_main(void *arg) {
     return NULL;
 }
 static void hitch_init(void) {
-    const char *e = getenv("DM_HITCH_DUMP"); if (!e || atoi(e) <= 0) return;
-    pthread_t th; pthread_create(&th, NULL, hitch_main, (void *)e); pthread_detach(th);
-    LOG("DM_HITCH_DUMP=%s: the guest threads are logged when no frame is presented for that many ms", e);
+    const char *e = getenv("DM_HITCH_DUMP"); if (!e) return;
+    /* r153 (04-9): spec sin recorte: " 500\r\n" no parseaba y el
+     * diagnostico pedido no existia. Copia recortada que vive lo
+     * que el proceso (el hilo la lee). */
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+    size_t en = strlen(e);
+    while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+    if (!en) return;
+    static char ebuf[64]; if (en >= sizeof ebuf) { LOG("[RED] DM_HITCH_DUMP: <ms>[:<s>], off"); return; }
+    memcpy(ebuf, e, en); ebuf[en] = 0; e = ebuf;
+    { char ms[32] = {0}; const char *colon = strchr(e, ':'); size_t ml = colon ? (size_t)(colon - e) : strlen(e);
+      if (ml >= sizeof ms || (memcpy(ms, e, ml), thr_env_u64(ms, 3600000) <= 0) || (colon && thr_env_u64(colon + 1, 86400) < 0)) {
+          LOG("[RED] DM_HITCH_DUMP: <ms>[:<s>], off")   /* r138 (04-9) */; return; } }
+    /* r200 (04-1): pthread_create sin comprobar y detach sobre un
+     * pthread_t indeterminado si fallaba (UB), con el log afirmando
+     * que el diagnostico corria. */
+    pthread_t th;
+    if (pthread_create(&th, NULL, hitch_main, (void *)e)) { LOG("[RED] DM_HITCH_DUMP: cannot start the hitch thread; off"); return; }
+    pthread_detach(th);
+    LOG("DM_HITCH_DUMP: the guest threads are logged when no frame is presented for that many ms")   /* r138 (04-9) */;
 }
 // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)
 uint32_t svc_thread_main_init(void) {
-    pthread_key_create(&g_keythr, NULL);
+    /* r200 (04-3): pthread_key_create sin comprobar: si fallaba,
+     * cada getspecific/setspecific del host usaba una clave
+     * indeterminada. Como altstack_key_init (crash.c): parar con
+     * motivo, no seguir con la identidad de hilo rota. */
+    if (pthread_key_create(&g_keythr, NULL)) die("thread identity key");
     qos_map_init();
     { int v = core_preempt_env(); g_core_preempt = v >= 0 ? v == 1 : DM_GAME_CORE_PREEMPT == 1; }   // 2 (core_preempt lock) is the core lock, not core_preempt
-    { const char *e = getenv("DM_MAIN_HANDOFF_NOTIFY"); g_main_handoff_notify = e ? atoi(e) != 0 : 1; }   // default on Android (avoids 50 us nanosleep timer-slack stalls in dm_yield_to_core_peers)
+    { const char *e = getenv("DM_MAIN_HANDOFF_NOTIFY");
+      /* r150 (04-7): "1\r\n" de env.txt no era "1" y apagaba con
+       * aviso de basura. Recorte antes de comparar. */
+      if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+      size_t en = e ? strlen(e) : 0;
+      while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+      g_main_handoff_notify = !en || (en == 1 && e[0] == '1');
+      if (en && !(en == 1 && (e[0] == '0' || e[0] == '1'))) { LOG("[RED] DM_MAIN_HANDOFF_NOTIFY: 0 or 1, on")   /* r138 (04-9) */; g_main_handoff_notify = 1; } }   // default on Android (avoids 50 us nanosleep timer-slack stalls in dm_yield_to_core_peers)
     if (g_main_handoff_notify) {
         wait_cv_init(&g_main_handoff_cv);
         LOG("guest threads: notified same-core handoffs (DM_MAIN_HANDOFF_NOTIFY=1)");
@@ -1105,7 +1218,9 @@ uint32_t svc_thread_main_init(void) {
     pthread_setspecific(g_keythr, t);
     t->clk = -1; core_lock_take(t);   // core lock
     if (core_lock_on()) {
-        const char *w = getenv("DM_CORE_LOCK_SECS"); long secs = w ? atol(w) : 20; g_core_lock_end = secs > 0 ? now_ns() + (uint64_t)secs * 1000000000ull : 0;
+        const char *w = getenv("DM_CORE_LOCK_SECS"); int64_t secs = w && *w ? thr_env_u64(w, 86400) : 20;
+        if (secs < 0) { LOG("[RED] DM_CORE_LOCK_SECS: seconds (0 = for good), 20 is used")   /* r138 (04-9) */; secs = 20; }
+        g_core_lock_end = secs > 0 ? now_ns() + (uint64_t)secs * 1000000000ull : 0;
         LOG("DM_CORE_PREEMPT=lock: the guest threads of one core take turns, as on Horizon (a core's lock held in guest code, given up at SVCs; preempted by a higher priority)"); }
     guest_thread_set_id(t->id);   // main.c ran guest_thread_init before this, and no guest code has run yet
     plat_thread_set_name("0x1001 main thread");
@@ -1421,27 +1536,40 @@ static int svc_thread_impl(int num, uint64_t *regs);
 // DM_SPIN=backoff=0 turns it off; DM_SPIN=backoff=<cap µs>[:<start µs>] sets the cap and the run length after which it starts (default 250:2000)
 // DM_SPIN is a comma list: 0 (the spin gate returns at once), poll=<µs>, backoff=0|<cap µs>[:<start µs>], pace=0 (no yield pacing, for an A/B run)
 static struct { int init, gate_off, pace_off; long long poll_us; char backoff[32]; } g_spincfg = { .poll_us = -1 };
-static void spin_env(void) {
-    if (g_spincfg.init) return;
-    const char *e = getenv("DM_SPIN"); if (!e) { g_spincfg.init = 1; return; }
+static void spin_env_scan(void) {   /* r152 (04-2): init plano entre hilos de spin/yield */
+    const char *e = getenv("DM_SPIN"); if (!e || !*e) { g_spincfg.init = 1; return; }
+    /* r138 (04-9): poll=/backoff= se leian con strtoll/atoll laxos
+     * (basura = 0, negativo guardado, enorme desbordaba al pasar a
+     * ns y un cap negativo reejecutaba yield_backoff_init en cada
+     * yield), los tokens desconocidos se ignoraban y un spec largo
+     * se truncaba en silencio. Exacto con thr_env_u64 y en rojo. */
+    if (strlen(e) >= 128) { LOG("[RED] DM_SPIN: too long; the defaults are used"); g_spincfg.init = 1; return; }
     char spec[128]; strlcpy(spec, e, sizeof spec); char *sv = NULL;
     for (char *t = strtok_r(spec, ",", &sv); t; t = strtok_r(NULL, ",", &sv)) {
         if (!strcmp(t, "0")) g_spincfg.gate_off = 1;
-        else if (!strncmp(t, "poll=", 5)) g_spincfg.poll_us = strtoll(t + 5, 0, 10);
-        else if (!strncmp(t, "backoff=", 8)) strlcpy(g_spincfg.backoff, t + 8, sizeof g_spincfg.backoff);
+        else if (!strncmp(t, "poll=", 5)) { int64_t v = thr_env_u64(t + 5, 1000000);
+            if (v < 0) LOG("[RED] DM_SPIN poll: 0..1000000 µs, the default is used"); else g_spincfg.poll_us = v; }
+        else if (!strncmp(t, "backoff=", 8)) { if (strlen(t + 8) < sizeof g_spincfg.backoff) strlcpy(g_spincfg.backoff, t + 8, sizeof g_spincfg.backoff);
+            else LOG("[RED] DM_SPIN backoff: too long, the default is used"); }
         else if (!strcmp(t, "pace=0")) g_spincfg.pace_off = 1;
+        else LOG("[RED] DM_SPIN: unknown token, ignored");
     }
     g_spincfg.init = 1;
 }
+static void spin_env(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, spin_env_scan); }   /* r152 (04-2) */
 #define SPIN_GAP_NS 20000   // a wait goes on while at most this much guest work comes between its steps (spin gates, short timed waits, yield_others_idle)
 static int64_t g_yb_cap = -1, g_yb_start = 2000000;
-static void yield_backoff_init(void) {
-    if (g_yb_cap >= 0) return;
+static void yield_backoff_scan(void) {   /* r152 (04-2): cap/start planos entre hilos */
     spin_env(); const char *e = g_spincfg.backoff; int64_t cap = 250000;
-    if (e && *e) { cap = atoll(e) * 1000; const char *c = strchr(e, ':'); if (c) g_yb_start = atoll(c + 1) * 1000; }
+    if (e && *e) { char ms[32] = {0}; const char *c = strchr(e, ':'); size_t ml = c ? (size_t)(c - e) : strlen(e);
+        int64_t cap_us = ml < sizeof ms ? (memcpy(ms, e, ml), thr_env_u64(ms, 1000000)) : -1;
+        int64_t start_us = c ? thr_env_u64(c + 1, 10000000) : 2000;
+        if (cap_us < 0 || start_us < 0) LOG("[RED] DM_SPIN backoff: <cap µs>[:<start µs>], the defaults are used");   /* r138 (04-9) */
+        else { cap = cap_us * 1000; g_yb_start = start_us * 1000; } }
     if (!cap) LOG("DM_SPIN backoff=0: no back-off on repeated yields (plain sched_yield spin)"); else if (e && *e) LOG("DM_SPIN backoff: back off after %lld µs of repeated yields, sleeping at most %lld µs at a time", (long long)(g_yb_start / 1000), (long long)(cap / 1000));
     g_yb_cap = cap;
 }
+static void yield_backoff_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, yield_backoff_scan); }   /* r152 (04-2) */
 // The sleep for a wait that has lasted run_ns once it backs off: an eighth of the wait so far, between 10 µs and the cap
 static uint64_t yield_sleep_ns(uint64_t run_ns) {
     uint64_t s = run_ns / 8; if (s < 10000) s = 10000;
@@ -1473,9 +1601,12 @@ static void yield_for(thr_t *me, uint64_t run_ns) { yield_sleep(me, yield_backof
 #define YIELD_LEARN_NS 1000000
 #define YIELD_PACE_GUARD_NS 150000
 static int yield_pace_on(void) {
-    static int on = -1;
-    if (on < 0) { spin_env(); on = !g_spincfg.pace_off; if (!on) LOG("DM_SPIN pace=0: yields back off only after 2 ms and never pace to a learned deadline"); }
-    return on;
+    static _Atomic int on = -1;   /* r152 (04-2) */
+    int cur = atomic_load_explicit(&on, memory_order_acquire);
+    if (cur < 0) { spin_env(); int nv = !g_spincfg.pace_off, expect = -1;
+        if (atomic_compare_exchange_strong_explicit(&on, &expect, nv, memory_order_acq_rel, memory_order_acquire)) { cur = nv; if (!cur) LOG("DM_SPIN pace=0: yields back off only after 2 ms and never pace to a learned deadline"); }
+        else cur = expect; }
+    return cur;
 }
 // Whether no guest thread other than me is busy: each one blocks, sleeps, waits in host code, waits at a yield or a spin gate (ypoll_until), or is the host's own. Looked up at most
 // every 100 µs per thread (it takes G)
@@ -1561,16 +1692,26 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
 // (yield_backoff_ns, DM_SPIN backoff=), which leaves the core to the threads doing the work. A sched_yield on every pass instead (DM_SPIN=poll=0) raised the Mac's frame p95 by 2-5 ms,
 // as a yield there hands the core to other processes. DM_SPIN=0: no sleeps either. gate = the gate's address, site = the loop head (module offset)
 void dm_spin_wait(uint64_t gate, uint64_t site) {
-    static int on = -1; static uint64_t poll_ns;
-    if (on < 0) { spin_env(); poll_ns = (uint64_t)(g_spincfg.poll_us >= 0 ? g_spincfg.poll_us : 2000) * 1000; on = !g_spincfg.gate_off;
-                  if (!on) LOG("DM_SPIN=0: spin waits do not yield or sleep"); else if (g_spincfg.poll_us >= 0) LOG("DM_SPIN poll: spin waits poll for %llu µs, then yield", (unsigned long long)(poll_ns / 1000)); }
+    /* r152 (04-2): on/poll_ns planos en el camino caliente de los
+     * gates: un lector podia ver on publicado y poll_ns aun a 0.
+     * poll_ns atomico publicado antes que on (release/acquire). */
+    static _Atomic int on = -1; static _Atomic uint64_t poll_ns_a;
+    int cur = atomic_load_explicit(&on, memory_order_acquire);
+    if (cur < 0) { spin_env(); uint64_t pns = (uint64_t)(g_spincfg.poll_us >= 0 ? g_spincfg.poll_us : 2000) * 1000;
+        atomic_store_explicit(&poll_ns_a, pns, memory_order_relaxed);
+        int nv = !g_spincfg.gate_off, expect = -1;
+        if (atomic_compare_exchange_strong_explicit(&on, &expect, nv, memory_order_acq_rel, memory_order_acquire)) {
+            cur = nv;
+            if (!cur) LOG("DM_SPIN=0: spin waits do not yield or sleep"); else if (g_spincfg.poll_us >= 0) LOG("DM_SPIN poll: spin waits poll for %llu µs, then yield", (unsigned long long)(pns / 1000));
+        } else cur = expect; }
+    uint64_t poll_ns = atomic_load_explicit(&poll_ns_a, memory_order_relaxed);
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me) return;
     uint64_t now = now_ns();
     if (me->srun_svc != me->nsvc || now - me->spin_ret > SPIN_GAP_NS) me->srun_t0 = now;   // a new wait
     me->srun_svc = me->nsvc; me->nspin++;
     if (site != me->spin_site || !me->spin_mod) { const module_t *m = module_of((void *)gate); me->spin_mod = m ? m->name : "?"; me->spin_site = site; }
-    if (on && now - me->srun_t0 >= poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0); }
+    if (cur && now - me->srun_t0 >= poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0); }
     me->spin_ret = now_ns();
     atomic_store_explicit(&me->ypoll_until, me->spin_ret - me->srun_t0 >= YIELD_IDLE_NS ? me->spin_ret + SPIN_GAP_NS : 0, memory_order_relaxed);   // a waiting spin is not busy (yield_others_idle)
 }
@@ -1699,6 +1840,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (core < 0 || core > 3 || !(PROC_CORES >> core & 1)) { regs[0] = R_BAD_CORE; return 1; }   // Horizon: -1 and -3 too
         thr_t *t = calloc(1, sizeof *t);
         if (!t) { regs[0] = R_OUT_OF_RES; return 1; }   /* r37: el guest puede pedir hilos hasta agotar memoria; NULL se desreferenciaba */
+        t->tls_own = guest_tls_alloc();   /* r148 (04-1): OOM aqui es R_OUT_OF_RES, no die() dentro de thread_main */
+        if (!t->tls_own) { free(t); regs[0] = R_OUT_OF_RES; return 1; }
         wait_cv_init(&t->cv); pthread_cond_init(&t->pcv, NULL);   // wait_cv_init (WAIT_CLOCK)
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
@@ -1718,14 +1861,20 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         pthread_mutex_lock(&G); t->id = g_next_id++;
         uint32_t reserved = h_try_new(O_RESERVED, NULL);
         pthread_mutex_unlock(&G);
-        if (!reserved) { pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); free(t); regs[0] = R_OUT_OF_RES; return 1; }
+        if (!reserved) { pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); guest_tls_free(t->tls_own); free(t); regs[0] = R_OUT_OF_RES; return 1; }
+        if (!guest_gate_reserve()) {   /* r147 (04-1): sin gate slot no hay hilo; error al guest, no die() en thread_main */
+            pthread_mutex_lock(&G); h_slot_release((int)(reserved - 0x1000)); pthread_mutex_unlock(&G);   /* r148 (04-3) */
+            pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); guest_tls_free(t->tls_own); free(t);
+            regs[0] = R_OUT_OF_RES; return 1;
+        }
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);   // Host resources are reclaimed on exit (the guest waits through the handle, no join)
         pthread_t pt; int pterr = pthread_create(&pt, &a, thread_main, t);
         pthread_attr_destroy(&a);
         if (pterr) {
-            pthread_mutex_lock(&G); g_h[reserved - 0x1000].type = O_FREE; pthread_mutex_unlock(&G);
-            pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); free(t);
+            guest_gate_unreserve();
+            pthread_mutex_lock(&G); h_slot_release((int)(reserved - 0x1000)); pthread_mutex_unlock(&G);   /* r148 (04-3) */
+            pthread_cond_destroy(&t->cv); pthread_cond_destroy(&t->pcv); guest_tls_free(t->tls_own); free(t);
             LOG("[RED] CreateThread: pthread_create failed (%d)", pterr);
             regs[0] = R_OUT_OF_RES; return 1;
         }
@@ -1919,7 +2068,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     }
 
     case 0x45: {  // CreateEvent(→w1 write end, w2 read end)
-        event_t *e = calloc(1, sizeof *e); if (!e) { regs[0] = R_OUT_OF_RES; return 1; } e->refs = 2;
+        event_t *e = calloc(1, sizeof *e); if (!e) { regs[0] = R_OUT_OF_RES; return 1; } e->refs = 2; e->id = atomic_fetch_add_explicit(&g_next_event_id, 1, memory_order_relaxed);   /* r221 (04-4) */
         /* r20: los dos extremos o ninguno; con un hueco antes se
          * asignaba el write y se moría en el read (media asignación) */
         pthread_mutex_lock(&G);
@@ -1978,10 +2127,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
             if (g_h[i].type == O_EVENT_W) se_unbind((uint32_t)regs[0]);
             event_t *e = g_h[i].obj; if (--e->refs == 0) free(e);
-            g_h[i].type = O_FREE; g_h[i].obj = NULL;
+            h_slot_release((int)i);   /* r148 (04-3) */
         } else if (i > 0 && i < MAX_H && g_h[i].type == O_THREAD) {
             thr_t *t = g_h[i].obj;
-            g_h[i].type = O_FREE; g_h[i].obj = NULL;
+            h_slot_release((int)i);   /* r148 (04-3) */
             t->closed = 1;
             if (t->exited) { if (!t->pins) thr_free(t); }
             else if (!t->started) { t->exited = 1; pthread_cond_signal(&t->cv); }   // never started: its pthread frees it (thread_main)
@@ -1997,7 +2146,14 @@ static int svc_thread_impl(int num, uint64_t *regs) {
 // Real device: the service hands the read end of a kernel event to the client, and the guest waits on it through SDK nn::os. Host: on a guest thread, call the SDK's own
 // CreateSystemEvent(inter-process=true), and the SDK creates the kernel event through SVC 0x45; the write-end handle is recorded, after which any thread (including the host audio thread) can signal it.
 // The binding table (g_se) sits with the handle table at the top: CloseHandle unbinds through it
-void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on a guest thread (it has to execute SDK code)
+/* r244 (04-1): era void: tabla llena, hilo no guest, simbolo
+ * ausente o CreateSystemEvent rechazado dejaban el evento sin
+ * vincular y los llamantes con Result devolvian RES_OK igual
+ * (audren ademas guardaba el evento y marcaba adquirido, asi un
+ * reintento recibia 0x499 sin evento util). 1 = vinculado (o ya
+ * lo estaba), 0 = no vinculado; los llamantes void pueden seguir
+ * ignorandolo, el log unico de cada causa queda. */
+int hle_bind_system_event(void *ev, int autoclear) {      // Must be called on a guest thread (it has to execute SDK code)
     // Serialized: two threads binding the same event both missed se_find,
     // both ran CreateSystemEvent on it (the second overwriting the guest
     // object's handles) and both appended a binding; se_find then returned
@@ -2007,26 +2163,72 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     // (inside the SVCs), then g_se_lock; nothing takes bind under G.
     pthread_once(&g_se_bind_once, se_bind_mu_init);
     pthread_mutex_lock(&g_se_bind_mu);
-    pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
-    if (wh) { pthread_mutex_unlock(&g_se_bind_mu); return; }
-    if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
+    pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev);
+    /* r145 (04-2): 512 eventos guest distintos sin destruir era
+     * die() al registrar el 513.º (y un CreateSystemEvent rechazado
+     * por tabla de handles llena, igual). Se comprueba antes de
+     * crear: sin hueco o sin creacion, el evento queda sin vincular
+     * y senalarlo se descarta con linea roja, no tumba el host. */
+    int full = g_nse >= (int)(sizeof g_se / sizeof g_se[0]);
+    pthread_mutex_unlock(&g_se_lock);
+    if (wh) { pthread_mutex_unlock(&g_se_bind_mu); return 1; }
+    if (full) {
+        static _Atomic int said;
+        if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+            LOG("[RED] SystemEvent binding table full (%d); later events are not bound", (int)(sizeof g_se / sizeof g_se[0]));
+        pthread_mutex_unlock(&g_se_bind_mu); return 0;
+    }
+    /* r148 (04-2): vincular desde un hilo host era die(); como el
+     * simbolo ausente de r145, queda sin vincular y senalarlo se
+     * descarta (hle_signal_system_event ya lo trata asi). */
+    if (!pthread_getspecific(g_keythr)) {
+        static _Atomic int said;
+        if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+            LOG("[RED] SystemEvent bound off a guest thread: not bound, its signals are dropped");
+        pthread_mutex_unlock(&g_se_bind_mu); return 0;
+    }
     static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
     if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
                    getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+    if (!create || !getw) { pthread_mutex_unlock(&g_se_bind_mu); return 0; }   /* r145 (04-2): simbolo ausente = sin vincular, no die() en la llamada guest */
     uint32_t r = create(ev, autoclear, 1);
-    if (r) die("CreateSystemEvent failed %#x", r);
+    if (r) {
+        static _Atomic int said;
+        if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+            LOG("[RED] CreateSystemEvent failed %#x; the event is not bound", r);
+        pthread_mutex_unlock(&g_se_bind_mu); return 0;
+    }
     wh = getw(ev);
+    /* r244 (04-1): wh == 0 registraba un vinculo inutil: se_find
+     * devolvia 0 y senalar intentaba revincular sobre el evento
+     * ya creado. Sin handle de escritura no hay vinculo. */
+    if (!wh) { pthread_mutex_unlock(&g_se_bind_mu); return 0; }
     pthread_mutex_lock(&g_se_lock);
-    if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
+    if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) { pthread_mutex_unlock(&g_se_lock); pthread_mutex_unlock(&g_se_bind_mu); return 0; }
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;
     pthread_mutex_unlock(&g_se_lock);
     pthread_mutex_unlock(&g_se_bind_mu);
+    return 1;
 }
 void hle_destroy_system_event(void *ev) {   // Must be called on a guest thread (it executes SDK nn::os::DestroySystemEvent, which closes/unbinds the handle); nxnative hle_thread.c, sin rama arm32 (Peanuts es Switch 1)
     if (!ev) return;
-    if (!pthread_getspecific(g_keythr)) die("hle_destroy_system_event must be called on a guest thread");
+    /* r148 (04-2): destruir fuera de hilo guest o sin el simbolo en
+     * el SDK era die() en la llamada guest, mientras vincular ya
+     * degradaba a sin-vincular (r145). Sin destruir: el vinculo y
+     * el handle quedan (fuga acotada a la tabla de 512), no abort. */
+    if (!pthread_getspecific(g_keythr)) {
+        static _Atomic int said;
+        if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+            LOG("[RED] SystemEvent destroyed off a guest thread: left bound");
+        return;
+    }
     void (*destroy)(void *) = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
-    if (!destroy) die("nn::os::DestroySystemEvent missing");
+    if (!destroy) {
+        static _Atomic int said;
+        if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+            LOG("[RED] nn::os::DestroySystemEvent missing: SystemEvent left bound");
+        return;
+    }
     destroy(ev);   // CloseHandle (SVC 0x16) desvincula g_se y libera el event_t al cerrar ambos extremos
 }
 uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the same kernel event, as a service's handle copied to its client: each end closes on its own (refs); 0 if h is no read end
@@ -2036,15 +2238,71 @@ uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the sam
     pthread_mutex_unlock(&G);
     return r;
 }
-uint32_t hle_new_event(uint32_t *write_end) {   // A new kernel event, as svcCreateEvent makes it, for a host service to copy to its client: its read end; its write end in *write_end, or none when NULL; 0 si la tabla está llena (r20)
-    event_t *e = calloc(1, sizeof *e); if (!e) return 0;
-    e->refs = write_end ? 2 : 1;
+uint32_t hle_new_event(uint32_t *write_end) { return hle_new_event_token(write_end, NULL); }   /* r221 (04-4) */
+uint32_t hle_new_event_token(uint32_t *write_end, uint64_t *token) {   // A new kernel event, as svcCreateEvent makes it, for a host service to copy to its client: its read end; its write end in *write_end, or none when NULL; 0 si la tabla está llena (r20); *token: its identity (r221 04-4)
+    event_t *e = calloc(1, sizeof *e); if (!e) { if (token) *token = 0; return 0; }
+    e->refs = write_end ? 2 : 1; e->id = atomic_fetch_add_explicit(&g_next_event_id, 1, memory_order_relaxed);
+    if (token) *token = e->id;
     pthread_mutex_lock(&G);
     uint32_t r = 0;
     if (h_free_slots() >= (write_end ? 2 : 1)) { r = h_try_new(O_EVENT_R, e); if (write_end) *write_end = h_try_new(O_EVENT_W, e); }
     pthread_mutex_unlock(&G);
-    if (!r) { free(e); if (write_end) *write_end = 0; }
+    if (!r) { free(e); if (write_end) *write_end = 0; if (token) *token = 0; }
     return r;
+}
+/* r221 (04-4): el servicio guardaba solo el numero de handle: si el
+ * guest cerraba ese extremo (adivinable: junto al read end que si
+ * recibe) y el slot se reusaba para otro evento, el tick senalaba
+ * el evento ajeno y QuerySystemEvent duplicaba su read end. Con el
+ * token de identidad capturado al crear, numero reusado no casa. */
+int hle_signal_event_token(uint32_t write_end, uint64_t token) {
+    pthread_mutex_lock(&G);
+    event_t *e = token ? h_peek(write_end, O_EVENT_W) : NULL;
+    if (e && e->id != token) e = NULL;
+    if (e) { e->signaled = 1; wake_sync_waiters(e); }
+    pthread_mutex_unlock(&G);
+    return e != NULL;
+}
+uint32_t hle_dup_readable_token(uint32_t h, uint64_t token) {
+    pthread_mutex_lock(&G);
+    event_t *e = token ? h_peek(h, O_EVENT_R) : NULL;
+    if (e && e->id != token) e = NULL;
+    uint32_t r = 0;
+    if (e) { r = h_try_new(O_EVENT_R, e); if (r) e->refs++; }
+    pthread_mutex_unlock(&G);
+    return r;
+}
+/* r179 (04-10): cerrar un extremo de evento que el host creo para
+ * entregar y no pudo (la respuesta SF no aterrizo): sin esto el handle
+ * y el event_t quedaban fugados y la tabla se llenaba a base de
+ * peticiones con el buffer de respuesta ilegible. Como CloseHandle. */
+void hle_close_event_handle(uint32_t h) {
+    pthread_mutex_lock(&G);
+    unsigned i = h - 0x1000;
+    if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
+        if (g_h[i].type == O_EVENT_W) se_unbind(h);
+        event_t *e = g_h[i].obj; if (--e->refs == 0) free(e);
+        h_slot_release((int)i);
+    }
+    pthread_mutex_unlock(&G);
+}
+/* r235 (04-1): cerrar un extremo propio guardado (audren ev_r/ev_w)
+ * por numero a secas cerraba el evento ajeno si el guest habia
+ * cerrado ese numero adivinable y el slot se habia reusado, como
+ * senalar/duplicar antes de r221. Solo cierra si el token casa. */
+void hle_close_event_token(uint32_t h, uint64_t token) {
+    if (!h || !token) return;
+    pthread_mutex_lock(&G);
+    unsigned i = h - 0x1000;
+    if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
+        event_t *e = g_h[i].obj;
+        if (e && e->id == token) {
+            if (g_h[i].type == O_EVENT_W) se_unbind(h);
+            if (--e->refs == 0) free(e);
+            h_slot_release((int)i);
+        }
+    }
+    pthread_mutex_unlock(&G);
 }
 // a host service's event (hle_new_event's write end), signaled from a host thread (the audio renderer service's 5 ms event, hle_audren_svc.c); 0 once the handle is closed
 int hle_signal_event_handle(uint32_t write_end) {
@@ -2081,13 +2339,14 @@ void hle_signal_system_event(void *ev) {   // An unbound one is bound on the spo
         pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
         if (wh) {
             event_t *e = h_get(wh, O_EVENT_W);
-            if (!e) die("SystemEvent write-end handle invalid %#x", wh);
-            e->signaled = 1; wake_sync_waiters(e);
+            /* r145 (04-2): write-end cerrado por el guest o vinculo
+             * rancio era die() al senalar; se descarta la senal. */
+            if (e) { e->signaled = 1; wake_sync_waiters(e); }
             pthread_mutex_unlock(&G);
             return;
         }
         pthread_mutex_unlock(&G);
-        if (bound) die("SystemEvent %p still not found after binding", ev);
+        if (bound) return;   /* r145 (04-2): no se pudo vincular (tabla llena/creacion rechazada): senal descartada, no die() */
         // A host thread (audio, vsync) signalling an event the game has destroyed: binding needs SDK code, which only a guest thread can run, and the event is gone anyway
         // (MacNativeGames dab728a: skipped, not fatal)
         if (!pthread_getspecific(g_keythr)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] SystemEvent %p signalled off a guest thread after the game destroyed it: skipped", ev); return; }
@@ -2109,8 +2368,7 @@ void hle_clear_system_event(void *ev) {   // Clear a bound service-layer SystemE
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
     if (wh) {
         event_t *e = h_get(wh, O_EVENT_W);
-        if (!e) die("SystemEvent write-end handle invalid %#x", wh);
-        e->signaled = 0;
+        if (e) e->signaled = 0;   /* r145 (04-2): como al senalar, handle rancio = nada que limpiar, no die() */
     }
     pthread_mutex_unlock(&G);
 }

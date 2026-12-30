@@ -8,9 +8,14 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <optional> // r126 (05-10): std::optional/nullopt below
+#include <time.h> // r126 (05-10): gmtime_r/localtime_r are POSIX, not <ctime>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
+#include <string> // r131 (05-7): std::string below, not via transitive headers
+#include <stddef.h> // r215 (05-1): size_t sin calificar abajo, no de rebote por cabeceras locales
 
 namespace Core::Mods {
 
@@ -29,9 +34,14 @@ ClockReading FromTm(s64 epoch, const std::tm& tm) {
 }
 
 s64 SystemEpoch() {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
+    // r235 (05-1): duration_cast trunca hacia cero; con el
+    // reloj antes de 1970, -0,5 s daba epoch 0 y el desglose
+    // decia 1970-01-01 00:00:00 en vez de 1969-12-31 23:59:59.
+    // Suelo, como getEpochSecond del original.
+    const auto ahora = std::chrono::system_clock::now().time_since_epoch();
+    const auto segundos =
+        std::chrono::duration_cast<std::chrono::seconds>(ahora);
+    return segundos.count() - (ahora < segundos ? 1 : 0);
 }
 } // namespace
 
@@ -66,25 +76,48 @@ ClockReading LocalClockReading(s64 epoch) {
 }
 
 bool JsonReferencesClockKeys(const nlohmann::json& json) {
+    /* r161 (05-9): dos find recorrían cada cadena y
+     * clave del manifiesto entero; una pasada de
+     * «@» en «@» juzga los dos prefijos, mismo
+     * veredicto. */
     const auto names_clock = [](std::string_view text) {
-        return text.find("@clock.") != std::string_view::npos ||
-               text.find("@game.") != std::string_view::npos;
-    };
-    if (json.is_string()) {
-        return names_clock(json.get_ref<const std::string&>());
-    }
-    if (json.is_object()) {
-        for (const auto& [key, value] : json.items()) {
-            if (key == "countdown" || names_clock(key) || JsonReferencesClockKeys(value)) {
+        for (size_t at = text.find('@'); at != std::string_view::npos;
+             at = text.find('@', at + 1)) {
+            // r163 (05-6): los dos prefijos se probaban
+            // enteros por «@»; la segunda letra (c/g)
+            // deja un solo candidato, mismo veredicto.
+            if (at + 1 < text.size() &&
+                ((text[at + 1] == 'c' && text.substr(at, 7) == "@clock.") ||
+                 (text[at + 1] == 'g' && text.substr(at, 6) == "@game."))) {
                 return true;
             }
         }
         return false;
-    }
-    if (json.is_array()) {
-        for (const auto& value : json) {
-            if (JsonReferencesClockKeys(value)) {
+    };
+    // r112 (05-10): recursion depth was the manifest's nesting;
+    // a deeply nested data file overflowed the stack here even
+    // where the parser had survived it. Walk with a heap stack.
+    std::vector<const nlohmann::json*> stack{&json};
+    while (!stack.empty()) {
+        const nlohmann::json& at = *stack.back();
+        stack.pop_back();
+        if (at.is_string()) {
+            if (names_clock(at.get_ref<const std::string&>())) {
                 return true;
+            }
+        } else if (at.is_object()) {
+            // r139 (05-1): un hijo por entrada, sin duplicar la pila.
+            stack.reserve(stack.size() + at.size());
+            for (const auto& [key, value] : at.items()) {
+                if ((key.size() == 9 && key == "countdown") || names_clock(key)) { // r163 (05-6)
+                    return true;
+                }
+                stack.push_back(&value);
+            }
+        } else if (at.is_array()) {
+            stack.reserve(stack.size() + at.size()); // r139 (05-1)
+            for (const auto& value : at) {
+                stack.push_back(&value);
             }
         }
     }
@@ -92,7 +125,14 @@ bool JsonReferencesClockKeys(const nlohmann::json& json) {
 }
 
 bool IsClockKey(const std::string& name) {
-    return name.starts_with("@clock.") || name.starts_with("@game.");
+    // r163 (05-5): dos starts_with por nombre en vivo;
+    // la segunda letra (c/g) deja un solo prefijo.
+    if (name.size() < 2 || name[0] != '@') {
+        return false;
+    }
+    return name[1] == 'c' ? name.starts_with("@clock.")
+           : name[1] == 'g' ? name.starts_with("@game.")
+                            : false;
 }
 
 std::optional<f64> EvaluateCountdown(const DerivedPoint& d, const ExprLookup& lookup) {

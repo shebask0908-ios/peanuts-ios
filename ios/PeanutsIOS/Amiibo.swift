@@ -1,3 +1,4 @@
+import Foundation // r132 (06-3): FileManager/IndexSet abajo, no vía SwiftUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,6 +16,11 @@ struct AmiiboColeccionView: View {
     @State private var nombreNuevo = ""
     @State private var serieNueva = ""
     @State private var busqueda = ""
+    /// Foco VoiceOver del buscador (r240-07.6):
+    /// «Limpiar búsqueda» desaparece al tocarlo
+    /// y el foco caía al principio de la lista.
+    @AccessibilityFocusState
+    private var focoBuscadorAmiibo: Bool
     @State private var selector: SelectorAmiibo?
     @State private var fotoPara: AmiiboVirtual?
     @State private var fotos = AmiiboBase.fotosPermitidas
@@ -28,10 +34,14 @@ struct AmiiboColeccionView: View {
     /// amiibo está encendido en algún sitio (global o la elección
     /// expresa de algún juego, tri-estado).
     private var amiiboEncendidoEnAlgunSitio: Bool {
+        // Cacheado por generación de
+        // biblioteca (r183-07.2): con el
+        // global apagado, contains
+        // escaneaba los hasta 10 000
+        // juegos en cada render y tecla
+        // de búsqueda. Mismo veredicto.
         tienda.ajustes.amiiboGlobal
-            || tienda.biblioteca.contains {
-                $0.ajustes.amiiboEleccion == true
-            }
+            || tienda.hayAmiiboEncendidoEnJuegos
     }
 
     // Identidad de forma real antes de bajarla a
@@ -57,9 +67,13 @@ struct AmiiboColeccionView: View {
         // trim() de Java (r59): un nombre de
         // solo NBSP vale en el original y aquí
         // se rechazaba como vacío.
+        // r145 (06-3): pegar megas en el campo se transformaba y
+        // copiaba entero antes del recorte a 64; acotar antes, como
+        // los vecinos (un nombre tras 4.096 invisibles ya no entra).
         let nombre = ModKits.recortarJava(
             ModsYTrucosAplicados
-                .nombreVisibleSeguro(nombreNuevo))
+                .nombreVisibleSeguro(
+                    textoAcotado(nombreNuevo, maximo: 4096)))
         guard !nombre.isEmpty else {
             aviso = "Escribe un nombre primero."
             return
@@ -80,29 +94,22 @@ struct AmiiboColeccionView: View {
                 ModKits.recortarJava(
                     ModsYTrucosAplicados
                         .nombreVisibleSeguro(
-                            serieNueva)),
+                            textoAcotado(serieNueva,
+                                         maximo: 4096))),
                 maximo: 64),
             origen: "Por nombre"))
         nombreNuevo = ""; serieNueva = ""
     }
 
     var body: some View {
-        // Asignaciones contadas una vez: cada fila filtraba
-        // todo el diccionario (10.000 amiibo × 10.000
-        // asignaciones en cada render).
-        // Sin claves de megas (r92): un id guardado
-        // enorme quedaba retenido como clave y se
-        // hasheaba entero por fila y render; el id
-        // real es corto y uno absurdo cuenta 0.
-        // En una pasada (r93): Dictionary(grouping:)
-        // materializaba el array filtrado y un array
-        // por id para contarlos después, en cada
-        // render y cada tecla de búsqueda.
-        var conteos: [String: Int] = [:]
-        for id in tienda.superficie.amiiboPorJuego.values
-        where id.utf8.count <= 128 {
-            conteos[id, default: 0] += 1
-        }
+        // Asignaciones contadas una vez
+        // por superficie (r183-07.3): se
+        // recontaban (hasta 10 000) en
+        // cada render y tecla de
+        // búsqueda aunque solo cambian
+        // con la superficie. Mismos
+        // conteos por fila.
+        let conteos = tienda.conteosAmiibo()
         // La lista se filtraba y ordenaba cuatro veces por
         // render (isEmpty, prefix y dos count sobre la
         // propiedad) y cada fila buscaba en toda la
@@ -126,21 +133,39 @@ struct AmiiboColeccionView: View {
         let lista = busquedaLista.entradas
         let totalLista = busquedaLista.total
         let temaActual = tema
-        // Sin arrays intermedios (r93): filter
-        // copiaba los hasta 10.000 amiibo y
-        // compactMap sus ids antes del Set.
-        var tuyosDeLista: Set<String> = []
-        for amiibo in tienda.superficie.amiibos
-        where amiibo.origen == "De la lista" {
-            if let id = idAmiiboValido(amiibo.amiiboID) {
-                tuyosDeLista.insert(id)
-            }
-        }
+        // Solo los de la lista enseñada
+        // (r160-07.3): el conjunto guardaba el id
+        // válido de los hasta 10 000 amiibo de la
+        // colección en cada render y tecla, para
+        // preguntar por las 120 entradas pintadas.
+        // Se pregunta al revés: ids de la lista en
+        // un conjunto acotado y solo entran los
+        // que casan; mismo «tuyo» por fila.
+        // Cacheado por superficie en la
+        // tienda (r184-07.3): el escaneo
+        // de la colección se repetía en
+        // cada render y tecla aunque
+        // solo cambie con la superficie;
+        // la fila pregunta al conjunto.
+        // Mismo «tuyo» por fila.
+        let tuyosDeLista = lista.isEmpty
+            ? Set<String>()
+            : tienda.idsAmiiboDeLista()
         // Una vez por render: cada fila (120 de la lista
         // más la colección visible) escaneaba la
         // biblioteca entera buscando un juego con amiibo
         // encendido, en cada tecla de búsqueda.
         let encendido = amiiboEncendidoEnAlgunSitio
+        // Asignado y fotos una vez (r159-07.1):
+        // cada fila (hasta 10 000) hasheaba el
+        // juegoID en amiiboPorJuego y concatenaba
+        // «amiibo-»+id para hashearlo en
+        // fotosUsuarios, también sin ninguna
+        // foto guardada, que es lo normal.
+        let asignadoID = juegoID.flatMap {
+            tienda.superficie.amiiboPorJuego[$0]
+        }
+        let hayFotos = !tienda.fotosUsuarios.isEmpty
         return Form {
             Section {
                 Toggle("amiibo (global)", isOn: $tienda.ajustes.amiiboGlobal)
@@ -197,8 +222,10 @@ struct AmiiboColeccionView: View {
                         id: \.self) { i in
                     let amiibo = tienda.superficie.amiibos[i]
                     fila(amiibo,
-                         asignaciones: amiibo.id.utf8.count <= 128
+                         asignaciones: amiibo.id.utf8.prefix(129).count <= 128
                              ? conteos[amiibo.id] ?? 0 : 0,
+                         asignadoAqui: asignadoID == amiibo.id,
+                         hayFotos: hayFotos,
                          encendido: encendido,
                          temaActual: temaActual)
                 }
@@ -216,10 +243,20 @@ struct AmiiboColeccionView: View {
                     : "Todos los amiibo (sin conexión)") {
                 HStack(spacing: 8) {
                 TextField("Buscar por nombre o serie", text: $busqueda)
+                    .accessibilityFocused(
+                        $focoBuscadorAmiibo)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .onChange(of: busqueda) { _, nuevo in
-                        if nuevo.utf8.count > 256 {
+                        // Tope por prefijo (r178-07.1):
+                        // utf8.count recorría entero un
+                        // pegado de megas en los tres
+                        // campos de esta pantalla antes
+                        // de acotarlo a 256/64, y el id
+                        // de amiibo se contaba entero por
+                        // fila y asignación para el tope
+                        // de 128.
+                        if nuevo.utf8.prefix(257).count > 256 {
                             busqueda = textoAcotado(nuevo, maximo: 256)
                         }
                     }
@@ -229,6 +266,7 @@ struct AmiiboColeccionView: View {
                 if !busqueda.isEmpty {
                     Button {
                         busqueda = ""
+                        focoBuscadorAmiibo = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -269,20 +307,22 @@ struct AmiiboColeccionView: View {
             }
             Section("Añadir por nombre") {
                 TextField("Nombre (p. ej. Link)", text: $nombreNuevo)
+                        .autocorrectionDisabled()
                     // Nombre propio: mayúscula por palabra,
                     // como el de usuario/Mii (r84).
                     .textInputAutocapitalization(.words)
                     .onSubmit { anadirPorNombre() }
                     .onChange(of: nombreNuevo) { _, nuevo in
-                        if nuevo.utf8.count > 64 {
+                        if nuevo.utf8.prefix(65).count > 64 {
                             nombreNuevo = textoAcotado(nuevo, maximo: 64)
                         }
                     }
                 TextField("Serie (opcional)", text: $serieNueva)
+                        .autocorrectionDisabled()
                     .textInputAutocapitalization(.words)
                     .onSubmit { anadirPorNombre() }
                     .onChange(of: serieNueva) { _, nuevo in
-                        if nuevo.utf8.count > 64 {
+                        if nuevo.utf8.prefix(65).count > 64 {
                             serieNueva = textoAcotado(nuevo, maximo: 64)
                         }
                     }
@@ -331,7 +371,15 @@ struct AmiiboColeccionView: View {
                 return
             }
             if destino == .foto {
-                guard let url = urls.first, let amiibo = fotoPara else {
+                // Sin amiibo destino no es el selector
+                // (r206-07.2): culpaba al selector de no
+                // devolver foto habiendo devuelto una.
+                guard let amiibo = fotoPara else {
+                    aviso = "Ese amiibo ya no está en tu "
+                        + "colección."
+                    return
+                }
+                guard let url = urls.first else {
                     // Selector sin archivo: mudo en esta
                     // pantalla y con aviso en las demás.
                     aviso = "El selector no devolvió ninguna "
@@ -363,6 +411,8 @@ struct AmiiboColeccionView: View {
                 var yaEstaban = 0
                 var sinSitio = 0
                 var rechazados: [String] = []
+                // r139 (06-10): a lo sumo uno por archivo procesado.
+                rechazados.reserveCapacity(min(1000, urls.count))
                 let omitidas = max(0, urls.count - 1000)
                 // Índice ID/UID una vez: cada archivo
                 // recorría la colección entera en minúsculas
@@ -390,6 +440,7 @@ struct AmiiboColeccionView: View {
                 // y el tope de 10.000 contaba como «no se
                 // puede leer», que era falso.
                 var partes: [String] = []
+                partes.reserveCapacity(3) // r141 (06-4)
                 if importados > 0 || yaEstaban > 0 {
                     partes.append(
                         textoCantidad(importados, "amiibo importado",
@@ -466,14 +517,20 @@ struct AmiiboColeccionView: View {
                 // confirmaron de cada id.
                 var pendientesPorID:
                     [String: [AmiiboVirtual]] = [:]
+                pendientesPorID.reserveCapacity(
+                    confirmarBorrar.count) // r138 (06-7)
                 for pendiente in confirmarBorrar {
                     pendientesPorID[pendiente.id,
                                     default: []]
                         .append(pendiente)
                 }
+                let totalConfirmados = confirmarBorrar.count
                 confirmarBorrar = []
                 var elegidos: [Int] = []
                 var elegidosSet: Set<Int> = []
+                // r138 (06-7): a lo sumo un elegido por confirmado.
+                elegidos.reserveCapacity(totalConfirmados)
+                elegidosSet.reserveCapacity(totalConfirmados)
                 for (i, amiibo)
                     in tienda.superficie.amiibos.enumerated() {
                     if var lista = pendientesPorID[amiibo.id],
@@ -588,7 +645,18 @@ struct AmiiboColeccionView: View {
                 serie: AmiiboBase.serie(entrada) ?? "",
                 origen: "De la lista")
             nuevo.amiiboID = entrada.id
-            nuevo.uid = AmiiboBase.uidNuevo()
+            // r221 (06-2): el UID nuevo no se juzgaba contra
+            // la colección: si caía en el de otro amiibo con
+            // el mismo ID (importado, no «De la lista»),
+            // compartían carpeta propia y sus áreas.
+            var uid = AmiiboBase.uidNuevo()
+            while tienda.superficie.amiibos.contains(where: {
+                idAmiiboValido($0.amiiboID) == entrada.id
+                    && uidAmiiboValido($0.uid) == uid
+            }) {
+                uid = AmiiboBase.uidNuevo()
+            }
+            nuevo.uid = uid
             tienda.superficie.amiibos.append(nuevo)
             mio = nuevo
         }
@@ -635,6 +703,19 @@ struct AmiiboColeccionView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // Gemelo de la colección (r240-07.5):
+        // tocar lo hace tuyo (y lo asigna si
+        // venías de un juego), como dice la
+        // nota de la sección; la fila no lo
+        // decía a VoiceOver.
+        .accessibilityHint(
+            tuyo
+                ? (juegoID == nil
+                    ? "Ya es tuyo"
+                    : "Ya es tuyo; toca dos veces "
+                        + "para asignarlo a este "
+                        + "juego")
+                : "Toca dos veces para hacerlo tuyo")
     }
 
     private func detalleLista(_ entrada: AmiiboBase.Entrada) -> String {
@@ -643,11 +724,10 @@ struct AmiiboColeccionView: View {
     }
 
     private func fila(_ amiibo: AmiiboVirtual,
-                      asignaciones: Int, encendido: Bool,
+                      asignaciones: Int,
+                      asignadoAqui: Bool, hayFotos: Bool,
+                      encendido: Bool,
                       temaActual: TemaPeanuts) -> some View {
-        let asignadoAqui = juegoID.map {
-            tienda.superficie.amiiboPorJuego[$0] == amiibo.id
-        } ?? false
         return Button {
             guard let juegoID else {
                 aviso = "Abre la colección desde un juego (su área amiibo o "
@@ -663,9 +743,12 @@ struct AmiiboColeccionView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                if let datos = tienda.fotosUsuarios["amiibo-" + amiibo.id],
+                if hayFotos,
+                   let datos = tienda.fotosUsuarios["amiibo-" + amiibo.id],
                    let imagen = AmiiboBase.imagenAcotada(
-                    datos, maximoLado: 256) {
+                    datos, maximoLado: 256,
+                    dueno: "foto-usuario:amiibo-"
+                        + amiibo.id) {
                     Image(uiImage: imagen).resizable().scaledToFill()
                         .frame(width: 36, height: 36).clipShape(Circle())
                 } else if let id = amiibo.amiiboID {
@@ -693,6 +776,26 @@ struct AmiiboColeccionView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // Qué hace tocar la fila (r240-07.5):
+        // asigna, desasigna si ya era el de este
+        // juego o avisa de que hay que venir de
+        // un juego; sin pista, VoiceOver solo
+        // oía el nombre como botón y el
+        // «En este juego» como texto suelto.
+        .accessibilityAddTraits(
+            asignadoAqui
+                ? AccessibilityTraits(
+                    [.isButton, .isSelected])
+                : .isButton)
+        .accessibilityHint(
+            juegoID == nil
+                ? "Abre la colección desde un juego "
+                    + "para asignarlo a ese juego"
+                : asignadoAqui
+                    ? "Toca dos veces para quitarlo "
+                        + "de este juego"
+                    : "Toca dos veces para asignarlo "
+                        + "a este juego")
         .contextMenu {
             Button("Elegir foto del amiibo") {
                 fotoPara = amiibo
@@ -825,10 +928,16 @@ struct AmiiboColeccionView: View {
         // para quedanPorClave.
         var idsQueQuedan: Set<String> = []
         var quedanPorClave: [String: Int] = [:]
+        // r138 (06-8): a lo sumo uno por amiibo de la colección.
+        idsQueQuedan.reserveCapacity(
+            tienda.superficie.amiibos.count)
+        quedanPorClave.reserveCapacity(
+            tienda.superficie.amiibos.count)
         // Clave de cada borrado una vez (r95):
         // se recalculaba por índice al borrar
         // su carpeta, tras la pasada de conteo.
         var clavePorIndice: [Int: String] = [:]
+        clavePorIndice.reserveCapacity(indices.count) // r138 (06-8)
         for indice in indices {
             if let clave = claveCarpeta(
                 tienda.superficie.amiibos[indice]) {
@@ -847,9 +956,25 @@ struct AmiiboColeccionView: View {
             !idsQueQuedan.contains($0)
         })
         var quedan: [String] = []
+        // Lo ya retirado en un borrado a medias
+        // (r242-07.3): foto borrada y carpeta que no,
+        // o al revés, el aviso solo nombraba lo que
+        // quedaba y la fila seguía con tieneFoto
+        // aunque su foto ya no estuviera.
+        var retiradas: [String] = []
+        var fotosRetiradas: Set<String> = []
+        // r138 (06-9): una foto por id que se va y una carpeta por índice.
+        quedan.reserveCapacity(idsQueSeVan.count + indices.count)
         for id in idsQueSeVan
         where PartidasJuegoView.componenteSeguro(id) {
-            if !tienda.borrarFotoUsuario(id: "amiibo-" + id) {
+            let habiaFoto =
+                tienda.fotosUsuarios["amiibo-" + id] != nil
+            if tienda.borrarFotoUsuario(id: "amiibo-" + id) {
+                if habiaFoto {
+                    retiradas.append("su foto propia")
+                    fotosRetiradas.insert(id)
+                }
+            } else {
                 quedan.append("su foto propia")
             }
         }
@@ -871,18 +996,50 @@ struct AmiiboColeccionView: View {
                 if let carpeta = AmiiboBase.carpetaPropia(
                        id: id, uid: uid) {
                     if FileManager.default.fileExists(
-                           atPath: carpeta.path),
-                       (try? FileManager.default
-                           .removeItem(at: carpeta)) == nil
+                           atPath: carpeta.path) {
+                        if (try? FileManager.default
+                               .removeItem(at: carpeta)) == nil
                            || FileManager.default.fileExists(
                                atPath: carpeta.path) {
-                        quedan.append(
-                            "su carpeta de áreas guardadas")
+                            quedan.append(
+                                "su carpeta de áreas guardadas")
+                        } else {
+                            retiradas.append(
+                                "su carpeta de áreas guardadas")
+                        }
                     }
                 } else {
                     quedan.append("su carpeta de áreas guardadas")
                 }
             }
+        }
+        // r220 (06-2): con foto/carpeta sin borrar la fila se
+        // quitaba igual y el aviso pedía «vuelve a intentarlo»
+        // sin nada desde dónde: lo quedado solo resucitaba al
+        // reimportar. La fila (y su asignación) se queda y el
+        // borrado se reintenta entero; lo ya retirado no
+        // vuelve a contar como quedado en el reintento.
+        if !quedan.isEmpty {
+            // La fila se queda, pero sin fingir la foto
+            // ya retirada (r242-07.3).
+            for indice in indices
+            where fotosRetiradas.contains(
+                tienda.superficie.amiibos[indice].id) {
+                tienda.superficie.amiibos[indice]
+                    .tieneFoto = false
+            }
+            let yaRetiradas = sinDuplicados(retiradas)
+                .filter { !quedan.contains($0) }
+            aviso = "No se quitó de la colección: no se pudo "
+                + "borrar " + sinDuplicados(quedan).joined(separator: " ni ")
+                + "."
+                + (yaRetiradas.isEmpty ? ""
+                   : " Ya se borró "
+                       + yaRetiradas.joined(separator: " y ")
+                       + ".")
+                + " Sigue en tu colección; revisa el espacio "
+                + "libre y vuelve a intentarlo."
+            return
         }
         // Conjunto para buscar (r92): contains sobre
         // el array por asignación y otra vez en el
@@ -896,12 +1053,16 @@ struct AmiiboColeccionView: View {
         // Índice una vez y mutación directa, solo
         // en juegos que existen, como el Binding.
         var juegosTocados: [String] = []
+        juegosTocados.reserveCapacity(
+            tienda.superficie.amiiboPorJuego.count) // r138 (06-9)
         for (juegoID, amiiboID) in tienda.superficie.amiiboPorJuego
         where idsQueSeVanSet.contains(amiiboID) {
             juegosTocados.append(juegoID)
         }
         if !juegosTocados.isEmpty {
             var indiceBiblioteca: [String: Int] = [:]
+            indiceBiblioteca.reserveCapacity(
+                tienda.biblioteca.count) // r138 (06-9)
             for (i, juego) in tienda.biblioteca.enumerated()
             where indiceBiblioteca[juego.id] == nil {
                 indiceBiblioteca[juego.id] = i
@@ -920,13 +1081,6 @@ struct AmiiboColeccionView: View {
             tienda.superficie.amiiboPorJuego =
                 tienda.superficie.amiiboPorJuego
                     .filter { !idsQueSeVanSet.contains($0.value) }
-        }
-        if !quedan.isEmpty {
-            aviso = "Se quitó de la colección, pero no se pudo "
-                + "borrar " + sinDuplicados(quedan).joined(separator: " ni ")
-                + ": si reimportas el mismo .bin, eso puede "
-                + "resucitar. Revisa el espacio libre y "
-                + "vuelve a intentarlo."
         }
     }
 }
@@ -948,7 +1102,8 @@ struct FotoAmiibo: View {
             // sin esperar a que la tarea relanzada limpie.
             if encendido, let datos,
                let imagen = AmiiboBase.imagenAcotada(
-                datos, maximoLado: 256) {
+                datos, maximoLado: 256,
+                dueno: "amiibo-foto:" + amiiboID) {
                 Image(uiImage: imagen).resizable().scaledToFit()
             } else {
                 Image(systemName: "figure.stand")

@@ -15,6 +15,9 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <stddef.h> // r129 (05-6): direct, not via transitive headers
+#include <string> // r129 (05-6): direct, not via transitive headers
+#include <vector> // r129 (05-6): direct, not via transitive headers
 
 #include "core/mods/mod_ui.h"
 #include "core/mods/mod_ui_internal.h"
@@ -71,31 +74,36 @@ std::array<s32, 4> TransformedImageBounds(s32 x, s32 y, s32 rw, s32 rh, float de
         !std::isfinite(pivot_y)) {
         return {0, 0, 0, 0};
     }
-    const float ax = static_cast<float>(x) + pivot_x, ay = static_cast<float>(y) + pivot_y;
-    const float rad = degrees * 3.14159265f / 180.0f;
-    const float c = std::cos(rad), s = std::sin(rad);
-    float lo_x = std::numeric_limits<float>::max(), lo_y = lo_x;
-    float hi_x = std::numeric_limits<float>::lowest(), hi_y = hi_x;
+    // r121 (05-1): finite is not small -- a pivot of 1e38 with
+    // scale 16 overflowed float to inf and back to NaN, and
+    // clamp(NaN) cast to s32 is UB. Corners in double: a float
+    // pivot times a float scale always fits, and the box still
+    // saturates to the same +-65536.
+    const double ax = static_cast<double>(x) + pivot_x, ay = static_cast<double>(y) + pivot_y;
+    const double rad = static_cast<double>(degrees) * 3.141592653589793 / 180.0;
+    const double c = std::cos(rad), s = std::sin(rad);
+    double lo_x = std::numeric_limits<double>::max(), lo_y = lo_x;
+    double hi_x = std::numeric_limits<double>::lowest(), hi_y = hi_x;
     // r88: corners in float: x + rw overflowed s32 for an extreme rect.
     for (const auto& [cx, cy] :
-         {std::pair{static_cast<float>(x), static_cast<float>(y)},
-          std::pair{static_cast<float>(x) + static_cast<float>(rw), static_cast<float>(y)},
-          std::pair{static_cast<float>(x), static_cast<float>(y) + static_cast<float>(rh)},
-          std::pair{static_cast<float>(x) + static_cast<float>(rw),
-                    static_cast<float>(y) + static_cast<float>(rh)}}) {
-        const float dx = (cx - ax) * scale;
-        const float dy = (cy - ay) * scale;
-        const float px = ax + dx * c - dy * s, py = ay + dx * s + dy * c;
+         {std::pair{static_cast<double>(x), static_cast<double>(y)},
+          std::pair{static_cast<double>(x) + static_cast<double>(rw), static_cast<double>(y)},
+          std::pair{static_cast<double>(x), static_cast<double>(y) + static_cast<double>(rh)},
+          std::pair{static_cast<double>(x) + static_cast<double>(rw),
+                    static_cast<double>(y) + static_cast<double>(rh)}}) {
+        const double dx = (cx - ax) * scale;
+        const double dy = (cy - ay) * scale;
+        const double px = ax + dx * c - dy * s, py = ay + dx * s + dy * c;
         lo_x = std::min(lo_x, px);
         hi_x = std::max(hi_x, px);
         lo_y = std::min(lo_y, py);
         hi_y = std::max(hi_y, py);
     }
-    const auto lo = [](float v) {
-        return static_cast<s32>(std::clamp(std::floor(v) - 1.0f, -65536.0f, 65536.0f));
+    const auto lo = [](double v) {
+        return static_cast<s32>(std::clamp(std::floor(v) - 1.0, -65536.0, 65536.0));
     };
-    const auto hi = [](float v) {
-        return static_cast<s32>(std::clamp(std::ceil(v) + 1.0f, -65536.0f, 65536.0f));
+    const auto hi = [](double v) {
+        return static_cast<s32>(std::clamp(std::ceil(v) + 1.0, -65536.0, 65536.0));
     };
     return {lo(lo_x), lo(lo_y), hi(hi_x), hi(hi_y)};
 }
@@ -120,14 +128,17 @@ s32 WidgetDrawOverhang(const Widget& widget, s32 rw, s32 rh, const StateSnapshot
         // snapshot) can take any angle, so then the circle the rect sweeps about the pivot.
         std::array<s32, 4> box{};
         if (widget.spin != 0.0f || (snapshot == nullptr && !widget.rotate_bind.empty())) {
-            float radius = 0.0f;
+            // r188 (05-6): sqrt por esquina solo para el maximo;
+            // el cuadrado mayor y una sqrt dan el mismo radio
+            // (sqrt monotona; NaN/inf igual con std::max).
+            float radius2 = 0.0f;
             for (const auto& [cx, cy] : {std::pair{0.0f, 0.0f}, std::pair{1.0f, 0.0f},
                                          std::pair{0.0f, 1.0f}, std::pair{1.0f, 1.0f}}) {
                 const float dx = cx * static_cast<float>(rw) - t.pivot_x;
                 const float dy = cy * static_cast<float>(rh) - t.pivot_y;
-                radius = std::max(radius, std::sqrt(dx * dx + dy * dy));
+                radius2 = std::max(radius2, dx * dx + dy * dy);
             }
-            radius = radius * t.scale + 2.0f;
+            const float radius = std::sqrt(radius2) * t.scale + 2.0f;
             // r88: pivot/radius NaN or huge cast straight to s32 (UB); saturate
             // like TransformedImageBounds does.
             const auto sat = [](float v) {
@@ -157,22 +168,19 @@ s32 WidgetDrawOverhang(const Widget& widget, s32 rw, s32 rh, const StateSnapshot
 
 namespace {
 /// Per-font maxima over every glyph (advance, ascent above the baseline, descent below it, ink
-/// past the pen), cached by font identity.
+/// past the pen).
+/// r129 (05-9): this was cached in a thread_local keyed by the
+/// FontMetrics address plus glyph/extra counts and line_height.
+/// A font freed on package reload and another allocated at the
+/// same address with the same counts (the same family, another
+/// size/weight) hit the stale entry and text bounds were the old
+/// font's; a glyph table mutated in place at the same size did
+/// too. Validating the content costs the same walk as computing
+/// the maxima, so there is no cache to go stale.
 struct FontBounds {
     f32 advance{}, ascent{}, descent{}, overhang{};
 };
 FontBounds BoundsOf(const FontMetrics& font) {
-    struct Cached {
-        const FontMetrics* font{};
-        size_t glyphs{}, extra{};
-        u32 line_height{};
-        FontBounds bounds;
-    };
-    static thread_local Cached cache;
-    if (cache.font == &font && cache.glyphs == font.glyphs.size() &&
-        cache.extra == font.extra.size() && cache.line_height == font.line_height) {
-        return cache.bounds;
-    }
     FontBounds b;
     const auto add = [&b](const FontGlyph& g) {
         b.advance = std::max(b.advance, static_cast<f32>(g.advance));
@@ -187,7 +195,6 @@ FontBounds BoundsOf(const FontMetrics& font) {
     for (const auto& [c, g] : font.extra) {
         add(g);
     }
-    cache = {&font, font.glyphs.size(), font.extra.size(), font.line_height, b};
     return b;
 }
 } // namespace
@@ -204,6 +211,13 @@ std::array<s32, 4> WidgetTextBounds(const Widget& widget, s32 x, s32 y, s32 rw, 
         x = anchor[0];
         y = anchor[1];
     }
+    // r121 (05-6): bounds arithmetic in s64, saturated back to
+    // s32 -- adv * bytes and the auto-box sums overflowed s32
+    // (UB) for a long literal/suffix under a small line_height.
+    const auto sat32 = [](s64 v) {
+        return static_cast<s32>(std::clamp<s64>(v, std::numeric_limits<s32>::min(),
+                                                std::numeric_limits<s32>::max()));
+    };
     const auto with_auto_box = [&](std::array<s32, 4> b) {
         if (!widget.auto_w || (widget.type != WidgetType::Label &&
                                widget.type != WidgetType::Button)) {
@@ -213,24 +227,27 @@ std::array<s32, 4> WidgetTextBounds(const Widget& widget, s32 x, s32 y, s32 rw, 
         if (!widget.auto_box) {
             // The text's box widened by the padding (and a button's inset and border), and the
             // declared w as a minimum width on either side of the anchor.
-            const s32 pad = std::max(0, widget.pad);
-            const s32 grow_x =
+            const s64 pad = std::max(0, widget.pad);
+            const s64 grow_x =
                 pad + std::max(0, widget.text_inset) + std::max(0, widget.border) + 2;
-            const s32 grow_y = pad + std::max(0, widget.border) + 1;
+            const s64 grow_y = pad + std::max(0, widget.border) + 1;
             if (b[2] > 0 && b[3] > 0) {
-                b = {b[0] - grow_x, b[1] - grow_y, b[2] + 2 * grow_x, b[3] + 2 * grow_y};
+                b = {sat32(static_cast<s64>(b[0]) - grow_x), sat32(static_cast<s64>(b[1]) - grow_y),
+                     sat32(static_cast<s64>(b[2]) + 2 * grow_x),
+                     sat32(static_cast<s64>(b[3]) + 2 * grow_y)};
             }
-            const s32 w = std::max(0, auto_rect[2]);
-            box = {auto_rect[0] - w - grow_x, auto_rect[1] - grow_y, 2 * (w + grow_x),
-                   std::max(0, auto_rect[3]) + 2 * grow_y};
+            const s64 w = std::max(0, auto_rect[2]);
+            box = {sat32(static_cast<s64>(auto_rect[0]) - w - grow_x),
+                   sat32(static_cast<s64>(auto_rect[1]) - grow_y), sat32(2 * (w + grow_x)),
+                   sat32(std::max(0, auto_rect[3]) + 2 * grow_y)};
         }
         if (b[2] <= 0 || b[3] <= 0) {
             return box;
         }
-        const s32 x0 = std::min(b[0], box[0]), y0 = std::min(b[1], box[1]);
-        const s32 x1 = std::max(b[0] + b[2], box[0] + box[2]);
-        const s32 y1 = std::max(b[1] + b[3], box[1] + box[3]);
-        return std::array<s32, 4>{x0, y0, x1 - x0, y1 - y0};
+        const s64 x0 = std::min(b[0], box[0]), y0 = std::min(b[1], box[1]);
+        const s64 x1 = std::max(static_cast<s64>(b[0]) + b[2], static_cast<s64>(box[0]) + box[2]);
+        const s64 y1 = std::max(static_cast<s64>(b[1]) + b[3], static_cast<s64>(box[1]) + box[3]);
+        return std::array<s32, 4>{sat32(x0), sat32(y0), sat32(x1 - x0), sat32(y1 - y0)};
     };
     // The text the draw would show (its byte length bounds its glyph count); nullopt = unknown.
     std::optional<size_t> bytes;
@@ -295,12 +312,20 @@ std::array<s32, 4> WidgetTextBounds(const Widget& widget, s32 x, s32 y, s32 rw, 
                        tbl != manifest.tables.end()) {
                 for (const auto& name : tbl->second) {
                     label = std::max(label, name.size());
+                    // r183 (05-8): bytes se acota a 127 abajo;
+                    // pasado eso el máximo ya no cambia nada.
+                    if (label >= 127) {
+                        break;
+                    }
                 }
             }
         } else if (!widget.names.empty()) {
             label = 0;
             for (const auto& name : widget.names) {
                 label = std::max(label, name.size());
+                if (label >= 127) { // r183 (05-8): como arriba
+                    break;
+                }
             }
             label = std::max<size_t>(label, 20);
         }
@@ -337,46 +362,61 @@ std::array<s32, 4> WidgetTextBounds(const Widget& widget, s32 x, s32 y, s32 rw, 
     }
     // Inline icons: sized to the font's ascent, never wider than one em and a half per glyph.
     adv = std::max(adv, wanted * 1.5f);
-    const s32 pitch = scale * 5 + (widget.line_gap >= 0 ? widget.line_gap : scale * 3);
-    s32 width = 0;
+    const s64 pitch =
+        static_cast<s64>(scale) * 5 + (widget.line_gap >= 0 ? widget.line_gap : scale * 3);
+    // The width the next line caps anyway, judged in double
+    // before any cast (r121 05-6).
+    const s64 width_cap = 4 * static_cast<s64>(std::max(canvas_w, 1));
+    const auto measured = [&] {
+        const double w = std::ceil(static_cast<double>(adv) * static_cast<double>(*bytes));
+        return std::isfinite(w) ? static_cast<s64>(std::clamp(w, 0.0, static_cast<double>(width_cap)))
+                                : width_cap;
+    };
+    s64 width = 0;
     s32 lines = 1;
     if (!bytes.has_value()) {
         width = canvas_w;
-        lines =
-            widget.max_lines > 0 ? widget.max_lines : std::max(1, canvas_h / std::max(1, pitch));
+        lines = widget.max_lines > 0
+                    ? widget.max_lines
+                    : static_cast<s32>(std::max<s64>(1, canvas_h / std::max<s64>(1, pitch)));
     } else if (block) {
-        width = widget.wrap_width > 0 ? widget.wrap_width
-                                      : static_cast<s32>(std::ceil(adv * static_cast<f32>(*bytes)));
+        width = widget.wrap_width > 0 ? widget.wrap_width : measured();
         lines = widget.max_lines > 0 ? widget.max_lines
                                      : static_cast<s32>(std::min<size_t>(*bytes + 1, 4096));
     } else {
-        width = static_cast<s32>(std::ceil(adv * static_cast<f32>(*bytes)));
+        width = measured();
     }
-    width = std::min(width, 4 * std::max(canvas_w, 1));
-    const s32 pad = static_cast<s32>(std::ceil(slack));
-    s32 x0 = x;
+    width = std::min(width, width_cap);
+    const auto sat_ceil = [](f32 v) {
+        return std::isfinite(v)
+                   ? static_cast<s64>(std::clamp(static_cast<double>(std::ceil(v)), -4.0e18, 4.0e18))
+                   : (v > 0 ? s64{4000000000000000000LL} : s64{-4000000000000000000LL});
+    };
+    const s64 pad = sat_ceil(slack);
+    s64 x0 = x;
     if (widget.type == WidgetType::Button) {
         if (widget.align == 1) {
-            x0 = x - width / 2 - 1;
+            x0 = static_cast<s64>(x) - width / 2 - 1;
         }
     } else if (widget.align == 1) {
-        x0 = x - width / 2 - 1;
+        x0 = static_cast<s64>(x) - width / 2 - 1;
     } else if (widget.align == 2) {
-        x0 = x - width - 1;
+        x0 = static_cast<s64>(x) - width - 1;
     }
     // Centered multiline text may extend above its anchor when the box is shorter than
     // the text. Include that ink in partial redraws as well as the space below the anchor.
     const s64 height = static_cast<s64>(lines - 1) * pitch + scale * 5;
     const s64 centered_above =
         widget.text_center_h > 0 ? std::max<s64>(0, (height - widget.text_center_h) / 2) : 0;
-    const s32 top = static_cast<s32>(
-        std::max<s64>(std::numeric_limits<s32>::min(),
-                      static_cast<s64>(y) - static_cast<s64>(std::ceil(above)) - centered_above));
+    const s64 top = std::max<s64>(std::numeric_limits<s32>::min(),
+                                  static_cast<s64>(y) - sat_ceil(above) - centered_above);
     const s64 bottom = static_cast<s64>(y) +
                        std::max<s64>(widget.text_center_h, static_cast<s64>(lines - 1) * pitch) +
-                       static_cast<s64>(std::ceil(below));
-    const s32 bottom_c = static_cast<s32>(std::min<s64>(bottom, static_cast<s64>(canvas_h) + 1));
-    return with_auto_box({x0 - pad, top, width + 2 * pad + 2, std::max(1, bottom_c - top)});
+                       sat_ceil(below);
+    const s64 bottom_c =
+        std::clamp<s64>(bottom, std::numeric_limits<s32>::min(), static_cast<s64>(canvas_h) + 1);
+    return with_auto_box({sat32(x0 - pad), sat32(top), sat32(width + 2 * pad + 2),
+                          sat32(std::max<s64>(1, bottom_c - top))});
 }
 
 std::array<s32, 4> WidgetPaintBounds(const Widget& widget, s32 x, s32 y, s32 rw, s32 rh,
@@ -394,19 +434,24 @@ std::array<s32, 4> WidgetPaintBounds(const Widget& widget, s32 x, s32 y, s32 rw,
             return {0, 0, 0, 0};
         }
         // Sprite pips: rect-sized sprites every rect width + gap (8) px.
-        const s32 sw = std::max(0, widget.rect[2]), sh = std::max(0, widget.rect[3]);
-        const s32 sprite_w =
-            static_cast<s32>(total - 1) * (sw + (widget.gap >= 0 ? widget.gap : 8)) + sw;
+        // r121 (05-7, sospecha): total * step in s32 -- with the
+        // manifest's gap/rect caps a step is ~2M px, so a total
+        // past ~1024 overflowed; MaxPips is not in this tree to
+        // prove it cannot. s64, saturated far past any canvas.
+        const s64 sw = std::max(0, widget.rect[2]), sh = std::max(0, widget.rect[3]);
+        const s64 sprite_w = (total - 1) * (sw + (widget.gap >= 0 ? widget.gap : 8)) + sw;
         // Drawn pips: squares of max(4, rh), every pip + gap (pip / 3) px (from the resolved
         // rect).
-        const s32 pip = std::max(4, rh);
-        const s32 box_w =
-            static_cast<s32>(total) * (pip + (widget.gap >= 0 ? widget.gap : pip / 3));
-        const s32 x0 = std::min(x, widget.rect[0]);
-        const s32 y0 = std::min(y, widget.rect[1]);
-        const s32 x1 = std::max(x + box_w, widget.rect[0] + sprite_w);
-        const s32 y1 = std::max(y + pip, widget.rect[1] + sh);
-        return {x0, y0, x1 - x0, y1 - y0};
+        const s64 pip = std::max(4, rh);
+        const s64 box_w = total * (pip + (widget.gap >= 0 ? widget.gap : pip / 3));
+        const s64 x0 = std::min(x, widget.rect[0]);
+        const s64 y0 = std::min(y, widget.rect[1]);
+        const s64 x1 = std::max(static_cast<s64>(x) + box_w, static_cast<s64>(widget.rect[0]) + sprite_w);
+        const s64 y1 = std::max(static_cast<s64>(y) + pip, static_cast<s64>(widget.rect[1]) + sh);
+        const auto sat = [](s64 v) {
+            return static_cast<s32>(std::clamp<s64>(v, -(1 << 22), 1 << 22));
+        };
+        return {sat(x0), sat(y0), sat(x1 - x0), sat(y1 - y0)};
     }
     return WidgetTextBounds(widget, x, y, rw, rh, snapshot, manifest, font, canvas_w, canvas_h);
 }
@@ -417,7 +462,13 @@ bool NeedBindHidden(const std::string& bind, const StateSnapshot& snapshot,
     if (bind.empty())
         return false;
     const bool negated = bind.front() == '!';
-    const std::string negated_key = negated ? bind.substr(1) : std::string{};
+    // r168 (05-10): substr copiaba la clave negada por
+    // widget y tick; buffer reutilizado como en r167
+    // (SnapshotNumber no reentra aquí), misma clave.
+    static thread_local std::string negated_key;
+    if (negated) {
+        negated_key.assign(bind, 1, std::string::npos);
+    }
     const std::string& key = negated ? negated_key : bind;
     if (!held_point.empty() && key == held_point)
         return false;

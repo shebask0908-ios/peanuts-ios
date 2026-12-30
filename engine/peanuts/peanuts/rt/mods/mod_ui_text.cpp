@@ -19,6 +19,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <stddef.h> // r129 (05-4): direct, not via transitive headers
+#include <utility> // r129 (05-4): direct, not via transitive headers
 
 #include "common/cityhash.h"
 #include "core/mods/mod_font_pages.h"
@@ -208,22 +210,37 @@ size_t NextUnitEnd(std::string_view text, size_t i, bool markup) {
 /// Drops trailing spaces; with `markup`, also the spaces before trailing colour tags, which stay
 /// ("red {/c}" -> "red{/c}"), so a centred line or an ellipsis is not pushed off by a blank.
 void TrimTrailingSpaces(std::string& s, bool markup) {
-    std::string tags;
+    // r148 (05-4): insert(0) por etiqueta final desplazaba
+    // las ya recogidas; una línea acabada en miles de
+    // «{/c} {/c}…» era cuadrática. Se recogen los tramos
+    // desde el final y se reconstruye una vez, mismo texto.
+    size_t end = s.size();
+    std::vector<std::pair<size_t, size_t>> tags; // (inicio, fin), de atrás adelante
     while (true) {
-        while (!s.empty() && s.back() == ' ') {
-            s.pop_back();
+        while (end > 0 && s[end - 1] == ' ') {
+            --end;
         }
-        if (!markup || s.empty() || s.back() != '}') {
+        if (!markup || end == 0 || s[end - 1] != '}') {
             break;
         }
-        const size_t brace = s.rfind('{');
-        if (brace == std::string::npos || brace + ReadMarkupTag(s, brace).len != s.size()) {
+        const size_t brace = s.rfind('{', end - 1);
+        if (brace == std::string::npos || brace + ReadMarkupTag(s, brace).len != end) {
             break;
         }
-        tags.insert(0, s, brace);
-        s.resize(brace);
+        tags.emplace_back(brace, end);
+        end = brace;
     }
-    s += tags;
+    if (tags.empty()) {
+        s.resize(end);
+        return;
+    }
+    std::string out;
+    out.reserve(end + (s.size() - end));
+    out.append(s, 0, end);
+    for (auto it = tags.rbegin(); it != tags.rend(); ++it) {
+        out.append(s, it->first, it->second - it->first);
+    }
+    s = std::move(out);
 }
 
 /// Whether `s` holds anything besides colour tags (with `markup`; else whether it is non-empty).
@@ -231,7 +248,22 @@ bool HasTextBesidesTags(std::string_view s, bool markup) {
     if (!markup) {
         return !s.empty();
     }
-    return TextMarkupBytes(s) < s.size();
+    // r191 (05-7): TextMarkupBytes escaneaba el texto
+    // entero (de megas en un literal) para un si/no que
+    // el primer byte que no es etiqueta ya decide; las
+    // etiquetas solo empiezan en '{'. Mismo veredicto.
+    for (size_t i = 0; i < s.size();) {
+        const size_t brace = s.find('{', i);
+        if (brace == std::string_view::npos || brace > i) {
+            return true;
+        }
+        const size_t len = ReadMarkupTag(s, i).len;
+        if (len == 0) {
+            return true;
+        }
+        i += len;
+    }
+    return false;
 }
 
 /// Whether a colour span is still open at the end of `s`.
@@ -251,11 +283,20 @@ bool SpanOpenAtEnd(std::string_view s) {
 } // namespace
 
 size_t TextMarkupBytes(std::string_view text) {
+    // r191 (05-7): byte a byte con ReadMarkupTag en cada
+    // posicion, por widget de texto y tick en los bounds
+    // (un literal de megas sin etiquetas lo pagaba
+    // entero); las etiquetas solo empiezan en '{', asi
+    // que se salta al siguiente. Mismos bytes.
     size_t bytes = 0;
     for (size_t i = 0; i < text.size();) {
-        const size_t len = ReadMarkupTag(text, i).len;
+        const size_t brace = text.find('{', i);
+        if (brace == std::string_view::npos) {
+            break;
+        }
+        const size_t len = ReadMarkupTag(text, brace).len;
         bytes += len;
-        i += len > 0 ? len : 1;
+        i = brace + (len > 0 ? len : 1);
     }
     return bytes;
 }
@@ -266,6 +307,8 @@ std::string FormatGroupedNumber(s64 value, s32 pad, std::string_view sep) {
                   static_cast<long long>(value));
     std::string_view d = digits;
     std::string out;
+    // r140 (05-3): dígitos más un separador cada tres y el signo.
+    out.reserve(d.size() + (d.size() / 3) * sep.size() + 1);
     if (!d.empty() && d.front() == '-') {
         out += '-';
         d.remove_prefix(1);
@@ -302,10 +345,17 @@ s32 Canvas::MeasureText(std::string_view text, s32 scale) const {
             }
             if (IsIconCodepoint(cp)) {
                 pen += IconAdvance(cp - TextIconBase, wanted, scale);
-                continue;
+            } else {
+                const auto* g = FindGlyph(cp);
+                pen += g == nullptr ? wanted * 0.5f : static_cast<f32>(g->advance) * ratio;
             }
-            const auto* g = FindGlyph(cp);
-            pen += g == nullptr ? wanted * 0.5f : static_cast<f32>(g->advance) * ratio;
+            // r175 (05-7): se recorria el texto entero aunque pen ya
+            // pasara la saturacion de SatPx (2^29); los incrementos
+            // (advance/icono/fallback) no restan, asi que el
+            // resultado ya no puede bajar del tope. Mismo SatPx.
+            if (pen > 536870912.0f) {
+                return SatPx(pen);
+            }
         }
         // r55: pen puede pasar de s32 (scale/texto extremos) y el cast era UB; saturado a
         // 2^29 como la geometría repeat, de sobra para cualquier canvas (tope 8192).
@@ -324,9 +374,16 @@ s32 Canvas::MeasureText(std::string_view text, s32 scale) const {
         }
         if (IsIconCodepoint(cp)) {
             icons += IconAdvance(cp - TextIconBase, wanted, scale);
+            // r175 (05-7): como en la rama con fuente.
+            if (icons >= 536870912.0f) {
+                return s32{1} << 29;
+            }
             continue;
         }
         ++glyphs;
+        if (s64{glyphs} * 4 * scale > (s64{1} << 29)) {
+            return s32{1} << 29;
+        }
     }
     // r55: glyphs * 4 * scale desbordaba s32 con scale o texto extremos; en s64 saturado.
     const s64 width = s64{glyphs} * 4 * scale +
@@ -349,11 +406,16 @@ bool Canvas::IconDrawable(char32_t glyph) const {
 }
 
 f32 Canvas::IconAdvance(char32_t glyph, f32 cap, s32 scale) const {
-    if (IconDrawable(glyph)) {
-        const f32 icon_ascent = static_cast<f32>(
-            icon_metrics->ascent > 0 ? icon_metrics->ascent : icon_metrics->line_height);
-        return static_cast<f32>(icon_metrics->Find(glyph)->advance) * TextAscentPx(cap) /
-               icon_ascent;
+    // r189 (05-6): IconDrawable ya hacia Find(glyph) y aqui
+    // se repetia por icono medido/dibujado; una vez, mismo
+    // avance y mismo orden de juicios.
+    if (icon_atlas != nullptr && icon_metrics != nullptr && icon_atlas->Valid() &&
+        (icon_metrics->ascent > 0 || icon_metrics->line_height > 0)) {
+        if (const FontGlyph* const g = icon_metrics->Find(glyph); g != nullptr) {
+            const f32 icon_ascent = static_cast<f32>(
+                icon_metrics->ascent > 0 ? icon_metrics->ascent : icon_metrics->line_height);
+            return static_cast<f32>(g->advance) * TextAscentPx(cap) / icon_ascent;
+        }
     }
     if (icon_pending) {
         return TextAscentPx(cap); // the icon's space, left blank until its font lands
@@ -365,8 +427,13 @@ f32 Canvas::IconAdvance(char32_t glyph, f32 cap, s32 scale) const {
 }
 
 f32 Canvas::DrawIcon(f32 pen, f32 baseline, char32_t glyph, f32 cap, s32 scale, u32 argb) {
-    if (IconDrawable(glyph)) {
-        const FontGlyph* const g = icon_metrics->Find(glyph);
+    // r189 (05-6): gemelo de IconAdvance, Find una vez.
+    const FontGlyph* const g =
+        icon_atlas != nullptr && icon_metrics != nullptr && icon_atlas->Valid() &&
+                (icon_metrics->ascent > 0 || icon_metrics->line_height > 0)
+            ? icon_metrics->Find(glyph)
+            : nullptr;
+    if (g != nullptr) {
         const f32 icon_ascent = static_cast<f32>(
             icon_metrics->ascent > 0 ? icon_metrics->ascent : icon_metrics->line_height);
         const f32 ratio = TextAscentPx(cap) / icon_ascent;
@@ -469,7 +536,74 @@ const std::vector<std::string>& Canvas::LayoutLines(std::string_view text, s32 s
         layout.index.erase(found);
     }
     const auto width_of = [&](std::string_view part) { return MeasureText(part, scale); };
+    // r148 (05-4): medir la línea candidata entera por palabra
+    // (y la pieza por unidad, y la elipsis por carácter
+    // retirado) era cuadrático con wrap_width grande. Pen
+    // incremental que replica la acumulación de MeasureText
+    // en el mismo orden (f32 con fuente; glyphs+icons sin
+    // ella), así el veredicto en el borde no cambia: sumar
+    // anchuras ya redondeadas sí lo cambiaría.
+    struct Pen {
+        f32 pen{0.0f};
+        s64 glyphs{0};
+        f32 icons{0.0f};
+    };
+    const bool font_mode = HasFont() && font_metrics->line_height > 0;
+    const f32 wanted = static_cast<f32>(scale) * 5.0f;
+    const f32 ratio =
+        font_mode ? wanted / static_cast<f32>(font_metrics->line_height) : 0.0f;
+    const auto feed = [&](Pen& state, std::string_view part) {
+        for (size_t i = 0; i < part.size();) {
+            if (const size_t tag = color_markup ? ReadMarkupTag(part, i).len : 0; tag > 0) {
+                i += tag;
+                continue;
+            }
+            const char32_t cp = NextCodepoint(part, i);
+            if (cp == '\n') {
+                continue;
+            }
+            if (IsIconCodepoint(cp)) {
+                const f32 advance = IconAdvance(cp - TextIconBase, wanted, scale);
+                if (font_mode) {
+                    state.pen += advance;
+                } else {
+                    state.icons += advance;
+                }
+                continue;
+            }
+            if (font_mode) {
+                const auto* g = FindGlyph(cp);
+                state.pen += g == nullptr ? wanted * 0.5f
+                                          : static_cast<f32>(g->advance) * ratio;
+            } else {
+                ++state.glyphs;
+            }
+        }
+    };
+    const auto width_pen = [&](const Pen& state) {
+        if (font_mode) {
+            return SatPx(state.pen);
+        }
+        const s64 width = state.glyphs * 4 * scale +
+                          static_cast<s64>(
+                              std::clamp(state.icons, -536870912.0f, 536870912.0f));
+        return static_cast<s32>(std::clamp<s64>(width, -(s64{1} << 29), s64{1} << 29));
+    };
     std::vector<std::string> lines;
+    // r138 (05-10): at least one line per paragraph; with a cap, at most max_lines survive.
+    // r181 (05-2): reserva acotada y parada al llegar a
+    // max_lines sabiendo que queda otra linea (la final
+    // del parrafo en curso o un parrafo mas): envolver
+    // el texto entero para recortar al final costaba el
+    // texto completo por una linea visible. Mismas
+    // lineas conservadas y misma elipsis.
+    lines.reserve(max_lines > 0
+                      ? std::min<size_t>(static_cast<size_t>(max_lines), 1024)
+                      : static_cast<size_t>(std::count(text.begin(), text.end(), '\n')) + 1);
+    bool truncated = false;
+    const auto full = [&] {
+        return max_lines > 0 && lines.size() >= static_cast<size_t>(max_lines);
+    };
     size_t start = 0;
     while (true) {
         const size_t nl = text.find('\n', start);
@@ -477,9 +611,14 @@ const std::vector<std::string>& Canvas::LayoutLines(std::string_view text, s32 s
             text.substr(start, nl == std::string_view::npos ? std::string_view::npos : nl - start);
         if (wrap_width <= 0) {
             lines.emplace_back(para);
+            if (full() && nl != std::string_view::npos) {
+                truncated = true; // r181 (05-2): queda otro parrafo
+                break;
+            }
         } else {
             const size_t first_line = lines.size();
             std::string cur;
+            Pen cur_pen;
             bool has_cur = false;
             size_t p = 0;
             while (true) {
@@ -487,49 +626,96 @@ const std::vector<std::string>& Canvas::LayoutLines(std::string_view text, s32 s
                 const std::string_view word =
                     para.substr(p, sp == std::string_view::npos ? std::string_view::npos : sp - p);
                 if (has_cur) {
-                    std::string cand = cur;
-                    cand += ' ';
-                    cand += word;
-                    if (width_of(cand) > wrap_width) {
+                    // Ninguna etiqueta cruza el espacio que une
+                    // cur y word, así que alimentar por partes
+                    // da el mismo pen que medir «cur word».
+                    Pen cand_pen = cur_pen;
+                    feed(cand_pen, " ");
+                    feed(cand_pen, word);
+                    if (width_pen(cand_pen) > wrap_width) {
                         lines.push_back(std::move(cur));
+                        if (full()) {
+                            truncated = true; // r181 (05-2): la final del parrafo sobra
+                            break;
+                        }
                         cur.clear();
                         has_cur = false;
                         continue; // the same word starts the next line
                     }
-                    cur = std::move(cand);
+                    cur += ' ';
+                    cur += word;
+                    cur_pen = cand_pen;
                 } else if (width_of(word) <= wrap_width) {
                     cur = std::string{word};
+                    cur_pen = Pen{};
+                    feed(cur_pen, word);
                     has_cur = true;
                 } else {
                     // A word longer than a whole line (or text without spaces): by character.
                     std::string piece;
+                    Pen piece_pen;
+                    bool piece_has_text = false;
                     for (size_t i = 0; i < word.size();) {
-                        const size_t j = NextUnitEnd(word, i, color_markup);
-                        std::string next = piece;
-                        next += word.substr(i, j - i);
-                        // A piece of colour tags only (no width) never makes a line of its own.
-                        if (HasTextBesidesTags(piece, color_markup) &&
-                            width_of(next) > wrap_width) {
-                            lines.push_back(std::move(piece));
-                            piece = std::string{word.substr(i, j - i)};
+                        // r189 (05-9): NextUnitEnd ya parseaba
+                        // la etiqueta y piece_has_text la
+                        // reparseaba por unidad; una vez.
+                        const MarkupTag tag =
+                            color_markup ? ReadMarkupTag(word, i) : MarkupTag{};
+                        size_t j = i;
+                        if (tag.len > 0) {
+                            j = i + tag.len;
                         } else {
-                            piece = std::move(next);
+                            NextCodepoint(word, j);
+                        }
+                        const bool es_etiqueta = tag.len > 0 && tag.len == j - i;
+                        const std::string_view unit = word.substr(i, j - i);
+                        Pen next_pen = piece_pen;
+                        feed(next_pen, unit);
+                        // A piece of colour tags only (no width) never makes a line of its own.
+                        if (piece_has_text && width_pen(next_pen) > wrap_width) {
+                            lines.push_back(std::move(piece));
+                            if (full()) {
+                                truncated = true; // r181 (05-2)
+                                break;
+                            }
+                            piece = std::string{unit};
+                            piece_pen = Pen{};
+                            feed(piece_pen, unit);
+                            piece_has_text = !es_etiqueta; // r189 (05-9)
+                        } else {
+                            piece += unit;
+                            piece_pen = next_pen;
+                            if (!es_etiqueta) { // r189 (05-9)
+                                piece_has_text = true;
+                            }
                         }
                         i = j;
                     }
                     cur = std::move(piece);
+                    cur_pen = piece_pen;
                     has_cur = true;
+                }
+                if (truncated) {
+                    break; // r181 (05-2)
                 }
                 if (sp == std::string_view::npos) {
                     break;
                 }
                 p = sp + 1;
             }
-            lines.push_back(std::move(cur));
+            if (!truncated) {
+                lines.push_back(std::move(cur));
+            }
             for (size_t i = first_line; i < lines.size(); ++i) {
                 // a trailing space would pull a centred line off-centre
                 TrimTrailingSpaces(lines[i], color_markup);
             }
+            if (!truncated && full() && nl != std::string_view::npos) {
+                truncated = true; // r181 (05-2): queda otro parrafo
+            }
+        }
+        if (truncated) {
+            break;
         }
         if (nl == std::string_view::npos) {
             break;
@@ -552,46 +738,110 @@ const std::vector<std::string>& Canvas::LayoutLines(std::string_view text, s32 s
             line.insert(0, carried);
         }
     }
-    if (max_lines > 0 && lines.size() > static_cast<size_t>(max_lines)) {
+    if (truncated) { // r181 (05-2): lines ya es max_lines
         lines.resize(static_cast<size_t>(max_lines));
         const bool has_ellipsis = HasFont() && font_metrics->Find(0x2026) != nullptr &&
                                   font_metrics->Find(0x2026)->advance > 0;
         const std::string ellipsis = has_ellipsis ? "\xE2\x80\xA6" : "...";
         std::string& last = lines.back();
-        const auto trim_spaces = [&last, this] { TrimTrailingSpaces(last, color_markup); };
-        trim_spaces();
-        while (!last.empty() && wrap_width > 0 && width_of(last + ellipsis) > wrap_width) {
-            size_t cut = last.size() - 1;
-            while (cut > 0 && (static_cast<unsigned char>(last[cut]) & 0xC0) == 0x80) {
-                --cut;
-            }
-            if (color_markup && last.back() == '}') {
-                // A tag is dropped whole, never cut into (which would print its remains).
-                const size_t brace = last.rfind('{');
-                if (brace != std::string::npos &&
-                    brace + ReadMarkupTag(last, brace).len == last.size()) {
-                    cut = brace;
+        TrimTrailingSpaces(last, color_markup);
+        // r148 (05-4): medir «last+ellipsis» entero por carácter
+        // retirado era cuadrático. La última línea recortada es
+        // núcleo + etiquetas finales (anchura cero): el bucle
+        // original solo cambia la anchura al cortar el núcleo,
+        // así que se simula con el pen prefijo de cada unidad y
+        // el mismo veredicto; las etiquetas se sueltan antes de
+        // seguir cortando, como hacía el bucle.
+        const std::string trimmed = last;
+        size_t core_end = trimmed.size();
+        // r173 (05-10): insert(begin) por lote de
+        // strip_core desplazaba todas las etiquetas
+        // finales en cada corte (cuadrático con una
+        // línea artesanal de miles de etiquetas);
+        // guardadas al revés (cada lote sale del final
+        // hacia atrás) y soltadas por el frente con
+        // un índice, mismo orden final.
+        std::vector<std::string> tags; // finales, al revés
+        size_t tags_begin = 0; // primera viva desde el frente
+        const auto tags_empty = [&] {
+            return tags_begin >= tags.size();
+        };
+        const auto strip_core = [&] {
+            std::vector<std::string> found;
+            while (core_end > 0) {
+                if (trimmed[core_end - 1] == ' ') {
+                    --core_end;
+                    continue;
+                }
+                bool stripped = false;
+                if (color_markup && trimmed[core_end - 1] == '}') {
+                    for (const size_t len : {size_t{4}, size_t{13}}) {
+                        if (core_end >= len &&
+                            ReadMarkupTag(trimmed, core_end - len).len == len) {
+                            found.push_back(trimmed.substr(core_end - len, len));
+                            core_end -= len;
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+                if (!stripped) {
+                    break;
                 }
             }
-            last.resize(cut);
-            trim_spaces();
+            tags.insert(tags.end(), found.begin(), found.end());
+        };
+        strip_core();
+        if (wrap_width > 0 && (core_end > 0 || !tags_empty()) &&
+            width_of(last + ellipsis) > wrap_width) {
+            std::vector<Pen> prefix{Pen{}};
+            std::vector<size_t> unit_ends;
+            for (size_t i = 0; i < trimmed.size();) {
+                const size_t j = NextUnitEnd(trimmed, i, color_markup);
+                Pen state = prefix.back();
+                feed(state, std::string_view{trimmed}.substr(i, j - i));
+                prefix.push_back(state);
+                unit_ends.push_back(j);
+                i = j;
+            }
+            size_t units = unit_ends.size();
+            const auto core_width = [&] {
+                while (units > 0 && unit_ends[units - 1] > core_end) {
+                    --units;
+                }
+                Pen state = prefix[units];
+                feed(state, ellipsis);
+                return width_pen(state);
+            };
+            while ((core_end > 0 || !tags_empty()) && core_width() > wrap_width) {
+                if (!tags_empty()) {
+                    tags.clear(); // anchura igual: el bucle las soltaba todas
+                    tags_begin = 0;
+                    continue;
+                }
+                size_t cut = core_end - 1;
+                while (cut > 0 &&
+                       (static_cast<unsigned char>(trimmed[cut]) & 0xC0) == 0x80) {
+                    --cut;
+                }
+                core_end = cut;
+                strip_core();
+            }
         }
         if (color_markup) {
             // A span opened right at the cut colours nothing: drop its tag. One the cut ended
             // early is closed: the ellipsis is not part of it.
-            while (last.ends_with('}')) {
-                const size_t brace = last.rfind('{');
-                const MarkupTag tag =
-                    brace == std::string::npos ? MarkupTag{} : ReadMarkupTag(last, brace);
-                if (tag.len == 0 || tag.close || brace + tag.len != last.size()) {
-                    break;
-                }
-                last.resize(brace);
-                trim_spaces();
+            while (!tags_empty() &&
+                   !ReadMarkupTag(tags[tags_begin], 0).close) {
+                ++tags_begin;
             }
-            if (SpanOpenAtEnd(last)) {
-                last += "{/c}";
-            }
+        }
+        last = trimmed.substr(0, core_end);
+        for (size_t i = tags.size(); i-- > tags_begin;) {
+            last += tags[i];
+        }
+        if (color_markup && SpanOpenAtEnd(last)) {
+            last += "{/c}";
         }
         last += ellipsis;
     }
@@ -599,8 +849,13 @@ const std::vector<std::string>& Canvas::LayoutLines(std::string_view text, s32 s
         layout.index.erase(layout.lru.back().hash);
         layout.lru.pop_back();
     }
-    layout.lru.push_front(LayoutEntry{hash, std::string{text}, scale, wrap_width, max_lines,
-                                      layout.fonts, color_markup, std::move(lines)});
+    // r181 (05-2): truncado, la cache no retiene copia
+    // del texto entero (de megas) por las lineas que
+    // quedan; sin texto no casa en la busqueda y se
+    // reenvuelve solo hasta max_lines, como aqui.
+    layout.lru.push_front(LayoutEntry{hash, truncated ? std::string{} : std::string{text},
+                                      scale, wrap_width, max_lines, layout.fonts,
+                                      color_markup, std::move(lines)});
     layout.index.emplace(hash, layout.lru.begin());
     return layout.lru.front().out;
 }
@@ -724,6 +979,26 @@ void Canvas::DrawText(s32 x, s32 y, std::string_view text, s32 scale, u32 argb) 
             }
             return page_hold.get();
         };
+        // r169 (05-10): r*dir se multiplicaba por glifo con
+        // contorno (16 productos por glifo); offsets una
+        // vez por texto, mismos float.
+        std::array<std::pair<f32, f32>, 16> outline_off{};
+        if (outline) {
+            static const std::array<std::pair<f32, f32>, 16> dirs = [] {
+                std::array<std::pair<f32, f32>, 16> d{};
+                for (int k = 0; k < 16; ++k) {
+                    const f32 a = static_cast<f32>(k) * 0.39269908f; // 2*pi/16
+                    d[static_cast<size_t>(k)] = {std::cos(a), std::sin(a)};
+                }
+                return d;
+            }();
+            const f32 r = static_cast<f32>(text_outline_px);
+            for (int k = 0; k < 16; ++k) {
+                outline_off[static_cast<size_t>(k)] = {
+                    r * dirs[static_cast<size_t>(k)].first,
+                    r * dirs[static_cast<size_t>(k)].second};
+            }
+        }
         for (int pass = outline ? 0 : 1; pass < 2; ++pass) {
             f32 pen = static_cast<f32>(x);
             s32 index = 0;
@@ -763,13 +1038,15 @@ void Canvas::DrawText(s32 x, s32 y, std::string_view text, s32 scale, u32 argb) 
                     if (atlas == nullptr) {
                         // its page is still loading: blank until it lands
                     } else if (pass == 0) {
-                        const f32 r = static_cast<f32>(text_outline_px);
+                        // r168 (05-9) + r169 (05-10): dirs y
+                        // r*dir una vez por texto, arriba.
                         for (int k = 0; k < 16; ++k) {
-                            const f32 a = static_cast<f32>(k) * 0.39269908f; // 2*pi/16
-                            BlitGlyph(SatPx(static_cast<f32>(gx) + r * std::cos(a)),
-                                      SatPx(static_cast<f32>(gy) + r * std::sin(a)), gw, gh,
-                                      *atlas, g->x, sy, g->w, g->h, text_outline, baseline - lift,
-                                      true);
+                            BlitGlyph(SatPx(static_cast<f32>(gx) +
+                                            outline_off[static_cast<size_t>(k)].first),
+                                      SatPx(static_cast<f32>(gy) +
+                                            outline_off[static_cast<size_t>(k)].second),
+                                      gw, gh, *atlas, g->x, sy, g->w, g->h,
+                                      text_outline, baseline - lift, true);
                         }
                     } else {
                         BlitGlyph(gx, gy, gw, gh, *atlas, g->x, sy, g->w, g->h, argb,
@@ -781,6 +1058,22 @@ void Canvas::DrawText(s32 x, s32 y, std::string_view text, s32 scale, u32 argb) 
         }
         return;
     }
+    // r169 (05-10): lean por fila, y de fila y bit*scale
+    // son del texto entero y se recalculaban por glifo
+    // (SatPx y productos por celda). Mismos float y
+    // mismo agrupado cx+lean+bit_dx.
+    const f32 fscale = static_cast<f32>(scale);
+    std::array<s32, 5> lean_row{};
+    std::array<s32, 5> y_row{};
+    for (s32 row = 0; row < 5; ++row) {
+        lean_row[static_cast<size_t>(row)] =
+            text_slant_tan != 0.0f
+                ? SatPx(static_cast<f32>(5 - row) * fscale * text_slant_tan)
+                : 0;
+        y_row[static_cast<size_t>(row)] =
+            SatPx(static_cast<f32>(y) + static_cast<f32>(row) * fscale);
+    }
+    const std::array<f32, 3> bit_dx = {0.0f, fscale, 2.0f * fscale};
     s32 cx = x;
     for (size_t i = 0; i < text.size();) {
         if (markup_tag(i)) {
@@ -801,19 +1094,18 @@ void Canvas::DrawText(s32 x, s32 y, std::string_view text, s32 scale, u32 argb) 
             cp = FallbackCodepoint(cp); // é -> e; anything else draws as a blank cell
         }
         const auto& g = Glyph(cp < 0x80 ? static_cast<char>(cp) : ' ');
+        const f32 cx_f = static_cast<f32>(cx); // r169 (05-10)
         for (s32 row = 0; row < 5; ++row) {
             // Leaning text: the built-in glyph's baseline is its bottom (row 5); each cell row
             // shifts right by its height above it.
-            const s32 lean =   // r86: (5-row)*scale and cx+lean/bit*scale overflowed s32
-                text_slant_tan != 0.0f
-                    ? SatPx(static_cast<f32>(5 - row) * static_cast<f32>(scale) * text_slant_tan)
-                    : 0;
+            const f32 lean_f =
+                static_cast<f32>(lean_row[static_cast<size_t>(row)]);
             for (s32 bit = 0; bit < 3; ++bit) {
                 if ((g[static_cast<size_t>(row)] & (4 >> bit)) != 0) {
-                    FillRect(SatPx(static_cast<f32>(cx) + static_cast<f32>(lean) +
-                               static_cast<f32>(bit) * static_cast<f32>(scale)),
-                         SatPx(static_cast<f32>(y) + static_cast<f32>(row) * static_cast<f32>(scale)),
-                         scale, scale, argb);
+                    FillRect(SatPx(cx_f + lean_f +
+                                   bit_dx[static_cast<size_t>(bit)]),
+                             y_row[static_cast<size_t>(row)], scale, scale,
+                             argb);
                 }
             }
         }

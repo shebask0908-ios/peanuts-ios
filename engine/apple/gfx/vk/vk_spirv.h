@@ -34,6 +34,9 @@ typedef struct {
 
 // Translate a SPIR-V module (code / code_size bytes, 16-hex-char sha256 key) to MSL and Metal resource bindings.
 // Returns 1 on success (out->count >= 1), 0 on failure or unsupported stage (out->error populated).
+// r244 (03-3): success with out->error non-empty is a partial success: some entry
+// points failed to translate and are missing from out->entries; the caller must
+// not cache the module as complete (hle_vk retries it like a Metal partial).
 // Caller frees out with vk_spirv_free().
 int vk_spirv_translate(const void *code, size_t code_size, const char *key, vk_spirv_result *out);
 void vk_spirv_free(vk_spirv_result *out);

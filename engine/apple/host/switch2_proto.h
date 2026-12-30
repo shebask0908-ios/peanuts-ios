@@ -259,7 +259,7 @@ static inline uint64_t s2_buttons(uint32_t b, int joycon, int alone) {
 // right's the right stick); one Joy-Con alone is used sideways. Returns 0 when the pad holds no controller.
 static inline int s2_pad_input(const s2_pad_state *p, uint64_t *buttons, int32_t st[4]) {
     if (!p || !buttons || !st) return 0;   // r33
-    float x, y; uint64_t m = 0; st[0] = st[1] = st[2] = st[3] = 0;
+    float x, y; uint64_t m = 0; st[0] = st[1] = st[2] = st[3] = 0; *buttons = 0;   /* r233 (04-1): sin mando los sticks salian a cero pero buttons quedaba del frame anterior */
 #define STICK(i, side, dev, c, rx_, ry_) do { \
     const s2_cal *cal_ = &(dev)->cal[c]; \
     s2_cal_apply_dead(cal_, rx_, ry_, stick_deadzone_for(side, s2_cal_default_dead(cal_)), &x, &y); \
@@ -655,6 +655,10 @@ static inline unsigned s2_clock_reports(const s2_clock *c, uint32_t ms) { uint32
 // bias: the gyro offset in counts (s2_rest.bias), NULL for none
 static inline void s2_motion(const int16_t raw[6], const int8_t map[6], const float *bias, float gyro_scale, float acc[3], float rot[3]) {
     if (!raw || !map || !acc || !rot) return;
+    /* r124-19: una escala no finita envenenaba rot con
+     * NaN/inf (acc quedaba bien y el giro moria en
+     * silencio); sin escala valida, giro a cero. */
+    if (!isfinite(gyro_scale)) gyro_scale = 0;
     for (int i = 0; i < 6; i++) {
         int c = map[i] < 0 ? -map[i] : map[i]; float s = map[i] < 0 ? -1.f : 1.f; if (c < 1 || c > 6) { c = 1; s = 0; }
         float v = s * ((float)raw[c - 1] - (c > 3 && bias ? bias[c - 4] : 0.f));
@@ -664,8 +668,21 @@ static inline void s2_motion(const int16_t raw[6], const int8_t map[6], const fl
 // "2,-1,-3,-5,4,6" -> map; returns 0 and leaves map alone when the string is not six numbers of 1..6 with signs
 static inline int s2_map_parse(const char *s, int8_t map[6]) {
     int8_t m[6]; if (!s || !map) return 0;
+    /* r123-15: «1,1,1,1,1,1» pasaba y duplicaba un eje
+     * perdiendo los demas (los mapas de fabrica son una
+     * permutacion de 1..6 con signos); y strtol saltaba
+     * blanco inicial en cada numero. */
+    unsigned seen = 0;
     for (int i = 0; i < 6; i++) {
+        /* r124-11: r123-15 solo rechazo espacio/tab:
+         * strtol tambien salta \v\f\r\n iniciales. */
+        if (*s == ' ' || *s == '\t' || *s == '\v'
+                || *s == '\f' || *s == '\r' || *s == '\n')
+            return 0;
         char *e; long v = strtol(s, &e, 10); if (e == s || v == 0 || v < -6 || v > 6) return 0;
+        unsigned bit = 1u << (v < 0 ? -v : v);
+        if (seen & bit) return 0;
+        seen |= bit;
         m[i] = (int8_t)v; s = e; if (i < 5) { if (*s != ',') return 0; s++; }
     }
     if (*s) return 0;

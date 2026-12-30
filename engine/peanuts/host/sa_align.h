@@ -14,6 +14,9 @@
 // would have been asked (a fallback, counted and logged).
 #ifndef DM_SA_ALIGN_H
 #define DM_SA_ALIGN_H
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L   /* r193 (04-1): strnlen */
+#endif
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,7 +32,14 @@
 static inline int sa_align_mode(const char *env, int profile_on, const char **why) {
     /* r30: atoi made junk ("yes", "1x") silently off/on; only an exact
      * 0 or 1 decides, anything else keeps the default (map_limit's rule). */
-    if (env && (!strcmp(env, "0") || !strcmp(env, "1"))) { if (why) *why = "DM_ALLOC_BIG_ALIGN"; return env[0] == '1'; }
+    /* r140 (04-5): " 0 " de un env.txt no decidia y la alineacion
+     * quedaba encendida en silencio; recortar como map_limit. */
+    if (env && strnlen(env, 257) > 256) { if (why) *why = profile_on ? "game profile alloc_big_align on, also the default" : "the default for every game"; return 1; }   /* r195 (04-1): el recorte de cabeza escaneaba un env enorme de espacios antes del strnlen de r193 */
+    if (env) { while (*env == ' ' || *env == '\t' || *env == '\r' || *env == '\n') env++; }   /* r144 (04-9) */
+    size_t en = env ? strnlen(env, 257) : 0;   /* r193 (04-1): strlen escaneaba un env enorme entero por un 0/1 (tope como aniso r145) */
+    if (en > 256) { if (why) *why = profile_on ? "game profile alloc_big_align on, also the default" : "the default for every game"; return 1; }
+    while (en && (env[en - 1] == ' ' || env[en - 1] == '\t' || env[en - 1] == '\r' || env[en - 1] == '\n')) en--;
+    if ((en == 1 || (en == 2 && env[0] == '+')) && (env[en - 1] == '0' || env[en - 1] == '1')) { if (why) *why = "DM_ALLOC_BIG_ALIGN"; return env[en - 1] == '1'; }   /* r232 (04-3): idem map_limit */
     if (why) *why = profile_on ? "game profile alloc_big_align on, also the default" : "the default for every game";
     return 1;
 }

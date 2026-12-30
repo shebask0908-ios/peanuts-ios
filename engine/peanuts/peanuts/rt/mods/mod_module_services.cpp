@@ -4,12 +4,26 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint> // r212 (05-9): uintptr_t abajo, no via cabeceras locales
+#include <stdint.h> // r216 (05-1): uintptr_t sin calificar abajo; <cstdint> solo garantiza std::uintptr_t
 #include <cstring>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <vector>
+#include <memory> // r127 (05-7): direct, not via transitive headers
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 
 #include <nlohmann/json.hpp>
+#include <stddef.h> // r131 (05-5): size_t below, not via transitive headers
+#include <ratio> // r131 (05-5): std::milli below, not via transitive headers
 
 #include "common/atomic_ops.h"
 #include "common/fs/path_util.h"
@@ -29,6 +43,21 @@
 
 namespace Core::Mods {
 namespace {
+// r177 (05-2): texto del paquete/modulo sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 template <typename T>
 T* MailboxPointer(const EdenDsmodHostExtensions& extension, const EdenDsmodHostApi& host,
                   u32 offset) {
@@ -44,6 +73,12 @@ T* MailboxPointer(const EdenDsmodHostExtensions& extension, const EdenDsmodHostA
     return reinterpret_cast<T*>(const_cast<u8*>(bytes));
 }
 constexpr size_t ImageBudget = 64 * 1024 * 1024;
+// r149 (05-8): entry cap beside the byte budget -- tiny
+// images with long keys accumulated entries (and key
+// strings) far past any real module's set before the byte
+// budget ever tripped. Defensive, not verified against
+// the largest legitimate module.
+constexpr size_t ImageEntryCap = 16384;
 /// EDEN_DSMOD_IMAGE_TIMING=1: log when each module image lands (queue -> decoded -> drained).
 bool ImageTimingEnabled() {
     static const bool on = [] {
@@ -246,7 +281,11 @@ void ModRuntime::InitializeModuleSaveExtensions() {
         if (offset >= file_size)
             return 0;
         const size_t count = std::min(size, file_size - static_cast<size_t>(offset));
-        return file->Read(static_cast<u8*>(output), count, offset);
+        // r123 (05-4): the module trusts this count against its
+        // own buffer; a VFS reporting more than asked must not
+        // be propagated.
+        return std::min(file->Read(static_cast<u8*>(output), count, offset),
+                        count);
     };
     game_module->SaveExtensions()->configure(game_module_instance, &module_save_api);
 }
@@ -296,9 +335,24 @@ void ModRuntime::InitializeModuleWriteExtensions() {
                     return; // the guest changed underneath: write nothing
                 }
             }
+            // r121 (05-10): "one unit" -- a WriteBlock failing
+            // midway left the earlier writes landed while the
+            // batch answered false. Keep every op's old bytes
+            // (read before any write) and put them back, newest
+            // first, on failure.
+            std::vector<std::array<u8, EDEN_DSMOD_WRITE_BATCH_MAX_BYTES>> before(count);
             for (u32 i = 0; i < count; ++i) {
-                if (!memory.WriteBlock(ops[i].address, ops[i].value, ops[i].size))
+                if (!memory.ReadBlock(ops[i].address, before[i].data(), ops[i].size)) {
                     return;
+                }
+            }
+            for (u32 i = 0; i < count; ++i) {
+                if (!memory.WriteBlock(ops[i].address, ops[i].value, ops[i].size)) {
+                    for (u32 j = i; j-- > 0;) {
+                        (void)memory.WriteBlock(ops[j].address, before[j].data(), ops[j].size);
+                    }
+                    return;
+                }
             }
             applied = true;
         };
@@ -408,17 +462,22 @@ void ModRuntime::StartModuleAssetWorker() {
                                return;
                            }
                            auto& image = *static_cast<Image*>(receiver);
+                           // r132 (05-8): local con reserva y publicar al
+                           // final; resize ponía a cero lo sobrescrito y
+                           // w/h salían antes que los píxeles.
+                           std::vector<u32> pixels;
+                           pixels.reserve(size / 4);
+                           for (size_t i = 0; i < size / 4; ++i) {
+                               const auto* p = rgba + i * 4;
+                               pixels.push_back(
+                                   (u32{p[3]} << 24) | (u32{p[0]} << 16) | (u32{p[1]} << 8) | p[2]);
+                           }
                            image.w = width;
                            image.h = height;
-                           image.pixels.resize(size / 4);
-                           for (size_t i = 0; i < image.pixels.size(); ++i) {
-                               const auto* p = rgba + i * 4;
-                               image.pixels[i] =
-                                   (u32{p[3]} << 24) | (u32{p[0]} << 16) | (u32{p[1]} << 8) | p[2];
-                           }
+                           image.pixels = std::move(pixels);
                        });
             } catch (...) {
-                LOG_ERROR(Core, "DSMod: image decoder failed for '{}'", key);
+                LOG_ERROR(Core, "DSMod: image decoder failed for '{}'", BoundedForLog(key));
             }
             std::scoped_lock lock{module_asset_mutex};
             if (generation != module_asset_generation) {
@@ -460,7 +519,7 @@ void ModRuntime::DrainModuleImages() {
                     LOG_INFO(Core,
                              "DSMod: module image '{}' landed: queue->decoded {} ms, "
                              "decoded->drained {} ms (queue {} left)",
-                             key, ms(t->second.second - t->second.first),
+                             BoundedForLog(key), ms(t->second.second - t->second.first),
                              ms(now - t->second.second), module_asset_queue.size());
                     module_asset_times.erase(t);
                 }
@@ -474,20 +533,75 @@ void ModRuntime::DrainModuleImages() {
     // today, matches every other image_cache mutation's own grain).
     {
         std::scoped_lock lock{asset_cache_mutex};
+        // r152 (05-1): the by-age sort below ran per landed image
+        // (up to 128 pending x 16384 used entries sorted, under
+        // the lock, per drain). Sort once and walk it with a
+        // cursor; entries inserted during this drain are the
+        // newest, so they are only reached by rebuilding once
+        // the sorted list is exhausted and room is still needed.
+        // A stale entry (key replaced/evicted since the sort,
+        // tick no longer matching) is skipped, as the per-image
+        // sort would not have listed it at that age.
+        // r182 (05-6): vistas sobre las claves del mapa (nodos
+        // estables al borrar otras entradas), no copia de cada
+        // clave; si la via de reemplazo borra una clave que el
+        // monton referencia, se invalida y se reconstruye.
+        std::vector<std::pair<u64, std::string_view>> by_age;
+        bool by_age_ready = false; // r180 (05-10): monton, no orden entero
         for (auto& [key, image] : ready) {
             const size_t bytes = image.pixels.size() * sizeof(u32);
-            if (const auto old = image_cache.find(key);
-                old != image_cache.end() && module_asset_used.contains(key)) {
-                module_asset_bytes -=
-                    std::min(module_asset_bytes,
-                             (old->second ? old->second->pixels.size() : 0) * sizeof(u32));
-                module_asset_used.erase(key);
+            // r166 (05-9): contains+erase(key) re-hasheaban la
+            // clave por imagen aterrizada; un find y erase por
+            // iterador, mismo borrado.
+            if (const auto old = image_cache.find(key); old != image_cache.end()) {
+                if (const auto used_it = module_asset_used.find(key);
+                    used_it != module_asset_used.end()) {
+                    module_asset_bytes -=
+                        std::min(module_asset_bytes,
+                                 (old->second ? old->second->pixels.size() : 0) * sizeof(u32));
+                    module_asset_used.erase(used_it);
+                    by_age_ready = false; // r182 (05-6): vista colgante si no
+                }
             }
-            while (module_asset_bytes + bytes > ImageBudget && !module_asset_used.empty()) {
-                const auto oldest = std::min_element(
-                    module_asset_used.begin(), module_asset_used.end(),
-                    [](const auto& a, const auto& b) { return a.second < b.second; });
-                if (const auto cached = image_cache.find(oldest->first);
+            // r149 (05-8): min_element rescanned every entry
+            // per eviction (evicted x entries under the lock),
+            // and only bytes bounded the cache. Sort the
+            // candidates by use tick once and evict oldest
+            // first until both budgets fit. r152 (05-1): that
+            // sort is the drain-wide one above, walked by cursor.
+            while ((module_asset_bytes + bytes > ImageBudget ||
+                    module_asset_used.size() >= ImageEntryCap) &&
+                   !module_asset_used.empty()) {
+                if (!by_age_ready || by_age.empty()) {
+                    by_age.clear();
+                    by_age.reserve(module_asset_used.size());
+                    for (const auto& [used_key, tick] : module_asset_used) {
+                        by_age.emplace_back(tick, used_key);
+                    }
+                    // r180 (05-10): se ordenaban todas las
+                    // claves aunque se expulsara una; monton
+                    // por tick y sale la mas vieja, mismo
+                    // orden de expulsion (empates ya sin
+                    // orden con sort).
+                    std::make_heap(by_age.begin(), by_age.end(),
+                                   [](const auto& a, const auto& b) {
+                                       return a.first > b.first;
+                                   });
+                    by_age_ready = true;
+                    if (by_age.empty()) {
+                        break;
+                    }
+                }
+                std::pop_heap(by_age.begin(), by_age.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+                const auto [tick, oldest_view] = by_age.back();
+                by_age.pop_back();
+                const std::string oldest_key{oldest_view};
+                const auto used = module_asset_used.find(oldest_key);
+                if (used == module_asset_used.end() || used->second != tick) {
+                    continue; // stale: replaced or already evicted
+                }
+                if (const auto cached = image_cache.find(oldest_key);
                     cached != image_cache.end()) {
                     // r89: unclamped, unlike the replace branch above: an entry whose bytes
                     // were never counted (or counted under another key) underflowed the
@@ -497,7 +611,7 @@ void ModRuntime::DrainModuleImages() {
                         (cached->second ? cached->second->pixels.size() : 0) * sizeof(u32));
                     image_cache.erase(cached);
                 }
-                module_asset_used.erase(oldest);
+                module_asset_used.erase(used);
             }
             module_asset_bytes += bytes;
             module_asset_used[key] = tick_count;
@@ -536,17 +650,20 @@ bool ModRuntime::LoadModuleImageSync(const std::string& key, Image& out) {
                     return;
                 }
                 auto& image = *static_cast<Image*>(receiver);
+                // r132 (05-8): como el gemelo asíncrono de arriba.
+                std::vector<u32> pixels;
+                pixels.reserve(size / 4);
+                for (size_t i = 0; i < size / 4; ++i) {
+                    const auto* p = rgba + i * 4;
+                    pixels.push_back(
+                        (u32{p[3]} << 24) | (u32{p[0]} << 16) | (u32{p[1]} << 8) | p[2]);
+                }
                 image.w = width;
                 image.h = height;
-                image.pixels.resize(size / 4);
-                for (size_t i = 0; i < image.pixels.size(); ++i) {
-                    const auto* p = rgba + i * 4;
-                    image.pixels[i] =
-                        (u32{p[3]} << 24) | (u32{p[0]} << 16) | (u32{p[1]} << 8) | p[2];
-                }
+                image.pixels = std::move(pixels);
             });
     } catch (...) {
-        LOG_ERROR(Core, "DSMod: module image '{}' threw", key);
+        LOG_ERROR(Core, "DSMod: module image '{}' threw", BoundedForLog(key));
         return false;
     }
     if (!result.Valid())
@@ -632,7 +749,7 @@ std::vector<u8> ModRuntime::LoadModuleData(const std::string& key) {
             result.clear();
         }
     } catch (...) {
-        LOG_ERROR(Core, "DSMod: module data '{}' threw", key);
+        LOG_ERROR(Core, "DSMod: module data '{}' threw", BoundedForLog(key));
         result.clear();
     }
     return result;
@@ -646,7 +763,7 @@ void ModRuntime::StartModuleAreas() {
     if (!game_module || !game_module->DataExtensions()) {
         LOG_ERROR(Core, "DSMod: map.areas_src '{}' needs a module data extension; the map keeps "
                         "its template areas",
-                  manifest.map_areas_src);
+                  BoundedForLog(manifest.map_areas_src));
         return;
     }
     const std::string src = manifest.map_areas_src;
@@ -671,13 +788,13 @@ void ModRuntime::StartModuleAreas() {
             LOG_ERROR(Core,
                       "DSMod: module map areas '{}' unavailable ({} bytes); the map keeps its "
                       "template areas",
-                      src, bytes.size());
+                      BoundedForLog(src), bytes.size());
             return;
         }
         LOG_INFO(Core,
                  "DSMod: module map areas '{}': {} areas, {} bytes (module {:.1f} ms, parse {:.1f} "
                  "ms, worker thread)",
-                 src, areas.size(), bytes.size(), ms(t0, t1), ms(t1, t2));
+                 BoundedForLog(src), areas.size(), bytes.size(), ms(t0, t1), ms(t1, t2));
         std::scoped_lock lock{module_areas_mutex};
         module_areas_result = std::move(areas);
         module_areas_ready.store(true, std::memory_order_release);
@@ -734,8 +851,8 @@ void ModRuntime::InstallModuleAreas() {
             }
             return false;
         });
+        image_failed.clear(); // r228 (05-1): con su cerrojo, como image_cache
     }
-    image_failed.clear();
     {
         std::scoped_lock composite_lock{gpu_composite_mutex};
         map_pub_current.reset();

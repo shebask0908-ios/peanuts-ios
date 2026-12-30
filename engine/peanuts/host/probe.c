@@ -10,7 +10,38 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <fcntl.h>   /* r153 (04-6) */
+#include <sys/stat.h>
 void crash_set_trap_hook(int (*fn)(ucontext_t *uc));
+/* r122 (04-4/04-5/04-6): los specs de diagnostico se parseaban con
+ * sscanf/strto* / atoi sin endptr ni cotas: basura tras el numero
+ * valia, un enorme era UB en %d/%lx y un registro x32 se enmascaraba
+ * a x0. Parseo exacto acotado compartido; el llamante decide die/log.
+ * r207 (04-2): el comentario se cerraba en «strto* /» y el resto
+ * quedaba como codigo: no compilaba. */
+static int probe_u64(const char **pp, int base, uint64_t max, uint64_t *out) {
+    const char *p = *pp; if (!p || !*p) return 0;
+    uint64_t v = 0; int any = 0;
+    for (; *p; p++) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (base == 16 && *p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (base == 16 && *p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else break;
+        if ((uint64_t)d >= (uint64_t)base || v > (max - (uint64_t)d) / (uint64_t)base) return 0;
+        v = v * (uint64_t)base + (uint64_t)d; any = 1;
+    }
+    if (!any) return 0;
+    *pp = p; *out = v; return 1;
+}
+static int probe_exact_u64(const char *s, int base, uint64_t max, uint64_t *out) {
+    const char *p = s; return probe_u64(&p, base, max, out) && !*p;
+}
+static int probe_reg(const char **pp, int *out) {   // xN con N 0..30: x31+ no se enmascara a otro registro
+    const char *p = *pp; if (!p || *p != 'x') return 0; p++;
+    uint64_t v; if (!probe_u64(&p, 10, 30, &v)) return 0;
+    *pp = p; *out = (int)v; return 1;
+}
 // Syntax module:offset[@x0 offset]. Put a brk at the guest address; on hit print x0..x3 (and the readable strings they point to) and a backtrace, then execute the original instruction from a trampoline slot and jump back.
 // The trampoline borrows x16: place probes only at function entries or at points where x16 is dead; the original instruction must not be PC-relative (adr/adrp/b/bl/ldr literal/cbz...).
 #define MAX_PROBE 64
@@ -21,12 +52,32 @@ static struct { uint64_t at; uint32_t *slot; unsigned hits, seen; char name[40];
 // DM_PROBE_HEAP=<name>,<start>,<size>,<free list>,<used list> layout by sead version (hex; node offset at list +0x14), default SMBW 0,28,30,b0,c8 (no name), BotW 28,38,40,e0,f8;
 // DM_PROBE_HEAPNAME=<text> only heaps whose name contains it; the DM_PROBE option heapwords: each used block's first two words; DM_PROBE_HEAPFRAME=<vtable offset in main> heaps of that class
 // are frame heaps (head +0xe0, tail +0xe8); the DM_PROBE option heapraw: the heap object's first 0x130 bytes
-static struct { int init, words, raw; long lay[5], frame_vt; const char *want; } g_hw = { .lay = { 0, 0x28, 0x30, 0xb0, 0xc8 } };
+static struct { _Atomic int init; int words, raw; long lay[5], frame_vt; const char *want; } g_hw = { .lay = { 0, 0x28, 0x30, 0xb0, 0xc8 } };
 static void probe_heapcfg(void) {
-    if (g_hw.init) return; g_hw.init = 1;
-    const char *e = getenv("DM_PROBE_HEAP"); if (e) sscanf(e, "%lx,%lx,%lx,%lx,%lx", &g_hw.lay[0], &g_hw.lay[1], &g_hw.lay[2], &g_hw.lay[3], &g_hw.lay[4]);
-    e = getenv("DM_PROBE_HEAPFRAME"); g_hw.frame_vt = e ? strtol(e, 0, 16) : -1;
+    /* r122 (04-5): sscanf %lx sin cotas (enorme UB, parciales y
+     * basura aceptados, layout negativo/enorme envolvia h+lay) y
+     * init plano entre hilos. Exacto: 5 offsets hex <=0x10000 o se
+     * quedan los defaults dicho en rojo; publicacion una vez. */
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (atomic_load(&g_hw.init)) { pthread_mutex_unlock(&mu); return; }
+    const char *e = getenv("DM_PROBE_HEAP");
+    if (e && *e) {
+        long lay[5]; const char *p = e; int ok = 1;
+        for (int i = 0; i < 5 && ok; i++) {
+            uint64_t v; ok = probe_u64(&p, 16, 0x10000, &v); lay[i] = (long)v;
+            if (ok && i < 4) ok = *p == ',' && (p++, 1);
+        }
+        if (ok && !*p) memcpy(g_hw.lay, lay, sizeof lay);
+        else LOG("[RED] DM_PROBE_HEAP: want 5 hex offsets <=10000 comma separated: keeping the default layout");
+    }
+    e = getenv("DM_PROBE_HEAPFRAME");
+    uint64_t fv;
+    g_hw.frame_vt = e && *e && probe_exact_u64(e, 16, 0x7fffffffffffULL, &fv) ? (long)fv : -1;
+    if (e && *e && g_hw.frame_vt < 0) LOG("[RED] DM_PROBE_HEAPFRAME: not a hex offset: ignored");
     g_hw.want = getenv("DM_PROBE_HEAPNAME");
+    atomic_store_explicit(&g_hw.init, 1, memory_order_release);
+    pthread_mutex_unlock(&mu);
 }
 static int rd64(uint64_t a, uint64_t *v) { return !plat_mem_read(a, v, 8); }
 static void probe_word(uint64_t v) {   // A word as module+offset when it points into a module (a vtable names the object)
@@ -92,15 +143,49 @@ static void probe_str(uint64_t p) {
 }
 // DM_PROBE_DUMP=module:offset:length[:file]: on the first hit of any probe, write that range of guest memory to a file (default run/platform/probe_dump.bin)
 static void probe_dump_once(void) {
-    static int done; const char *e = getenv("DM_PROBE_DUMP"); if (done || !e) return; done = 1;
-    char spec[512]; strlcpy(spec, e, sizeof spec);
-    char *mod = strtok(spec, ":"), *o = strtok(NULL, ":"), *n = strtok(NULL, ":"), *f = strtok(NULL, ":");
-    module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (mod && !strcmp(g_mod[i].name, mod)) m = &g_mod[i];
-    if (!m || !o || !n) { LOG("DM_PROBE_DUMP format: module:offset:length[:file]"); return; }
-    char def[512]; snprintf(def, sizeof def, "%s%s/run/platform/probe_dump.bin", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work");
-    FILE *fp = fopen(f ? f : def, "wb"); if (!fp) return;
-    fwrite(m->base + strtoull(o, 0, 16), 1, strtoull(n, 0, 16), fp); fclose(fp);
-    LOG("probe dump %s+%s length %s → %s", mod, o, n, f ? f : def);
+    /* r122 (04-4): spec truncada en silencio, strtok colapsaba
+     * campos vacios, offset/longitud sin validar y fwrite desde
+     * m->base+offset sin comprobar el modulo: leia fuera, tumbaba
+     * el host o escribia un archivo enorme. Exacto y dentro del
+     * modulo; fwrite/fclose comprobados; done atomico. */
+    static _Atomic int done; const char *e = getenv("DM_PROBE_DUMP");
+    if (!e || atomic_exchange(&done, 1)) return;
+    /* r153 (04-6): la spec no se recortaba (CRLF de env.txt entraba
+     * en el ultimo campo/ruta) y fopen("wb") seguia un symlink
+     * plantado truncando su destino; los logs ecoaban la ruta. */
+    while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+    size_t el = strlen(e);
+    while (el && (e[el - 1] == ' ' || e[el - 1] == '\t' || e[el - 1] == '\r' || e[el - 1] == '\n')) el--;
+    if (!el) return;
+    if (el >= 512) { LOG("[RED] DM_PROBE_DUMP: spec too long: not dumping"); return; }
+    char spec[512]; memcpy(spec, e, el); spec[el] = 0;
+    char *fields[4]; int nf = 0;
+    for (char *p = spec;;) {
+        if (nf == 4) { LOG("[RED] DM_PROBE_DUMP format: module:offset:length[:file]"); return; }
+        fields[nf++] = p;
+        char *colon = strchr(p, ':'); if (!colon) break;
+        *colon = 0; p = colon + 1;
+    }
+    if (nf < 3 || !*fields[0] || !*fields[1] || !*fields[2] || (nf == 4 && !*fields[3])) { LOG("[RED] DM_PROBE_DUMP format: module:offset:length[:file]"); return; }
+    module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, fields[0])) m = &g_mod[i];
+    uint64_t off, len;
+    if (!m || !probe_exact_u64(fields[1], 16, UINT64_MAX, &off) || !probe_exact_u64(fields[2], 16, UINT64_MAX, &len)
+        || !len || off > m->size || len > m->size - off) {
+        LOG("[RED] DM_PROBE_DUMP: %s+%s length %s is not a range inside the module: not dumping", fields[0], fields[1], fields[2]); return;
+    }
+    const char *root = getenv("DM_ROOT"), *home = getenv("HOME");
+    char def[512];
+    int dn = snprintf(def, sizeof def, "%s%s/run/platform/probe_dump.bin", root && *root ? root : home && *home ? home : ".",
+                      root && *root ? "" : "/dm-work");
+    if (nf < 4 && (dn < 0 || dn >= (int)sizeof def)) { LOG("[RED] DM_PROBE_DUMP: default path too long: not dumping"); return; }
+    const char *path = nf == 4 ? fields[3] : def;
+    int pfd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);   /* r153 (04-6); r175 (04-2): un FIFO como destino del probe dump colgaba el primer hit sin lector (abierto que dejo r174) */
+    FILE *fp = pfd >= 0 ? fdopen(pfd, "wb") : NULL;
+    if (!fp) { if (pfd >= 0) close(pfd); LOG("[RED] probe dump: cannot open the dump file"); return; }
+    size_t wrote = fwrite(m->base + off, 1, (size_t)len, fp);
+    int closed = fclose(fp);
+    if (wrote != (size_t)len || closed) { LOG("[RED] probe dump %s+%llx length %llx failed (%zu bytes written)", fields[0], (unsigned long long)off, (unsigned long long)len, wrote); return; }
+    LOG("probe dump %s+%llx length %llx written", fields[0], (unsigned long long)off, (unsigned long long)len);
 }
 static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the SIGTRAP branch of crash.c
     uint64_t pc = PLAT_UC_PC(uc);
@@ -109,7 +194,8 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); PLAT_UC_PC(uc) = (uint64_t)g_probe[i].slot;
             if (g_probe[i].once) {   // the original instruction back in place (this hit still resumes through the slot)
                 uint32_t *w = (uint32_t *)(uintptr_t)g_probe[i].at; uint64_t ps = (uint64_t)getpagesize(), pg = g_probe[i].at & ~(ps - 1);
-                if (!mprotect((void *)pg, ps, PROT_READ | PROT_WRITE)) { *w = g_probe[i].slot[0]; mprotect((void *)pg, ps, PROT_READ | PROT_EXEC); plat_icache_invalidate(w, 4); }
+                if (!mprotect((void *)pg, ps, PROT_READ | PROT_WRITE)) { *w = g_probe[i].slot[0]; if (mprotect((void *)pg, ps, PROT_READ | PROT_EXEC)) LOG("[RED] probe: code page not made executable again (r242 10-5)"); plat_icache_invalidate(w, 4); }
+                else LOG("[RED] probe: code page not made writable to restore the original instruction; the brk stays and the next hit traps unhandled (r245 10-2)");
                 g_probe[i].at = 0;
             }
             return 1; }
@@ -166,12 +252,17 @@ static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
     if (!g_slots) { g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (g_slots == MAP_FAILED) die("probe slots mmap"); }
     uint64_t at = (uint64_t)m->base + off;
     uint32_t *w = (uint32_t *)at, *sl = g_slots + g_nprobe * 8;
-    if (g_slots_sealed) mprotect(g_slots, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);   // a probe added while the game runs: the slot page opened for it (still executable: other probes resume through it)
+    /* r242 (10-5): abrir/sellar sin comprobar: si el RWX
+     * fallaba (W^X) se escribia el slot sobre la pagina RX
+     * y caia sin mensaje; si el sellado fallaba, el slot
+     * quedaba no ejecutable y el primer hit saltaba a el.
+     * Como el mprotect de la pagina de codigo: die. */
+    if (g_slots_sealed && mprotect(g_slots, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC)) die("probe slots mprotect (open)");   // a probe added while the game runs: the slot page opened for it (still executable: other probes resume through it)
     sl[0] = *w;                                  // Original instruction
     sl[1] = 0x58000050;                          // ldr x16, #8
     sl[2] = 0xD61F0200;                          // br x16
     *(uint64_t *)(sl + 3) = at + 4;
-    if (g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); plat_icache_invalidate(sl, 32); }
+    if (g_slots_sealed) { if (mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC)) die("probe slots mprotect (seal)"); plat_icache_invalidate(sl, 32); }
     // The entry is complete and counted before the brk is written: a thread of the running game can reach the brk at once (a live probe), and a trap that probe_hit
     // finds no entry for is an unhandled one
     int k = g_nprobe;
@@ -182,7 +273,7 @@ static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
     int px = g_slots_sealed ? PROT_EXEC : 0;   // while the game runs the page stays executable: other threads may be running code on it
     if (mprotect((void *)pg, ps, PROT_READ | PROT_WRITE | px)) die("probe mprotect");
     __atomic_store_n(w, 0xD43E0000u, __ATOMIC_RELEASE);   // brk #0xf000
-    mprotect((void *)pg, ps, PROT_READ | PROT_EXEC);
+    if (mprotect((void *)pg, ps, PROT_READ | PROT_EXEC)) die("probe mprotect (restore)");   /* r242 (10-5) */
     plat_icache_invalidate(w, 4);
     LOG("probe %s (original instruction %08x)", g_probe[k].name, sl[0]);
 }
@@ -381,10 +472,14 @@ static void *poll_run(void *p) {
 }
 static void watch_install(void) {
     { const char *e = getenv("DM_PROBE_POLL");
-      if (e) { char *end; g_poll = strtoull(e, &end, 16); g_plen = *end == '+' ? strtoull(end + 1, &end, 16) : 4;
-               if (*end == '=') { g_pwant = 1; g_pval = strtoull(end + 1, 0, 16); }
-               if (!g_poll || !g_plen || g_plen > 8) die("DM_PROBE_POLL format: <address>[+<length up to 8>][=<value>] (hex)");
-               pthread_t t; pthread_create(&t, NULL, poll_run, NULL); pthread_detach(t); } }
+      /* r122 (04-6): basura tras direccion/longitud/valor valia. */
+      if (e) { const char *p = e; uint64_t plen = 4, pval = 0; int pwant = 0, ok = probe_u64(&p, 16, UINT64_MAX, &g_poll);
+               if (ok && *p == '+') { p++; ok = probe_u64(&p, 16, 8, &plen); }
+               if (ok && *p == '=') { p++; pwant = 1; ok = probe_u64(&p, 16, UINT64_MAX, &pval); }
+               g_plen = plen; g_pwant = pwant; g_pval = pval;
+               if (!ok || *p || !g_poll || !g_plen || g_plen > 8) die("DM_PROBE_POLL format: <address>[+<length up to 8>][=<value>] (hex)");
+               /* r200 (04-2): create sin comprobar + detach indeterminado (UB) en los tres hilos de probe, con log de «on». */
+               pthread_t t; if (pthread_create(&t, NULL, poll_run, NULL)) LOG("[RED] DM_PROBE_POLL: cannot start the poll thread"); else pthread_detach(t); } }
     watch_start();
 }
 // A switch the live control can change (DM_PROBE_LIVE, DM_PROBE_WATCH, DM_DRS): its table first (vka_ctl.c vka_env_str: an "env KEY=VALUE" line never reaches the
@@ -397,19 +492,34 @@ static const char *live_env(const char *key, char *b, size_t n) {
 }
 static void watch_start(void) {   // DM_PROBE_WATCH at start, or later through the live control (probe_live)
     char wb[128]; const char *e = live_env("DM_PROBE_WATCH", wb, sizeof wb); if (!e) return;
-    char *end; uint64_t want = strtoull(e, &end, 16);
+    /* r122 (04-6): al mover en vivo no se validaba want/longitud ni
+     * el cruce de pagina y se aceptaba basura: protegia la pagina
+     * equivocada. Se parsea y valida entero antes de mover nada;
+     * invalido en vivo = se queda el anterior dicho en rojo. El
+     * alias de la pagina anterior no tiene API de liberacion: se
+     * conserva el puntero (una pagina por movimiento) en vez de
+     * perderlo con NULL mientras el handler puede leerlo. */
+    const char *p = e; uint64_t want = 0, wlen = 8;
+    int ok = probe_u64(&p, 16, UINT64_MAX, &want);
+    if (ok && *p == '+') { p++; ok = probe_u64(&p, 16, UINT64_MAX, &wlen); }
+    uint64_t psz = g_wpsz ? g_wpsz : (uint64_t)getpagesize();
+    uint64_t pg = want & ~(psz - 1);
+    ok = ok && !*p && want && wlen && wlen <= psz && want - pg <= psz - wlen;
     if (g_wat) {   // a new address through the live control: the old page writable again, the arming thread takes the new one
-        if (want == g_wat) return;
+        if (!ok) { LOG("[RED] DM_PROBE_WATCH: not <address>[+<length>] in one host page: keeping the watch at %#llx", (unsigned long long)g_wat); return; }
+        if (want == g_wat && wlen == g_wlen) return;
         atomic_store(&g_warmed, 1); mprotect((void *)g_wpg, g_wpsz, PROT_READ | PROT_WRITE);
-        g_wlen = *end == '+' ? strtoull(end + 1, 0, 16) : 8; g_wpg = want & ~(g_wpsz - 1); g_walias = NULL; g_wat = want; atomic_store(&g_warmed, 0);
+        if (pg != g_wpg) g_walias = NULL;   // the arming thread maps the new page's alias; the old mapping leaks (no unalias API)
+        g_wlen = wlen; g_wpg = pg; g_wat = want; atomic_store(&g_warmed, 0);
         LOG("write watch moved to %#llx + %#llx", (unsigned long long)g_wat, (unsigned long long)g_wlen); return;
     }
-    g_wat = want; g_wlen = *end == '+' ? strtoull(end + 1, 0, 16) : 8;
-    if (!g_wat || !g_wlen) die("DM_PROBE_WATCH format: <address>[+<length>] (hex)");
-    g_wpsz = (uint64_t)getpagesize(); g_wpg = g_wat & ~(g_wpsz - 1);
-    if (g_wat + g_wlen > g_wpg + g_wpsz) die("DM_PROBE_WATCH: the watched bytes must lie in one host page");
+    if (!ok) die("DM_PROBE_WATCH format: <address>[+<length>] (hex), the watched bytes in one host page");
+    g_wat = want; g_wlen = wlen;
+    g_wpsz = psz; g_wpg = pg;
     dm_fault_hook_register(watch_fault);
-    pthread_t t; pthread_create(&t, NULL, watch_arm, NULL); pthread_detach(t);
+    pthread_t t;
+    if (pthread_create(&t, NULL, watch_arm, NULL)) { LOG("[RED] DM_PROBE_WATCH: cannot start the arming thread; the watch is not armed"); return; }   /* r200 (04-2) */
+    pthread_detach(t);
     LOG("write watch on %#llx + %#llx (host page %#llx)", (unsigned long long)g_wat, (unsigned long long)g_wlen, (unsigned long long)g_wpg);
 }
 
@@ -418,7 +528,23 @@ static void watch_start(void) {   // DM_PROBE_WATCH at start, or later through t
 // A thread looks at the live control's generation (vka_ctl.c: an "env KEY=VALUE" line in DM_CTL, tools/nxctl.sh env) five times a second and, when it moved,
 // reads DM_PROBE_LIVE and DM_PROBE_WATCH again
 extern _Atomic uint32_t vka_env_gen __attribute__((weak));
-static int devtools_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_DEVTOOLS"); on = e && atoi(e) > 0; } return on; }
+static int devtools_on(void) {   /* r122 (04-6): atoi (enorme UB, "1junk" encendia) y cache plana */
+    static _Atomic int on = -1; int v = atomic_load(&on);
+    if (v < 0) {
+        const char *e = getenv("DM_DEVTOOLS");
+        /* r153 (04-10): sin recorte, "1\r\n" dejaba devtools off
+         * con [RED] de basura. */
+        if (e) { while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++; }
+        size_t en = e ? strlen(e) : 0;
+        while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+        char ebuf[16]; const char *ev = NULL;
+        if (en && en < sizeof ebuf) { memcpy(ebuf, e, en); ebuf[en] = 0; ev = ebuf; } else if (en) ev = "?";
+        v = ev && (!strcmp(ev, "1") || !strcmp(ev, "true") || !strcmp(ev, "on"));
+        if (ev && !v && strcmp(ev, "0") && strcmp(ev, "false") && strcmp(ev, "off")) LOG("[RED] DM_DEVTOOLS: want 1/true/on or 0/false/off: off");
+        int expected = -1; if (!atomic_compare_exchange_strong(&on, &expected, v)) v = expected;
+    }
+    return v;
+}
 static module_t *main_mod(void) { for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) return &g_mod[i]; return NULL; }
 // DM_PROBE_LIVE=<hex offset>[?xN=<hex>][,...] (into main): each new offset gets a printing probe while the game runs, no restart (at most 6 printed hits each unless
 // DM_PROBE_LIMIT says otherwise). The same rules as DM_PROBE: function entries, never a PC-relative instruction
@@ -426,16 +552,33 @@ static void probe_live(void) {
     watch_start();
     module_t *m = main_mod(); char lb[512]; const char *e = live_env("DM_PROBE_LIVE", lb, sizeof lb); if (!e || !m) return;
     if (!g_probe_limit) g_probe_limit = 6;
+    /* r122 (04-6): spec truncada en silencio y offset/filtro laxos
+     * con registro enmascarado. Token invalido se salta dicho. */
+    if (strlen(e) >= 512) { LOG("[RED] DM_PROBE_LIVE: spec too long: ignored"); return; }
     char spec[512]; strlcpy(spec, e, sizeof spec);
-    for (char *t = strtok(spec, ","); t; t = strtok(NULL, ",")) {
-        char *end; uint64_t off = strtoull(t, &end, 16), at = (uint64_t)m->base + off; int have = 0;
-        for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == at) have = 1;
-        if (!have && off && g_nprobe < MAX_PROBE) {
-            probe_add(m, off, -1, NULL);
-            // ?xN=<hex>: only hits where that register holds the value print (as DM_PROBE's filter), e.g. one actor's calls of a shared setter
-            if (end[0] == '?' && end[1] == 'x') { char *e2; int r = (int)strtol(end + 2, &e2, 10) & 31; if (*e2 == '=') { g_probe[g_nprobe - 1].freg = r; g_probe[g_nprobe - 1].foff = -1; g_probe[g_nprobe - 1].fval = strtoull(e2 + 1, 0, 16); } }
-            LOG("probe: main+%#llx added while running%s", (unsigned long long)off, g_probe[g_nprobe - 1].freg >= 0 ? " (with a register filter)" : "");
+    for (char *t = spec;;) {
+        char *comma = strchr(t, ','); if (comma) *comma = 0;
+        const char *p = t; uint64_t off = 0;
+        int ok = probe_u64(&p, 16, UINT64_MAX, &off);
+        int freg = -1; uint64_t fval = 0;
+        if (ok && *p == '?') {
+            p++;
+            ok = probe_reg(&p, &freg) && *p == '=';
+            if (ok) { p++; ok = probe_u64(&p, 16, UINT64_MAX, &fval); }
         }
+        ok = ok && !*p && off;
+        if (!ok) LOG("[RED] DM_PROBE_LIVE: token %s is not <hex offset>[?xN=<hex>]: skipped", t);
+        else {
+            uint64_t at = (uint64_t)m->base + off; int have = 0;
+            for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == at) have = 1;
+            if (!have && g_nprobe < MAX_PROBE) {
+                probe_add(m, off, -1, NULL);
+                if (freg >= 0) { g_probe[g_nprobe - 1].freg = freg; g_probe[g_nprobe - 1].foff = -1; g_probe[g_nprobe - 1].fval = fval; }
+                LOG("probe: main+%#llx added while running%s", (unsigned long long)off, freg >= 0 ? " (with a register filter)" : "");
+            }
+        }
+        if (!comma) break;
+        t = comma + 1;
     }
 }
 static void *devtools_run(void *arg) {
@@ -446,7 +589,9 @@ static void *devtools_run(void *arg) {
 static void devtools_start(void) {
     if (!devtools_on()) return;
     if (!&vka_env_gen) { LOG("[RED] dev tools: this host has no live control (vka_env_gen): DM_DEVTOOLS does nothing"); return; }
-    pthread_t t; pthread_create(&t, NULL, devtools_run, NULL); pthread_detach(t);
+    pthread_t t;
+    if (pthread_create(&t, NULL, devtools_run, NULL)) { LOG("[RED] dev tools: cannot start the live-control thread; DM_DEVTOOLS does nothing"); return; }   /* r200 (04-2) */
+    pthread_detach(t);
     LOG("dev tools on (DM_DEVTOOLS): DM_PROBE_LIVE and DM_PROBE_WATCH are read again at each live control change");
 }
 
@@ -457,16 +602,46 @@ static void devtools_start(void) {
 // The parameter object is found by a probe at main+0x38e100 (ldr x8, [x10, #0x5d0]: x10 is it), removed after its first hit. DM_DRS=<min %>,<max %> of the target at
 // start (100,100: always the full target, the upscaler a 1:1 copy), live nxhost_drs_set; unset or 0: the game's own range. The addresses below are Bananza's main e25c90c1; each build's come from its drs_ctl row
 static uint64_t g_drs_pick, g_drs_budget, g_drs_preset;   // the drs_ctl row's places for the controller's pick, its GPU budget load and the preset's automatic flag
-static _Atomic uint64_t g_drs_params; static _Atomic uint32_t g_drs_want; static float g_drs_orig[2]; static int g_drs_have_orig;
+static _Atomic uint64_t g_drs_params; static _Atomic uint32_t g_drs_want; static float g_drs_orig[2]; static _Atomic int g_drs_have_orig;
+static pthread_mutex_t g_drs_mu = PTHREAD_MUTEX_INITIALIZER;   /* r122 (04-5): orig/have_orig y el estado de clamp/budget sin sincronizar */
+/* r122 (04-5): DM_DRS con sscanf %d (enorme UB, basura tras los
+ * numeros, parciales). Exacto: "0" o "min,max" decimales; otra cosa
+ * es el rango propio dicho en rojo. */
+static int drs_parse(const char *e, int *lo, int *hi) {
+    *lo = *hi = 0;
+    if (!e || !*e) return 1;
+    const char *p = e; uint64_t a, b;
+    if (!probe_u64(&p, 10, 100000, &a)) return 0;
+    if (!*p) return a == 0;
+    if (*p != ',') return 0;
+    p++;
+    if (!probe_u64(&p, 10, 100000, &b) || *p) return 0;
+    *lo = (int)a; *hi = (int)b; return 1;
+}
 static void drs_apply(void) {
     uint64_t p = atomic_load(&g_drs_params), pmin, pmax; if (!p) return;
     if (plat_mem_read(p + 0x5c8, &pmin, 8) || plat_mem_read(p + 0x5d0, &pmax, 8) || !pmin || !pmax) return;
-    float *fmin = (float *)(uintptr_t)(pmin + 0x64), *fmax = (float *)(uintptr_t)(pmax + 0x64);
-    if (!g_drs_have_orig) { g_drs_orig[0] = *fmin; g_drs_orig[1] = *fmax; g_drs_have_orig = 1; }
+    /* r122 (04-5): *fmin/*fmax guest en sitio sin comprobar. */
+    uint64_t amin = pmin + 0x64, amax = pmax + 0x64;
+    float cur[2];
+    if (plat_mem_read(amin, &cur[0], 4) || plat_mem_read(amax, &cur[1], 4)) {
+        static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] dynamic resolution: the rate objects are not readable: range not applied");
+        return;
+    }
+    pthread_mutex_lock(&g_drs_mu);
+    if (!atomic_load(&g_drs_have_orig)) { g_drs_orig[0] = cur[0]; g_drs_orig[1] = cur[1]; atomic_store(&g_drs_have_orig, 1); }
+    float orig[2] = {g_drs_orig[0], g_drs_orig[1]};
+    pthread_mutex_unlock(&g_drs_mu);
     uint32_t w = atomic_load(&g_drs_want), lo = w >> 16, hi = w & 0xffff;
-    if (!w) { *fmin = g_drs_orig[0]; *fmax = g_drs_orig[1]; LOG("dynamic resolution: the game's own range (rates %.3f-%.3f)", g_drs_orig[0], g_drs_orig[1]); return; }
-    *fmin = 100.0f / (float)hi; *fmax = 100.0f / (float)lo;   // (the smaller rate is the larger size)
-    LOG("dynamic resolution: %u-%u %% of the upscaler's target (rates %.3f-%.3f)", lo, hi, *fmin, *fmax);
+    float want[2];
+    if (!w) { want[0] = orig[0]; want[1] = orig[1]; }
+    else { want[0] = 100.0f / (float)hi; want[1] = 100.0f / (float)lo; }   // (the smaller rate is the larger size)
+    if (plat_mem_write(amin, &want[0], 4) || plat_mem_write(amax, &want[1], 4)) {
+        static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] dynamic resolution: the rate objects are not writable: range not applied");
+        return;
+    }
+    if (!w) LOG("dynamic resolution: the game's own range (rates %.3f-%.3f)", orig[0], orig[1]);
+    else LOG("dynamic resolution: %u-%u %% of the upscaler's target (rates %.3f-%.3f)", lo, hi, want[0], want[1]);
 }
 // The controller's own paths do not all honor the range: when the frame rate falls below 30 (and when a caller hands it a rate, [x1+0x2c]) it picks a rate of its own,
 // the level's 2.0 at 1080p, so with the range at 100 % the picture still dropped to half size for a stretch about every 0.6 s (blurred, with a hitch at each switch;
@@ -493,20 +668,27 @@ int nxhost_fps_limit_get(void) __attribute__((weak));   // a frame limiter's cap
 static int drs_cap(void) {   // the frame rate the dynamic resolution aims at: the limiter's cap, else the frame rate cap (DM_FPS_TARGET; 0 or unset: the game's 60)
     int c = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0;
     if (c <= 0) {   /* r21: no resucitar del env crudo un DM_FPS_LIMIT que el limitador rechazó (el toggle del catálogo emitía =1 y DRS apuntaba a 1 fps) */
-        const char *e = getenv("DM_FPS_LIMIT"); c = e ? atoi(e) : 0;
-        if (!(c == 15 || c == 20 || c == 30 || c == 40 || c == 45 || c == 60 || c == 90 || c == 120)) { e = getenv("DM_FPS_TARGET"); c = e ? atoi(e) : 0; }
+        /* r122 (04-5): atoi aceptaba "60junk"/basura y un enorme era
+         * UB; exacto conservando las listas permitidas de r21. */
+        const char *e = getenv("DM_FPS_LIMIT"); uint64_t v = 0;
+        c = e && probe_exact_u64(e, 10, 1000, &v) ? (int)v : 0;
+        if (!(c == 15 || c == 20 || c == 30 || c == 40 || c == 45 || c == 60 || c == 90 || c == 120)) {
+            e = getenv("DM_FPS_TARGET"); v = 0;
+            c = e && probe_exact_u64(e, 10, 1000, &v) ? (int)v : 0;
+        }
         if (!(c == 15 || c == 20 || c == 30 || c == 40 || c == 45 || c == 60)) c = 0;
     }
     return c > 0 && c <= 60 ? c : 60;
 }
 static void drs_clamp(ucontext_t *uc) {
-    if (&vka_env_gen) { static uint32_t gen; uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
-        if (g != gen) { gen = g; char db[32]; const char *e = live_env("DM_DRS", db, sizeof db); int a = 0, b = 0; if (e) sscanf(e, "%d,%d", &a, &b);
+    if (&vka_env_gen) { static _Atomic uint32_t gen; uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+        if (g != atomic_load(&gen)) { atomic_store(&gen, g); char db[32]; const char *e = live_env("DM_DRS", db, sizeof db); int a = 0, b = 0;
+            if (e && !drs_parse(e, &a, &b)) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] DM_DRS: want min,max percents or 0: the game's own range"); }
             if (a < 10 || b < a) a = b = 0; if (b > 100) b = 100; uint32_t w = a > 0 ? (uint32_t)a << 16 | (uint32_t)b : 0;
             if (e && w != atomic_load(&g_drs_want)) atomic_store(&g_drs_want, w); } }   // the range chosen, else the game's own (its picks went to rate 1.0 for 0.6 s every few seconds: full size the GPU could not hold)
     uint32_t w = atomic_load(&g_drs_want); float lo, hi;
     if (w) { lo = 100.0f / (float)(w & 0xffff); hi = 100.0f / (float)(w >> 16); }   // rates: lo the full size end
-    else if (g_drs_have_orig) { lo = g_drs_orig[0]; hi = g_drs_orig[1]; }
+    else if (atomic_load(&g_drs_have_orig)) { pthread_mutex_lock(&g_drs_mu); lo = g_drs_orig[0]; hi = g_drs_orig[1]; pthread_mutex_unlock(&g_drs_mu); }
     else return;
     float *s8 = uc_sreg(uc, 8), *s9 = uc_sreg(uc, 9); if (!s8 || !s9) return;
     float pick = *s8, cur = *s9, out = pick;   // s9: the rate in use (the controller loads it first, [[ctrl+0xf0]+0x270]+0xc)
@@ -521,7 +703,9 @@ static void drs_clamp(ucontext_t *uc) {
         float v[1]; int cap = drs_cap();
         if (out > cur + 0.001f && &nxhost_fps && nxhost_fps(v, 1) && v[0] >= cap * (100 - slack) / 100.0f) out = cur;
     }
-    static float base = -1, wait_s; static double last_down, last_up, calm_since;
+    /* r122 (04-5): estado de clamp plano entre hilos de trap. */
+    static float base = -1, wait_s, last_out; static double last_down, last_up, calm_since;
+    pthread_mutex_lock(&g_drs_mu);
     if (base < 0) { base = 1.0f; wait_s = base; }
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double now = (double)ts.tv_sec + ts.tv_nsec / 1e9;
     if (cur >= lo && cur <= hi + 0.001f) {
@@ -534,11 +718,13 @@ static void drs_clamp(ucontext_t *uc) {
         if (now - calm_since > 10 && wait_s > base) { wait_s = wait_s / 2 < base ? base : wait_s / 2; calm_since = now; }
     }
     *s8 = out;
-    static float last_out; static _Atomic int nlog;
-    if (out != last_out && atomic_fetch_add(&nlog, 1) < 300)
-        { float v[1] = {0}; if (&nxhost_fps) nxhost_fps(v, 1);
-          LOG("dynamic resolution: rate %.3f at %.2f s (controller picked %.3f, in use %.3f, range %.3f-%.3f, step-up wait %.0f s, %.1f fps)", out, now, pick, cur, lo, hi, wait_s, v[0]); }
+    static _Atomic unsigned nlog;   /* r171 (04-4): sin carga previa envolvia y reabria */
+    int changed = out != last_out; float wait_now = wait_s;
     last_out = out;
+    pthread_mutex_unlock(&g_drs_mu);
+    if (changed && atomic_load(&nlog) < 300 && atomic_fetch_add(&nlog, 1) < 300)
+        { float v[1] = {0}; if (&nxhost_fps) nxhost_fps(v, 1);
+          LOG("dynamic resolution: rate %.3f at %.2f s (controller picked %.3f, in use %.3f, range %.3f-%.3f, step-up wait %.0f s, %.1f fps)", out, now, pick, cur, lo, hi, wait_now, v[0]); }
 }
 // The controller holds the GPU time under a budget, [x1+8] minus a margin [ctrl+0xe8] (main+0x38dcb8: ldr s1, [x20, #8]), the game's 60 fps frame whatever the frame
 // limiter allows; with a cap of 30 it still shrank the picture to fit 16.7 ms. A third probe, on the next instruction (main+0x38dcbc, ldr s2, [x19, #0xe8]: s1 is loaded,
@@ -548,27 +734,40 @@ static void drs_budget(ucontext_t *uc) {
     static _Atomic int noted; if (!atomic_exchange(&noted, 1)) LOG("dynamic resolution: the game's GPU budget %.1f %% of its frame", *s1);
     int cap = drs_cap();
     *s1 *= 60.0f / (float)cap;   // the budget is a share of the game's 60 fps frame (the frame-rate controller is held at 1 interval): a cap of 30 allows twice the GPU time
-    static int last; if (cap != last) { last = cap; LOG("dynamic resolution: aimed at %d fps (budget %.1f %% of a 60 fps frame)", cap, *s1); }
+    static _Atomic int last; if (atomic_exchange(&last, cap) != cap) LOG("dynamic resolution: aimed at %d fps (budget %.1f %% of a 60 fps frame)", cap, *s1);   /* r122 (04-5) */
 }
 // Some areas' presets turn the dynamic resolution off ([preset+0x29] = 0: a fixed rate, [preset+0x2c], 1.5 in the Wild level's battle stages): with a range chosen the flag
 // is set before the controller reads it (main+0x38dbc8, ldrb w8, [x20, #0x29]), so every area adapts within the range
 static void drs_auto(ucontext_t *uc) {
     if (!atomic_load(&g_drs_want)) return;
-    uint8_t *f = (uint8_t *)(uintptr_t)(PLAT_UC_X(uc, 20) + 0x29);
-    if (!*f) { *f = 1; static _Atomic int n; if (atomic_fetch_add(&n, 1) < 20) LOG("dynamic resolution: preset %#llx made automatic (its fixed rate %.3f)", (unsigned long long)PLAT_UC_X(uc, 20), *(float *)(void *)(f + 3)); }
+    /* r122 (04-5): byte y float guest en sitio sin comprobar. */
+    uint64_t f = PLAT_UC_X(uc, 20) + 0x29; uint8_t flag;
+    if (plat_mem_read(f, &flag, 1)) return;
+    if (!flag) {
+        uint8_t one = 1;
+        if (plat_mem_write(f, &one, 1)) return;
+        static _Atomic unsigned n;   /* r171 (04-4) */
+        if (atomic_load(&n) < 20 && atomic_fetch_add(&n, 1) < 20) { float rate = 0; (void)plat_mem_read(f + 3, &rate, 4); LOG("dynamic resolution: preset %#llx made automatic (its fixed rate %.3f)", (unsigned long long)PLAT_UC_X(uc, 20), rate); }
+    }
 }
 static _Atomic int g_drs_clamp_on;
 static void drs_hit(ucontext_t *uc) { if (!atomic_load(&g_drs_params)) { atomic_store(&g_drs_params, PLAT_UC_X(uc, 10)); drs_apply(); } }
+/* r122 (04-5): la instruccion se leia en m->base+off sin comprobar
+ * off contra el tamano del modulo (probe_add valida despues, pero
+ * la lectura ya habia ocurrido fuera). */
+static int drs_insn_is(module_t *m, uint64_t off, uint32_t want) {
+    return m && off <= m->size && m->size - off >= 4 && *(uint32_t *)(m->base + off) == want;
+}
 __attribute__((visibility("default"))) void nxhost_drs_set(int min_pct, int max_pct) {
     if (min_pct < 10) min_pct = 0; if (max_pct > 100) max_pct = 100; if (min_pct > max_pct) min_pct = max_pct;
     atomic_store(&g_drs_want, min_pct > 0 ? (uint32_t)min_pct << 16 | (uint32_t)max_pct : 0); drs_apply();
     if (g_drs_mod && !atomic_exchange(&g_drs_clamp_on, 1)) {
         // each place is checked for the instruction it must hold (the profile row could be for another build): a mismatch leaves that part out, with a red line
-        if (*(uint32_t *)(g_drs_mod->base + g_drs_pick) == 0xf9407a69u) { probe_add(g_drs_mod, g_drs_pick, -1, drs_clamp); LOG("dynamic resolution: the controller's own picks clamped into the range too"); }
+        if (drs_insn_is(g_drs_mod, g_drs_pick, 0xf9407a69u)) { probe_add(g_drs_mod, g_drs_pick, -1, drs_clamp); LOG("dynamic resolution: the controller's own picks clamped into the range too"); }
         else LOG("[RED] dynamic resolution: main+%#llx (drs_ctl) is not ldr x9, [x19, #0xf0], the controller's meeting point: its own picks stay", (unsigned long long)g_drs_pick);
-        if (*(uint32_t *)(g_drs_mod->base + g_drs_budget) == 0xbd40ea62u) probe_add(g_drs_mod, g_drs_budget, -1, drs_budget);
+        if (drs_insn_is(g_drs_mod, g_drs_budget, 0xbd40ea62u)) probe_add(g_drs_mod, g_drs_budget, -1, drs_budget);
         else LOG("[RED] dynamic resolution: main+%#llx (drs_ctl) is not ldr s2, [x19, #0xe8], the budget load: it aims at the game's own frame rate", (unsigned long long)g_drs_budget);
-        if (*(uint32_t *)(g_drs_mod->base + g_drs_preset) == 0x3940a688u) probe_add(g_drs_mod, g_drs_preset, -1, drs_auto);
+        if (drs_insn_is(g_drs_mod, g_drs_preset, 0x3940a688u)) probe_add(g_drs_mod, g_drs_preset, -1, drs_auto);
         else LOG("[RED] dynamic resolution: main+%#llx (drs_ctl) is not ldrb w8, [x20, #0x29], the preset's automatic flag: fixed-rate areas stay fixed", (unsigned long long)g_drs_preset);
     }
 }
@@ -581,63 +780,100 @@ static void drs_install(void) {
 #endif
     int r = -1; for (int k = 0; m && k < (int)DM_GAME_NDRS_CTL; k++) if (!strcmp(rows[k].build, m->build_id)) r = k;
     if (r < 0) return;   // no drs_ctl row for this main: the game keeps its own range
-    if (*(uint32_t *)(m->base + rows[r].params) != 0xf942e948u) { LOG("[RED] dynamic resolution: main+%#llx (drs_ctl) is not ldr x8, [x10, #0x5d0]: the game keeps its own range", (unsigned long long)rows[r].params); return; }
+    if (!drs_insn_is(m, rows[r].params, 0xf942e948u)) { LOG("[RED] dynamic resolution: main+%#llx (drs_ctl) is not ldr x8, [x10, #0x5d0]: the game keeps its own range", (unsigned long long)rows[r].params); return; }
     probe_add(m, rows[r].params, -1, drs_hit); g_probe[g_nprobe - 1].once = 1;
     g_drs_pick = rows[r].pick; g_drs_budget = rows[r].budget; g_drs_preset = rows[r].preset;
     g_drs_mod = m;
-    const char *e = getenv("DM_DRS"); int lo = 0, hi = 0; if (e) sscanf(e, "%d,%d", &lo, &hi);
+    const char *e = getenv("DM_DRS"); int lo = 0, hi = 0;
+    if (e && !drs_parse(e, &lo, &hi)) LOG("[RED] DM_DRS: want min,max percents or 0: the game's own range");   /* r122 (04-5) */
     nxhost_drs_set(lo, hi);   // (also the game's own: its range clamps the controller's own picks)
 }
 void probe_install(void) {
     drs_install();
     crash_set_trap_hook(probe_hit);
-    const char *every = getenv("DM_PROBE_EVERY");
-    if (every) g_probe_every = (unsigned)strtoul(every, NULL, 10);
+    /* r122 (04-6): EVERY/LIMIT con strtoul sin endptr (negativo
+     * envolvia, truncado a unsigned) y el spec DM_PROBE truncado en
+     * silencio con offset/dump/registros/filtros laxos y registros
+     * enmascarados &31. Todo exacto; spec invalida muere como antes. */
+    const char *every = getenv("DM_PROBE_EVERY"); uint64_t uv;
+    if (every && *every) {
+        if (!probe_exact_u64(every, 10, 1000000000, &uv)) die("DM_PROBE_EVERY format: a decimal count");
+        g_probe_every = (unsigned)uv;
+    }
     const char *limit = getenv("DM_PROBE_LIMIT");
-    if (limit) g_probe_limit = (unsigned)strtoul(limit, NULL, 10);
+    if (limit && *limit) {
+        if (!probe_exact_u64(limit, 10, 1000000000, &uv)) die("DM_PROBE_LIMIT format: a decimal count");
+        g_probe_limit = (unsigned)uv;
+    }
     const char *e = getenv("DM_PROBE");
-    if (e) {
+    if (e && *e) {
+        if (strlen(e) >= 512) die("DM_PROBE: spec too long");
         char spec[512]; strlcpy(spec, e, sizeof spec);
-        for (char *t = strtok(spec, ","); t; t = strtok(NULL, ",")) {
+        for (char *t = spec;;) {
+            char *comma = strchr(t, ','); if (comma) *comma = 0;
+            if (!*t) die("DM_PROBE format: module:offset, or the option all, x2=<hex>, heapraw, heapwords, frames=<n>[-<m>]");
             char *c = strchr(t, ':');
             if (!c) {   // an option: all (x8-x18 too), x2=<hex bytes> (the memory x2 points to), heapraw, heapwords (the !xN heap walk's extras), frames=<n>[-<m>] (only those presented frames print)
                 if (!strcmp(t, "all")) g_probe_all = 1;
                 else if (!strcmp(t, "heapraw")) g_hw.raw = 1;
                 else if (!strcmp(t, "heapwords")) g_hw.words = 1;
-                else if (!strncmp(t, "x2=", 3)) g_probe_x2 = strtol(t + 3, 0, 16);
-                else if (!strncmp(t, "frames=", 7)) { char *end; g_probe_frame_first = strtoull(t + 7, &end, 10); g_probe_frame_last = *end == '-' ? strtoull(end + 1, NULL, 10) : g_probe_frame_first; }
+                else if (!strncmp(t, "x2=", 3)) {
+                    if (!probe_exact_u64(t + 3, 16, 0x7fffffff, &uv)) die("DM_PROBE x2 format: x2=<hex bytes>");
+                    g_probe_x2 = (long)uv;
+                } else if (!strncmp(t, "frames=", 7)) {
+                    const char *q = t + 7; uint64_t first, last;
+                    if (!probe_u64(&q, 10, UINT64_MAX, &first)) die("DM_PROBE frames format: frames=<n>[-<m>]");
+                    last = first;
+                    if (*q == '-') { q++; if (!probe_u64(&q, 10, UINT64_MAX, &last)) die("DM_PROBE frames format: frames=<n>[-<m>]"); }
+                    if (*q || last < first) die("DM_PROBE frames format: frames=<n>[-<m>] with n <= m");
+                    g_probe_frame_first = first; g_probe_frame_last = last;
+                }
                 else die("DM_PROBE format: module:offset, or the option all, x2=<hex>, heapraw, heapwords, frames=<n>[-<m>]");
-                continue;
+            } else {
+                *c = 0; module_t *m = NULL;
+                for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, t)) m = &g_mod[i];
+                if (!m) die("DM_PROBE: no such module %s", t);
+                const char *q = c + 1; uint64_t off;
+                if (!probe_u64(&q, 16, UINT64_MAX, &off)) die("DM_PROBE format: module:<hex offset>[@...][?filter][!xN]");
+                long dump = -1, post = 0; int hreg = -1, freg = -1; long foff = -1; uint64_t fval = 0;
+                while (*q) {
+                    if (*q == '@' && dump < 0) {   // @offset / @*offset / @xN+offset / @*xN+offset / @*xN+offset+post
+                        q++; long deref = 0; int reg = 0; uint64_t doff = 0, dpost = 0;
+                        if (*q == '*') { deref = 0x1000000; q++; }
+                        if (*q == 'x') {
+                            if (!probe_reg(&q, &reg)) die("DM_PROBE @ format: @[*][xN+]<hex offset>[+<hex post>]");
+                            if (*q == '+') { q++; if (!probe_u64(&q, 16, 0xffffff, &doff)) die("DM_PROBE @ format: @[*][xN+]<hex offset>[+<hex post>]"); }
+                        } else if (!probe_u64(&q, 16, 0xffffff, &doff)) die("DM_PROBE @ format: @[*][xN+]<hex offset>[+<hex post>]");
+                        if (deref && *q == '+') { q++; if (!probe_u64(&q, 16, 0x7fffffff, &dpost)) die("DM_PROBE @ format: @[*][xN+]<hex offset>[+<hex post>]"); }
+                        dump = deref | ((long)reg << 25) | (long)doff; post = (long)dpost;
+                    } else if (*q == '!' && hreg < 0) {
+                        q++;
+                        if (!probe_reg(&q, &hreg)) die("DM_PROBE ! format: !xN with N 0..30");
+                    } else if (*q == '?' && freg < 0) {   // Filter: ?x0=706c400000 or ?[x0+38]=781548 (hex)
+                        q++; int br = *q == '['; if (br) q++;
+                        if (!probe_reg(&q, &freg)) die("DM_PROBE filter format: ?xN=value or ?[xN+offset]=value");
+                        if (br) {
+                            uint64_t fo = 0;
+                            if (*q == '+') { q++; if (!probe_u64(&q, 16, 0x7fffffff, &fo)) die("DM_PROBE filter format: ?[xN+offset]=value"); }
+                            if (*q != ']') die("DM_PROBE filter format: ?[xN+offset]=value");
+                            q++; foff = (long)fo;
+                        }
+                        if (*q != '=') die("DM_PROBE filter missing =");
+                        q++;
+                        if (!probe_u64(&q, 16, UINT64_MAX, &fval)) die("DM_PROBE filter format: ?xN=<hex value>");
+                    } else die("DM_PROBE format: module:<hex offset>[@...][?filter][!xN]");
+                }
+                probe_add(m, off, dump, NULL);
+                g_probe[g_nprobe - 1].dpost = post;
+                if (hreg >= 0) { g_probe[g_nprobe - 1].hreg = hreg; probe_heapcfg(); }
+                if (freg >= 0) { g_probe[g_nprobe - 1].freg = freg; g_probe[g_nprobe - 1].foff = foff; g_probe[g_nprobe - 1].fval = fval; }
             }
-            *c = 0; module_t *m = NULL;
-            for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, t)) m = &g_mod[i];
-            if (!m) die("DM_PROBE: no such module %s", t);
-            char *at_ = strchr(c + 1, '@');
-            long dump = -1, post = 0;
-            if (at_) {   // @offset / @*offset / @xN+offset / @*xN+offset / @*xN+offset+post (the dereferenced pointer plus post: @*x0+48+8 = an al::LiveActor's position, al::getTrans)
-                const char *q = at_ + 1; long deref = 0, reg = 0; char *e3;
-                if (*q == '*') { deref = 0x1000000; q++; }
-                if (*q == 'x') { char *e2; reg = strtol(q + 1, &e2, 10) & 31; q = *e2 == '+' ? e2 + 1 : e2; }
-                dump = deref | (reg << 25) | (strtol(q, &e3, 16) & 0xffffff);
-                if (deref && *e3 == '+') post = strtol(e3 + 1, 0, 16);
-            }
-            char *qm = strchr(c + 1, '?'), *bang = strchr(c + 1, '!');
-            probe_add(m, strtoull(c + 1, 0, 16), dump, NULL);
-            g_probe[g_nprobe - 1].dpost = post;
-            if (bang && bang[1] == 'x') { g_probe[g_nprobe - 1].hreg = (int)strtol(bang + 2, 0, 10) & 31; probe_heapcfg(); }
-            if (qm) {   // Filter: ?x0=706c400000 or ?[x0+38]=781548 (hex)
-                const char *q = qm + 1; int br = *q == '[';
-                if (br) q++;
-                if (*q != 'x') die("DM_PROBE filter format: ?xN=value or ?[xN+offset]=value");
-                char *e2; g_probe[g_nprobe - 1].freg = (int)strtol(q + 1, &e2, 10) & 31; g_probe[g_nprobe - 1].foff = -1;
-                if (br) { g_probe[g_nprobe - 1].foff = *e2 == '+' ? strtol(e2 + 1, &e2, 16) : 0; if (*e2 == ']') e2++; }
-                if (*e2 != '=') die("DM_PROBE filter missing =");
-                g_probe[g_nprobe - 1].fval = strtoull(e2 + 1, 0, 16);
-            }
+            if (!comma) break;
+            t = comma + 1;
         }
     }
     if (devtools_on() && !g_slots) { g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (g_slots == MAP_FAILED) g_slots = NULL; }   // live probes need the slot page sealed now
-    if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); plat_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }
+    if (g_slots && !g_slots_sealed) { if (mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC)) die("probe slots mprotect (install)"); plat_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }   /* r242 (10-5): sellado marcado aunque el mprotect fallara */
     watch_install();
     devtools_start();
 }

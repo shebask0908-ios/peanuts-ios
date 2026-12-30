@@ -46,16 +46,38 @@ def _bloquear(crear=True):
         raise SystemExit(
             f"cerrojo {ruta} no es un archivo regular "
             "(carpeta/FIFO/enlace); no se toca")
-    _BLOQUEO = os.fdopen(fd, "r+")
+    # r115-2: _BLOQUEO solo tras flock con exito; asignado
+    # antes, un OSError de flock (ENOLCK, EINTR...) dejaba
+    # _BLOQUEO puesto y la siguiente llamada retornaba en
+    # la guarda inicial sin cerrojo alguno.
     try:
-        fcntl.flock(_BLOQUEO, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _fh = os.fdopen(fd, "r+")
+    except OSError as e:
+        os.close(fd)
+        raise SystemExit(
+            f"cerrojo {ruta} no utilizable: "
+            f"{e.strerror or e}")
+    try:
+        fcntl.flock(_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         # Gemelo del de preparar (r86/r87): sin aviso, un
         # frente en paralelo colgaba mudo minutos.
         print("esperando cerrojo .peanuts-ios.lock "
               "(otro preparar/generar en marcha)...",
               file=sys.stderr, flush=True)
-        fcntl.flock(_BLOQUEO, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(_fh, fcntl.LOCK_EX)
+        except OSError as e:
+            _fh.close()
+            raise SystemExit(
+                f"cerrojo {ruta} no bloqueable: "
+                f"{e.strerror or e}")
+    except OSError as e:
+        _fh.close()
+        raise SystemExit(
+            f"cerrojo {ruta} no bloqueable: "
+            f"{e.strerror or e}")
+    _BLOQUEO = _fh
 
 # (patrón, motivo) — todo lo que el glob traería y NO entra, y por qué.
 EXCLUIR = [
@@ -67,8 +89,8 @@ EXCLUIR = [
     ("engine/peanuts/host/hle_movie.c", "versión Android (AMediaCodec): entra la Apple de nxnative"),
     ("engine/peanuts/host/hle_movie_av1.c", "versión Android (NdkMediaCodec): entra la Apple (VideoToolbox+dav1d)"),
     ("engine/peanuts/gfx/nvn/nvn_dirty.c", "versión anterior sin sparse/shadow/log: entra la de apple/gfx/nvn (nxnative + mp_fail/hold de Peanuts, tanda 32)"),
-    ("engine/peanuts/peanuts/pack_worker/", "Python embebido del packer (pack_worker/nxaes/nxyaz0): construcción en iPhone posterior"),
-    ("engine/peanuts/mods/", "mods ctgp/dbfz: en el original son .so aparte que el host abre; en iOS estáticos es trabajo posterior (DM_MOD_LIBS vacío)"),
+    ("engine/peanuts/peanuts/pack_worker/", "pack_worker.c del original no compila como TU: el runner en proceso es engine/puente/PackerBackend.c (CPython embebido) + scripts/pack_ios.py en tools.zip; comprobar_mods_estaticos afirma que PackerBackend.c sigue en las fuentes"),
+    ("engine/peanuts/mods/", "mods ctgp/dbfz sin TU propia: van estáticos incluidos en la TU de engine/peanuts/host/hle_mod.c (g_static_mods, gates 35-37) como promete engine/manifests/peanuts-portable.md; comprobar_mods_estaticos afirma los tres #include y el registro, y CI afirma mk8_cups_attach/mk8_hud_attach/dbfz_aspect_attach desde hle_mod.o en el linkmap"),
 ]
 
 # Reglas de inclusión (glob relativo a la raíz del repo). Globs por
@@ -106,6 +128,38 @@ def _excluida(f):
     # Exacta o carpeta (con / final)
     return any(f == e or (e.endswith("/") and f.startswith(e))
                for e, _ in EXCLUIR)
+
+
+def comprobar_mods_estaticos(texto_hle_mod, fuentes_lista):
+    """Ronda 102: las dos exclusiones de paridad no son huecos.
+
+    ctgp/dbfz no tienen TU propia porque hle_mod.c los incluye
+    estáticos y los registra en g_static_mods (gates 35-37); si un
+    #include o el registro cae, la exclusión de EXCLUIR pasaría a
+    esconder una función ausente con CI verde. pack_worker.c no
+    compila porque el runner en proceso es PackerBackend.c: si
+    esa fuente cae de la lista, el packer queda sin runner.
+    """
+    for pieza in ('#include "../mods/ctgp/mk8_cups.c"',
+                  '#include "../mods/ctgp/mk8_hud.c"',
+                  '#include "../mods/dbfz/dbfz_aspect.c"',
+                  "g_static_mods", "mk8_cups_attach",
+                  "mk8_hud_attach", "dbfz_aspect_attach"):
+        if pieza not in texto_hle_mod:
+            raise SystemExit(
+                "mods ctgp/dbfz: hle_mod.c ya no trae "
+                f"{pieza!r} (la exclusión de engine/peanuts/mods/ "
+                "escondería la función; restaura el include/"
+                "registro estático o compila los mods como TU)")
+    if "engine/peanuts/host/hle_mod.c" not in fuentes_lista:
+        raise SystemExit(
+            "mods ctgp/dbfz: hle_mod.c fuera de las fuentes "
+            "(los mods estáticos no enlazarían)")
+    if "engine/puente/PackerBackend.c" not in fuentes_lista:
+        raise SystemExit(
+            "pack_worker: PackerBackend.c fuera de las fuentes "
+            "(sin runner en proceso del packer; la exclusión de "
+            "pack_worker/ escondería la función)")
 
 
 # Centinelas: si el árbol está a medias
@@ -220,12 +274,30 @@ EXTENSIONES_VIGILADAS = frozenset((
     ).split())
 
 
+def _walk_error_engine(e):
+    # r115-5: el barrido de fuentes() caminaba engine/
+    # sin onerror; una subcarpeta ilegible se saltaba en
+    # silencio y la fuente no incluida dentro de ella
+    # nunca se nombraba (justo lo que el barrido busca).
+    raise SystemExit(
+        f"engine/ ilegible en el barrido de fuentes: "
+        f"{e.filename or e}: {e.strerror or e}")
+
+
 def fuentes():
     # Exclusión que ya no existe = caducada
     for e, _m in EXCLUIR:
         if not os.path.exists(e.rstrip("/")):
-            raise SystemExit(f"exclusión caducada (no existe): {e}")
+            parcial = not os.path.exists("ios/project.yml")
+            raise SystemExit(
+                f"{'árbol sin reunir (parcial por diseño), exclusión aún sin destino' if parcial else 'exclusión caducada (no existe)'}: {e}")
     out = []
+    # r116-10: «f not in out» sobre la lista era
+    # cuadratico en el bucle de patrones y en el
+    # barrido de engine/ (out supera las 400 fuentes);
+    # conjunto espejo mantenido al anadir, sin cambiar
+    # el orden de salida.
+    out_set = set()
     for patron in INCLUIR:
         coincidencias = sorted(glob.glob(patron, recursive=True))
         if not coincidencias and patron not in PATRONES_FUTUROS:
@@ -246,9 +318,23 @@ def fuentes():
             if not os.path.isfile(f):
                 # Un FIFO/carpeta con nombre de fuente
                 raise SystemExit(f"fuente no regular: {f}")
-            if f not in out:
+            if f not in out_set:
                 out.append(f)
-    faltan = [c for c in CENTINELAS if c not in out]
+                out_set.add(f)
+    # r110-4: dos fuentes que solo difieren en caja son
+    # el mismo archivo en APFS (las cabeceras ya se
+    # afirmaban en comprobar_cabeceras; las fuentes no):
+    # project.yml las listaba dos veces y Xcode compilaba
+    # una sola en silencio.
+    _por_caja = {}
+    for f in out:
+        _clave = f.casefold()
+        if _clave in _por_caja and _por_caja[_clave] != f:
+            raise SystemExit(
+                f"fuentes que solo difieren en caja: "
+                f"{_por_caja[_clave]} y {f}")
+        _por_caja[_clave] = f
+    faltan = [c for c in CENTINELAS if c not in out_set]
     if faltan or len(out) < 400:
         raise SystemExit(f"árbol incompleto: {len(out)} fuentes, "
                          f"faltan centinelas {faltan} (¿sin reunir "
@@ -262,7 +348,8 @@ def fuentes():
         # Shader de la herramienta dmsh_pull.py
         "engine/apple/tools/dmsh_pull.metal",
     }
-    for dp, dn, fn in os.walk("engine"):
+    for dp, dn, fn in os.walk(
+            "engine", onerror=_walk_error_engine):
         # No descender a generados/vendor
         dn[:] = [d for d in dn
                  if os.path.join(dp, d).casefold() not in (
@@ -313,11 +400,29 @@ def fuentes():
                 continue
             if ("." in nombre
                     and nombre.rsplit(".", 1)[-1].lower() in EXTENSIONES_VIGILADAS
-                    and f not in out and not _excluida(f)):
+                    and f not in out_set and not _excluida(f)):
                 raise SystemExit(
                     f"fuente en engine/ que ningún glob incluye: "
                     f"{f} (añade el patrón a INCLUIR o exclúyela "
                     "en EXCLUIR con motivo)")
+    # Ronda 102: exclusiones de paridad vigiladas, no huecos
+    # silenciosos (ver comprobar_mods_estaticos y EXCLUIR).
+    # r118-10: hle_mod.c se leia entero sin tope ni
+    # red (ausente/ilegible = traceback tras el
+    # barrido entero). Acotado y nombrado.
+    try:
+        with open("engine/peanuts/host/hle_mod.c", "rb") as fh:
+            _hle = fh.read((16 << 20) + 1)
+    except OSError as e:
+        raise SystemExit(
+            f"hle_mod.c ilegible: {e.strerror or e}")
+    if len(_hle) > 16 << 20:
+        raise SystemExit("hle_mod.c pasa de 16 MiB")
+    comprobar_mods_estaticos(
+        _hle.decode("utf-8", errors="replace"), out)
+    print("exclusiones de paridad vigiladas: mods ctgp/dbfz "
+          "estáticos en hle_mod.c; pack_worker sustituido por "
+          "PackerBackend.c + pack_ios.py")
     seguras = set(
         "abcdefghijklmnopqrstuvwxyz"
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-")
@@ -337,6 +442,10 @@ def flags(f):
     if f == "engine/peanuts/host/main.c":
         return ["-Dmain=peanuts_host_main"]
     if "/third_party/" in f:
+        # r107-10 ABIERTO: -w ciega la puerta de avisos de
+        # ios.yml para lo vendorizado; clang no reactiva
+        # categorias tras -w (probado local), asi que
+        # exceptuar exige enumerar -Wno-* y medir en CI.
         fl = ["-w", "-O2"]
         if "/dav1d/" in f:
             fl.append("-D_GNU_SOURCE")
@@ -382,6 +491,12 @@ FRAMEWORKS = list((
     "ImageIO UniformTypeIdentifiers Network UIKit Foundation "
     "CoreFoundation Security WebKit UserNotifications Photos "
     "SystemConfiguration CFNetwork "
+    # r128 (01-6): los que Swift importa (SwiftUI/CryptoKit/
+    # BackgroundTasks y Combine por ObservableObject), explicitos
+    # en vez de depender solo del autolink de modulos Swift.
+    "SwiftUI CryptoKit BackgroundTasks Combine "
+    # r238 (02-6): MADimFlashingLightsEnabled en front_ios.m
+    "MediaAccessibility "
     ).split())
 
 
@@ -424,6 +539,11 @@ targets:
         COPY_PHASE_STRIP: NO""".splitlines()
     # _DARWIN_C_SOURCE: sin él
     a('        GCC_PREPROCESSOR_DEFINITIONS: _GNU_SOURCE _DARWIN_C_SOURCE _XOPEN_SOURCE=700 DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=1 PNRT=1 EDEN_DSMOD_BUILD_DEV_TOOLS=0 MBEDTLS_USER_CONFIG_FILE=\\"pn_mbedtls_config.h\\"')
+    # r107-4 ABIERTO: -mcpu=apple-m1 con deployment 26.0 y
+    # suelo de dispositivo sin declarar (iOS 26 llega a
+    # A13/iPhone 11, anterior a M1/A14). No bajar a ciegas:
+    # hay que declarar el minimo soportado o probar un
+    # -mcpu que cubra A13 conservando LSE en ese iPhone.
     a("        OTHER_CFLAGS: -Wno-unused-function -Wno-format -fvisibility=hidden -mcpu=apple-m1")  # LSE: el asm del host las usa y la base por defecto no las acepta (dm/ios/project.yml)
     lineas += """        OTHER_CPLUSPLUSFLAGS: -Wno-unused-function -Wno-format -fvisibility=hidden -fvisibility-inlines-hidden -mcpu=apple-m1 -fexperimental-library
         CODE_SIGNING_ALLOWED: NO
@@ -504,6 +624,9 @@ targets:
     raices = ["pnk_version", "pnk_caracteristicas", "pnk_verificar",
               "pnk_instalar", "pnk_compilar_perfil", "pnk_diferencia",
               "pnk_desde_carpeta", "pnk_fijar_confianza", "pnk_verificar_feed",
+              "pnk_verificar_feed_con_confianza",
+              "pnk_tomar_cerrojo_confianza",
+              "pnk_soltar_cerrojo_confianza",
               "pnk_gpu_metal", "pnk_liberar",
               "pn_constructor_encolar", "pn_constructor_estado_json",
               "pn_constructor_responder_permiso_kit", "pn_constructor_cancelar",
@@ -512,18 +635,21 @@ targets:
               "pn_constructor_progreso", "pn_constructor_cancelado",
               "pn_packer_registrar",
               "pn_motor_version_original", "pn_motor_version_puente",
-              "pn_motor_estado", "pn_motor_estado_texto", "pn_motor_construir",
-              "pn_motor_lanzar", "pn_motor_parar",
+              "pn_motor_estado", "pn_motor_estado_texto",
+              "pn_motor_parar",
               "pn_motor_registro", "pn_motor_sonda",
               "pn_arranque_preparar", "pn_arranque_estado",
               "pn_arranque_estado_texto", "pn_arranque_mensaje",
               "pn_arranque_codigo_salida", "pn_arranque_vista_raiz",
               "pn_arranque_evento_foco", "pn_arranque_nota",
               "pn_arranque_hz_pantalla", "pn_arranque_parar",
+              "pn_arranque_ruta_registro",  # r205: declarada en ArranqueHost.h
               "nxhost_peanuts_snapshot", "nxhost_peanuts_frame_size",
               "nxhost_peanuts_frame", "nxhost_peanuts_frame_again",
+              "nxhost_peanuts_frame_new",
               "nxhost_peanuts_touch", "nxhost_peanuts_panel",
               "nxhost_peanuts_present", "nxhost_peanuts_rt_state",
+              "nxhost_peanuts_rt_title",
               "nxhost_peanuts_haptic", "nxhost_peanuts_local_room",
               "nxhost_peanuts_local_kick", "nxhost_peanuts_local_hosts",
               "nxhost_peanuts_amiibo_place", "nxhost_peanuts_amiibo_remove",
@@ -791,7 +917,7 @@ PREFIJOS_SISTEMA = set((
     "IOSurface IdentityDocumentServices IdentityLookup Intents "
     "IntentsUI JavaScriptCore KHR Kernel LaunchServices "
     "LinkPresentation LocalAuthentication MLCompute ManagedSettings "
-    "MapKit Matter MediaPlayer MediaSetup MessageUI Messages MetalKit "
+    "MapKit Matter MediaAccessibility MediaPlayer MediaSetup MessageUI Messages MetalKit "
     "MetalPerformanceShaders MetalPerformanceShadersGraph MetricKit "
     "MobileCoreServices ModelIO MultipeerConnectivity MusicKit "
     "MusicUnderstanding NaturalLanguage NearbyInteraction "
@@ -900,13 +1026,33 @@ def comprobar_cabeceras(fs):
     vistas = {}
     for inc in INCLUDES:
         carpeta = inc.replace("$(SRCROOT)/../", "")
+        # r114-8: la carpeta de INCLUDES enlazada no se
+        # rechazaba (fuentes() poda packer-stage, asi que
+        # un Headers -> /tmp/evil con su Python.h pasaba y
+        # el compilador leia cabeceras de fuera del arbol);
+        # y listdir sin red era traceback si la carpeta
+        # existia pero no se podia leer.
+        _actual = ""
+        for _parte in carpeta.split("/"):
+            _actual = os.path.join(_actual, _parte) \
+                if _actual else _parte
+            if os.path.islink(_actual):
+                raise SystemExit(
+                    f"symlink en carpeta de INCLUDES: "
+                    f"{_actual} (para {carpeta})")
         if not os.path.isdir(carpeta):
             # Solo puede faltar el XCFramework
             if carpeta != _CARPETA_PYTHON:
                 raise SystemExit(f"carpeta de INCLUDES ausente: "
                                  f"{carpeta}")
             continue
-        for nombre in sorted(os.listdir(carpeta)):
+        try:
+            _nombres_inc = sorted(os.listdir(carpeta))
+        except OSError as e:
+            raise SystemExit(
+                f"carpeta de INCLUDES ilegible: {carpeta}: "
+                f"{e.strerror or e}")
+        for nombre in _nombres_inc:
             ruta = os.path.join(carpeta, nombre)
             # Modulemap/apinotes/módulo precompilado en una
             if nombre.startswith("__") and \
@@ -985,7 +1131,13 @@ def comprobar_cabeceras(fs):
     vistas_baja = {n.lower() for n in vistas}
     for carpeta in sorted({os.path.dirname(f) for f in fs}
                           - carpetas_inc):
-        for nombre in sorted(os.listdir(carpeta)):
+        try:  # r114-8: ilegible era traceback
+            _nombres_ady = sorted(os.listdir(carpeta))
+        except OSError as e:
+            raise SystemExit(
+                f"carpeta junto a las fuentes ilegible: "
+                f"{carpeta}: {e.strerror or e}")
+        for nombre in _nombres_ady:
             ruta = os.path.join(carpeta, nombre)
             if nombre.startswith("__") and \
                     nombre.casefold() not in (
@@ -1045,7 +1197,12 @@ def comprobar_app():
                  "ios/project.yml", "ios/PeanutsIOS"):
         if os.path.islink(ruta):
             raise SystemExit(f"symlink en la raíz de la app: {ruta}")
-    for nombre in sorted(os.listdir("ios")):
+    try:  # r113-5: sin ios/ o ilegible era traceback
+        _nombres_ios = sorted(os.listdir("ios"))
+    except OSError as e:
+        raise SystemExit(
+            f"ios/ ilegible: {e.strerror or e}")
+    for nombre in _nombres_ios:
         if os.path.islink(os.path.join("ios", nombre)) and (
                 nombre.casefold() in (
                     "build", "payload",
@@ -1086,11 +1243,27 @@ def comprobar_app():
         "pack/tools.zip", "pack/version.txt",
     }
     vistos = set()
-    for dp, dn, fn in os.walk("ios/PeanutsIOS"):
+    _vistos_caja = {}
+    # r244 (09-2): sin onerror, una subcarpeta ilegible se
+    # saltaba en silencio: pack/ a 000 pasaba comprobar_app
+    # (tools.zip/version son opcionales en faltan) y un extra
+    # dentro viajaba por el recurso carpeta sin afirmar.
+    def _walk_error_app(e):
+        raise SystemExit(
+            f"ios/PeanutsIOS ilegible en comprobar_app: "
+            f"{e.filename or e}: {e.strerror or e}")
+    for dp, dn, fn in os.walk("ios/PeanutsIOS",
+                              onerror=_walk_error_app):
         for nombre in sorted(dn + fn):
             ruta = os.path.join(dp, nombre)
             rel = os.path.relpath(ruta, "ios/PeanutsIOS")
-            if nombre.casefold() == ".ds_store":
+            # r111-7: solo el .DS_Store archivo regular se
+            # salta; un symlink o carpeta con ese nombre
+            # se saltaba antes de mirar islink/isdir y el
+            # escaneo de XcodeGen lo veia igual.
+            if nombre.casefold() == ".ds_store" \
+                    and not os.path.islink(ruta) \
+                    and os.path.isfile(ruta):
                 continue
             if os.path.islink(ruta):
                 raise SystemExit(f"symlink en la carpeta de la app: "
@@ -1106,6 +1279,15 @@ def comprobar_app():
                 raise SystemExit(f"no regular en la carpeta de la "
                                  f"app: {ruta}")
             vistos.add(rel)
+            # r110-4: Foo.swift/foo.swift en APFS son uno;
+            # el escaneo de carpeta los listaba dos veces.
+            _clave = rel.casefold()
+            if _clave in _vistos_caja and \
+                    _vistos_caja[_clave] != rel:
+                raise SystemExit(
+                    f"archivos de la app que solo difieren "
+                    f"en caja: {_vistos_caja[_clave]} y {rel}")
+            _vistos_caja[_clave] = rel
             if rel in archivos or rel in conocidos:
                 continue
             if "/" not in rel and nombre.endswith(".swift"):
@@ -1126,9 +1308,19 @@ def comprobar_app():
     import xml.etree.ElementTree as ET
     def _dicts_sin_duplicadas(elem, ruta):
         if elem.tag == "dict":
-            claves = [h.text for h in elem if h.tag == "key"]
-            dup = sorted({c for c in claves
-                          if claves.count(c) > 1})
+            # r115-6: conjunto de vistos, no count() por
+            # clave (cuadratico en un dict grande).
+            _vistas, _dup = set(), set()
+            for h in elem:
+                if h.tag != "key":
+                    continue
+                if h.text in _vistas:
+                    _dup.add(h.text)
+                _vistas.add(h.text)
+            # r117-8: una <key/> sin texto da None y
+            # sorted({None, 'x'}) moria con TypeError
+            # (traceback) en vez de nombrar duplicadas.
+            dup = sorted(_dup, key=lambda v: (v is None, v))
             if dup:
                 raise SystemExit(
                     f"{ruta} con claves duplicadas {dup} "
@@ -1136,22 +1328,69 @@ def comprobar_app():
                     "en silencio)")
         for hijo in elem:
             _dicts_sin_duplicadas(hijo, ruta)
-    _dicts_sin_duplicadas(
-        ET.parse("ios/PeanutsIOS/Info.plist").getroot(),
-        "ios/PeanutsIOS/Info.plist")
+    try:  # r113-5: Info.plist mal formado/ilegible
+        # r115-6: tope de tamano como el JSON de r114-9;
+        # ET.parse cargaba un plist arbitrariamente
+        # grande entero en memoria. El real son ~3 KB.
+        with open("ios/PeanutsIOS/Info.plist", "rb") as fh:
+            _datos_plist = fh.read((32 << 20) + 1)
+        if len(_datos_plist) > 32 << 20:
+            raise SystemExit(
+                "ios/PeanutsIOS/Info.plist pasa de "
+                "32 MiB; no es el plist conocido")
+        _raiz_plist = ET.fromstring(_datos_plist)
+    except SystemExit:
+        raise
+    except Exception as e:
+        raise SystemExit(
+            f"ios/PeanutsIOS/Info.plist ilegible: {e}")
+    try:
+        _dicts_sin_duplicadas(
+            _raiz_plist, "ios/PeanutsIOS/Info.plist")
+    except RecursionError:
+        # r114-9: un plist anidado miles de niveles parsea
+        # pero la recursion de _dicts moria con traceback
+        # (el gemelo JSON _finitos ya tenia red en r113-5).
+        raise SystemExit(
+            "ios/PeanutsIOS/Info.plist con anidado "
+            "demasiado profundo")
     def _json_sin_duplicadas(ruta):
-        dup = []
+        dup = set()
         def gancho(pares):
-            claves = [c for c, _v in pares]
-            dup.extend(c for c in claves
-                       if claves.count(c) > 1)
+            # r115-6: gemelo del plist, conjunto de
+            # vistos en vez de count() por clave.
+            # r117-8: dup era lista y «c not in dup»
+            # recorria las duplicadas ya vistas por cada
+            # repeticion (cuadratico con muchas claves
+            # duplicadas distintas en 32 MiB).
+            _vistas = set()
+            for c, _v in pares:
+                if c in _vistas:
+                    dup.add(c)
+                _vistas.add(c)
             return dict(pares)
         def _constante(c):
             raise SystemExit(
                 f"{ruta} con constante JSON no estricta {c}")
-        with open(ruta, encoding="utf-8") as fh:
-            valor = json.load(fh, object_pairs_hook=gancho,
-                              parse_constant=_constante)
+        try:  # r113-5: JSON roto/no UTF-8/profundo
+            # r114-9: sin tope de tamano, un catalogo/
+            # interruptores plantado enorme se cargaba
+            # entero en memoria aqui y en el iPhone; los
+            # reales son ~1,7 MB y ~0,35 MB.
+            with open(ruta, "rb") as fh:
+                _datos = fh.read((32 << 20) + 1)
+            if len(_datos) > 32 << 20:
+                raise SystemExit(
+                    f"{ruta} pasa de 32 MiB; no es el JSON "
+                    "generado conocido")
+            valor = json.loads(
+                _datos.decode("utf-8"),
+                object_pairs_hook=gancho,
+                parse_constant=_constante)
+        except SystemExit:
+            raise
+        except Exception as e:
+            raise SystemExit(f"{ruta} ilegible: {e}")
         def _finitos(v):
             if isinstance(v, float) and not (
                     -float("inf") < v < float("inf")):
@@ -1163,11 +1402,16 @@ def comprobar_app():
             elif isinstance(v, list):
                 for x in v:
                     _finitos(x)
-        _finitos(valor)
+        try:  # r113-5: anidado profundo, RecursionError
+            _finitos(valor)
+        except RecursionError:
+            raise SystemExit(
+                f"{ruta} con anidado JSON demasiado "
+                "profundo")
         if dup:
             raise SystemExit(
                 f"{ruta} con claves JSON duplicadas "
-                f"{sorted(set(dup))} (json.load se queda con "
+                f"{sorted(dup)[:10]} (json.load se queda con "
                 "la última en silencio)")
         return valor
     for ruta_json in ("ios/PeanutsIOS/catalogo.json",
@@ -1191,15 +1435,54 @@ def comprobar_app():
                                  f"{esperado}")
     icono = ("ios/PeanutsIOS/Assets.xcassets/"
              "AppIcon.appiconset/AppIcon-1024.png")
-    with open(icono, "rb") as fh:
-        cabecera = fh.read(29)
-    if len(cabecera) < 29 \
-            or not cabecera.startswith(b"\x89PNG\r\n\x1a\n") \
-            or cabecera[12:16] != b"IHDR" \
-            or struct.unpack(">IIBBBBB", cabecera[16:29]) \
+    # r117-7: solo se miraban los 29 B del IHDR: un PNG
+    # truncado tras la cabecera (sin IDAT/IEND o con
+    # CRC roto) pasaba comprobar_app y moria en
+    # actool sin nombrar el icono. Recorrer los chunks
+    # con CRC, IDAT presente e IEND exacto al final;
+    # el real son ~150 KB, tope holgado 4 MiB.
+    import zlib as _zlib
+    try:  # r113-5: icono ilegible entre walk y open
+        with open(icono, "rb") as fh:
+            datos_icono = fh.read((4 << 20) + 1)
+    except OSError as e:
+        raise SystemExit(
+            f"{icono} ilegible: {e.strerror or e}")
+    def _icono_mal(que):
+        raise SystemExit(f"{icono} no es PNG 1024x1024 RGB "
+                         f"sin alfa: {que}")
+    if len(datos_icono) > (4 << 20):
+        _icono_mal("pasa de 4 MiB")
+    if len(datos_icono) < 29 \
+            or not datos_icono.startswith(
+                b"\x89PNG\r\n\x1a\n") \
+            or datos_icono[12:16] != b"IHDR" \
+            or struct.unpack(">IIBBBBB",
+                             datos_icono[16:29]) \
             != (1024, 1024, 8, 2, 0, 0, 0):
-        raise SystemExit(f"{icono} no es PNG 1024x1024 RGB sin "
-                         "alfa (IHDR)")
+        _icono_mal("IHDR")
+    _pos, _idat, _iend = 8, False, False
+    while _pos + 12 <= len(datos_icono):
+        _tam = struct.unpack(
+            ">I", datos_icono[_pos:_pos + 4])[0]
+        _tipo = datos_icono[_pos + 4:_pos + 8]
+        _fin = _pos + 12 + _tam
+        if _fin > len(datos_icono):
+            _icono_mal(f"chunk {_tipo!r} truncado")
+        if struct.unpack(
+                ">I", datos_icono[_fin - 4:_fin])[0] != \
+                _zlib.crc32(
+                    datos_icono[_pos + 4:_fin - 4]) \
+                & 0xFFFFFFFF:
+            _icono_mal(f"CRC roto en {_tipo!r}")
+        if _tipo == b"IDAT":
+            _idat = True
+        _pos = _fin
+        if _tipo == b"IEND":
+            _iend = True
+            break
+    if not _idat or not _iend or _pos != len(datos_icono):
+        _icono_mal("sin IDAT/IEND o con cola tras IEND")
 
 
 def main():
@@ -1235,9 +1518,19 @@ def main():
             if os.path.islink(p) or not os.path.isfile(p):
                 mal.append(p)
                 continue
-            with open(p, encoding="utf-8") as fh:
-                if fh.read() != c:
-                    mal.append(p)
+            # r111-3: una salida no UTF-8 moria con
+            # UnicodeDecodeError (traceback) en vez de
+            # «caducado», y una enorme se cargaba entera;
+            # comparar en bytes con tope, como r110-3.
+            esperado = c.encode("utf-8")
+            # r112-7: ilegible entre el isfile y el open
+            # (permiso/carrera) era traceback, no caducado.
+            try:
+                with open(p, "rb") as fh:
+                    if fh.read(len(esperado) + 1) != esperado:
+                        mal.append(p)
+            except OSError:
+                mal.append(p)
         if mal:
             print("caducado:", ", ".join(mal),
                   "— regenera con tools/generar_proyecto_motor.py")
@@ -1273,10 +1566,21 @@ def main():
             finally:
                 os.close(_fd)
             print("escrito", p)
+    except OSError as e:
+        # r118-10: mkstemp/escritura/replace/fsync sin
+        # red morian con traceback (icono/catalogo ya
+        # nombran el fallo); el parcial propio se
+        # retira en el finally.
+        raise SystemExit(
+            f"proyecto: no se pudo escribir: "
+            f"{e.strerror or e}")
     finally:
         for temporal in temporales.values():
-            if os.path.lexists(temporal):
-                os.unlink(temporal)
+            try:
+                if os.path.lexists(temporal):
+                    os.unlink(temporal)
+            except OSError:
+                pass
     print(len(fs), "fuentes")
     return 0
 

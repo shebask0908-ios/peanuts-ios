@@ -20,7 +20,21 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <functional> // r146 (05-2)
+#include <ios> // r130 (05-5): std::ios below, not via transitive headers
 #include <limits>
+#include <unordered_map>
+#include <unordered_set> // r151 (05-2): direct, not via transitive headers
+#include <array> // r128 (05-3): std::array below, not via transitive headers
+#include <cstddef> // r128 (05-3): size_t below, not via transitive headers
+#include <mutex> // r128 (05-3): std::scoped_lock below, not via transitive headers
+#include <optional> // r128 (05-3): std::optional below, not via transitive headers
+#include <span> // r128 (05-3): std::span below, not via transitive headers
+#include <string> // r128 (05-3): std::string below, not via transitive headers
+#include <string_view> // r128 (05-3): std::string_view below, not via transitive headers
+#include <utility> // r128 (05-3): std::move below, not via transitive headers
+#include <vector> // r128 (05-3): std::vector below, not via transitive headers
+#include <stddef.h> // r131 (05-2): size_t below, not via transitive headers
 
 #include "common/dsmod_dev_tools.h"
 #include "common/logging.h"
@@ -80,7 +94,10 @@ u64 ButtonBit(std::string_view name) {
     };
     name = Trim(name);
     for (const auto& n : names) {
-        if (EqualsNoCase(n.text, name)) {
+        // r162 (05-9): EqualsNoCase se llamaba para los 23
+        // nombres por parte de acorde; el largo descarta
+        // antes de la llamada (ella ya lo exigía).
+        if (n.text.size() == name.size() && EqualsNoCase(n.text, name)) {
             return n.bit;
         }
     }
@@ -191,18 +208,78 @@ std::vector<size_t> Order(std::span<const Candidate> candidates,
                           const std::vector<std::string>& nav_order) {
     std::vector<size_t> order;
     if (nav_order.empty()) {
-        order.resize(candidates.size());
+        // r133 (05-6): reserva + push_back, sin ceros sobrescritos.
+        order.reserve(candidates.size());
         for (size_t i = 0; i < candidates.size(); ++i) {
-            order[i] = i;
+            order.push_back(i);
         }
         return order;
     }
-    std::vector<char> taken(candidates.size(), 0);
+    // r122 (05-6): nav_order x candidates, string compares
+    // included, on every nav tick -- neither list is capped
+    // at parse (a 4 MiB manifest holds tens of thousands of
+    // each), so the product froze the tick. Index the
+    // candidates by id and template_id once; each name then
+    // walks only its matches, merged in candidate order as
+    // the scan produced them.
+    // r136 (05-6): reserva de los tres contenedores al conteo de
+    // candidatos; sin ella rehasheaban/duplicaban por tick de nav.
+    // r179 (05-6): reservas por todos los candidatos/nombres
+    // aunque solo entren distintos/no vacios/con pareja
+    // (hasta 262.144 por tick de nav); inicial acotada.
+    order.reserve(std::min<size_t>(candidates.size(), 1024));
+    // r166 (05-1): las claves copiaban el id/template de cada
+    // candidato por tick de nav; vistas sobre candidates, que
+    // vive toda la llamada, misma ordenación.
+    std::unordered_map<std::string_view, std::vector<size_t>> by_id;
+    std::unordered_map<std::string_view, std::vector<size_t>> by_template;
+    by_id.reserve(std::min<size_t>(candidates.size(), 1024)); // r179 (05-6)
+    by_template.reserve(std::min<size_t>(candidates.size(), 1024)); // r179 (05-6)
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (!candidates[i].id.empty()) {
+            by_id[candidates[i].id].push_back(i);
+        }
+        if (!candidates[i].template_id.empty() &&
+            candidates[i].template_id != candidates[i].id) {
+            by_template[candidates[i].template_id].push_back(i);
+        }
+    }
+    // r180 (05-2): taken ponia a cero un byte por
+    // candidato (hasta 262.144) por tick aunque nav_order
+    // casara un punado; sellos reutilizados por hilo, solo
+    // se escriben los casados, mismo orden. Sin reentrada:
+    // Order no llama a Order.
+    static thread_local std::vector<u32> taken_stamps;
+    static thread_local u32 taken_stamp = 0;
+    if (taken_stamps.size() < candidates.size()) {
+        taken_stamps.resize(candidates.size(), 0);
+    }
+    if (++taken_stamp == 0) {
+        std::fill(taken_stamps.begin(), taken_stamps.end(), 0);
+        taken_stamp = 1;
+    }
+    const std::vector<size_t> none;
+    // r151 (05-2): a repeated nav_order name re-walked every
+    // match (8192 copies of one name x 262144 candidates a nav
+    // tick); the second walk adds nothing, taken already says
+    // so. Skip names already walked: same order, exact.
+    std::unordered_set<std::string_view> walked;
+    walked.reserve(std::min<size_t>(nav_order.size(), 1024)); // r179 (05-6)
     for (const auto& name : nav_order) {
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            const Candidate& c = candidates[i];
-            if (taken[i] == 0 && !name.empty() && (c.id == name || c.template_id == name)) {
-                taken[i] = 1;
+        if (name.empty() || !walked.insert(name).second) {
+            continue;
+        }
+        const auto id_it = by_id.find(name);
+        const auto& ids = id_it == by_id.end() ? none : id_it->second;
+        const auto tpl_it = by_template.find(name);
+        const auto& tpls = tpl_it == by_template.end() ? none : tpl_it->second;
+        size_t a = 0, b = 0;
+        while (a < ids.size() || b < tpls.size()) {
+            const size_t i = b == tpls.size() || (a < ids.size() && ids[a] < tpls[b])
+                                 ? ids[a++]
+                                 : tpls[b++];
+            if (taken_stamps[i] != taken_stamp) {
+                taken_stamps[i] = taken_stamp;
                 order.push_back(i);
             }
         }
@@ -218,6 +295,11 @@ std::optional<size_t> MoveGeometric(std::span<const Candidate> candidates,
     const auto& f = candidates[from].shown;
     const s64 fx = CentreX(f), fy = CentreY(f); // r89: s64 centres
     const bool vertical = dir == Dir::Up || dir == Dir::Down;
+    // r186 (05-6): el tramo del origen en el eje
+    // cruzado se recalculaba por candidato; solo
+    // depende de f y de vertical, mismo across.
+    const s64 a0 = vertical ? f[0] : f[1];
+    const s64 a1 = a0 + (vertical ? f[2] : f[3]);
     std::optional<size_t> best;
     s64 best_score = std::numeric_limits<s64>::max();
     s64 best_offset = std::numeric_limits<s64>::max();
@@ -248,8 +330,6 @@ std::optional<size_t> MoveGeometric(std::span<const Candidate> candidates,
             continue;
         }
         // Distance across the axis between the two spans; 0 while they overlap.
-        const s64 a0 = vertical ? f[0] : f[1];
-        const s64 a1 = a0 + (vertical ? f[2] : f[3]);
         const s64 b0 = vertical ? c[0] : c[1];
         const s64 b1 = b0 + (vertical ? c[2] : c[3]);
         const s64 across = b1 <= a0 ? a0 - b1 : (b0 >= a1 ? b0 - a1 : 0);
@@ -318,15 +398,19 @@ std::optional<size_t> FirstFocus(std::span<const Candidate> candidates,
 std::optional<size_t> Nearest(std::span<const Candidate> candidates,
                               std::span<const size_t> allowed, s32 cx, s32 cy) {
     std::optional<size_t> best;
-    s64 best_d2 = std::numeric_limits<s64>::max();
+    // r191 (05-5): dx/dy llegan a ~5e9 con rects s32
+    // extremos y dx*dx desbordaba s64 (UB) antes de
+    // comparar; en __int128, mismo nearest.
+    __int128 best_d2 = -1;
     for (const size_t i : allowed) {
         if (i >= candidates.size()) { // r89: unchecked index, as FirstFocus
             continue;
         }
         const s64 dx = CentreX(candidates[i].shown) - cx;
         const s64 dy = CentreY(candidates[i].shown) - cy;
-        const s64 d2 = dx * dx + dy * dy;
-        if (d2 < best_d2) {
+        const __int128 d2 = static_cast<__int128>(dx) * dx +
+                            static_cast<__int128>(dy) * dy;
+        if (!best || d2 < best_d2) {
             best_d2 = d2;
             best = i;
         }
@@ -348,6 +432,21 @@ std::optional<size_t> Find(std::span<const Candidate> candidates, size_t source,
 namespace Core::Mods {
 
 namespace {
+// r178 (05-5): texto del paquete/consola sin cota iba entero
+// al log (inundacion y controles que suplantan lineas), como
+// BoundedForLog en el resto de frentes. Solo cambia lo impreso.
+std::string BoundedForLog(std::string_view text) {
+    constexpr size_t kMax = 80;
+    std::string out;
+    out.reserve(std::min(kMax, text.size()) + (text.size() > kMax ? 32 : 0));
+    for (const char c : text.substr(0, kMax)) {
+        out += (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) ? '?' : c;
+    }
+    if (text.size() > kMax) {
+        out += "... (" + std::to_string(text.size()) + " bytes)";
+    }
+    return out;
+}
 s64 NavSteadyMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -397,9 +496,36 @@ std::vector<Nav::Candidate> NavCandidates(const Page& page, const StateSnapshot&
     std::vector<Widget> expanded;
     std::vector<size_t> sources;
     std::vector<s64> elements;
+    // r136 (05-7): cada widget de pagina da al menos una copia;
+    // sin reserva los tres duplicaban (Widgets enteros) al crecer.
+    // r181 (05-3): reserva inicial acotada; un repeat
+    // declarado enorme puede expandir mucho menos.
+    expanded.reserve(std::min<size_t>(page.widgets.size(), 1024));
+    // r150 (05-9): sources/elements hold one entry per expanded
+    // element (up to the 262144 budget), not per page widget: they
+    // doubled and copied through the whole expansion. Reserve the
+    // capped repeat sum; expanded itself is not reserved that far
+    // (a Widget is large and repeat_bind may expand far fewer).
+    size_t expected = 0;
+    for (const auto& w : page.widgets) {
+        expected += w.repeat > 0 ? static_cast<size_t>(std::min<s64>(w.repeat, 262144)) : 1;
+        if (expected >= 262144) {
+            expected = 262144;
+            break;
+        }
+    }
+    sources.reserve(std::min<size_t>(expected, 1024)); // r181 (05-3)
+    elements.reserve(std::min<size_t>(expected, 1024));
     std::vector<Widget> slots;
     std::vector<s64> slot_index;
+    // r146 (05-1/05-2): mismo presupuesto total de
+    // elementos que el parseo/expansión, también aquí.
+    constexpr size_t kMaxExpandedPerPage = 262144;
+    s64 repeat_budget = static_cast<s64>(kMaxExpandedPerPage);
     for (size_t si = 0; si < page.widgets.size(); ++si) {
+        if (expanded.size() >= kMaxExpandedPerPage) {
+            break;
+        }
         const Widget& source = page.widgets[si];
         if (source.repeat <= 0) {
             Widget w = source;
@@ -411,20 +537,51 @@ std::vector<Nav::Candidate> NavCandidates(const Page& page, const StateSnapshot&
             elements.push_back(-1);
             continue;
         }
+        if (repeat_budget <= 0) {
+            continue;
+        }
+        repeat_budget -= std::min(source.repeat, repeat_budget);
         slot_index.clear();
         const size_t n = ExpandRepeatTemplateInto(page, source, snapshot, slots, &slot_index);
-        for (size_t k = 0; k < n; ++k) {
-            expanded.push_back(slots[k]);
+        for (size_t k = 0; k < n && expanded.size() < kMaxExpandedPerPage; ++k) {
+            // r150 (05-9): move, not copy -- slot_index is cleared
+            // per template and the next expansion assigns over the
+            // moved-from slot; copying re-copied every list/text_map
+            // the expansion had just built.
+            expanded.push_back(std::move(slots[k]));
             sources.push_back(si);
             elements.push_back(k < slot_index.size() ? slot_index[k] : static_cast<s64>(k));
         }
     }
     const std::array<s32, 4> screen{0, 0, canvas_w > 0 ? canvas_w : 1 << 15,
                                     canvas_h > 0 ? canvas_h : 1 << 15};
-    std::vector<Nav::Candidate> out;
+    // r146 (05-2): cada candidato llamaba HitTestIndex,
+    // que escanea todos los expandidos desde el final:
+    // una rejilla artesanal de widgets pequeños donde el
+    // centro de cada uno solo lo cubre él mismo costaba
+    // O(n^2/2) por tick con la navegación activa (n hasta
+    // el presupuesto de expansión). Ahora: centros en un
+    // quadtree y una pasada inversa de widgets; el primer
+    // widget (desde el final) que cubre un centro es su
+    // hit-test, exactamente como HitTestIndex con
+    // TapTarget. Con pocos candidatos se conserva el
+    // bucle anterior.
+    struct PreCandidate {
+        size_t index;
+        std::array<s32, 4> shown;
+        s32 cx;
+        s32 cy;
+    };
+    // r181 (05-1): WidgetHidden es pura; se juzga en el
+    // sitio solo para enfocables con rect positivo y
+    // TapTarget de la pasada inversa, sin array por
+    // expandido ni llamada sobre todos por tick.
+    std::vector<PreCandidate> pre;
+    pre.reserve(std::min<size_t>(expanded.size(), 1024)); // r179 (05-6): solo enfocables visibles
     for (size_t i = 0; i < expanded.size(); ++i) {
         const Widget& w = expanded[i];
-        if (!NavFocusable(w) || w.rect[2] <= 0 || w.rect[3] <= 0 || WidgetHidden(w, snapshot)) {
+        if (!NavFocusable(w) || w.rect[2] <= 0 || w.rect[3] <= 0 ||
+            WidgetHidden(w, snapshot)) {
             continue;
         }
         std::array<s32, 4> shown = Intersect(w.rect, screen);
@@ -434,16 +591,166 @@ std::vector<Nav::Candidate> NavCandidates(const Page& page, const StateSnapshot&
         if (shown[2] <= 0 || shown[3] <= 0) {
             continue;
         }
-        // A tap at the centre must reach this widget (not a panel or popup drawn over it).
-        const s32 cx = shown[0] + shown[2] / 2;
-        const s32 cy = shown[1] + shown[3] / 2;
-        if (HitTestIndex(expanded, snapshot, cx, cy, TapTarget) != static_cast<s64>(i)) {
+        pre.push_back(PreCandidate{i, shown, shown[0] + shown[2] / 2,
+                                   shown[1] + shown[3] / 2});
+    }
+    std::vector<char> reaches(pre.size(), 0);
+    if (pre.size() < 64) {
+        for (size_t p = 0; p < pre.size(); ++p) {
+            reaches[p] =
+                HitTestIndex(expanded, snapshot, pre[p].cx, pre[p].cy, TapTarget) ==
+                        static_cast<s64>(pre[p].index)
+                    ? 1
+                    : 0;
+        }
+    } else {
+        // r181 (05-4): un unico array de ids particionado
+        // en el sitio por cuadrante (primero por y, luego
+        // por x en cada mitad: mismos conjuntos por hoja
+        // que los cuatro bucket copiados) y nodos con
+        // rango [begin, end) sobre el, sin copias
+        // O(n*profundidad) ni asignaciones por nodo.
+        // points solo guarda cuadrantes degenerados.
+        struct QuadNode {
+            s32 x0, y0, x1, y1;
+            int child[4] = {-1, -1, -1, -1};
+            int begin = 0;
+            int end = 0;
+            std::vector<int> points;
+            int count = 0;
+        };
+        std::vector<QuadNode> nodes;
+        // r182 (05-4): reserva inicial acotada, identidad en una
+        // sola escritura y topmost en s32 (el indice cabe).
+        nodes.reserve(std::min<size_t>(pre.size() / 8 + 1, 1024));
+        std::vector<int> all;
+        all.reserve(pre.size());
+        for (size_t p = 0; p < pre.size(); ++p) {
+            all.push_back(static_cast<int>(p));
+        }
+        const std::function<int(int, int, s32, s32, s32, s32, int)> build =
+            [&](int begin, int end, s32 x0, s32 y0, s32 x1, s32 y1, int depth) -> int {
+            const int self = static_cast<int>(nodes.size());
+            nodes.push_back(QuadNode{x0, y0, x1, y1, {-1, -1, -1, -1}, begin, begin, {},
+                                     end - begin});
+            if (end - begin <= 16 || depth >= 24 || (x1 - x0 <= 1 && y1 - y0 <= 1)) {
+                nodes[self].end = end;
+                return self;
+            }
+            const s32 mx = x0 + (x1 - x0) / 2;
+            const s32 my = y0 + (y1 - y0) / 2;
+            const auto at = [&](int i) { return all.begin() + i; };
+            const int mid_y = static_cast<int>(
+                std::partition(at(begin), at(end),
+                               [&](int id) { return pre[id].cy < my; }) -
+                all.begin());
+            const int mid_x0 = static_cast<int>(
+                std::partition(at(begin), at(mid_y),
+                               [&](int id) { return pre[id].cx < mx; }) -
+                all.begin());
+            const int mid_x1 = static_cast<int>(
+                std::partition(at(mid_y), at(end),
+                               [&](int id) { return pre[id].cx < mx; }) -
+                all.begin());
+            const int ranges[5] = {begin, mid_x0, mid_y, mid_x1, end};
+            const s32 xs[4] = {x0, mx, x0, mx};
+            const s32 xe[4] = {mx, x1, mx, x1};
+            const s32 ys[4] = {y0, y0, my, my};
+            const s32 ye[4] = {my, my, y1, y1};
+            for (int q = 0; q < 4; ++q) {
+                if (ranges[q] < ranges[q + 1] && xe[q] > xs[q] && ye[q] > ys[q]) {
+                    nodes[self].child[q] = build(ranges[q], ranges[q + 1], xs[q], ys[q],
+                                                 xe[q], ye[q], depth + 1);
+                } else if (ranges[q] < ranges[q + 1]) {
+                    // Cuadrante degenerado: quedan como puntos del nodo.
+                    nodes[self].points.insert(nodes[self].points.end(), at(ranges[q]),
+                                              at(ranges[q + 1]));
+                }
+            }
+            return self;
+        };
+        const int root =
+            build(0, static_cast<int>(all.size()), 0, 0, screen[2], screen[3], 0);
+        std::vector<s32> topmost(pre.size(), -1);
+        int remaining = static_cast<int>(pre.size());
+        const std::function<void(int, s32, s32, s32, s32, s32)> cover =
+            [&](int node_id, s32 rx0, s32 ry0, s32 rx1, s32 ry1, s32 widget_index) {
+                QuadNode& node = nodes[node_id];
+                if (node.count == 0 || rx1 <= node.x0 || rx0 >= node.x1 || ry1 <= node.y0 ||
+                    ry0 >= node.y1) {
+                    return;
+                }
+                if (!node.points.empty()) {
+                    std::vector<int> keep;
+                    keep.reserve(std::min<size_t>(node.points.size(), 1024)); // r179 (05-6): solo no cubiertos
+                    for (const int id : node.points) {
+                        if (pre[id].cx >= rx0 && pre[id].cx < rx1 && pre[id].cy >= ry0 &&
+                            pre[id].cy < ry1) {
+                            topmost[id] = widget_index;
+                            --remaining;
+                        } else {
+                            keep.push_back(id);
+                        }
+                    }
+                    node.points = std::move(keep);
+                }
+                // r181 (05-4): los cubiertos salen del rango
+                // compactando en el sitio, como el keep de
+                // antes pero sin asignar; mismo topmost.
+                if (node.begin < node.end) {
+                    int write = node.begin;
+                    for (int read = node.begin; read < node.end; ++read) {
+                        const int id = all[read];
+                        if (pre[id].cx >= rx0 && pre[id].cx < rx1 && pre[id].cy >= ry0 &&
+                            pre[id].cy < ry1) {
+                            topmost[id] = widget_index;
+                            --remaining;
+                        } else {
+                            all[write++] = id;
+                        }
+                    }
+                    node.end = write;
+                }
+                int count = static_cast<int>(node.points.size()) + (node.end - node.begin);
+                for (int q = 0; q < 4; ++q) {
+                    if (node.child[q] >= 0) {
+                        cover(node.child[q], rx0, ry0, rx1, ry1, widget_index);
+                        count += nodes[node.child[q]].count;
+                    }
+                }
+                node.count = count;
+            };
+        for (size_t i = expanded.size(); i-- > 0 && remaining > 0;) {
+            const Widget& w = expanded[i];
+            if (!TapTarget(w) || WidgetHidden(w, snapshot)) {
+                continue;
+            }
+            std::array<s32, 4> rect = Intersect(w.rect, screen);
+            if (w.scroll_clip[2] > 0 && w.scroll_clip[3] > 0) {
+                rect = Intersect(rect, w.scroll_clip);
+            }
+            if (rect[2] <= 0 || rect[3] <= 0) {
+                continue;
+            }
+            cover(root, rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3],
+                  static_cast<s32>(i));
+        }
+        for (size_t p = 0; p < pre.size(); ++p) {
+            reaches[p] = topmost[p] == static_cast<s32>(pre[p].index) ? 1 : 0;
+        }
+    }
+    std::vector<Nav::Candidate> out;
+    out.reserve(std::min<size_t>(pre.size(), 1024)); // r179 (05-6): solo los que alcanzan
+    for (size_t p = 0; p < pre.size(); ++p) {
+        if (reaches[p] == 0) {
             continue;
         }
+        const size_t i = pre[p].index;
+        const Widget& w = expanded[i];
         Nav::Candidate c;
         c.rect = w.rect;
         c.clip = w.scroll_clip;
-        c.shown = shown;
+        c.shown = pre[p].shown;
         c.source = sources[i];
         c.element = elements[i];
         c.id = w.id;
@@ -516,12 +823,12 @@ void ModRuntime::UpdateNav(StateSnapshot& snapshot) {
         if (Nav::Order(entry_cands, entry_page.nav_order).empty()) {
             nav_state.controller.ForceOff();
             NavOutLine(std::format("DSMod nav: not entered (page '{}' has nothing to focus)",
-                                   entry_page.id));
+                                   BoundedForLog(entry_page.id))); // r178 (05-5)
             snapshot.ints["@nav.active"] = 0;
             return;
         }
         nav_state.has_focus = false;
-        NavOutLine(std::format("DSMod nav: on (page '{}')", manifest.pages[current_page].id));
+        NavOutLine(std::format("DSMod nav: on (page '{}')", BoundedForLog(manifest.pages[current_page].id))); // r178 (05-5)
     }
     if (ev.left) {
         NavOutLine("DSMod nav: off");
@@ -594,7 +901,9 @@ void ModRuntime::UpdateNav(StateSnapshot& snapshot) {
         if (st.offset == before) {
             return false;
         }
-        snapshot.ints[ScrollOffsetKey(id)] = RoundedSaturating(st.offset); // r39: NaN offset, lround UB
+        // r175 (05-3): como en PublishScroll, sin copiar la clave.
+        snapshot.ints.insert_or_assign(ScrollOffsetKey(id),
+                                       RoundedSaturating(st.offset)); // r39: NaN offset, lround UB
         return true;
     };
     resolve();
@@ -648,7 +957,7 @@ void ModRuntime::UpdateNav(StateSnapshot& snapshot) {
         const s32 x = c.shown[0] + c.shown[2] / 2;
         const s32 y = c.shown[1] + c.shown[3] / 2;
         NavOutLine(std::format("DSMod nav: A on '{}' -> tap ({},{})",
-                               c.id.empty() ? std::format("#{}", c.source) : c.id, x, y));
+                               c.id.empty() ? std::format("#{}", c.source) : BoundedForLog(c.id), x, y)); // r178 (05-5)
         std::scoped_lock lk{tap_mutex};
         pending_taps.push_back(PendingTap{x, y, {}, {}});
     }

@@ -1,4 +1,7 @@
+import Combine // r133 (06-1): ObservableObject/@Published abajo, no vía SwiftUI
 import CryptoKit
+import Dispatch // r133 (06-1): DispatchQueue abajo
+import Foundation // r133 (06-1): NotificationCenter/NSLock/Data abajo
 import SwiftUI
 import UIKit
 
@@ -27,11 +30,29 @@ struct PeanutsIOSApp: App {
     @Environment(\.accessibilityReduceMotion)
     private var movimientoReducidoSistema
 
+    /// r218 (01-1): SwiftUI puede instanciar el App más de
+    /// una vez en el proceso y registrar el mismo BGTask
+    /// otra vez no es idempotente en BGTaskScheduler: una
+    /// sola vez por proceso, como exige el registro.
+    private static var tareaFondoRegistrada = false
+    /// r218 (01-2): aviso de migración ya enseñado en este
+    /// proceso; la .task de la raíz puede relanzarse al
+    /// reaparecer la escena y lo repetía entero.
+    private static var migracionAvisada = false
+
     init() {
         // BGTask del feed de kits: se registra antes de que la app
         // termine de arrancar, como exige BGTaskScheduler. Solo
         // actúa si el jugador permitió buscar kits (FeedKits).
-        FeedKits.registrarTareaFondo()
+        if !Self.tareaFondoRegistrada {
+            // r241 (05-1): la marca sigue el resultado y
+            // registrarTareaFondo intenta una sola vez por
+            // proceso; otro init ya lanzada la app no
+            // vuelve a registrar (fuera de la ventana de
+            // arranque BGTask lanza excepción).
+            Self.tareaFondoRegistrada =
+                FeedKits.registrarTareaFondo()
+        }
     }
 
     var body: some Scene {
@@ -60,6 +81,33 @@ struct PeanutsIOSApp: App {
             }
             .temaFormulario()
             .environmentObject(tienda)
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIApplication
+                    .didReceiveMemoryWarningNotification)
+                .receive(on: RunLoop.main)) { _ in
+                // r107-17: en la raiz, no solo en VentanaJuego:
+                // el pico fuera de partida es construyendo un
+                // juego (packer+traductor) y ahi nadie soltaba
+                // presion ni lo anotaba. Solo al log y soltar
+                // el asignador, sin bloquear (r102 01-7/10-6).
+                // r243 (01-1): soltar primero (asignador y
+                // cachés de búsqueda, funciones puras) y anotar
+                // después: el fprintf al log es E/S de disco en
+                // el hilo principal justo bajo presión, y las
+                // cachés Swift quedaban residentes.
+                PuenteMotor.soltarPresionMemoria()
+                JuegoCatalogo.soltarCachesBusqueda()
+                "aviso de presión de memoria de iOS"
+                    .withCString { pn_arranque_nota($0) }
+                // r243-07.1: también las cachés
+                // puras de Ajustes/Biblioteca.
+                AjustesView.soltarCachesPresion()
+                BibliotecaView.soltarCachesPresion()
+                // r243 (05-2): y las de mod kits.
+                ModKits.soltarCachesPresion()
+                // r243 (06-3): y las de mods/trucos.
+                ModsYTrucosAplicados.soltarCachesPresion()
+            }
             .onAppear {
                 // La pantalla de inicio se fija al arrancar:
                 // antes el get leía pantallaInicio en vivo y
@@ -85,14 +133,20 @@ struct PeanutsIOSApp: App {
                 UIApplication.shared.isIdleTimerDisabled =
                     tienda.ajustes.pantallaEncendidaPreparando
                     && (tienda.escaneando
-                        || tienda.biblioteca.contains(
-                            where: { $0.estado == .construyendo }))
+                        // Del resumen cacheado
+                        // (r185-07.1): contains
+                        // escaneaba la biblioteca
+                        // (10 000) en cada render
+                        // de la raíz. Mismo
+                        // autobloqueo.
+                        || tienda.hayConstruyendoBiblioteca)
                     || ArranqueJuego.juegoEnMarchaID != nil
             }
             .onChange(of: tienda.aviso) { _, ahora in
                 if ahora == nil,
                    let pendiente = avisoMigracionPendiente {
                     avisoMigracionPendiente = nil
+                    Self.migracionAvisada = true // r218 (01-2)
                     tienda.aviso = pendiente
                 }
             }
@@ -129,11 +183,15 @@ struct PeanutsIOSApp: App {
             // se suspende a medias; en juego manda front_ios
             // y aquí no se le quita. Al terminar vuelve el
             // autobloqueo de siempre en los menús.
-            .onChange(of: tienda.ajustes
+            .onChange(of: (tienda.ajustes
                           .pantallaEncendidaPreparando
                       && (tienda.escaneando
-                          || tienda.biblioteca.contains(
-                              where: { $0.estado == .construyendo }))) {
+                          // Como arriba
+                          // (r185-07.1).
+                          || tienda.hayConstruyendoBiblioteca))
+                      // r104 (01-10): al terminar el juego también
+                      // se reevalúa el autobloqueo.
+                      || ArranqueJuego.juegoEnMarchaID != nil) {
                 _, trabajando in
                 UIApplication.shared.isIdleTimerDisabled =
                     trabajando
@@ -156,7 +214,12 @@ struct PeanutsIOSApp: App {
                 // no se pudo mover) no se decía nunca.
                 let avisosMigracion =
                     RutasJuego.prepararCarpetasVisibles()
-                if !avisosMigracion.isEmpty {
+                // r218 (01-2): preparar es idempotente y
+                // devuelve los mismos avisos en cada
+                // relanzamiento de la .task; enseñarlos
+                // una vez por proceso, como dice arriba.
+                if !avisosMigracion.isEmpty,
+                   !Self.migracionAvisada {
                     let texto = avisosMigracion.prefix(3)
                         .joined(separator: " ")
                         + (avisosMigracion.count > 3
@@ -166,6 +229,7 @@ struct PeanutsIOSApp: App {
                              + " más de la migración a Archivos."
                            : "")
                     if tienda.aviso == nil {
+                        Self.migracionAvisada = true // r218 (01-2)
                         tienda.aviso = texto
                     } else {
                         avisoMigracionPendiente = texto
@@ -180,7 +244,11 @@ struct PeanutsIOSApp: App {
                 // elegir) y la hoja ya no llegaba, porque el
                 // proceso queda comprometido con ese juego.
                 tienda.escanearSiHaceFalta()
+                // r137 (01-3): sin la guarda, un .task relanzado
+                // (la vista reaparece) repreguntaba «¿Quién juega?»
+                // pese al «una vez por proceso» del onChange.
                 if tienda.configuracion.completada,
+                   !quienJuegaPreguntado,
                    tienda.superficie.preguntarQuienJuega,
                    tienda.superficie.usuarios.count > 1 {
                     quienJuegaPreguntado = true
@@ -263,9 +331,42 @@ private struct EstadoGuardado: Codable {
         self.biblioteca = biblioteca; self.ajustes = ajustes
         self.superficie = superficie; self.huerfanos = huerfanos
     }
+    // Solo el tipo del contenedor, sin leer el
+    // contenido (r220-07.4, abajo).
+    private struct SoloLista: Decodable {
+        init(from decoder: Decoder) throws {
+            _ = try decoder.unkeyedContainer()
+        }
+    }
+    private struct SoloObjeto: Decodable {
+        private enum Claves: CodingKey {}
+        init(from decoder: Decoder) throws {
+            _ = try decoder.container(keyedBy: Claves.self)
+        }
+    }
+
     // Tolerante: un JSON de una tanda anterior no debe perder la biblioteca.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Presente pero de otro tipo de contenedor
+        // no es «ausente» (r220-07.4): una biblioteca
+        // guardada como objeto/cadena por otra
+        // versión leía como biblioteca vacía, el
+        // estado «decodificaba» y al guardar esa
+        // copia vacía pisaba también el .bak bueno.
+        // Lanzando, cargarEstado manda el .bak y el
+        // principal queda en .roto; ausente o null
+        // sigue siendo el estado viejo sin la clave.
+        for clave in [CodingKeys.biblioteca, .huerfanos]
+        where c.contains(clave)
+            && !((try? c.decodeNil(forKey: clave)) ?? false) {
+            _ = try c.decode(SoloLista.self, forKey: clave)
+        }
+        for clave in [CodingKeys.ajustes, .superficie]
+        where c.contains(clave)
+            && !((try? c.decodeNil(forKey: clave)) ?? false) {
+            _ = try c.decode(SoloObjeto.self, forKey: clave)
+        }
         // Topes de filas: el JSON ya tiene tope de bytes,
         // pero 64 MiB de filas mínimas son cientos de miles
         // de juegos que congelaban la biblioteca y hacían
@@ -285,10 +386,37 @@ private struct EstadoGuardado: Codable {
             .prefix(10_000))
         ajustes = c.decodeTolerante(AjustesApp.self, forKey: .ajustes) ?? AjustesApp()
         superficie = c.decodeTolerante(EstadoSuperficie.self, forKey: .superficie) ?? EstadoSuperficie()
+        // Ids con el mismo tope que titleID
+        // (r219-07.2): sin él, 10 000 huérfanos de
+        // KiB en un estado artesanal se retenían,
+        // hasheaban y re-codificaban en cada guardado
+        // aunque ningún juego puede tener ese id.
         huerfanos = Array(sinDuplicados(
             c.decodeListaTolerante(
                 String.self, forKey: .huerfanos)
-                .filter { !$0.isEmpty })
+                .filter {
+                    !$0.isEmpty
+                        && $0.utf8.prefix(1025).count <= 1024
+                        && rutaRelativaSegura($0) == $0
+                }
+                // El title ID de la biblioteca se
+                // normaliza a mayúsculas al
+                // decodificar y el huérfano no
+                // (r220-07.2): un estado viejo con
+                // ids en minúsculas perdía el
+                // huérfano en la intersección con
+                // la biblioteca y el juego oculto
+                // reaparecía visible. Misma regla
+                // que JuegoCatalogo, antes de
+                // deduplicar.
+                .map { id in
+                    id.utf8.count == 16
+                        && id.utf8.allSatisfy({
+                            (48...57).contains($0)
+                                || (65...70).contains($0)
+                                || (97...102).contains($0)
+                        }) ? id.uppercased() : id
+                })
             .prefix(10_000))
     }
 }
@@ -322,18 +450,133 @@ final class Tienda: ObservableObject {
 
     /// Catálogo completo de perfiles (Acerca de › Juegos).
     let catalogoCompleto: [JuegoCatalogo]
+    // Hay/versión de nuevos y companion
+    // del catálogo, una vez (r183-07.6):
+    // el catálogo no cambia en el
+    // proceso y la vista lo reescaneaba
+    // (282) en cada tecla de búsqueda
+    // para los chips. Mismos valores:
+    // hay si alguno, versión la del
+    // primer nuevo o «0.2.3».
+    let hayNuevosCatalogo: Bool
+    let hayCompanionCatalogo: Bool
+    let versionNuevosCatalogo: String
     /// Solo los juegos encontrados en la carpeta del jugador.
-    @Published var biblioteca: [JuegoBiblioteca] = [] { didSet { guardarEstado() } }
+    @Published var biblioteca: [JuegoBiblioteca] = [] {
+        didSet {
+            // Generación para los
+            // ausentes del índice
+            // (r182-07.2, abajo).
+            generacionBiblioteca += 1
+            guardarEstado()
+        }
+    }
+    /// Índice id→posición validado (r181-07.1):
+    /// AreaBase y el Binding de ajustes
+    /// reescaneaban la biblioteca (hasta
+    /// 10 000) en cada render y en cada
+    /// acceso a `ajustes.`. La posición
+    /// guardada solo vale si sigue trayendo
+    /// ese id; si un reescaneo reordenó o
+    /// quitó el juego se reescanea una vez
+    /// y se actualiza. Mismo juego y mismo
+    /// nil si ya no está (la biblioteca no
+    /// trae ids repetidos).
+    private var indiceJuegoPorID: [String: Int] = [:]
+    // Ausentes cacheados por
+    // generación (r182-07.2): el
+    // catálogo pregunta por fila
+    // (282) y casi todas no están;
+    // sin esto cada fila ausente
+    // reescaneaba los 10 000 en cada
+    // render. Cualquier cambio de
+    // biblioteca sube la generación
+    // y los ausentes se rejuzgan una
+    // vez. Mismo nil.
+    private var generacionBiblioteca = 0
+    private var ausentesIndice: Set<String> = []
+    private var generacionAusentes = -1
     @Published var ajustes = AjustesApp() { didSet { guardarEstado() } }
+    // Generación de superficie y
+    // cachés por ella (r183-07.3,
+    // r183-07.9): conteos amiibo y de
+    // mods se reconstruían por render/
+    // tecla aunque solo cambian con la
+    // superficie. Cualquier cambio de
+    // superficie sube la generación y
+    // se rejuzgan una vez. Mismos
+    // conteos.
+    private var generacionSuperficie = 0
+    private var conteosAmiiboCache:
+        (generacion: Int, conteos: [String: Int])?
+    private var conteosModsCache:
+        (generacion: Int, conteos: [String: Int])?
+    // Ids «De la lista» por superficie
+    // (r184-07.3): la colección escaneaba
+    // los hasta 10 000 amiibo en cada
+    // render y tecla solo para marcar
+    // «tuyo» en las 120 filas pintadas.
+    // Mismo conjunto de ids válidos.
+    private var idsAmiiboDeListaCache:
+        (generacion: Int, ids: Set<String>)?
+    // Resumen de biblioteca por
+    // generación (r183-07.2, r183-07.10):
+    // amiibo encendido en algún sitio,
+    // listos, tiempo e informes se
+    // escaneaban (10 000) por render/
+    // tecla de amiibo/Ajustes. Solo
+    // cambian con la biblioteca, cuya
+    // generación ya sube en su didSet.
+    // Mismos valores.
+    private var resumenBibliotecaCache: (
+        generacion: Int, amiiboEncendido: Bool,
+        listos: Int, segundos: Int,
+        juegosConTiempo: Int, informes: Int,
+        indicesInformes: [Int],
+        hayConstruyendo: Bool)?
+    // Texto de búsqueda de «Mis informes»
+    // perezoso por generación (r184-07.1):
+    // el buscador unía nombre e informe
+    // de hasta 10 000 juegos (~2,6 MB)
+    // en cada tecla; no va en el resumen
+    // porque este se pide sin buscar.
+    // Mismo texto de conteo.
+    private var textoInformesCache:
+        (generacion: Int, texto: String)?
     /// Editor táctil, usuarios/Miis, amiibo, partidas, mods/trucos y Local.
-    @Published var superficie = EstadoSuperficie() { didSet { guardarEstado() } }
+    @Published var superficie = EstadoSuperficie() {
+        didSet {
+            generacionSuperficie += 1
+            guardarEstado()
+        }
+    }
     /// Fotos de usuario elegidas por el jugador, en el contenedor.
-    @Published var fotosUsuarios: [String: Data] = [:]
+    @Published var fotosUsuarios: [String: Data] = [:] {
+        didSet {
+            // Miniaturas por dueño fuera
+            // al sustituir fotos
+            // (r182-07.5).
+            AmiiboBase.invalidarMiniaturas(
+                duenoPrefijo: "foto-usuario")
+        }
+    }
     /// Foto de fondo del editor táctil, en el contenedor.
-    @Published var fotoFondoEditor: Data?
+    @Published var fotoFondoEditor: Data? {
+        didSet {
+            AmiiboBase.invalidarMiniaturas(
+                duenoPrefijo: "fondo-editor")
+        }
+    }
     @Published var clavesImportadas = false      // prod.keys propios
     @Published var firmwareImportado = false     // firmware propio
     @Published var escaneando = false
+    /// Operación de partidas en curso (r103, 06-1): la
+    /// pone Partidas al lanzar su trabajo en segundo
+    /// plano para que Usuarios se entere y no deje
+    /// borrar/crear usuarios a mitad; la guarda de
+    /// verdad sigue siendo
+    /// PartidasJuegoView.operacionEnCurso.
+    @Published var operacionPartidasEnCurso = false
     @Published var errorEscaneo: String?
     /// Aviso no fatal del escaneo (subcarpetas ilegibles): el escaneo
     /// vale, pero esos juegos no aparecen y se dice por qué.
@@ -343,7 +586,12 @@ final class Tienda: ObservableObject {
     @Published var idsHuerfanos: Set<String> = [] { didSet { guardarEstado() } }
     @Published var ultimoEscaneo: Date?
     /// Carátulas reales leídas de la carpeta, por title ID. Solo en memoria.
-    @Published var caratulas: [String: Data] = [:]
+    @Published var caratulas: [String: Data] = [:] {
+        didSet {
+            AmiiboBase.invalidarMiniaturas(
+                duenoPrefijo: "caratula")
+        }
+    }
     /// Carátulas elegidas a mano: ganan a las de la carpeta y sobreviven
     /// al reescaneo y al reinicio (archivos en el contenedor, no en el JSON).
     private var caratulasPropias: [String: Data] = [:]
@@ -370,7 +618,18 @@ final class Tienda: ObservableObject {
     }
 
     private static let claveConfiguracion = "peanuts.configuracionInicial.v1"
+    /// Tope de la configuración guardada (r219-07.1):
+    /// tres bookmarks de ≤1 MiB en base64 y tres nombres
+    /// acotados caben de sobra; sin tope, una preferencia
+    /// restaurada de decenas de MiB se escaneaba,
+    /// decodificaba y se copiaba a `.roto` en cada
+    /// arranque, como el estado ya evita con maxEstado.
+    private static let maxConfiguracion = 8 << 20
     private var cargando = true
+    /// Acceso de seguridad de la carpeta de juegos abierto
+    /// para jugar (r220 01-1): uno solo, ligado al bookmark
+    /// vigente, como accesoClaves en VentanaJuego.
+    private var accesoCarpetaJuegos: (marca: Data, url: URL)?
     private var tareaEscaneo: Task<Void, Never>?
     private var banderaEscaneo: BanderaCancelacionEscaneo?
     /// Generación del escaneo vivo: el cancelado no debe
@@ -379,6 +638,24 @@ final class Tienda: ObservableObject {
 
     init() {
         catalogoCompleto = Catalogo.cargar()
+        // Una vez (r183-07.6, arriba).
+        var hayNuevos = false
+        var hayCompanion = false
+        var versionNuevos = "0.2.3"
+        for juego in catalogoCompleto {
+            if juego.esNuevo, !hayNuevos {
+                hayNuevos = true
+                versionNuevos =
+                    juego.nuevoEn ?? "0.2.3"
+            }
+            if juego.companion {
+                hayCompanion = true
+            }
+            if hayNuevos, hayCompanion { break }
+        }
+        hayNuevosCatalogo = hayNuevos
+        hayCompanionCatalogo = hayCompanion
+        versionNuevosCatalogo = versionNuevos
         // Principal ausente o roto: manda el .bak, como
         // cargarEstado. Antes sin principal el .bak bueno
         // se ignoraba: principal roto cargaba el .bak y
@@ -386,35 +663,60 @@ final class Tienda: ObservableObject {
         // de cero perdiendo claves/firmware/carpeta (r74).
         let datosConfig = UserDefaults.standard
             .data(forKey: Self.claveConfiguracion)
+        var configuracionRecuperada = false
         if let datosConfig,
+           datosConfig.count <= Self.maxConfiguracion,
            !ValorJSON.anidamientoExcesivo(datosConfig),
            let guardada = try? JSONDecoder()
             .decode(ConfiguracionInicial.self, from: datosConfig) {
             configuracion = guardada
         } else if let copia = UserDefaults.standard
             .data(forKey: Self.claveConfiguracion + ".bak"),
+                  copia.count <= Self.maxConfiguracion,
                   !ValorJSON.anidamientoExcesivo(copia),
                   let guardada = try? JSONDecoder()
             .decode(ConfiguracionInicial.self, from: copia) {
             configuracion = guardada
+            configuracionRecuperada = true
             if let datosConfig {
-                UserDefaults.standard.set(
-                    datosConfig,
-                    forKey: Self.claveConfiguracion + ".roto")
+                // El enorme no se copia a `.roto`
+                // (r219-07.1): duplicarlo en
+                // preferencias era el daño.
+                if datosConfig.count
+                    <= Self.maxConfiguracion {
+                    UserDefaults.standard.set(
+                        datosConfig,
+                        forKey: Self.claveConfiguracion
+                            + ".roto")
+                }
                 UserDefaults.standard.removeObject(
                     forKey: Self.claveConfiguracion)
             }
         } else if let datosConfig {
             // JSON que no decodifica: se conserva como .roto en vez
             // de perderlo al guardar la configuración nueva.
-            UserDefaults.standard.set(
-                datosConfig,
-                forKey: Self.claveConfiguracion + ".roto")
+            configuracionRecuperada = true
+            if datosConfig.count
+                <= Self.maxConfiguracion {
+                UserDefaults.standard.set(
+                    datosConfig,
+                    forKey: Self.claveConfiguracion + ".roto")
+            }
             UserDefaults.standard.removeObject(
                 forKey: Self.claveConfiguracion)
         }
         clavesImportadas = configuracion.clavesImportadas
         firmwareImportado = configuracion.firmwareImportado
+        // Lo recuperado vuelve al principal ya (r218-07.1):
+        // sin esto cada arranque recuperaba del .bak (o del
+        // .roto sin principal) y el principal seguía ausente
+        // hasta el primer cambio del asistente; si el .bak
+        // se estropeaba entre tanto, lo recuperado se perdía
+        // pese a haberse leído bien en cada arranque. El
+        // .bak no se pisa: guardarConfiguracion solo lo
+        // copia de un principal que decodifica, y el roto ya
+        // se apartó arriba.
+        if configuracionRecuperada { guardarConfiguracion() }
         if let estado = Self.cargarEstado() {
             // Ids repetidos romperían la identidad de las
             // tarjetas y los ajustes por juego.
@@ -459,29 +761,83 @@ final class Tienda: ObservableObject {
             }
             ajustes = estado.ajustes
             superficie = estado.superficie
-            idsHuerfanos = Set(estado.huerfanos)
-                .intersection(Set(biblioteca.map(\.id)))
+            // Sin huérfanos no hay conjunto
+            // que montar (r186-07.8): el
+            // Set de los hasta 10 000 ids
+            // (con su map) se construía al
+            // arrancar también en el caso
+            // normal sin huérfanos. Mismo
+            // conjunto.
+            if estado.huerfanos.isEmpty {
+                idsHuerfanos = []
+            } else {
+                var idsBiblioteca: Set<String> = []
+                idsBiblioteca.reserveCapacity(
+                    biblioteca.count)
+                for juego in biblioteca {
+                    idsBiblioteca.insert(juego.id)
+                }
+                idsHuerfanos = Set(estado.huerfanos)
+                    .intersection(idsBiblioteca)
+            }
         }
         // SetupSteps.needed: con juegos ya listados el
         // asistente no vuelve y queda hecho, salvo reapertura
         // manual desde Ajustes (r77).
+        // En init el didSet no corre (r217-07.1): sin
+        // guardar a mano abajo, completada solo vivía en
+        // memoria y al quitar todos los juegos el
+        // asistente volvía como si nunca se hubiera hecho.
+        var completadaAutomatica = false
         if !configuracion.completada,
            !configuracion.reabiertaManual,
            !biblioteca.isEmpty {
             configuracion.completada = true
+            completadaAutomatica = true
         }
         caratulasPropias = Self.cargarCaratulasPropias()
         caratulas = caratulasPropias
+        // Fotos de ids remapeados al decodificar
+        // (r103, 06-9): renombrar el archivo al id
+        // nuevo antes de cargarlas; si no se puede,
+        // tieneFoto deja de fingirla y el huérfano se
+        // intenta borrar.
+        var huboRemapeoFoto = false
+        if !superficie.fotosRemapeadas.isEmpty {
+            huboRemapeoFoto = true
+            let remapeos = superficie.fotosRemapeadas
+            superficie.fotosRemapeadas = []
+            for remapeo in remapeos
+            where !Self.renombrarFotoUsuario(
+                de: remapeo.viejo, a: remapeo.nuevo) {
+                if let i = superficie.usuarios.firstIndex(
+                    where: { $0.id == remapeo.nuevo }) {
+                    superficie.usuarios[i].tieneFoto = false
+                }
+            }
+        }
         fotosUsuarios = Self.cargarFotosUsuarios()
         fotoFondoEditor = Self.cargarFotoFondoEditor()
         cargando = false
         Self.compartida = self
+        var idJugadorRegenerado = false
         if !LocalRed.idJugadorValido(superficie.local.idJugador) {
             // Tras cargando=false para que el ID generado se persista.
             // Era «PN-» + 8 hex: no es un PlayerId válido
             // (32 hex) y quedaba guardado como estado
             // falso hasta que Local lo regeneraba.
+            // En init el didSet de superficie tampoco
+            // corre (r217-07.1): se guarda a mano abajo.
             superficie.local.idJugador = LocalRed.idJugadorNuevo()
+            idJugadorRegenerado = true
+        }
+        if completadaAutomatica { guardarConfiguracion() }
+        // El id nuevo tiene que quedar guardado ya
+        // (06-9): si no, el próximo arranque remapea
+        // otra vez a otro UUID y la foto renombrada
+        // queda huérfana con el de esta vez.
+        if huboRemapeoFoto || idJugadorRegenerado {
+            guardarEstadoAhora()
         }
     }
 
@@ -508,6 +864,24 @@ final class Tienda: ObservableObject {
                 + "de nuevo y quítalo entonces."
             return
         }
+        // Con una operación de partidas de este juego en
+        // curso tampoco (r104, 06-3): quitarlo borraba
+        // sus registros de copias declarando que quedan
+        // sin registro en importadas/, pero al terminar
+        // la operación su previa automática o la
+        // importada en curso se registraba de nuevo para
+        // un juego que ya no está, y resucitaba en su
+        // lista si reaparecía en un escaneo.
+        if PartidasJuegoView.operacionEnCurso,
+           let enOperacion = PartidasJuegoView
+               .juegoOperacionEnCursoID,
+           plegadoAPFS(enOperacion) == plegadoAPFS(id) {
+            aviso = "Hay una operación con las partidas de "
+                + "ese juego en marcha: no se ha quitado "
+                + "nada. Espera a que termine y quítalo "
+                + "entonces."
+            return
+        }
         // Construyendo de verdad tampoco: el constructor
         // sincronizaría su estado sobre una entrada que ya
         // no está y el pack quedaría huérfano sin declarar.
@@ -520,11 +894,17 @@ final class Tienda: ObservableObject {
         // actual (sincronizar solo restaura el actual) y
         // quitarlos pasaba con su trabajo vivo en la cola.
         let constructor = ConstructorJuego.compartido
-        let nombreQuitar = biblioteca.first(where: { $0.id == id })?
+        // Por el índice validado, no dos
+        // escaneos (r185-07.6): first
+        // recorría la biblioteca (10 000)
+        // dos veces al quitar. El estado
+        // se relee tras la sonda, como
+        // antes. Mismo nombre y estado.
+        let nombreQuitar = juego(id: id)?
             .catalogo.nombre ?? id
         if constructor.motivoSiYaEnCola(titleID: id,
                                        nombre: nombreQuitar) != nil
-            || (biblioteca.first(where: { $0.id == id })?.estado
+            || (juego(id: id)?.estado
                     == .construyendo
                 && (constructor.enMarcha
                     || constructor.esperandoPermiso
@@ -538,27 +918,49 @@ final class Tienda: ObservableObject {
         // quitar registros: sin decirlo, el escenificado, el
         // kit y las copias quedaban huérfanos en silencio
         // (r25-datos) contra el «se quita con sus ajustes».
-        let copiasRegistradas = superficie.copiasPartida
-            .filter { $0.juegoID == id }.count
+        // Contadas sin copiar las que
+        // casan (r185-07.6): filter
+        // materializaba las copias de
+        // este juego solo para contarlas.
+        // Mismo número.
+        var copiasRegistradas = 0
+        for copia in superficie.copiasPartida
+        where copia.juegoID == id {
+            copiasRegistradas += 1
+        }
         // Solo el nombre que el feed/importar registra para
         // este juego («<id>-….pnk» o «<id>.pnk»): con
         // contains(id) un id corto o SINID declaraba el kit
         // de otro juego cuyo nombre lo contuviera.
+        // Buscado y sus formas una vez
+        // (r185-07.5): se subía el id a
+        // mayúsculas y se concatenaban
+        // «.PNK»/«-» por kit registrado
+        // (hasta 1 000) al quitar.
+        // Mismo veredicto.
+        let buscadoKit = mayusculasASCII(id)
+        let buscadoKitPnk = buscadoKit + ".PNK"
+        let buscadoKitPrefijo = buscadoKit + "-"
         let kitRegistrado = ajustes.kitsImportados.contains {
             let nombre = URL(fileURLWithPath: $0)
                 .lastPathComponent
             let nombreMayus = mayusculasASCII(nombre)
-            let buscado = mayusculasASCII(id)
             return nombreMayus.hasSuffix(".PNK")
-                && (nombreMayus == buscado + ".PNK"
-                    || nombreMayus.hasPrefix(buscado + "-"))
+                && (nombreMayus == buscadoKitPnk
+                    || nombreMayus.hasPrefix(buscadoKitPrefijo))
         }
         let idSeguro = PartidasJuegoView.componenteSeguro(id)
         // Otra entrada que solo difiere en mayúsculas
         // comparte carpeta derivada en APFS: borrarla
         // dejaba a la otra sin escenificado/kit instalado.
+        // Plegado del id una vez
+        // (r185-07.4): se replegaba (con
+        // su cerrojo y hash de caché) por
+        // juego de la biblioteca (10 000)
+        // al quitar. Mismo veredicto.
+        let idPlegado = plegadoAPFS(id)
         let comparteCarpeta = biblioteca.contains {
-            $0.id != id && plegadoAPFS($0.id) == plegadoAPFS(id)
+            $0.id != id && plegadoAPFS($0.id) == idPlegado
         }
         biblioteca.removeAll { $0.id == id }
         idsHuerfanos.remove(id)
@@ -646,6 +1048,31 @@ final class Tienda: ObservableObject {
                 ancestros: [carpeta ?? instalados, instalados,
                             soporte],
                 que: "su kit instalado en kits-instalados")
+            // r241 (05-10): el marcador/respaldo de una
+            // instalación cortada (FeedKits r239) no se
+            // retiraban con el kit: al abrir kits, la
+            // recuperación reponía el .bak-<id> como
+            // expansión de un juego ya quitado. Solo si
+            // la expansión se fue de verdad, sin compartir
+            // carpeta con otra entrada y sin enlaces en
+            // los ancestros ni en lo que se retira; el
+            // .pnk de kits/ queda, como abajo.
+            if idSeguro, !comparteCarpeta,
+               let carpeta,
+               !FileManager.default.fileExists(
+                   atPath: carpeta.path),
+               !PartidasJuegoView.esEnlace(instalados),
+               !PartidasJuegoView.esEnlace(soporte) {
+                for nombre in [".pendiente-\(id)",
+                               ".bak-\(id)"] {
+                    let sitio = instalados
+                        .appendingPathComponent(nombre)
+                    if !PartidasJuegoView.esEnlace(sitio) {
+                        try? FileManager.default
+                            .removeItem(at: sitio)
+                    }
+                }
+            }
         } else {
             quedan.append("su kit instalado en "
                           + "kits-instalados, si lo había (iOS "
@@ -684,10 +1111,7 @@ final class Tienda: ObservableObject {
         if caratulasPropias[id] != nil {
             caratulasPropias[id] = nil
             if let carpeta = Self.carpetaCaratulas {
-                let nombreSeguro = Data(id.utf8).base64EncodedString()
-                    .replacingOccurrences(of: "+", with: "-")
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: "=", with: "")
+                let nombreSeguro = Self.nombreBase64Seguro(id)
                 let archivo = carpeta.appendingPathComponent(
                     nombreSeguro + ".img")
                 if FileManager.default.fileExists(atPath: archivo.path),
@@ -721,19 +1145,270 @@ final class Tienda: ObservableObject {
         guardarEstadoAhora()
     }
 
+    /// Posición del juego por id, con el
+    /// índice cacheado y validado de arriba
+    /// (r181-07.1).
+    func indiceJuego(id: String) -> Int? {
+        if let i = indiceJuegoPorID[id],
+           biblioteca.indices.contains(i),
+           biblioteca[i].id == id {
+            return i
+        }
+        if generacionAusentes
+            != generacionBiblioteca {
+            ausentesIndice = []
+            generacionAusentes =
+                generacionBiblioteca
+        } else if ausentesIndice.contains(id) {
+            return nil
+        }
+        guard let i = biblioteca.firstIndex(
+            where: { $0.id == id }) else {
+            indiceJuegoPorID.removeValue(forKey: id)
+            if ausentesIndice.count >= 4096 {
+                ausentesIndice = []
+            }
+            ausentesIndice.insert(id)
+            return nil
+        }
+        indiceJuegoPorID[id] = i
+        return i
+    }
+
+    /// El juego por id, sin reescanear la
+    /// biblioteca en cada render (r181-07.1).
+    func juego(id: String) -> JuegoBiblioteca? {
+        indiceJuego(id: id).map { biblioteca[$0] }
+    }
+
+    /// Resumen de biblioteca cacheado
+    /// por generación (r183-07.2,
+    /// r183-07.10, arriba): una pasada
+    /// cuando la biblioteca cambia, no
+    /// por render/tecla. Mismos valores
+    /// que los escaneos de antes.
+    private func resumenBiblioteca() -> (
+        amiiboEncendido: Bool, listos: Int,
+        segundos: Int, juegosConTiempo: Int,
+        informes: Int, indicesInformes: [Int],
+        hayConstruyendo: Bool) {
+        if let cache = resumenBibliotecaCache,
+           cache.generacion
+               == generacionBiblioteca {
+            return (cache.amiiboEncendido,
+                    cache.listos, cache.segundos,
+                    cache.juegosConTiempo,
+                    cache.informes,
+                    cache.indicesInformes,
+                    cache.hayConstruyendo)
+        }
+        var amiiboEncendido = false
+        var listos = 0
+        var segundos = 0
+        var juegosConTiempo = 0
+        var informes = 0
+        // Índices de informes en la misma
+        // pasada (r184-07.2): «Mis informes»
+        // filtraba los índices de los
+        // hasta 10 000 juegos en cada
+        // render de su lista. Mismos
+        // índices y orden.
+        var indicesInformes: [Int] = []
+        var hayConstruyendo = false
+        for (indice, juego)
+            in biblioteca.enumerated() {
+            if juego.ajustes.amiiboEleccion
+                == true {
+                amiiboEncendido = true
+            }
+            if juego.estaListo { listos += 1 }
+            if juego.estado == .construyendo {
+                hayConstruyendo = true
+            }
+            segundos += juego.tiempoJugadoSegundos
+            if juego.tiempoJugadoSegundos > 0 {
+                juegosConTiempo += 1
+            }
+            if juego.ajustes
+                .informeFuncionamiento != nil {
+                informes += 1
+                indicesInformes.append(indice)
+            }
+        }
+        resumenBibliotecaCache = (
+            generacionBiblioteca, amiiboEncendido,
+            listos, segundos, juegosConTiempo,
+            informes, indicesInformes,
+            hayConstruyendo)
+        return (amiiboEncendido, listos, segundos,
+                juegosConTiempo, informes,
+                indicesInformes, hayConstruyendo)
+    }
+
+    /// ¿Algún juego con amiibo encendido
+    /// expresamente? (r183-07.2).
+    var hayAmiiboEncendidoEnJuegos: Bool {
+        resumenBiblioteca().amiiboEncendido
+    }
+
+    /// Listos, tiempo total e informes
+    /// de la biblioteca (r183-07.10).
+    var listosBiblioteca: Int {
+        resumenBiblioteca().listos
+    }
+    var segundosJugadosBiblioteca: Int {
+        resumenBiblioteca().segundos
+    }
+    var juegosConTiempoBiblioteca: Int {
+        resumenBiblioteca().juegosConTiempo
+    }
+    var informesBiblioteca: Int {
+        resumenBiblioteca().informes
+    }
+    /// Índices con informe (r184-07.2).
+    var indicesInformesBiblioteca: [Int] {
+        resumenBiblioteca().indicesInformes
+    }
+    /// ¿Alguno construyendo? (r185-07.1).
+    var hayConstruyendoBiblioteca: Bool {
+        resumenBiblioteca().hayConstruyendo
+    }
+
+    /// Listos, segundos y juegos con
+    /// tiempo en una sola lectura del
+    /// resumen (r186-07.2): la sección
+    /// Biblioteca de Ajustes lo pedía
+    /// tres veces y tiempoTotal dos, con
+    /// su tupla e índices, por render.
+    /// Mismos valores.
+    var resumenTiempoBiblioteca: (
+        listos: Int, segundos: Int,
+        juegosConTiempo: Int) {
+        let resumen = resumenBiblioteca()
+        return (resumen.listos, resumen.segundos,
+                resumen.juegosConTiempo)
+    }
+
+    /// Conteo y nombres/informes para el
+    /// buscador de Ajustes (r184-07.1),
+    /// cacheado por generación de
+    /// biblioteca y solo si se busca.
+    /// Mismo texto que se unía por tecla.
+    var textoInformesBusqueda: String {
+        if let cache = textoInformesCache,
+           cache.generacion
+               == generacionBiblioteca {
+            return cache.texto
+        }
+        var sufijo = ""
+        var cuantos = 0
+        for juego in biblioteca {
+            guard let informe = juego.ajustes
+                .informeFuncionamiento
+            else { continue }
+            if cuantos > 0 { sufijo += " " }
+            sufijo += juego.catalogo.nombre
+            sufijo += " "
+            sufijo += informe
+            cuantos += 1
+        }
+        let texto = "(\(cuantos)) " + sufijo
+        textoInformesCache = (
+            generacionBiblioteca, texto)
+        return texto
+    }
+
+    /// Ids válidos de amiibo «De la
+    /// lista» (r184-07.3), una vez por
+    /// superficie. Mismo «tuyo» por fila.
+    func idsAmiiboDeLista() -> Set<String> {
+        if let cache = idsAmiiboDeListaCache,
+           cache.generacion
+               == generacionSuperficie {
+            return cache.ids
+        }
+        var ids: Set<String> = []
+        for amiibo in superficie.amiibos
+        where amiibo.origen == "De la lista" {
+            if let id = amiibo.amiiboID,
+               AmiiboBase.esHex(id, 16) {
+                ids.insert(minusculasASCII(id))
+            }
+        }
+        idsAmiiboDeListaCache = (
+            generacionSuperficie, ids)
+        return ids
+    }
+
+    /// Asignaciones amiibo por id,
+    /// contadas una vez por superficie
+    /// (r183-07.3): la colección las
+    /// recontaba (hasta 10 000) en cada
+    /// render y tecla. Sin colección no
+    /// hay filas que contar y sin claves
+    /// de megas, como antes. Mismos
+    /// conteos por fila.
+    func conteosAmiibo() -> [String: Int] {
+        if let cache = conteosAmiiboCache,
+           cache.generacion
+               == generacionSuperficie {
+            return cache.conteos
+        }
+        var conteos: [String: Int] = [:]
+        if !superficie.amiibos.isEmpty {
+            conteos.reserveCapacity(
+                superficie.amiiboPorJuego.count)
+            for id in superficie
+                .amiiboPorJuego.values
+            where id.utf8.prefix(129).count
+                <= 128 {
+                conteos[id, default: 0] += 1
+            }
+        }
+        conteosAmiiboCache = (
+            generacionSuperficie, conteos)
+        return conteos
+    }
+
+    /// Mods añadidos por juego,
+    /// contados una vez por superficie
+    /// (r183-07.9): el subtítulo de
+    /// Mods reducía todos los mods en
+    /// cada render de la página.
+    /// Mismo conteo.
+    func cuentaMods(juegoID: String) -> Int {
+        if let cache = conteosModsCache,
+           cache.generacion
+               == generacionSuperficie {
+            return cache.conteos[juegoID] ?? 0
+        }
+        var conteos: [String: Int] = [:]
+        for mod in superficie.mods {
+            conteos[mod.juegoID, default: 0] += 1
+        }
+        conteosModsCache = (
+            generacionSuperficie, conteos)
+        return conteos[juegoID] ?? 0
+    }
+
     /// Enlace de escritura a los ajustes de un juego, persistido al cambiar.
     func ajustesDeJuego(id: String) -> Binding<AjustesJuego>? {
-        guard biblioteca.contains(where: { $0.id == id }) else { return nil }
-        // Por id en cada acceso: un reescaneo puede reordenar la biblioteca
-        // con la página del juego abierta, y un índice guardado apuntaría
-        // a otro juego.
+        guard indiceJuego(id: id) != nil else { return nil }
+        // Por id en cada acceso, con la posición
+        // validada (r181-07.1): un reescaneo
+        // puede reordenar la biblioteca con la
+        // página del juego abierta, y un índice
+        // sin validar apuntaría a otro juego.
         return Binding(
             get: { [weak self] in
-                self?.biblioteca.first { $0.id == id }?.ajustes ?? AjustesJuego()
+                guard let self,
+                      let i = self.indiceJuego(id: id)
+                else { return AjustesJuego() }
+                return self.biblioteca[i].ajustes
             },
             set: { [weak self] nuevo in
                 guard let self,
-                      let i = self.biblioteca.firstIndex(where: { $0.id == id })
+                      let i = self.indiceJuego(id: id)
                 else { return }
                 self.biblioteca[i].ajustes = nuevo
             })
@@ -839,10 +1514,65 @@ final class Tienda: ObservableObject {
     /// aviso tras un fallo nuevo.
     private var generacionGuardado = 0
 
+    // Hex por tabla (r187-07.9): String(format:)
+    // por byte de la huella en cada guardado y
+    // de la huella SINID en cada escaneo.
     private nonisolated static func huellaEstado(
         _ datos: Data) -> String {
-        SHA256.hash(data: datos)
-            .map { String(format: "%02x", $0) }.joined()
+        ModKits.hexMinusculas(SHA256.hash(data: datos))
+    }
+
+    /// r243 (01-2): huella del estado en disco por trozos,
+    /// sin cargarlo entero (hasta 64 MiB) solo para saber si
+    /// es la última escritura buena antes de copiarlo al
+    /// .bak; en juego se guarda cada 15 s y el pico era
+    /// datos nuevos + anteriores enteros a la vez. nil si no
+    /// es archivo regular, pasa del tope o no se puede leer.
+    private nonisolated static func huellaEstadoEnDisco(
+        _ url: URL, maximo: Int) -> String? {
+        guard (try? url.resourceValues(
+                  forKeys: [.isRegularFileKey]))?
+                  .isRegularFile == true,
+              let lector = try? FileHandle(
+                  forReadingFrom: url)
+        else { return nil }
+        defer { try? lector.close() }
+        var resumen = SHA256()
+        var total = 0
+        do {
+            while let trozo = try lector.read(
+                      upToCount: 1 << 20),
+                  !trozo.isEmpty {
+                total += trozo.count
+                guard total <= maximo else { return nil }
+                resumen.update(data: trozo)
+            }
+        } catch {
+            return nil
+        }
+        return ModKits.hexMinusculas(resumen.finalize())
+    }
+
+    /// Id en base64 seguro para nombre de archivo,
+    /// en una pasada (r187-07.8): tres
+    /// replacingOccurrences reescaneaban y
+    /// copiaban el codificado en los seis sitios
+    /// de carátulas/fotos. Mismo nombre.
+    private static func nombreBase64Seguro(
+        _ id: String) -> String {
+        let codificado = Data(id.utf8)
+            .base64EncodedString()
+        var salida: [UInt8] = []
+        salida.reserveCapacity(codificado.utf8.count)
+        for byte in codificado.utf8 {
+            switch byte {
+            case 43: salida.append(45)  // + -> -
+            case 47: salida.append(95)  // / -> _
+            case 61: break              // = fuera
+            default: salida.append(byte)
+            }
+        }
+        return String(decoding: salida, as: UTF8.self)
     }
 
     private func escribirEstado(sincrono: Bool = false) {
@@ -881,22 +1611,67 @@ final class Tienda: ObservableObject {
         // Copia .bak de lo anterior antes de escribir encima, solo
         // si lo anterior decodifica: un principal roto no debe pisar
         // el último .bak bueno.
-        if let anteriores = url.datosSiNoPasaDe(Self.maxEstado),
-           Self.huellaEstado(anteriores) == caja.huella
-            || (!ValorJSON.anidamientoExcesivo(anteriores)
-                && (try? JSONDecoder().decode(
-                    EstadoGuardado.self,
-                    from: anteriores)) != nil) {
-            let copia = url.appendingPathExtension("bak")
+        // r217 (01-4): la escritura del .bak iba con try? y el
+        // principal se pisaba igual dando el guardado por bueno:
+        // la red de rollback quedaba vieja o ausente sin aviso.
+        // Ahora se guarda igual (el principal manda) pero se
+        // avisa una vez y el siguiente guardado reintenta la
+        // copia desde el principal ya escrito.
+        var bakFallo = false
+        // r243 (01-2): si la huella en disco (por trozos) es
+        // la última escritura buena, el .bak se copia de
+        // archivo a archivo sin cargar los anteriores; solo
+        // si difiere se cargan para comprobar que decodifican,
+        // como antes.
+        let copia = url.appendingPathExtension("bak")
+        if let huella = caja.huella,
+           Self.huellaEstadoEnDisco(url, maximo: Self.maxEstado)
+               == huella {
+            let temporal = copia.appendingPathExtension("tmp")
+            do {
+                try? FileManager.default.removeItem(
+                    at: temporal)
+                try FileManager.default.copyItem(
+                    at: url, to: temporal)
+                if FileManager.default.fileExists(
+                       atPath: copia.path) {
+                    _ = try FileManager.default
+                        .replaceItemAt(
+                            copia, withItemAt: temporal)
+                } else {
+                    try FileManager.default.moveItem(
+                        at: temporal, to: copia)
+                }
+            } catch {
+                try? FileManager.default.removeItem(
+                    at: temporal)
+                bakFallo = true
+            }
+        } else if let anteriores =
+                      url.datosSiNoPasaDe(Self.maxEstado),
+                  !ValorJSON.anidamientoExcesivo(anteriores),
+                  (try? JSONDecoder().decode(
+                      EstadoGuardado.self,
+                      from: anteriores)) != nil {
             // Atómico sobre el .bak: borrarlo y copiar
             // después perdía la copia buena si la copia
             // fallaba a mitad.
-            try? anteriores.write(to: copia, options: .atomic)
+            do {
+                try anteriores.write(to: copia, options: .atomic)
+            } catch {
+                bakFallo = true
+            }
         }
         do {
             try datos.write(to: url, options: .atomic)
             caja.huella = Self.huellaEstado(datos)
-            return nil
+            return bakFallo
+                ? "Tus ajustes y tu biblioteca se guardaron, "
+                    + "pero no se pudo dejar la copia de "
+                    + "seguridad (.bak): si el archivo principal "
+                    + "se daña, puede perderse el estado. "
+                    + "Comprueba que queda espacio libre."
+                : nil
         } catch {
             // Sin esto la UI enseñaba ajustes «guardados» que
             // al reabrir no estaban (disco lleno, contenedor
@@ -950,6 +1725,7 @@ final class Tienda: ObservableObject {
             // bueno al primer cambio (r74).
             if let anterior = UserDefaults.standard
                 .data(forKey: Self.claveConfiguracion),
+               anterior.count <= Self.maxConfiguracion,
                !ValorJSON.anidamientoExcesivo(anterior),
                (try? JSONDecoder().decode(
                    ConfiguracionInicial.self,
@@ -968,7 +1744,11 @@ final class Tienda: ObservableObject {
     /// El juego arrancó de verdad: ultimoJugado = ahora y estado a
     /// disco ya (el proceso puede no volver a la biblioteca).
     func registrarArranque(juegoID: String) {
-        if let i = biblioteca.firstIndex(where: { $0.id == juegoID }) {
+        // Por el índice validado
+        // (r185-07.3), sin escanear la
+        // biblioteca (10 000) al arrancar
+        // cada juego. Mismo juego.
+        if let i = indiceJuego(id: juegoID) {
             biblioteca[i].ultimoJugado = Date()
         }
         guardarEstadoAhora()
@@ -982,9 +1762,20 @@ final class Tienda: ObservableObject {
     /// la biblioteca (el sondeo del constructor llama cada 500 ms).
     func sincronizarEstadoConstructor(titleID: String,
                                       estado: ConstructorJuego.Estado) {
-        guard let i = biblioteca.firstIndex(where: { $0.id == titleID })
+        // Por el índice validado
+        // (r185-07.2): el sondeo llama
+        // cada 500 ms y firstIndex
+        // escaneaba la biblioteca
+        // (10 000) en cada llamada.
+        // Mismo juego y mismo nil.
+        guard let i = indiceJuego(id: titleID)
         else { return }
-        let packListo = RutasJuego.packListo(titleID: titleID)
+        // packListo solo donde manda
+        // (r185-07.7): sondeaba dos
+        // archivos del pack cada 500 ms
+        // también en listo/en marcha/en
+        // cola, donde el veredicto no se
+        // leía. Mismo estado.
         let nuevo: EstadoJuego?
         switch estado {
         case .listo:
@@ -992,11 +1783,14 @@ final class Tienda: ObservableObject {
         case .enMarcha, .enCola, .esperandoPermisoKit:
             nuevo = .construyendo
         case .error:
-            nuevo = packListo ? .listo : .error
+            nuevo = RutasJuego.packListo(titleID: titleID)
+                ? .listo : .error
         case .cancelado:
-            nuevo = packListo ? .listo : .importado
+            nuevo = RutasJuego.packListo(titleID: titleID)
+                ? .listo : .importado
         case .sinTrabajo, .noEnlazado:
-            nuevo = packListo ? .listo : nil
+            nuevo = RutasJuego.packListo(titleID: titleID)
+                ? .listo : nil
         }
         if let nuevo, biblioteca[i].estado != nuevo {
             biblioteca[i].estado = nuevo
@@ -1022,6 +1816,7 @@ final class Tienda: ObservableObject {
               !PartidasJuegoView.esEnlace(visible)
         else { return true }
         let fm = FileManager.default
+        var completo = true
         func mover(_ origen: URL, _ destino: URL) {
             guard !PartidasJuegoView.esEnlace(origen),
                   !PartidasJuegoView.esEnlace(
@@ -1035,7 +1830,12 @@ final class Tienda: ObservableObject {
             try? fm.createDirectory(
                 at: destino.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
-            try? fm.moveItem(at: origen, to: destino)
+            // r230 (01-2): el traslado fallido se tragaba y
+            // completo solo miraba el listado truncado: la
+            // partida quedaba con el nombre viejo sin aviso.
+            if (try? fm.moveItem(at: origen, to: destino)) == nil {
+                completo = false
+            }
         }
         let saves = visible.appendingPathComponent(
             "saves", isDirectory: true)
@@ -1043,10 +1843,9 @@ final class Tienda: ObservableObject {
               saves.appendingPathComponent(titleID))
         mover(saves.appendingPathComponent(retirado + "_device"),
               saves.appendingPathComponent(titleID + "_device"))
-        var completo = true
         if let listado = hijosSuperficiales(
-            saves, maximo: 100_000) {
-            completo = !listado.truncado
+            saves, maximo: 100_000) { // r230 (01-2): sin listado, abajo
+            completo = completo && !listado.truncado
             let prefijo = retirado + "_user_"
             for hijo in listado.hijos {
                 let nombre = hijo.lastPathComponent
@@ -1071,6 +1870,8 @@ final class Tienda: ObservableObject {
                     titleID + "_user_" + resto.lowercased()
                         + marca))
             }
+        } else if fm.fileExists(atPath: saves.path) {
+            completo = false // r230 (01-2): saves/ existe pero no se pudo listar; sin saves/ no habia nada que mover
         }
         let importadas = visible.appendingPathComponent(
             "importadas", isDirectory: true)
@@ -1107,14 +1908,32 @@ final class Tienda: ObservableObject {
         // UTF-16 como el escaneo (r68): con «<» un
         // nombre fuera del BMP ganaba el presupuesto
         // a otro en U+E000–U+FFFF, al revés que allí.
-        for archivo in archivos.sorted(by: {
-            antesUTF16($0.lastPathComponent,
-                           $1.lastPathComponent)
-        }) where archivo.pathExtension == "img"
+        // Nombre una vez (r187-07.5):
+        // lastPathComponent se rehacía por
+        // comparación al ordenar hasta
+        // 10 000 carátulas/fotos al arrancar.
+        // El nombre ligado se usa
+        // (r189-07.5): se desechaba y
+        // pathExtension/deletingPathExtension
+        // repartían la ruta por archivo al
+        // arrancar (hasta 10 000 en
+        // carátulas y otros tantos en
+        // fotos). Con extensión «img» exacta
+        // el nombre acaba en «.img» y el
+        // codificado es sin esos cuatro
+        // caracteres, como
+        // deletingPathExtension. Mismo id.
+        for (archivo, nombreArchivo) in archivos
+            .map({ ($0, $0.lastPathComponent) })
+            .sorted(by: {
+                antesUTF16($0.1, $1.1)
+            }) where nombreArchivo.hasSuffix(".img")
+            && nombreArchivo != ".img"
             && !PartidasJuegoView.esEnlace(archivo) {
             guard total < 64 << 20, resultado.count < 10_000
             else { break }
-            let codificado = archivo.deletingPathExtension().lastPathComponent
+            let codificado = String(
+                nombreArchivo.dropLast(4))
             if let id = idDesdeNombreBase64(codificado),
                let datos = archivo.datosSiNoPasaDe(
                    min(5 * 1024 * 1024, (64 << 20) - total)) {
@@ -1139,10 +1958,7 @@ final class Tienda: ObservableObject {
         else { return false }
         // Nombre de archivo = id en base64 seguro para URL, reversible
         // también para juegos sin title ID (su id lleva el nombre).
-        let nombreSeguro = Data(id.utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        let nombreSeguro = Self.nombreBase64Seguro(id)
         let archivo = carpeta.appendingPathComponent(
             nombreSeguro + ".img")
         do {
@@ -1173,10 +1989,7 @@ final class Tienda: ObservableObject {
         guard let carpeta = Self.carpetaCaratulas,
               !PartidasJuegoView.esEnlace(carpeta)
         else { return false }
-        let nombreSeguro = Data(id.utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        let nombreSeguro = Self.nombreBase64Seguro(id)
         let archivo = carpeta.appendingPathComponent(
             nombreSeguro + ".img")
         guard borrarSoloArchivo(archivo) else { return false }
@@ -1203,32 +2016,55 @@ final class Tienda: ObservableObject {
         else { return [:] }
         var resultado: [String: Data] = [:]
         var total = 0
-        for archivo in archivos.sorted(by: {
-            antesUTF16($0.lastPathComponent,
-                           $1.lastPathComponent)
-        }) where archivo.pathExtension == "img"
+        // Claves ya cargadas en la forma nueva
+        // b64- (r223-07.3): si la vieja tal cual
+        // también está (estado restaurado), la
+        // que ganaba la decidía el orden de
+        // nombres —con un id en minúsculas que
+        // empieza por «a» la vieja iba después
+        // y resucitaba la foto anterior—.
+        // Manda la forma nueva, como al guardar.
+        var clavesB64: Set<String> = []
+        // Nombre una vez (r187-07.5):
+        // lastPathComponent se rehacía por
+        // comparación al ordenar hasta
+        // 10 000 carátulas/fotos al arrancar.
+        // El nombre ligado se usa
+        // (r189-07.5), como en carátulas.
+        for (archivo, nombreArchivo) in archivos
+            .map({ ($0, $0.lastPathComponent) })
+            .sorted(by: {
+                antesUTF16($0.1, $1.1)
+            }) where nombreArchivo.hasSuffix(".img")
+            && nombreArchivo != ".img"
             && !PartidasJuegoView.esEnlace(archivo) {
             guard total < 64 << 20, resultado.count < 10_000
             else { break }
             // Nombre nuevo: «b64-<id en base64 seguro>» (un id
             // con «../» no sale de la carpeta). El nombre viejo
             // tal cual se sigue leyendo como clave.
-            let nombre = archivo.deletingPathExtension()
-                .lastPathComponent
+            let nombre = String(nombreArchivo.dropLast(4))
             var clave = nombre
-            if nombre.hasPrefix("b64-") {
+            let esB64 = nombre.hasPrefix("b64-")
+            if esB64 {
                 // No canónico: no es la foto de nadie y
                 // no carga como clave falsa (r53).
                 guard let id = idDesdeNombreBase64(
                     String(nombre.dropFirst(4)))
                 else { continue }
                 clave = id
+            } else if clavesB64.contains(clave) {
+                continue   // la forma nueva ya mandó
             }
             if clave != "fondo-editor",
                let datos = archivo.datosSiNoPasaDe(
                    min(5 * 1024 * 1024, (64 << 20) - total)) {
-                resultado[clave] = datos
+                // Al pisar la vieja, su tamaño sale
+                // del presupuesto (r223-07.3).
                 total += datos.count
+                    - (resultado[clave]?.count ?? 0)
+                resultado[clave] = datos
+                if esB64 { clavesB64.insert(clave) }
             }
         }
         return resultado
@@ -1239,12 +2075,63 @@ final class Tienda: ObservableObject {
     /// y un id guardado con «../» escribía fuera de la carpeta.
     private static func archivoFoto(id: String) -> URL? {
         guard let carpeta = carpetaFotos else { return nil }
-        let nombreSeguro = "b64-" + Data(id.utf8)
-            .base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        let nombreSeguro = "b64-" + Self.nombreBase64Seguro(id)
         return carpeta.appendingPathComponent(nombreSeguro + ".img")
+    }
+
+    /// Renombra la foto de un id remapeado (06-9):
+    /// el nombre nuevo (b64-) o el viejo tal cual, al
+    /// b64- del id nuevo, sin pisar una que ya esté
+    /// ahí ni seguir enlaces. Sin foto que renombrar
+    /// también es verdad: no había nada que perder.
+    /// Falso solo si la foto existe y no se pudo
+    /// mover; entonces se intenta borrar el huérfano
+    /// para que no quede para siempre.
+    private static func renombrarFotoUsuario(
+        de viejo: String, a nuevo: String) -> Bool {
+        guard let carpeta = carpetaFotos,
+              !PartidasJuegoView.esEnlace(carpeta),
+              let destino = archivoFoto(id: nuevo)
+        else { return false }
+        var origenes: [URL] = []
+        if let archivo = archivoFoto(id: viejo) {
+            origenes.append(archivo)
+        }
+        if rutaRelativaSegura(viejo + ".img") == viejo + ".img" {
+            origenes.append(
+                carpeta.appendingPathComponent(viejo + ".img"))
+        }
+        let fm = FileManager.default
+        let presentes = origenes.filter {
+            fm.fileExists(atPath: $0.path)
+                || PartidasJuegoView.esEnlace($0)
+        }
+        guard !presentes.isEmpty else { return true }
+        guard !fm.fileExists(atPath: destino.path),
+              !PartidasJuegoView.esEnlace(destino)
+        else {
+            // Ya hay foto con el id nuevo: la vieja es
+            // el huérfano y se intenta quitar.
+            return presentes.allSatisfy { borrarSoloArchivo($0) }
+        }
+        for origen in presentes {
+            guard !PartidasJuegoView.esEnlace(origen),
+                  (try? origen.resourceValues(
+                      forKeys: [.isRegularFileKey]))?
+                      .isRegularFile == true,
+                  (try? fm.moveItem(at: origen, to: destino)) != nil
+            else {
+                _ = presentes.allSatisfy { borrarSoloArchivo($0) }
+                return false
+            }
+            // La otra forma, si también estaba, es el
+            // mismo huérfano: fuera.
+            for resto in presentes where resto.path != origen.path {
+                _ = borrarSoloArchivo(resto)
+            }
+            return true
+        }
+        return true
     }
 
     /// Guarda y verifica byte a byte; false = no quedó en
@@ -1265,24 +2152,27 @@ final class Tienda: ObservableObject {
         guard !PartidasJuegoView.esEnlace(
             archivo.deletingLastPathComponent())
         else { return false }
-        // La foto vieja con el nombre tal cual se quita
-        // antes y verificando: con try? tras escribir, si
-        // quedaba en disco al reabrir competía con la
-        // nueva en cargarFotosUsuarios y podía resucitar
-        // la anterior según el orden de nombres.
-        if let carpeta = Self.carpetaFotos,
-           rutaRelativaSegura(id + ".img") == id + ".img" {
-            let vieja = carpeta.appendingPathComponent(id + ".img")
-            if FileManager.default.fileExists(atPath: vieja.path),
-               !borrarSoloArchivo(vieja) {
-                return false
-            }
-        }
         do {
             try datos.write(to: archivo, options: .atomic)
         } catch { return false }
         guard archivo.datosSiNoPasaDe(datos.count) == datos
         else { return false }
+        // La foto vieja con el nombre tal cual se quita
+        // tras escribir y verificar la nueva
+        // (r242-07.1): antes se borraba primero y, si la
+        // escritura nueva fallaba (disco lleno), el aviso
+        // decía que nada había cambiado pero la foto
+        // anterior —solo en la forma vieja— ya no estaba
+        // al reabrir. Si quitarla ahora falla, la forma
+        // b64- manda en cargarFotosUsuarios y
+        // borrarFotoUsuario retira las dos.
+        if let carpeta = Self.carpetaFotos,
+           rutaRelativaSegura(id + ".img") == id + ".img" {
+            let vieja = carpeta.appendingPathComponent(id + ".img")
+            if vieja.path != archivo.path {
+                _ = borrarSoloArchivo(vieja)
+            }
+        }
         fotosUsuarios[id] = datos
         return true
     }
@@ -1359,21 +2249,72 @@ final class Tienda: ObservableObject {
     func bookmark(de url: URL) -> Data? {
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-        return try? url.bookmarkData(options: .minimalBookmark,
-                                     includingResourceValuesForKeys: nil,
-                                     relativeTo: nil)
+        // Acotado al crear (r242-07.2), como al
+        // decodificar: un bookmark de más de 1 MiB se
+        // guardaba, la sesión daba la elección por
+        // hecha y al reabrir bookmarkAcotado lo
+        // descartaba en silencio con su nombre. Nil
+        // aquí sale por el aviso de «no dejó
+        // recordarlo» de quien elige, o conserva el
+        // anterior al refrescar uno caducado.
+        return bookmarkAcotado(
+            try? url.bookmarkData(options: .minimalBookmark,
+                                  includingResourceValuesForKeys: nil,
+                                  relativeTo: nil))
     }
 
     /// Carpeta de juegos con el acceso de seguridad abierto, para
     /// lanzar: el host lee el .nup construido durante todo el proceso
     /// (un juego por proceso), así que el acceso no se cierra.
     func urlCarpetaJuegosParaJugar() -> URL? {
-        guard let marca = configuracion.bookmarkCarpetaJuegos,
-              let (carpeta, caducado) = resolver(marca) else { return nil }
+        guard let marca = configuracion.bookmarkCarpetaJuegos
+        else { return nil }
+        // r220 (01-1): cada llamada abría un acceso de
+        // seguridad nuevo y nadie lo cerraba: un arranque
+        // fallido y reintentado (o cambiar de carpeta)
+        // sumaba un scope abierto por intento para todo el
+        // proceso. El vigente se reusa si sigue siendo
+        // carpeta; el anterior se cierra al sustituirlo,
+        // como accesoClaves (r205 01-8).
+        func esCarpeta(_ url: URL) -> Bool {
+            var esCarpeta: ObjCBool = false
+            return FileManager.default.fileExists(
+                    atPath: url.path, isDirectory: &esCarpeta)
+                && esCarpeta.boolValue
+        }
+        if let accesoCarpetaJuegos,
+           accesoCarpetaJuegos.marca == marca {
+            if esCarpeta(accesoCarpetaJuegos.url) {
+                return accesoCarpetaJuegos.url
+            }
+            accesoCarpetaJuegos.url
+                .stopAccessingSecurityScopedResource()
+            self.accesoCarpetaJuegos = nil
+        }
+        guard let (carpeta, caducado) = resolver(marca)
+        else { return nil }
+        // r195 (01-6): el resultado de abrir el acceso se
+        // ignoraba (gemelo de resolverClaves, r194 (01-10)):
+        // sin acceso el host leía la carpeta como ausente
+        // durante todo el proceso. Abrir antes de refrescar
+        // el bookmark caducado y de comprobar la carpeta.
+        guard carpeta.startAccessingSecurityScopedResource()
+        else { return nil }
+        guard esCarpeta(carpeta) else {
+            carpeta.stopAccessingSecurityScopedResource()
+            return nil
+        }
+        var marcaVigente = marca
         if caducado, let nueva = bookmark(de: carpeta) {
             configuracion.bookmarkCarpetaJuegos = nueva
+            marcaVigente = nueva
         }
-        _ = carpeta.startAccessingSecurityScopedResource()
+        // El nuevo ya está abierto; cerrar el de la carpeta
+        // anterior deja uno solo (r220 01-1).
+        if let anterior = accesoCarpetaJuegos {
+            anterior.url.stopAccessingSecurityScopedResource()
+        }
+        accesoCarpetaJuegos = (marcaVigente, carpeta)
         return carpeta
     }
 
@@ -1392,7 +2333,7 @@ final class Tienda: ObservableObject {
 
     func confirmarAccesoArchivos() {
         configuracion.accesoConfirmado = true
-        avanzarPaso()
+        avanzarPaso(desde: 1)
     }
 
     func registrarClaves(_ url: URL) {
@@ -1409,7 +2350,7 @@ final class Tienda: ObservableObject {
         configuracion.bookmarkClaves = marca
         configuracion.nombreClaves = textoSeguroAcotado(
             url.lastPathComponent, maximo: 512)
-        avanzarPaso()
+        avanzarPaso(desde: 2)
     }
 
     func registrarFirmware(_ url: URL) {
@@ -1424,10 +2365,24 @@ final class Tienda: ObservableObject {
         configuracion.bookmarkFirmware = marca
         configuracion.nombreFirmware = textoSeguroAcotado(
             url.lastPathComponent, maximo: 512)
-        avanzarPaso()
+        avanzarPaso(desde: 4)
     }
 
     func registrarCarpetaJuegos(_ url: URL) {
+        // r196 (01-8): un archivo elegido como carpeta de
+        // juegos se guardaba igual y el asistente terminaba
+        // con carpetaElegida: el escaneo y el arranque
+        // fallaban despues sin decir la causa.
+        let accediendo = url.startAccessingSecurityScopedResource()
+        var esCarpeta: ObjCBool = false
+        let carpetaOK = FileManager.default.fileExists(
+            atPath: url.path, isDirectory: &esCarpeta)
+            && esCarpeta.boolValue
+        if accediendo { url.stopAccessingSecurityScopedResource() }
+        guard carpetaOK else {
+            aviso = "Eso no es una carpeta. Elige la carpeta de tus juegos."
+            return
+        }
         guard let marca = bookmark(de: url) else {
             aviso = "iOS no dejó recordar esa carpeta. Elígela de nuevo."
             return
@@ -1435,18 +2390,31 @@ final class Tienda: ObservableObject {
         configuracion.bookmarkCarpetaJuegos = marca
         configuracion.nombreCarpetaJuegos = textoSeguroAcotado(
             url.lastPathComponent, maximo: 512)
-        // Del paso 4 se sigue al 5 (buscar kits), como el original;
-        // desde Ajustes/Importar solo se guarda y se escanea.
-        if !configuracion.completada && configuracion.pasoActual == 4 {
-            avanzarPaso()
-        }
+        // Del paso 3 (carpeta de juegos) se sigue al 4
+        // (firmware), en el orden del original; desde
+        // Ajustes/Importar solo se guarda y se escanea.
+        avanzarPaso(desde: 3)
         escanear()
     }
 
     /// «Más tarde» del original: solo claves y firmware se pueden
     /// dejar; harán falta antes de la primera construcción. El acceso
     /// y la carpeta de juegos no se saltan.
-    func avanzarPaso() {
+    // r234 (01-1): avanzar/retroceder sin paso de origen
+    // no era idempotente: un doble tap en «Continuar»/
+    // «Más tarde» (o una doble entrega del selector)
+    // saltaba una pantalla, y en el paso 4 el segundo
+    // tap completaba el asistente sin pasar por el 5
+    // ni guardar su respuesta; un doble «Atrás»
+    // retrocedía dos pasos. Cada botón/selector declara
+    // el paso que enseñaba y solo se mueve si sigue
+    // siendo el paso mostrado (el mismo recorte 1...5
+    // que pinta la vista), y nunca ya completado:
+    // desde Ajustes/Importar solo se guarda.
+    func avanzarPaso(desde paso: Int) {
+        guard !configuracion.completada,
+              min(max(configuracion.pasoActual, 1), 5) == paso
+        else { return }
         if configuracion.pasoActual >= 5 {
             completarConfiguracion()
         } else {
@@ -1454,18 +2422,40 @@ final class Tienda: ObservableObject {
         }
     }
 
-    func retrocederPaso() {
+    func retrocederPaso(desde paso: Int) {
+        guard !configuracion.completada,
+              min(max(configuracion.pasoActual, 1), 5) == paso
+        else { return }
         configuracion.pasoActual = max(1, configuracion.pasoActual - 1)
     }
 
     func completarConfiguracion() {
         // Sin carpeta de juegos el setup no termina (canFinish).
         guard configuracion.carpetaElegida else {
-            configuracion.pasoActual = 4
+            configuracion.pasoActual = 3
             return
         }
         configuracion.completada = true
         configuracion.reabiertaManual = false
+    }
+
+    private static func contieneASCII(
+        _ bytes: [UInt8], _ aguja: String) -> Bool {
+        let buscada = [UInt8](aguja.utf8)
+        // r233 (01-1): aguja vacia: el rango 0...bytes.count
+        // leia buscada[0] (y bytes[count]) y atrapaba; como
+        // String.contains(""), la aguja vacia esta contenida.
+        if buscada.isEmpty { return true }
+        guard bytes.count >= buscada.count
+        else { return false }
+        for i in 0...(bytes.count - buscada.count)
+        where bytes[i] == buscada[0] {
+            if bytes[i..<(i + buscada.count)]
+                .elementsEqual(buscada) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Un prod.keys de verdad: líneas «clave = hex» con las claves
@@ -1479,6 +2469,40 @@ final class Tienda: ObservableObject {
         guard let datos = url.datosSiNoPasaDe(1 << 20),
               let texto = String(data: datos, encoding: .utf8)
         else { return false }
+        // ASCII en bytes (r187-07.6):
+        // lowercased() copiaba el archivo
+        // entero (hasta 1 MiB) y tres
+        // contains lo reescaneaban; las
+        // agujas son ASCII y en un texto
+        // ASCII bajar es A-Z. Con no ASCII
+        // manda el lowercased de siempre.
+        // Una pasada (r189-07.6):
+        // allSatisfy recorría el archivo
+        // entero (hasta 1 MiB) y el map lo
+        // recorría otra vez bajándolo. Con
+        // un byte no ASCII se descarta lo
+        // bajado y manda el lowercased de
+        // siempre. Mismo veredicto.
+        var bajos: [UInt8] = []
+        bajos.reserveCapacity(texto.utf8.count)
+        var esASCII = true
+        for byte in texto.utf8 {
+            if byte >= 128 {
+                esASCII = false
+                break
+            }
+            bajos.append(
+                (65...90).contains(byte)
+                    ? byte + 32 : byte)
+        }
+        if esASCII {
+            return Self.contieneASCII(
+                    bajos, "master_key")
+                || Self.contieneASCII(
+                    bajos, "titlekek")
+                || Self.contieneASCII(
+                    bajos, "key_area_key")
+        }
         let minusculas = texto.lowercased()
         return minusculas.contains("master_key")
             || minusculas.contains("titlekek")
@@ -1488,13 +2512,37 @@ final class Tienda: ObservableObject {
     /// Firmware: un .zip, o una carpeta con archivos .nca dentro.
     /// Leer sus fuentes de verdad es del importador, con las claves.
     private static func esFirmware(_ url: URL) -> Bool {
-        if url.pathExtension.lowercased() == "zip" { return true }
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
+        // r195 (01-8): bastaba la extensión: una carpeta
+        // «firmware.zip» o un archivo vacío pasaban por
+        // firmware y el asistente lo daba por elegido. Un
+        // .zip de verdad es archivo regular y empieza por
+        // la cabecera local PK\x03\x04 de su primera entrada.
+        if url.pathExtension.lowercased() == "zip" {
+            guard (try? url.resourceValues(
+                    forKeys: [.isRegularFileKey]))?
+                    .isRegularFile == true,
+                  let fh = try? FileHandle(forReadingFrom: url)
+            else { return false }
+            defer { try? fh.close() }
+            let cabecera = (try? fh.read(upToCount: 4)) ?? nil
+            return cabecera == Data([0x50, 0x4B, 0x03, 0x04])
+        }
         guard let contenido = hijosSuperficiales(
             url, maximo: 4096)?.hijos else { return false }
-        return contenido.contains {
-            $0.lastPathComponent.lowercased().hasSuffix(".nca")
+        // r196 (01-9): bastaba el nombre: una carpeta, un
+        // enlace o un .nca vacio dentro pasaba por firmware
+        // elegido, como el .zip carpeta de r195 (01-8).
+        return contenido.contains { hijo in
+            guard hijo.lastPathComponent.lowercased()
+                    .hasSuffix(".nca"),
+                  !PartidasJuegoView.esEnlace(hijo)
+            else { return false }
+            let valores = try? hijo.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey])
+            return valores?.isRegularFile == true
+                && (valores?.fileSize ?? 0) > 0
         }
     }
 
@@ -1510,6 +2558,18 @@ final class Tienda: ObservableObject {
         // motivo en pantalla (r97). Buscar kits no
         // bloquea: deja instantánea guardada (r95).
         let trabajoKits = TrabajoKitsUI.compartido
+        // La importación manual también
+        // (r241-08.3): su aviso de fin vive
+        // en la vista que la lanzó y cambiar
+        // la raíz lo perdía, como el sí.
+        guard !ImportarView.hayImportacionKitEnCurso
+        else {
+            aviso = "Se está importando un kit a mano. "
+                + "Espera a que termine antes de abrir "
+                + "la configuración inicial, o su aviso "
+                + "de fin se perdería."
+            return
+        }
         guard trabajoKits.instalando == nil,
               !trabajoKits.esperandoSi else {
             aviso = "Un kit se está descargando o espera "
@@ -1518,9 +2578,15 @@ final class Tienda: ObservableObject {
                 + "se perdería."
             return
         }
-        configuracion.completada = false
+        // Orden seguro (r217-07.4): cada cambio se
+        // persiste al momento (didSet), y completada
+        // primero dejaba un intermedio guardado sin
+        // reabiertaManual —sin botón Cerrar— si la app
+        // moría entre cambios. Así el intermedio sigue
+        // en la app y la reapertura aún no ha pasado.
         configuracion.reabiertaManual = true
         configuracion.pasoActual = 1
+        configuracion.completada = false
     }
 
     // MARK: Escaneo de la carpeta de juegos
@@ -1630,10 +2696,33 @@ final class Tienda: ObservableObject {
             errorEscaneo = resultado.errorRaiz
             return
         }
-        let anteriores = Dictionary(biblioteca.map { ($0.id, $0) },
-                                    uniquingKeysWith: { primero, _ in primero })
-        let catalogoPorID = Dictionary(catalogoCompleto.map { ($0.titleID, $0) },
-                                       uniquingKeysWith: { primero, _ in primero })
+        // Sin array de tuplas (r188-07.7):
+        // Dictionary(map) materializaba las
+        // parejas copiando cada juego (hasta
+        // 10 000) y cada entrada del catálogo
+        // antes de hashearlas. El primero gana,
+        // como uniquingKeysWith.
+        var anteriores: [String: JuegoBiblioteca] = [:]
+        anteriores.reserveCapacity(biblioteca.count)
+        for juego in biblioteca
+        where anteriores[juego.id] == nil {
+            anteriores[juego.id] = juego
+        }
+        var catalogoPorID: [String: JuegoCatalogo] = [:]
+        catalogoPorID.reserveCapacity(
+            catalogoCompleto.count)
+        for entrada in catalogoCompleto
+        where catalogoPorID[entrada.titleID] == nil {
+            catalogoPorID[entrada.titleID] = entrada
+        }
+        // Candidatas SINID una vez (r188-07.2):
+        // cada detectado sin ID recorría los
+        // valores de anteriores entero (hasta
+        // 10 000) filtrando por prefijo, por
+        // copia sin ID y escaneo. Mismo orden
+        // de diccionario y mismo desempate.
+        let candidatasSinID = anteriores.values
+            .filter { $0.id.hasPrefix("SINID-") }
         var nuevasCaratulas: [String: Data] = [:]
         var nueva: [JuegoBiblioteca] = []
         var indiceNueva: [String: Int] = [:]
@@ -1668,44 +2757,92 @@ final class Tienda: ObservableObject {
                 return perfil.versionConPerfil(version)
             }
             func partesVersion(_ version: String?) -> [Int] {
-                (version ?? "").split(separator: ".")
-                    .map { Int($0) ?? 0 }
+                // r192 (01-6): un componente enorme (la regex
+                // de Escaneo acepta [0-9]+ sin cota) caía a 0
+                // y la actualización más nueva ordenaba como
+                // la más vieja. Solo-dígitos satura a Int.max;
+                // lo demás sigue cayendo a 0 como antes.
+                var partes = (version ?? "")
+                    .split(separator: ".")
+                    .map { parte in
+                        if let n = Int(parte) { return n }
+                        return !parte.isEmpty
+                            && parte.allSatisfy({ $0.isASCII
+                                && $0.isNumber }) ? Int.max : 0
+                    }
+                // Ceros finales fuera (r235-07.2):
+                // [2] y [2, 0] son la misma
+                // versión, pero el lexicográfico
+                // ponía la larga primero y nunca
+                // llegaba al desempate por ruta
+                // que manda cuando el número del
+                // perfil empata. Sin ellos, el
+                // empate cae a la ruta.
+                while partes.last == 0 {
+                    partes.removeLast()
+                }
+                return partes
             }
-            return archivos.sorted { a, b in
-                if rango(a.tipo) != rango(b.tipo) {
-                    return rango(a.tipo) < rango(b.tipo)
+            // Claves una vez (r187-07.1): el
+            // comparador rehacía rango, probada
+            // (con versionNormal por versión del
+            // perfil), numeroDeVersion y el
+            // split de partesVersion en cada
+            // comparación, por juego y escaneo.
+            // Mismo orden y empates (sorted es
+            // estable y las claves son las que
+            // el comparador calculaba).
+            let claves = archivos.map { archivo in
+                let numero = archivo.tipo
+                    == .actualizacion
+                    ? perfil?.numeroDeVersion(
+                        archivo.versionDetectada)
+                    : nil
+                return (archivo: archivo,
+                        rango: rango(archivo.tipo),
+                        probada: archivo.tipo == .base
+                            || archivo.tipo == .carpeta
+                            ? probada(archivo) : false,
+                        numero: numero,
+                        partes: archivo.tipo
+                            == .actualizacion
+                            && numero == nil
+                            ? partesVersion(
+                                archivo.versionDetectada)
+                            : [])
+            }
+            return claves.sorted { a, b in
+                if a.rango != b.rango {
+                    return a.rango < b.rango
                 }
-                if a.tipo == .base || a.tipo == .carpeta,
-                   probada(a) != probada(b) {
-                    return probada(a)
+                if a.archivo.tipo == .base
+                    || a.archivo.tipo == .carpeta,
+                   a.probada != b.probada {
+                    return a.probada
                 }
-                if a.tipo == .actualizacion {
+                if a.archivo.tipo == .actualizacion {
                     // Por número de build del perfil si
                     // lo nombra: [v65536] quedaba por
                     // encima de [v2.0.0] (327680) y se
                     // construía la vieja (r71). La que el
                     // perfil conoce manda sobre la que no.
-                    let na = perfil?.numeroDeVersion(
-                        a.versionDetectada)
-                    let nb = perfil?.numeroDeVersion(
-                        b.versionDetectada)
-                    if na != nb {
-                        return (na ?? -1) > (nb ?? -1)
+                    if a.numero != b.numero {
+                        return (a.numero ?? -1)
+                            > (b.numero ?? -1)
                     }
-                    if na == nil {
-                        let va = partesVersion(a.versionDetectada)
-                        let vb = partesVersion(b.versionDetectada)
-                        if va != vb {
-                            return va.lexicographicallyPrecedes(vb)
-                                == false
-                        }
+                    if a.numero == nil,
+                       a.partes != b.partes {
+                        return a.partes
+                            .lexicographicallyPrecedes(
+                                b.partes) == false
                     }
                 }
                 // UTF-16 como el escaneo: el «<» de Swift
                 // reordenaba un nombre fuera del BMP tras
                 // uno en U+E000–U+FFFF (r58).
-                return antesUTF16(a.rutaRelativa, b.rutaRelativa)
-            }
+                return antesUTF16(a.archivo.rutaRelativa,
+                                  b.archivo.rutaRelativa)
+            }.map { $0.archivo }
         }
 
         for detectado in resultado.detectados {
@@ -1740,37 +2877,44 @@ final class Tienda: ObservableObject {
                 // es la misma copia: conserva su id.
                 let rutasDetectado = Set(
                     detectado.archivos.map(\.rutaRelativa))
-                let mismaCopia = anteriores.values
-                    .filter {
-                        $0.id.hasPrefix("SINID-")
-                            && !idsSinIDUsados.contains($0.id)
-                            && $0.archivos.contains(where: {
-                                rutasDetectado.contains(
-                                    $0.rutaRelativa)
-                            })
+                // Mejor en una pasada (r187-07.2):
+                // el comparador refiltraba los
+                // archivos de cada candidata en
+                // cada comparación. Gana la de más
+                // rutas comunes y, en empate, la
+                // primera por antesUTF16, como el
+                // sorted estable de antes.
+                var mismaCopia: JuegoBiblioteca?
+                var mejorCuenta = 0
+                for candidata in candidatasSinID
+                where !idsSinIDUsados
+                        .contains(candidata.id) {
+                    var cuenta = 0
+                    for archivo in candidata.archivos
+                    where rutasDetectado.contains(
+                        archivo.rutaRelativa) {
+                        cuenta += 1
                     }
-                    .sorted {
-                        let a = $0.archivos.filter {
-                            rutasDetectado.contains(
-                                $0.rutaRelativa)
-                        }.count
-                        let b = $1.archivos.filter {
-                            rutasDetectado.contains(
-                                $0.rutaRelativa)
-                        }.count
-                        return a != b ? a > b : antesUTF16($0.id, $1.id)
+                    if cuenta > mejorCuenta
+                        || (cuenta == mejorCuenta
+                            && cuenta > 0
+                            && mismaCopia != nil
+                            && antesUTF16(
+                                candidata.id,
+                                mismaCopia!.id)) {
+                        mismaCopia = candidata
+                        mejorCuenta = cuenta
                     }
-                    .first
+                }
                 if let mismaCopia {
                     titleID = mismaCopia.id
                 } else if idsSinIDUsados.contains(titleID) {
                     let ruta = detectado.archivos.first?
                         .rutaRelativa ?? detectado.nombreVisible
-                    let huella = SHA256.hash(
-                        data: Data(ruta.utf8))
-                        .prefix(6)
-                        .map { String(format: "%02x", $0) }
-                        .joined()
+                    let huella = ModKits.hexMinusculas(
+                        SHA256.hash(
+                            data: Data(ruta.utf8))
+                            .prefix(6))
                     titleID += "-\(huella)"
                     var extra = 2
                     while idsSinIDUsados.contains(titleID) {
@@ -1813,17 +2957,48 @@ final class Tienda: ObservableObject {
             // dos bases manda la de versión con perfil.
             func versionDe(_ archivos: [ArchivoJuego])
                 -> String? {
-                for tipo in [TipoArchivoJuego.base, .carpeta,
-                             .actualizacion, .construido] {
-                    if let version = archivos.first(where: {
-                        $0.tipo == tipo
-                            && $0.versionDetectada != nil
-                    })?.versionDetectada {
+                // Una pasada (r187-07.7): cuatro
+                // first(where:) y un compactMap
+                // reescaneaban los archivos por
+                // juego y escaneo. Primera de cada
+                // tipo en el mismo orden de
+                // prioridad y, si no, la primera
+                // cualquiera, como antes.
+                var primera: String?
+                var carpeta: String?
+                var actualizacion: String?
+                var construido: String?
+                for archivo in archivos {
+                    guard let version =
+                        archivo.versionDetectada
+                    else { continue }
+                    if primera == nil { primera = version }
+                    switch archivo.tipo {
+                    case .base:
+                        // La primera base manda sobre
+                        // todo lo demás (r188-07.6):
+                        // seguir recorriendo hasta
+                        // 4 096 archivos por juego no
+                        // cambiaba la versión.
                         return version
+                    case .carpeta:
+                        if carpeta == nil {
+                            carpeta = version
+                        }
+                    case .actualizacion:
+                        if actualizacion == nil {
+                            actualizacion = version
+                        }
+                    case .construido:
+                        if construido == nil {
+                            construido = version
+                        }
+                    case .dlc, .desconocido:
+                        break
                     }
                 }
-                return archivos.compactMap(
-                    \.versionDetectada).first
+                return carpeta ?? actualizacion
+                    ?? construido ?? primera
             }
             juego.versionDetectada = versionDe(juego.archivos)
             // Estado veraz: listo si el pack construido está en
@@ -1981,9 +3156,8 @@ final class Tienda: ObservableObject {
                 superficie.usuarioPorJuego[retirado] = nil
                 if !Self.moverPartidasRetirado(
                     de: retirado, a: detectado.titleID) {
-                    avisoEscaneo = "Había demasiadas carpetas "
-                        + "en saves/ para mover todas las "
-                        + "partidas de «\(retirado)» a su title "
+                    avisoEscaneo = "No se pudieron mover todas "
+                        + "las partidas de «\(retirado)» a su title "
                         + "ID; alguna puede seguir en Archivos "
                         + "› Peanuts › saves con el nombre viejo."
                 }
@@ -2007,14 +3181,7 @@ final class Tienda: ObservableObject {
                     caratulasPropias[retirado] = nil
                     if let carpeta = Self.carpetaCaratulas,
                        !PartidasJuegoView.esEnlace(carpeta) {
-                        let nombreSeguro = Data(retirado.utf8)
-                            .base64EncodedString()
-                            .replacingOccurrences(of: "+",
-                                                  with: "-")
-                            .replacingOccurrences(of: "/",
-                                                  with: "_")
-                            .replacingOccurrences(of: "=",
-                                                  with: "")
+                        let nombreSeguro = Self.nombreBase64Seguro(retirado)
                         borrarSoloArchivo(
                             carpeta.appendingPathComponent(
                                 nombreSeguro + ".img"))
@@ -2026,14 +3193,7 @@ final class Tienda: ObservableObject {
                     caratulasPropias[retirado] = nil
                     if let carpeta = Self.carpetaCaratulas,
                        !PartidasJuegoView.esEnlace(carpeta) {
-                        let nombreSeguro = Data(retirado.utf8)
-                            .base64EncodedString()
-                            .replacingOccurrences(of: "+",
-                                                  with: "-")
-                            .replacingOccurrences(of: "/",
-                                                  with: "_")
-                            .replacingOccurrences(of: "=",
-                                                  with: "")
+                        let nombreSeguro = Self.nombreBase64Seguro(retirado)
                         borrarSoloArchivo(
                             carpeta.appendingPathComponent(
                                 nombreSeguro + ".img"))
@@ -2054,8 +3214,22 @@ final class Tienda: ObservableObject {
             // solo si el destino nunca los tocó.
             func fundirRetiradas(en destino: inout JuegoBiblioteca) {
                 for retirada in retiradasEntradas {
-                    destino.tiempoJugadoSegundos +=
-                        retirada.tiempoJugadoSegundos
+                    // Tope de 100 años también al
+                    // fundir (r238-07.8), como en el
+                    // decode y al guardar la sesión:
+                    // la suma sin acotar pasaba el
+                    // tope en memoria y se enseñaba
+                    // tal cual hasta el próximo
+                    // decode. Sumandos acotados a
+                    // 0–tope: ni negativo ni desborde
+                    // aunque un valor en memoria ya
+                    // viniera fuera.
+                    destino.tiempoJugadoSegundos = min(
+                        3_155_760_000,
+                        min(3_155_760_000, max(
+                            0, destino.tiempoJugadoSegundos))
+                        + min(3_155_760_000, max(
+                            0, retirada.tiempoJugadoSegundos)))
                     if retirada.ultimaSesionSegundos > 0,
                        destino.ultimaSesionSegundos == 0 {
                         destino.ultimaSesionSegundos =
@@ -2188,12 +3362,21 @@ final class Tienda: ObservableObject {
         // si su pack sigue en Documents, quedan listas para jugar.
         // Quedan ocultas tras su interruptor (los «hidden» del
         // original) y solo desaparecen si el jugador las quita a mano.
-        let detectadas = Set(nueva.map(\.id))
-        idsHuerfanos = Set(biblioteca.map(\.id))
-            .subtracting(detectadas).subtracting(idsRetirados04)
+        var detectadas = Set(nueva.map(\.id))
+        // Huérfanos en la misma pasada
+        // (r186-07.9): Set(biblioteca.map)
+        // y dos subtracting montaban tres
+        // conjuntos de hasta 10 000 por
+        // escaneo para lo que el bucle de
+        // abajo ya juzga juego a juego.
+        // Mismo conjunto y mismas
+        // huérfanas en orden.
+        var huerfanosAhora: Set<String> = []
         for anterior in biblioteca
         where !detectadas.contains(anterior.id)
             && !idsRetirados04.contains(anterior.id) {
+            huerfanosAhora.insert(anterior.id)
+            detectadas.insert(anterior.id)
             var huerfana = anterior
             if RutasJuego.packListo(titleID: huerfana.id) {
                 huerfana.estado = .listo
@@ -2203,18 +3386,37 @@ final class Tienda: ObservableObject {
                 nuevasCaratulas[huerfana.id] = datos
             }
         }
+        idsHuerfanos = huerfanosAhora
         // Solo ids que siguen en la biblioteca: una
         // carátula propia de un id retirado no resucita.
-        let idsNueva = Set(nueva.map(\.id))
+        // Detectadas más huérfanas en el mismo
+        // conjunto (r188-07.10): union copiaba
+        // hasta 10 000 ids por escaneo para
+        // añadir las huérfanas que el bucle de
+        // arriba ya insertaba una a una.
+        let idsNueva = detectadas
         for (id, datos) in caratulasPropias
         where idsNueva.contains(id) {
             nuevasCaratulas[id] = datos
         }
         caratulas = nuevasCaratulas
-        biblioteca = nueva.sorted {
-            antesNombreJava($0.catalogo.nombre,
-                            $1.catalogo.nombre)
-        }
+        // Clave una vez por juego (r188-07.1):
+        // antesNombreJava transformaba unidad
+        // a unidad (con cerrojo en las no
+        // ASCII) en cada comparación al
+        // ordenar hasta 10 000 juegos por
+        // escaneo; la clave de Vistas da el
+        // mismo orden y empates (sorted es
+        // estable).
+        biblioteca = nueva
+            .map { (clave: claveNombreJava(
+                        $0.catalogo.nombre),
+                    juego: $0) }
+            .sorted {
+                $0.clave.lexicographicallyPrecedes(
+                    $1.clave)
+            }
+            .map { $0.juego }
         // Si el constructor tiene un trabajo en curso o recién
         // terminado, su estado manda sobre lo que el escaneo dedujo.
         let constructor = ConstructorJuego.compartido
@@ -2299,11 +3501,35 @@ final class Tienda: ObservableObject {
 
         /// Title ID 04… de 16 hex en el nombre, sin pegarse a más hex.
         func titleID04(en nombre: String) -> String? {
-            let patron = "(?<![0-9A-Fa-f])04[0-9A-Fa-f]{14}(?![0-9A-Fa-f])"
-            guard let rango = nombre.range(of: patron,
-                                           options: .regularExpression)
-            else { return nil }
-            return String(nombre[rango]).uppercased()
+            // Sin regex (r187-07.3): el patrón
+            // se compilaba por entrada de la
+            // revisión (hasta 200 000). Mismo
+            // primer «04» + 14 hex sin hex
+            // pegado a ningún lado; un byte no
+            // ASCII nunca es hex, como el
+            // carácter que lo lleva.
+            let bytes = [UInt8](nombre.utf8)
+            guard bytes.count >= 16 else { return nil }
+            func esHex(_ byte: UInt8) -> Bool {
+                (48...57).contains(byte)
+                    || (65...70).contains(byte)
+                    || (97...102).contains(byte)
+            }
+            for i in 0...(bytes.count - 16)
+            where bytes[i] == 48 && bytes[i + 1] == 52 {
+                if i > 0, esHex(bytes[i - 1]) { continue }
+                if i + 16 < bytes.count,
+                   esHex(bytes[i + 16]) { continue }
+                if bytes[(i + 2)..<(i + 16)]
+                    .allSatisfy(esHex) {
+                    return String(decoding: bytes[
+                        i..<(i + 16)].map {
+                            (97...102).contains($0)
+                                ? $0 - 32 : $0
+                        }, as: UTF8.self)
+                }
+            }
+            return nil
         }
 
         func esCarpetaDeJuego(_ url: URL) -> Bool {
@@ -2319,6 +3545,61 @@ final class Tienda: ObservableObject {
                 }
             }
             return false
+        }
+
+        // Marcador de parte en una pasada
+        // (r188-07.5): uppercased() copiaba el
+        // nombre entero y cinco contains lo
+        // reescaneaban por archivo de la
+        // revisión (hasta 200 000 entradas).
+        // En ASCII, plegar a-z y buscar los
+        // cinco marcadores dice lo mismo, con
+        // actualización mandando sobre DLC
+        // esté donde esté; con no ASCII manda
+        // el uppercased() de siempre.
+        func tipoMarcador(_ nombre: String)
+            -> TipoArchivoJuego {
+            let bytes = [UInt8](nombre.utf8)
+            if bytes.contains(where: { $0 >= 128 }) {
+                let mayusculas = nombre.uppercased()
+                return mayusculas.contains("[UPD]")
+                    || mayusculas.contains("(UPD)")
+                    || mayusculas.contains("[UPDATE]")
+                    ? .actualizacion
+                    : mayusculas.contains("[DLC]")
+                        || mayusculas.contains("(DLC)")
+                        ? .dlc : .base
+            }
+            func casa(_ inicio: Int,
+                      _ marcador: [UInt8]) -> Bool {
+                guard inicio + marcador.count
+                    <= bytes.count else { return false }
+                for k in marcador.indices {
+                    var byte = bytes[inicio + k]
+                    if (97...122).contains(byte) {
+                        byte -= 32
+                    }
+                    if byte != marcador[k] {
+                        return false
+                    }
+                }
+                return true
+            }
+            var esDLC = false
+            for i in bytes.indices
+            where bytes[i] == 91 || bytes[i] == 40 {
+                if casa(i, [91, 85, 80, 68, 93])
+                    || casa(i, [40, 85, 80, 68, 41])
+                    || casa(i, [91, 85, 80, 68, 65,
+                                84, 69, 93]) {
+                    return .actualizacion
+                }
+                if casa(i, [91, 68, 76, 67, 93])
+                    || casa(i, [40, 68, 76, 67, 41]) {
+                    esDLC = true
+                }
+            }
+            return esDLC ? .dlc : .base
         }
 
         func recorrer(_ directorio: URL, profundidad: Int,
@@ -2342,12 +3623,21 @@ final class Tienda: ObservableObject {
             entradasVisitadas += entradas.count
             guard !listado.truncado,
                   entradasVisitadas <= 200_000 else { return }
-            for entrada in entradas.sorted(
-                by: { antesUTF16($0.lastPathComponent,
-                           $1.lastPathComponent) }) {
+            // Nombre una vez (r187-07.4):
+            // lastPathComponent por comparación
+            // al ordenar cada carpeta de la
+            // revisión (hasta 200 000 entradas).
+            // Y el nombre ligado se usa
+            // (r188-07.4): se desechaba y
+            // lastPathComponent se rehacía por
+            // entrada tras ordenar.
+            for (entrada, nombre) in entradas
+                .map({ ($0, $0.lastPathComponent) })
+                .sorted(by: {
+                    antesUTF16($0.1, $1.1)
+                }) {
                 let esCarpeta = (try? entrada.resourceValues(
                     forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-                let nombre = entrada.lastPathComponent
                 if esCarpeta {
                     let id = titleID04(en: nombre) ?? titleIDPadre
                     if let id, esCarpetaDeJuego(entrada) {
@@ -2368,29 +3658,51 @@ final class Tienda: ObservableObject {
                     }
                     continue
                 }
-                let ext = entrada.pathExtension.lowercased()
+                // Extensión desde el nombre ya
+                // ligado (r189-07.4):
+                // pathExtension repartía la ruta
+                // y lowercased() copiaba la
+                // extensión por entrada de la
+                // revisión (hasta 200 000), y el
+                // nombre sin extensión y el
+                // formato se rehacían con
+                // deletingPathExtension y
+                // uppercased() por juego. La
+                // extensión que casa es una de
+                // cinco ASCII de tres letras:
+                // ningún carácter no ASCII baja
+                // a n/s/p/x/c/z/u (solo K baja a
+                // k e İ a i+marca), así que
+                // bajar en ASCII tras el último
+                // punto —que no abra el nombre,
+                // como pathExtension— da el
+                // mismo veredicto, el mismo
+                // nombre sin los últimos cuatro
+                // caracteres y el mismo formato.
+                let ext: String
+                if let punto = nombre.lastIndex(of: "."),
+                   punto > nombre.startIndex {
+                    ext = minusculasASCII(
+                        String(nombre[nombre.index(
+                            after: punto)...]))
+                } else {
+                    ext = ""
+                }
                 guard extensionesJuego.contains(ext),
                       let id = titleID04(en: nombre) ?? titleIDPadre
                 else { continue }
                 // Mismo marcador de parte que el escaneo
                 // principal: un [UPD]/[DLC] con el ID 04…
                 // del base no es otro base.
-                let mayusculas = nombre.uppercased()
                 let tipo: TipoArchivoJuego = ext == "nup"
                     ? .construido
-                    : mayusculas.contains("[UPD]")
-                        || mayusculas.contains("(UPD)")
-                        || mayusculas.contains("[UPDATE]")
-                        ? .actualizacion
-                        : mayusculas.contains("[DLC]")
-                            || mayusculas.contains("(DLC)")
-                            ? .dlc : .base
+                    : tipoMarcador(nombre)
                 registrar(
                     titleID: id,
-                    nombre: entrada.deletingPathExtension().lastPathComponent,
+                    nombre: String(nombre.dropLast(4)),
                     archivo: ArchivoJuego(
                         nombre: nombre, rutaRelativa: relativa(entrada),
-                        formato: ext.uppercased(),
+                        formato: mayusculasASCII(ext),
                         tipo: tipo,
                         versionDetectada:
                             EscaneoBiblioteca.version(en: nombre)),

@@ -11,5 +11,8 @@ static inline void plat_thread_name_ascii(char out[16], const char *name) {
         if (*p >= 0x20 && *p <= 0x7e) out[n++] = (char)*p;
         else if (!n || out[n - 1] != '_') out[n++] = '_';
     out[n] = 0;
-    if (!n) memcpy(out, "guest", sizeof "guest");
+    /* r141 (04-7): un nombre de solo espacios quedaba como comm en
+     * blanco, no "guest" como el vacio. */
+    int blank = 1; for (int i = 0; i < n; i++) if (out[i] != ' ') blank = 0;
+    if (blank) memcpy(out, "guest", sizeof "guest");
 }

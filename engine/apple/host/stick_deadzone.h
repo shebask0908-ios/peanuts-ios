@@ -13,17 +13,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dm_input.h"
+#if defined(__unix__) || defined(__APPLE__)
+size_t strnlen(const char *, size_t);   /* r194 (04-5): idem map_limit */
+#endif
 
 #define STICK_DEADZONE_MAX 50
 #define STICK_DEADZONE_GC_DEFAULT 0.10f   // matches Nintendo's Pro Controller deadzone (S2_DEAD_SHARE in switch2_proto.h)
 
 // Parsed override percent: 0..STICK_DEADZONE_MAX when explicitly set, or -1 to keep the backend's default.
 static inline int stick_deadzone_percent(const char *text) {
-    if (!text || !*text || !strcmp(text, "default")) return -1;
-    if (text[0] < '0' || text[0] > '9' || (text[0] == '0' && text[1])) return -1;   // r77
+    /* r140 (01-3): recorte de env.txt como el resto de
+     * lectores; " 10"/"10 "/" default " caian al defecto
+     * del backend con [RED] en pads_start. */
+    if (!text || strnlen(text, 65) > 64) return -1;   /* r196 (04-2): el recorte de cabeza escaneaba un env enorme de espacios antes del strnlen de r194 */
+    while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') text++;   /* r192 (04-5): CRLF de cabeza no se recortaba (la cola si) y el override caia al defecto */
+    size_t n = strnlen(text, 65);   /* r194 (04-5): strlen/strtol escaneaban un env enorme entero por un porcentaje de 2 digitos */
+    if (n > 64) return -1;
+    while (n && (text[n - 1] == ' ' || text[n - 1] == '\t'
+                 || text[n - 1] == '\r' || text[n - 1] == '\n')) n--;
+    if (!n || (n == 7 && !strncmp(text, "default", 7))) return -1;
+    if (text[0] == '+') { text++; n--; }   /* r228 (04-1): "+10" caia al defecto del backend; los demas lectores numericos aceptan el signo (aniso r191, uecvar r227) */
+    if (!n || text[0] < '0' || text[0] > '9' || (text[0] == '0' && n > 1)) return -1;   // r77
     char *end;
     long v = strtol(text, &end, 10);
-    return end != text && !*end && v >= 0 && v <= STICK_DEADZONE_MAX ? (int)v : -1;
+    return end == text + n && v >= 0 && v <= STICK_DEADZONE_MAX ? (int)v : -1;
 }
 
 // Thread-safe cached environment lookup per stick (0 left, 1 right): 0 uncached, 1 default (-1), 2..52 explicit 0..50.

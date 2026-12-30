@@ -1,5 +1,14 @@
 // DMROMFS1's index loader, shared by the host mount and iOS startup. Startup must validate the same index before replacing a working folder.
 #pragma once
+/* r190 (04-6): autosuficiente con -std=c11 estricto (pread/O_CLOEXEC/
+ * strnlen/strtok_r no se declaran sin feature macros; el build real ya
+ * las define, esto solo cubre inclusion standalone/primera). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
@@ -19,7 +28,7 @@ typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names; voi
 static void romfs_image_close(romfs_img *m) {
     // a shared image (engine/peanuts/peanuts_nsp.c) manages its own refcount and frees itself via aux_free(m) when fd == -2
     if (m && m->fd == -2 && m->aux_free) { m->aux_free(m); return; }
-    if (m) { close(m->fd); free(m->e); if (m->aux_free) m->aux_free(m->aux); free(m); }
+    if (m) { if (m->fd >= 0) close(m->fd); free(m->e); if (m->aux_free) m->aux_free(m->aux); free(m); }   /* r114: close(-1/-2) */
 }
 static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
     if ((size && !buf) || off < 0 || (uint64_t)off > (uint64_t)INT64_MAX - size) { errno = EINVAL; return 0; }
@@ -35,9 +44,15 @@ static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
 // NULL for an incomplete or invalid image (errno EINVAL), an I/O error, or allocation failure. The caller owns the descriptor and index on success.
 static romfs_img *romfs_image_open(const char *path) {
     if (!path) { errno = EINVAL; return NULL; }
-    int fd = open(path, O_RDONLY); struct stat st; uint8_t h[32]; romfs_img *m = NULL; uint64_t ioff, isz, n;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); struct stat st;   /* r114: el fd se heredaba a procesos hijos; r173 (04-1): un FIFO plantado colgaba el open antes del fstat que lo rechaza */ uint8_t h[32]; romfs_img *m = NULL; uint64_t ioff, isz, n;
     if (fd < 0) return NULL;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !romfs_image_read(fd, h, sizeof h, 0)) goto bad;
+    if (fstat(fd, &st)) goto bad;
+    /* r141 (04-6): un directorio (o fifo/dispositivo) salia con el
+     * errno rancio del llamante, no EINVAL como promete la cabecera;
+     * el llamante distinguia "no es imagen" de un error de E/S por
+     * un errno ajeno. */
+    if (!S_ISREG(st.st_mode)) { errno = EINVAL; goto bad; }
+    if (!romfs_image_read(fd, h, sizeof h, 0)) goto bad;
     errno = EINVAL;
     if (memcmp(h, "DMROMFS1", 8) || st.st_size < (off_t)sizeof h) goto bad;
     memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8); memcpy(&n, h + 24, 8);

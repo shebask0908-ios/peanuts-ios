@@ -18,14 +18,19 @@ void dm_host_shutdown(const char *why) {
      * (it ends in _exit, with the 1.5 s fallback armed below), so a
      * later caller parks instead of returning. A re-entrant call from
      * inside the shutdown steps parks too and the fallback still exits. */
-    if (atomic_exchange(&once, 1)) { for (;;) pause(); }
+    if (atomic_exchange(&once, 1)) { LOG("[RED] graceful exit already under way: this caller (%s) parks until it exits", why ? why : "(unnamed)"); for (;;) pause(); }   /* r188 (04-7): el segundo llamante aparcaba en silencio */
+    /* r181 (04-2): plat_after_ns es void y no puede anunciar un
+     * fallo al armar; en Apple (plat_apple.c) es dispatch_after_f
+     * sobre la cola global, sin retorno de error: armar no falla
+     * alli. Otra plat que pudiera fallar necesitaria firma con
+     * estado (parcial). */
+    plat_after_ns(1500000000ull, shutdown_late, NULL);   /* r116 (04-5): fallback armado lo primero; tras el flush/log, un flush colgado dejaba la salida sin fallback */
     uint64_t t0 = now_ns(); diag_flush_repeats(1); LOG("received %s: graceful exit", why ? why : "(unnamed)");   // #976, the game log's pending repeat count first (trylock)
-    plat_after_ns(1500000000ull, shutdown_late, NULL);
     hlecount_flush();                               // DM_HLECOUNT: _exit does not run atexit, write a copy here
     dm_rec_finish();                                // DM_REC: the held state and the buffered steps (hle_hid.c)
-    dm_cheats_exit();                               // a clean exit: no safe mode for the cheats at the next launch (atexit does not run either)
-    dm_audio_suspend(1);
+    dm_audio_suspend_for(1, 1);   /* r205 (04-3): salida, motivo propio */
     dm_gfx_suspend(1);
+    dm_cheats_exit();                               /* r116 (04-5): salida limpia solo tras suspender audio/gfx; si el fallback corta en el drenado, el siguiente arranque entra en safe mode */
     uint64_t t1 = now_ns(); LOG("graceful exit done (%.3f s)", (t1 >= t0 ? t1 - t0 : 0) / 1e9);
     _exit(0);
 }

@@ -120,6 +120,15 @@ static int es_directorio(const char *ruta) {
     return !vacio(ruta) && stat(ruta, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/* r200 (01-7): el pack propio enlazado se rechaza en Swift
+ * (packSinEnlaces) pero el hermano se descubria con stat, que
+ * sigue enlaces: una carpeta packs/<titleID> enlazada a otra
+ * parte emitia su fila DM_PROGRAMS como libreria hermana. */
+static int es_enlace(const char *ruta) {
+    struct stat st;
+    return !vacio(ruta) && lstat(ruta, &st) == 0 && S_ISLNK(st.st_mode);
+}
+
 static int es_archivo_no_vacio(const char *ruta) {
     struct stat st;
     return !vacio(ruta) && stat(ruta, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
@@ -132,8 +141,13 @@ static int es_archivo_no_vacio(const char *ruta) {
  * die() dentro de la precarga. */
 static int pack_tiene_main(const pn_arranque_params_t *p) {
     char ruta[1024];
+    /* r201 (01-5): es_archivo_no_vacio sigue enlaces (stat): un
+     * main.patched.bin enlazado fuera del pack contaba como main
+     * del pack, contra archivoEnPack/packSinEnlaces de Swift,
+     * que rechazan todo enlace dentro del pack. */
     if (snprintf(ruta, sizeof ruta, "%s/main.patched.bin", p->directorio_pack)
-            < (int)sizeof ruta && es_archivo_no_vacio(ruta))
+            < (int)sizeof ruta && !es_enlace(ruta) &&
+        es_archivo_no_vacio(ruta))
         return 1;
     /* Un pack.tsv por sí solo no contiene código. Si solo hay main
      * en una variante, tiene que ser la elegida por el launcher. */
@@ -145,6 +159,12 @@ static int pack_tiene_main(const pn_arranque_params_t *p) {
         l += strspn(l, " \t\r");
         if (!strncmp(l, prefijo, strlen(prefijo))) {
             v = l + strlen(prefijo);
+            /* r200 (01-4): env_view del loader recorta
+             * tambien la cabeza del valor; sin esto un
+             * «DM_PATCH_VARIANT= 60» con main solo en la
+             * variante se rechazaba como pack danado
+             * aunque el loader la habria cargado. */
+            while (v < fin && strchr(" \t\r", *v)) v++;
             largo = (size_t)(fin - v);
             while (largo && strchr(" \t\r", v[largo - 1])) largo--;
         }
@@ -152,9 +172,15 @@ static int pack_tiene_main(const pn_arranque_params_t *p) {
     }
     if (!v || !largo || largo > 64 || memchr(v, '/', largo) || memchr(v, '.', largo))
         return 0;
+    /* r201 (01-5): la carpeta de la variante y su main, igual. */
+    char carpeta[1024];
+    if (snprintf(carpeta, sizeof carpeta, "%s/%.*s",
+                 p->directorio_pack, (int)largo, v) >= (int)sizeof carpeta ||
+        es_enlace(carpeta))
+        return 0;
     return snprintf(ruta, sizeof ruta, "%s/%.*s/main.patched.bin",
                     p->directorio_pack, (int)largo, v) < (int)sizeof ruta &&
-           es_archivo_no_vacio(ruta);
+           !es_enlace(ruta) && es_archivo_no_vacio(ruta);
 }
 
 /* Rutas que solo pone el launcher: el env.txt del jugador no las pisa
@@ -184,24 +210,41 @@ static int clave_online(const char *clave) {
            strncmp(clave, "PN_NEXTENDO_", 12) == 0;
 }
 
-/* El registro local tampoco necesita nombres ni IDs de cuenta. */
+/* El registro local tampoco necesita nombres ni IDs de cuenta.
+ * r200 (01-2): DM_COOP_JOIN/DM_COOP_RELAY (IP de union y relay),
+ * DM_LAN_PEERS (IP de los peers) y DM_SW2_HOST (MAC Bluetooth del
+ * anfitrion) se registraban en claro; la redaccion de la hoja de
+ * compartir (PuenteMotor) ya los ocultaba, el archivo no. */
 static void registrar_env(const char *clave, const char *valor) {
     if (clave_online(clave) || !strcmp(clave, "DM_USERS") ||
         !strcmp(clave, "DM_UID") || !strcmp(clave, "DM_USER") ||
-        !strcmp(clave, "DM_COOP_ROOM"))
+        !strcmp(clave, "DM_COOP_ROOM") ||
+        !strcmp(clave, "DM_COOP_JOIN") ||
+        !strcmp(clave, "DM_COOP_RELAY") ||
+        !strcmp(clave, "DM_LAN_PEERS") ||
+        /* r202 (01-1): DM_COOP=join:<IP> se registraba en
+         * claro en el archivo; la hoja de compartir ya lo
+         * ocultaba (PuenteMotor), el log no. */
+        !strcmp(clave, "DM_COOP") ||
+        !strcmp(clave, "DM_SW2_HOST"))
         fprintf(stderr, "[arranque] env %s=(oculto)\n", clave);
     else
         fprintf(stderr, "[arranque] env %s=%s\n", clave, valor);
 }
 
-static void fijar_env(const char *clave, const char *valor) {
-    if (vacio(valor)) return;
+/* r204 (01-9): devolvia void y preparar seguia aunque una ruta
+ * del launcher no entrara en el entorno: la precarga moria despues
+ * (die() sin DM_PROFILE_PATH/DM_ROMFS) en vez de rechazarse aqui
+ * en espanol, que es para lo que valida preparar_interno. */
+static int fijar_env(const char *clave, const char *valor) {
+    if (vacio(valor)) return 1;
     if (setenv(clave, valor, 1) != 0) {
         fprintf(stderr, "[arranque] aviso: no se pudo fijar %s (%s)\n",
                 clave, strerror(errno));
-        return;
+        return 0;
     }
     registrar_env(clave, valor);
+    return 1;
 }
 
 /* Rutas DM_* del launcher: si esta preparación no trae valor, se
@@ -209,9 +252,9 @@ static void fijar_env(const char *clave, const char *valor) {
  * reintento sin claves/mapa heredaba las rutas del juego anterior
  * (environ residual declarado en la pasada 73). HOME/TMPDIR no van
  * por aquí: sin valor manda el del contenedor. */
-static void fijar_env_launcher(const char *clave, const char *valor) {
-    if (vacio(valor)) { unsetenv(clave); return; }
-    fijar_env(clave, valor);
+static int fijar_env_launcher(const char *clave, const char *valor) {
+    if (vacio(valor)) return unsetenv(clave) == 0;
+    return fijar_env(clave, valor);
 }
 
 /* DM_PROFILE_PROGRAMS: el consumidor del original es el preparing
@@ -228,7 +271,13 @@ static void fijar_env_launcher(const char *clave, const char *valor) {
  * de 64, sin magic V3). Inválido o ilegible: [RED], no se fija y el
  * arranque sigue (es opcional). */
 static void fijar_programas_perfil(const char *ruta) {
-    unsetenv("DM_PROFILE_PROGRAMS");
+    /* r244 (01-2): unsetenv sin mirar: si fallaba y la ruta nueva
+     * era vacia/invalida, el programs.bin del intento anterior
+     * seguia en el entorno pese al log de «no se fija». */
+    if (unsetenv("DM_PROFILE_PROGRAMS") != 0)
+        fprintf(stderr, "[arranque] [RED] no se pudo tirar el "
+                        "DM_PROFILE_PROGRAMS anterior: si no entra "
+                        "una ruta valida seguira el anterior\n");
     if (vacio(ruta)) return;
     int fd = open(ruta, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     /* r28: st sin inicializar si open/fstat fallaba, y la condición
@@ -252,12 +301,18 @@ static void fijar_programas_perfil(const char *ruta) {
     if (fd >= 0) close(fd);
     unsigned long long registros = 0;
     int v3 = leido >= 8 && !memcmp(cab, "PNTPGRP3", 8);
+    /* r241 (04-1): r239 enseno al consumidor (pn_pp_shape) que un
+     * PNTPGRP4 no es legacy, pero este validador seguia fijando su
+     * ruta como legacy valido si el largo era multiplo de 64 y el
+     * prebuild lo rechazaba entero en silencio. Magic de la familia
+     * que no es el 3: no se fija, como alli. */
+    int familia = leido >= 8 && !memcmp(cab, "PNTPGRP", 7);
     if (leido >= 0 && v3 && st.st_size >= 16) {
         unsigned long long rec = 0;
         for (int i = 7; i >= 0; i--) rec = (rec << 8) | cab[8 + i];
         if (rec == 144 && ((st.st_size - 16) % 144) == 0)
             registros = (unsigned long long)(st.st_size - 16) / 144;
-    } else if (leido >= 0 && !v3 && (st.st_size % 64) == 0) {
+    } else if (leido >= 0 && !familia && (st.st_size % 64) == 0) {   /* r241 (04-1) */
         registros = (unsigned long long)st.st_size / 64;
     }
     /* r29: el consumidor Metal rechaza entero lo que pasa de
@@ -275,7 +330,13 @@ static void fijar_programas_perfil(const char *ruta) {
                         "no se fija\n", ruta);
         return;
     }
-    fijar_env("DM_PROFILE_PROGRAMS", ruta);
+    /* r205 (01-5): fijar_env podía fallar y el log daba la ruta
+     * por fijada; sin entrar en el entorno no hay prebuild. */
+    if (!fijar_env("DM_PROFILE_PROGRAMS", ruta)) {
+        fprintf(stderr, "[arranque] [RED] programs.bin válido pero "
+                        "DM_PROFILE_PROGRAMS no entró en el entorno\n");
+        return;
+    }
     fprintf(stderr, "[arranque] programs.bin válido (%s, %llu "
                     "programas); el prebuild Metal suma sus pares "
                     "vertex/pixel de estado base y deja el resto de "
@@ -298,28 +359,63 @@ static void registrar_clave_env(const char *clave) {
     if (g_env_n == g_env_cap) {
         size_t cap = g_env_cap ? g_env_cap * 2 : 32;
         char **nuevo = realloc(g_env_claves, cap * sizeof *nuevo);
-        if (!nuevo) return;
+        /* r205 (01-3): sin memoria la clave quedaba fijada pero
+         * fuera de la lista de residuales, y un reintento la
+         * heredaba en silencio. */
+        if (!nuevo) {
+            fprintf(stderr, "[arranque] [RED] sin memoria para "
+                            "recordar la clave %s: un reintento "
+                            "podría heredarla\n", clave);
+            return;
+        }
         g_env_claves = nuevo; g_env_cap = cap;
     }
     char *copia = strdup(clave);
     if (copia) g_env_claves[g_env_n++] = copia;
+    else fprintf(stderr, "[arranque] [RED] sin memoria para "
+                         "recordar la clave %s: un reintento "
+                         "podría heredarla\n", clave); /* r205 (01-3) */
 }
 static void tirar_env_txt_previo(void) {
-    for (size_t i = 0; i < g_env_n; i++) { unsetenv(g_env_claves[i]); free(g_env_claves[i]); }
-    g_env_n = 0;
+    /* r244 (01-2): la clave cuyo unsetenv fallaba se liberaba y
+     * salia de la lista: el reintento la heredaba sin rastro.
+     * Se conserva para reintentarlo y se dice. */
+    size_t quedan = 0;
+    for (size_t i = 0; i < g_env_n; i++) {
+        if (unsetenv(g_env_claves[i]) == 0) free(g_env_claves[i]);
+        else {
+            fprintf(stderr, "[arranque] [RED] no se pudo tirar %s "
+                            "del intento anterior\n", g_env_claves[i]);
+            g_env_claves[quedan++] = g_env_claves[i];
+        }
+    }
+    g_env_n = quedan;
 }
 static char *g_home_original, *g_tmp_original, *g_cwd_original;
 static int g_originales_capturados;
+/* r205 (01-1): strdup fallido dejaba el original a NULL, igual que
+ * ausente, y restaurar hacia unsetenv(HOME/TMPDIR) del contenedor
+ * en el reintento sin valor. Capturado y ausente son cosas
+ * distintas: si no se pudo capturar, no se toca. */
+static int g_home_capturado, g_tmp_capturado;
 static void capturar_originales(void) {
     if (g_originales_capturados) return;
     g_originales_capturados = 1;
     const char *home = getenv("HOME"), *tmp = getenv("TMPDIR");
     g_home_original = home ? strdup(home) : NULL;
+    g_home_capturado = !home || g_home_original != NULL;
     g_tmp_original = tmp ? strdup(tmp) : NULL;
+    g_tmp_capturado = !tmp || g_tmp_original != NULL;
     g_cwd_original = getcwd(NULL, 0);
 }
-static void restaurar_env_original(const char *clave, const char *valor) {
-    if (valor) setenv(clave, valor, 1); else unsetenv(clave);
+static void restaurar_env_original(const char *clave, const char *valor,
+                                   int capturado) {
+    if (!capturado) return;   /* r205 (01-1) */
+    /* r244 (01-2): restaurar sin mirar dejaba el HOME/TMPDIR del
+     * intento en ERROR como si fuera el del contenedor. */
+    if ((valor ? setenv(clave, valor, 1) : unsetenv(clave)) != 0)
+        fprintf(stderr, "[arranque] [RED] no se pudo restaurar %s "
+                        "original (%s)\n", clave, strerror(errno));
 }
 
 /* Las claves online que el proceso ya traiga se tiran antes de
@@ -332,12 +428,22 @@ static void tirar_env_online_previo(void) {
             const char *eq = strchr(*e, '=');
             size_t n = eq ? (size_t)(eq - *e) : strlen(*e);
             char *clave = strndup(*e, n);
-            if (!clave) return;
+            /* r205 (01-4): sin memoria se dejaban las claves
+             * online previas sin decirlo. */
+            if (!clave) {
+                fprintf(stderr, "[arranque] [RED] sin memoria para "
+                                "tirar las claves online previas\n");
+                return;
+            }
             fprintf(stderr, "[arranque] env %s ya estaba en el proceso: "
                             "tirado (las claves online son del launcher)\n", clave);
             int rc = unsetenv(clave);
             free(clave);
-            if (rc) return;
+            if (rc) {   /* r205 (01-4) */
+                fprintf(stderr, "[arranque] [RED] no se pudo tirar "
+                                "una clave online previa\n");
+                return;
+            }
             encontrado = 1;
             break;   /* unsetenv mueve environ: buscar de nuevo */
         }
@@ -350,7 +456,17 @@ static void tirar_env_online_previo(void) {
 static void aplicar_env_txt(const char *env_txt) {
     if (vacio(env_txt)) return;
     char *copia = strdup(env_txt);
-    if (!copia) return;
+    /* r205 (01-2): sin memoria no se aplicaba ningún ajuste del
+     * jugador y nada lo decía. */
+    if (!copia) {
+        fprintf(stderr, "[arranque] [RED] sin memoria para aplicar "
+                        "el env.txt: ningún ajuste entra\n");
+        return;
+    }
+    /* r204 (01-5): separador CR suelto (editor viejo) pegaba todas
+     * las lineas en una y solo entraba la primera clave, con el
+     * resto dentro de su valor; pack.tsv ya parte por CR (r203). */
+    for (char *q = copia; *q; q++) if (*q == '\r') *q = '\n';
     char *save = NULL;
     for (char *linea = strtok_r(copia, "\n", &save); linea;
          linea = strtok_r(NULL, "\n", &save)) {
@@ -361,7 +477,11 @@ static void aplicar_env_txt(const char *env_txt) {
         if (!*linea || *linea == '#') continue;
         char *eq = strchr(linea, '=');
         if (!eq || eq == linea) {
-            fprintf(stderr, "[arranque] env.txt: línea sin KEY=VALUE, saltada: %s\n", linea);
+            /* r201 (01-2): la linea entera iba al log, que se
+             * comparte: una linea sin = puede ser un token o un
+             * codigo pegado por error y la redaccion de Swift
+             * solo cubre patrones conocidos. Sin eco. */
+            fprintf(stderr, "[arranque] env.txt: línea sin KEY=VALUE, saltada\n");
             continue;
         }
         *eq = '\0';
@@ -374,7 +494,9 @@ static void aplicar_env_txt(const char *env_txt) {
                   (*c >= '0' && *c <= '9') || *c == '_'))
                 clave_ok = 0;
         if (!clave_ok) {
-            fprintf(stderr, "[arranque] env.txt: clave no válida, saltada: %s\n", clave);
+            /* r201 (01-2): la clave invalida, igual: puede
+             * llevar el dato sensible delante del =. */
+            fprintf(stderr, "[arranque] env.txt: clave no válida, saltada\n");
             continue;
         }
         if (clave_online(clave)) {
@@ -397,9 +519,16 @@ static void aplicar_env_txt(const char *env_txt) {
          * volver al perfil/defecto. Así KEY= borra la línea previa
          * de los ajustes amables, que es lo que el jugador busca. */
         if (!*valor) {
-            unsetenv(clave);
+            /* r244 (01-2): KEY= daba por quitada la clave aunque
+             * unsetenv fallara, al reves que la rama setenv. */
+            int quitada = unsetenv(clave) == 0;
             registrar_clave_env(clave);
-            fprintf(stderr, "[arranque] env %s=(quitado)\n", clave);
+            if (quitada)
+                fprintf(stderr, "[arranque] env %s=(quitado)\n", clave);
+            else
+                fprintf(stderr, "[arranque] [RED] env.txt: no se "
+                                "pudo quitar %s (%s)\n",
+                        clave, strerror(errno));
             continue;
         }
         if (setenv(clave, valor, 1) != 0) {
@@ -459,11 +588,16 @@ typedef struct {
 } pn_pack_tsv_t;
 
 static void recortar(char *s) {
-    size_t inicio = strspn(s, " \t\r");
+    /* r202 (01-10): trim() de Java (<= 0x20), como
+     * filasPackTSV/recortarJava de Swift y Pack.read del
+     * original; recortar solo espacio/tab/CR dejaba un
+     * VT/FF/control pegado a clave o valor que Swift si
+     * casaba y el host rechazaba o perdia la fila. */
+    size_t inicio = 0;
+    while (s[inicio] && (unsigned char)s[inicio] <= 0x20) inicio++;
     if (inicio) memmove(s, s + inicio, strlen(s + inicio) + 1);
     size_t n = strlen(s);
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r'))
-        s[--n] = '\0';
+    while (n && (unsigned char)s[n - 1] <= 0x20) s[--n] = '\0';
 }
 
 /* r27: snprintf truncaba en silencio las filas simples: un target
@@ -512,6 +646,13 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
         return 0;
     }
     texto[leido] = '\0';
+    /* r203 (01-9): Pack.read del original (BufferedReader)
+     * parte tambien por CR suelto y Swift lineasFisicas
+     * igual; strtok solo por LF pegaba dos filas CR en
+     * una («target\tios\rromfs\t/x» = destino invalido)
+     * y el host rechazaba un pack que Swift daba listo. */
+    for (size_t i = 0; i < leido; i++)
+        if (texto[i] == '\r') texto[i] = '\n';
     char *save = NULL;
     /* r26: las filas simples duplicadas pisaban en silencio (la clase
      * que r25 cerró en program/romfs_program): target android y luego
@@ -532,7 +673,13 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
         *tab = '\0';
         char *clave = linea, *valor = tab + 1;
         recortar(clave); recortar(valor);
-        if (!strcmp(clave, "target")) {
+        /* r200 (01-6): Swift lee las claves sin caja
+         * (filasPackTSV lowercased) y los valores target/
+         * title_id ya se comparan con strcasecmp; con
+         * strcmp un pack de fuera con «Romfs»/«Target»
+         * montaba en Swift pero el host lo rechazaba como
+         * danado o perdia programa/shaders. */
+        if (!strcasecmp(clave, "target")) {
             if (visto_destino) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila target "
                                 "duplicada (%s), manda la primera\n", valor);
@@ -540,7 +687,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
             }
             visto_destino = 1;
             copiar_fila_pack(out, out->destino, sizeof out->destino, clave, valor);
-        } else if (!strcmp(clave, "title_id")) {
+        } else if (!strcasecmp(clave, "title_id")) {
             if (visto_titulo) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila title_id "
                                 "duplicada (%s), manda la primera\n", valor);
@@ -548,7 +695,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
             }
             visto_titulo = 1;
             copiar_fila_pack(out, out->titulo, sizeof out->titulo, clave, valor);
-        } else if (!strcmp(clave, "program")) {
+        } else if (!strcasecmp(clave, "program")) {
             char *fin = NULL;
             long v = strtol(valor, &fin, 10);
             /* r25: una fila program inválida se ignoraba en silencio y
@@ -566,7 +713,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
                 out->programa = (int)v;
                 out->tiene_programa = 1;
             }
-        } else if (!strcmp(clave, "application")) {
+        } else if (!strcasecmp(clave, "application")) {
             if (visto_aplicacion) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila application "
                                 "duplicada (%s), manda la primera\n", valor);
@@ -574,7 +721,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
             }
             visto_aplicacion = 1;
             copiar_fila_pack(out, out->aplicacion, sizeof out->aplicacion, clave, valor);
-        } else if (!strcmp(clave, "romfs")) {
+        } else if (!strcasecmp(clave, "romfs")) {
             if (visto_romfs) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila romfs "
                                 "duplicada, manda la primera\n");
@@ -592,7 +739,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila romfs "
                                 "demasiado larga, saltada\n");
             }
-        } else if (!strcmp(clave, "shaders")) {
+        } else if (!strcasecmp(clave, "shaders")) {
             if (visto_shaders) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila shaders "
                                 "duplicada (%s), manda la primera\n", valor);
@@ -601,7 +748,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
             visto_shaders = 1;
             out->tiene_shaders = *valor != '\0';
             copiar_fila_pack(out, out->shaders_rel, sizeof out->shaders_rel, clave, valor);
-        } else if (!strcmp(clave, "msl")) {
+        } else if (!strcasecmp(clave, "msl")) {
             if (visto_msl) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila msl "
                                 "duplicada (%s), manda la primera\n", valor);
@@ -609,7 +756,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
             }
             visto_msl = 1;
             copiar_fila_pack(out, out->msl_rel, sizeof out->msl_rel, clave, valor);
-        } else if (!strcmp(clave, "chain")) {
+        } else if (!strcasecmp(clave, "chain")) {
             if (visto_cadena) {
                 fprintf(stderr, "[arranque] [RED] pack.tsv: fila chain "
                                 "duplicada (%s), manda la primera\n", valor);
@@ -617,7 +764,7 @@ static int leer_pack_tsv(const char *pack, pn_pack_tsv_t *out) {
             }
             visto_cadena = 1;
             copiar_fila_pack(out, out->cadena, sizeof out->cadena, clave, valor);
-        } else if (!strcmp(clave, "romfs_program")) {
+        } else if (!strcasecmp(clave, "romfs_program")) {
             char *tab2 = strchr(valor, '\t');
             if (!tab2) continue;
             *tab2 = '\0';
@@ -674,34 +821,117 @@ static int spec_romfs_existe(const char *spec) {
          * archivo: una fila romfs_program a un volcado borrado marcaba
          * el índice como cubierto, tapaba la derivación del conorig y
          * el fallo llegaba al montar. La spec del lector es
-         * nsp:<archivo>[|aoc/<n>] (o fd:<n>/<nombre>): se exige ese
-         * archivo, como ya se hacía con <archivo>.nup:<selector>.
+         * nsp:<archivo>[|<actualización>|aoc/<n>] (o fd:<n>/<nombre>):
+         * se exige cada archivo, como ya se hacía con
+         * <archivo>.nup:<selector>. r204 (01-3): solo se miraba el
+         * primero y una actualización borrada pasaba por existente.
          * «nup:»/«xci:» no son specs del host (la forma es
          * <archivo>.nup[:<selector>]) y ya no pasan por el prefijo. */
-        const char *archivo = spec + 4;
-        const char *barra = strchr(archivo, '|');
-        size_t n = barra ? (size_t)(barra - archivo) : strlen(archivo);
-        if (!n || n >= 1024) return 0;
-        char ruta[1024];
-        memcpy(ruta, archivo, n); ruta[n] = '\0';
-        if (!strncmp(ruta, "fd:", 3) && ruta[3] >= '0' && ruta[3] <= '9') {
-            char *fin = NULL;
-            long fd = strtol(ruta + 3, &fin, 10);
-            return fin && (*fin == '/' || !*fin) && fd >= 0 &&
-                   fd <= 0x7fffffffL && fcntl((int)fd, F_GETFD) >= 0;
+        const char *parte = spec + 4;
+        if (!*parte) return 0;
+        for (int primera = 1;; primera = 0) {
+            const char *barra = strchr(parte, '|');
+            size_t n = barra ? (size_t)(barra - parte) : strlen(parte);
+            if (!n || n >= 1024) return 0;
+            if (!primera && n > 4 && !strncmp(parte, "aoc/", 4)) {
+                long indice = 0;
+                for (size_t i = 4; i < n; i++) {
+                    if (parte[i] < '0' || parte[i] > '9') return 0;
+                    indice = indice * 10 + (parte[i] - '0');
+                    if (indice > 0xfff) return 0;
+                }
+            } else {
+                char ruta[1024];
+                memcpy(ruta, parte, n); ruta[n] = '\0';
+                if (!strncmp(ruta, "fd:", 3) && ruta[3] >= '0' &&
+                    ruta[3] <= '9') {
+                    char *fin = NULL;
+                    long fd = strtol(ruta + 3, &fin, 10);
+                    if (!fin || (*fin && *fin != '/') || fd < 0 ||
+                        fd > 0x7fffffffL || fcntl((int)fd, F_GETFD) < 0)
+                        return 0;
+                } else if (!es_archivo_no_vacio(ruta)) return 0;
+            }
+            if (!barra) return 1;
+            parte = barra + 1;
+            if (!*parte) return 0;
         }
-        return es_archivo_no_vacio(ruta);
     }
-    const char *colon = strchr(spec, ':');
-    if (colon && colon != spec) {
-        /* <ruta>.nup:base/romfs y hermanas; una ruta con ':' en un
-         * componente también cae aquí y se comprueba entera abajo. */
+    /* r201 (01-7): cualquier «<archivo>:<lo que sea>» contaba
+     * como existente si el archivo existia, aunque el selector
+     * no fuera de los del host (nup_image.h: base, update/<u32>,
+     * addon/<16 hex>, aoc/<indice>, program/<1..15>/base|update,
+     * con /romfs final opcional) y el montaje muriera despues.
+     * Se espeja nup_split: manda la ultima marca .nup:/.nsp:;
+     * sin marca, la spec entera es una ruta (con ':' si lo lleva). */
+    const char *marca = NULL;
+    for (const char *q = spec; *q; q++)
+        if (!strncmp(q, ".nup:", 5) || !strncmp(q, ".nsp:", 5)) marca = q;
+    if (marca) {
         char archivo[1024];
-        size_t n = (size_t)(colon - spec);
-        if (n < sizeof archivo) {
-            memcpy(archivo, spec, n); archivo[n] = '\0';
-            if (es_archivo_no_vacio(archivo)) return 1;
+        size_t n = (size_t)(marca - spec) + 4;
+        if (n >= sizeof archivo) return 0;
+        memcpy(archivo, spec, n); archivo[n] = '\0';
+        const char *sel = marca + 5;
+        size_t sn = strlen(sel);
+        while (sn && sel[sn - 1] == '/') sn--;
+        if (sn >= 6 && !strncmp(sel + sn - 6, "/romfs", 6)) sn -= 6;
+        if (sn >= 8 && !strncmp(sel, "program/", 8)) {
+            size_t i = 8; long prog = 0;
+            /* r202 (01-7): el host lee el programa con
+             * strtol (nup_image.h): espacios y '+' delante
+             * («program/+1/base») montan alli y aqui la
+             * fila se daba por inexistente. */
+            while (i < sn && strchr(" \t\r\n\v\f", sel[i])) i++;
+            if (i < sn && sel[i] == '+') i++;
+            if (i >= sn || sel[i] < '0' || sel[i] > '9') return 0;
+            while (i < sn && sel[i] >= '0' && sel[i] <= '9') {
+                prog = prog * 10 + (sel[i++] - '0');
+                if (prog > 15) return 0;
+            }
+            if (prog < 1 || i >= sn || sel[i] != '/') return 0;
+            sel += i + 1; sn -= i + 1;
+            if (!(sn == 4 && !strncmp(sel, "base", 4)) &&
+                !(sn > 7 && !strncmp(sel, "update/", 7)))
+                return 0;
         }
+        int sel_ok = sn == 0 || (sn == 4 && !strncmp(sel, "base", 4));
+        if (!sel_ok && sn > 7 && !strncmp(sel, "update/", 7)) {
+            sel_ok = sn - 7 <= 10;
+            unsigned long long ver = 0;
+            for (size_t i = 7; sel_ok && i < sn; i++) {
+                if (sel[i] < '0' || sel[i] > '9') sel_ok = 0;
+                else ver = ver * 10 + (unsigned)(sel[i] - '0');
+            }
+            if (ver > 0xffffffffull) sel_ok = 0;
+        }
+        if (!sel_ok && sn == 22 && !strncmp(sel, "addon/", 6)) {
+            sel_ok = 1;
+            for (size_t i = 6; i < sn; i++)
+                if (!strchr("0123456789abcdefABCDEF", sel[i])) sel_ok = 0;
+        }
+        if (!sel_ok && sn > 4 && sn <= 8 && !strncmp(sel, "aoc/", 4)) {
+            sel_ok = 1; long indice = 0;
+            for (size_t i = 4; i < sn; i++) {
+                if (sel[i] < '0' || sel[i] > '9') sel_ok = 0;
+                else indice = indice * 10 + (sel[i] - '0');
+            }
+            if (indice > 0xfff) sel_ok = 0;
+        }
+        /* r203 (01-8): la parte de archivo puede ser
+         * fd:<n>/<nombre>.nup (nup_fd_spec del host, como
+         * ya se aceptaba en la rama nsp:); es_archivo
+         * sobre esa forma fallaba y la fila se daba por
+         * inexistente aunque el host la monta. */
+        if (!strncmp(archivo, "fd:", 3) && archivo[3] >= '0' &&
+            archivo[3] <= '9') {
+            char *fin = NULL;
+            long fd = strtol(archivo + 3, &fin, 10);
+            return sel_ok && fin && (*fin == '/' || !*fin) &&
+                   fd >= 0 && fd <= 0x7fffffffL &&
+                   fcntl((int)fd, F_GETFD) >= 0;
+        }
+        return sel_ok && es_archivo_no_vacio(archivo);
     }
     return es_directorio(spec) || es_archivo_no_vacio(spec);
 }
@@ -854,10 +1084,21 @@ static void tirar_romfs_program_previo(void) {
             const char *eq = strchr(*e, '=');
             size_t n = eq ? (size_t)(eq - *e) : strlen(*e);
             char *clave = strndup(*e, n);
-            if (!clave) return;
+            /* r205 (01-4): sin memoria quedaban DM_ROMFS_PROGRAM_*
+             * del intento anterior, en silencio. */
+            if (!clave) {
+                fprintf(stderr, "[arranque] [RED] sin memoria para "
+                                "tirar los DM_ROMFS_PROGRAM_* "
+                                "previos\n");
+                return;
+            }
             int rc = unsetenv(clave);
             free(clave);
-            if (rc) return;
+            if (rc) {   /* r205 (01-4) */
+                fprintf(stderr, "[arranque] [RED] no se pudo tirar "
+                                "un DM_ROMFS_PROGRAM_* previo\n");
+                return;
+            }
             encontrado = 1;
             break;   /* unsetenv mueve environ: buscar de nuevo */
         }
@@ -867,14 +1108,22 @@ static void tirar_romfs_program_previo(void) {
 static void fijar_romfs_program(int indice, const char *spec) {
     char clave[64];
     snprintf(clave, sizeof clave, "DM_ROMFS_PROGRAM_%d", indice);
-    fijar_env(clave, spec);
+    /* r205 (01-6): el fallo de fijar_env se ignoraba y MountRom
+     * de ese índice fallaba después sin causa en el log. */
+    if (!fijar_env(clave, spec))
+        fprintf(stderr, "[arranque] [RED] %s no entró en el "
+                        "entorno: MountRom(%d) no encontrará su "
+                        "RomFS\n", clave, indice);
     registrar_clave_env(clave);   /* un reintento sin pack de programa lo tira */
 }
 
 static void aplicar_romfs_program(const pn_arranque_params_t *p,
                                   const pn_pack_tsv_t *tsv) {
     tirar_romfs_program_previo();
-    if (!tsv->programa) return;
+    /* r204 (01-10): con programa propio 0 las filas romfs_program
+     * de otros indices se ignoraban en silencio y MountRom(n) no
+     * encontraba su RomFS aunque pack.tsv lo declarara. */
+    if (!tsv->programa && !tsv->n_filas) return;
     int tiene_propio = 0, tiene_cero = 0;
     for (int i = 0; i < tsv->n_filas; i++) {
         char resuelto[1200];
@@ -891,8 +1140,9 @@ static void aplicar_romfs_program(const pn_arranque_params_t *p,
                     tsv->indice[i], tsv->spec[i]);
         }
     }
-    if (!tiene_propio) fijar_romfs_program(tsv->programa, p->romfs);
-    if (!tiene_cero) {
+    if (!tiene_propio && tsv->programa)
+        fijar_romfs_program(tsv->programa, p->romfs);
+    if (!tiene_cero && tsv->programa) {
         char conorig[1200];
         if (derivar_conorig(p->romfs, tsv->programa,
                             conorig, sizeof conorig)) {
@@ -960,6 +1210,7 @@ static int valor_sin_separadores(const char *v) {
 
 /* ¿La carpeta trae algo dentro (aparte de . y ..)? */
 static int carpeta_con_algo(const char *ruta) {
+    if (es_enlace(ruta)) return 0;   /* r200 (01-7): msl/spv/b- enlazados */
     DIR *d = opendir(ruta);
     if (!d) return 0;
     struct dirent *e;
@@ -985,6 +1236,10 @@ static int pack_hermano_con_shaders(const char *pack) {
         return 1;
     if (snprintf(ruta, sizeof ruta, "%s/shaders", pack) >= (int)sizeof ruta)
         return 0;
+    /* r202 (01-8): msl/ enlazada se rechaza (r200) pero
+     * shaders/ enlazada no: el spv-* real a traves del
+     * enlace contaba como libreria del hermano. */
+    if (es_enlace(ruta)) return 0;
     DIR *d = opendir(ruta);
     if (!d) return 0;
     struct dirent *e;
@@ -1077,8 +1332,13 @@ static int resolver_romfs_hermano(const pn_arranque_params_t *p,
 
 static void aplicar_programas_hermanos(const pn_arranque_params_t *p,
                                        const pn_pack_tsv_t *tsv) {
-    /* Residual de un intento anterior: es de otro juego. */
-    unsetenv("DM_PROGRAMS");
+    /* Residual de un intento anterior: es de otro juego.
+     * r244 (01-2): sin mirar el unsetenv, si fallaba y este juego
+     * no emite DM_PROGRAMS el del anterior seguia mandando. */
+    if (unsetenv("DM_PROGRAMS") != 0)
+        fprintf(stderr, "[arranque] [RED] no se pudo tirar el "
+                        "DM_PROGRAMS anterior: si este juego no "
+                        "emite uno seguira el anterior\n");
     registrar_clave_env("DM_PROGRAMS");
 
     const char *pack = p->directorio_pack;
@@ -1158,6 +1418,12 @@ static void aplicar_programas_hermanos(const pn_arranque_params_t *p,
             ? snprintf(ruta, sizeof ruta, "/%s", e->d_name)
             : snprintf(ruta, sizeof ruta, "%s/%s", padre, e->d_name);
         if (n >= (int)sizeof ruta || !es_directorio(ruta)) continue;
+        if (es_enlace(ruta)) {   /* r200 (01-7) */
+            fprintf(stderr, "[arranque] [RED] el pack hermano %s es "
+                            "un enlace: no se emite su fila "
+                            "DM_PROGRAMS\n", ruta);
+            continue;
+        }
         if (nh >= (int)(sizeof hermanos / sizeof *hermanos)) {
             truncado = 1;
             continue;
@@ -1183,14 +1449,18 @@ static void aplicar_programas_hermanos(const pn_arranque_params_t *p,
     qsort(hermanos, (size_t)nh, sizeof *hermanos, cmp_hermanos);
 
     size_t filas_cap = 65536, pos = 0;
-    char *filas = calloc(1, filas_cap);
+    /* r135 (06-7): malloc; snprintf escribe cada fila y solo se
+     * leen los pos bytes escritos, nunca el cero de calloc. */
+    char *filas = malloc(filas_cap);
     /* r25: el DM_ROMFS_PROGRAM_<i> del hermano se fija solo cuando
      * programs.tsv ya está publicado. Antes se fijaba al emitir la
      * fila: si la escritura/publicación fallaba, el env quedaba
      * montando el RomFS del hermano sin DM_PROGRAMS (y pisando el que
      * aplicar_romfs_program hubiera puesto desde el pack propio). */
     typedef struct { int indice; char romfs[1200]; } pn_romfs_pendiente_t;
-    pn_romfs_pendiente_t *pendientes = calloc(256, sizeof *pendientes);
+    /* r135 (06-8): malloc; solo se leen los npendientes
+     * escritos (indice + snprintf), no los 256 a cero. */
+    pn_romfs_pendiente_t *pendientes = malloc(256 * sizeof *pendientes);
     int npendientes = 0;
     unsigned char emitido_idx[256] = {0};
     if (!filas || !pendientes) {
@@ -1223,7 +1493,8 @@ static void aplicar_programas_hermanos(const pn_arranque_params_t *p,
                         pack_h);
                 continue;
             }
-            if (!es_archivo_no_vacio(mapa) ||
+            if (es_enlace(mapa) || es_enlace(msl) ||   /* r200 (01-7) */
+                !es_archivo_no_vacio(mapa) ||
                 !pack_hermano_con_shaders(pack_h)) {
                 fprintf(stderr, "[arranque] [RED] el pack hermano %s no "
                                 "trae shader_map.tsv no vacío y librería "
@@ -1303,9 +1574,15 @@ static void aplicar_programas_hermanos(const pn_arranque_params_t *p,
                                          msl, DMSH_CHAIN) <
                                     (int)sizeof bdir &&
                                 carpeta_con_algo(bdir);
+                    /* r203 (01-5): b-<cadena>.img enlazado
+                     * contaba como libreria del hermano
+                     * (stat sigue el enlace), contra la
+                     * carpeta b- real que carpeta_con_algo
+                     * ya exige. */
                     int hay_img = snprintf(bimg, sizeof bimg, "%s/b-%s.img",
                                            msl, DMSH_CHAIN) <
                                       (int)sizeof bimg &&
+                                  !es_enlace(bimg) &&
                                   es_archivo_no_vacio(bimg);
                     if (!hay_b && !hay_img) {
                         fprintf(stderr, "[arranque] [RED] el pack "
@@ -1412,7 +1689,12 @@ static void aplicar_programas_hermanos(const pn_arranque_params_t *p,
         free(pendientes);
         return;
     }
-    fijar_env("DM_PROGRAMS", destino);
+    /* r205 (01-6): programs.tsv publicado pero DM_PROGRAMS sin
+     * entrar en el entorno se ignoraba. */
+    if (!fijar_env("DM_PROGRAMS", destino))
+        fprintf(stderr, "[arranque] [RED] DM_PROGRAMS no entró en "
+                        "el entorno: las librerías hermanas no se "
+                        "cargarán\n");
     for (int i = 0; i < npendientes; i++)
         fijar_romfs_program(pendientes[i].indice, pendientes[i].romfs);
     free(pendientes);
@@ -1473,15 +1755,26 @@ static int ruta_spv(const char *pack, const pn_pack_tsv_t *tsv,
 
 static void preparar_libreria_shaders(const pn_arranque_params_t *p,
                                        const pn_pack_tsv_t *tsv) {
-    unsetenv("PN_SPV_DIR");
+    /* r244 (01-2): idem PN_SPV_DIR sin shaders en este pack. */
+    if (unsetenv("PN_SPV_DIR") != 0)
+        fprintf(stderr, "[arranque] [RED] no se pudo tirar el "
+                        "PN_SPV_DIR anterior: si este pack no fija "
+                        "uno seguira el anterior\n");
     if (!tsv->tiene_shaders || vacio(p->directorio_msl)) return;
     char bdir[1200], bimg[1216];
     if (snprintf(bdir, sizeof bdir, "%s/b-%s", p->directorio_msl,
                  DMSH_CHAIN) >= (int)sizeof bdir)
         return;
     char spvdir[1200];
-    if (ruta_spv(p->directorio_pack, tsv, spvdir, sizeof spvdir)) {
-        fijar_env("PN_SPV_DIR", spvdir);
+    /* r201 (01-6): PN_SPV_DIR se fijaba a la carpeta declarada
+     * sin mirar si existe o es un enlace; en los hermanos ya se
+     * exige carpeta real con algo (carpeta_con_algo, r200). */
+    if (ruta_spv(p->directorio_pack, tsv, spvdir, sizeof spvdir) &&
+        carpeta_con_algo(spvdir)) {
+        /* r205 (01-6): idem PN_SPV_DIR. */
+        if (!fijar_env("PN_SPV_DIR", spvdir))
+            fprintf(stderr, "[arranque] [RED] PN_SPV_DIR no entró "
+                            "en el entorno: solo se usará %s\n", bdir);
     } else {
         fprintf(stderr, "[arranque] [RED] shaders: ruta SPIR-V no válida "
                         "o distinta de la fila chain; solo se usará %s\n", bdir);
@@ -1503,10 +1796,16 @@ static void preparar_libreria_shaders(const pn_arranque_params_t *p,
     static const char *const suf_fuente[] = {
         ".runtime.metal", "_b.metal", "_bp.metal"
     };
-    if (es_archivo_no_vacio(bimg) ||
-        carpeta_con_sufijo(bdir, "_b.metallib", NULL) ||
-        carpeta_con_sufijo(bdir, "_bp.metallib", NULL) ||
-        contar_sufijos(bdir, suf_fuente, 3) > 0)
+    /* r203 (01-5): en el pack propio, b-<cadena>/ o su
+     * .img como enlace contaban como libreria presente
+     * (opendir/stat siguen el enlace) y no salia el
+     * [RED] de sin libreria, contra msl//shaders/
+     * enlazadas rechazadas en preparar_interno. */
+    if ((!es_enlace(bimg) && es_archivo_no_vacio(bimg)) ||
+        (!es_enlace(bdir) &&
+         (carpeta_con_sufijo(bdir, "_b.metallib", NULL) ||
+          carpeta_con_sufijo(bdir, "_bp.metallib", NULL) ||
+          contar_sufijos(bdir, suf_fuente, 3) > 0)))
         return;   /* hay librería que el host puede cargar */
     /* Carpetas SPIR-V del pack: la que declara la fila shaders (ruta
      * relativa validada, sin «..») y cualquier shaders/spv-* presente.
@@ -1567,6 +1866,12 @@ static void preparar_libreria_shaders(const pn_arranque_params_t *p,
 /* Log del host a archivo, como main.m (freopen a Documents/log.txt,
  * line-buffered) y nxlaunch.c (dup2 a 1 y 2): nada se pierde si el
  * proceso muere, y el log sobrevive para compartirlo. Una sola vez. */
+static char g_ruta_registro[1200];   /* r200 (01-8) */
+
+const char *pn_arranque_ruta_registro(void) {
+    return g_ruta_registro[0] ? g_ruta_registro : NULL;
+}
+
 static int abrir_registro(const char *ruta) {
     /* Serializado: el chequeo atómico dejaba pasar a dos hilos a la
      * vez, que renombraban el log el uno bajo el otro y hacían dup2
@@ -1574,33 +1879,90 @@ static int abrir_registro(const char *ruta) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static int abierto;
     pthread_mutex_lock(&mu);
-    if (abierto) { pthread_mutex_unlock(&mu); return 0; }
+    /* r239 (01-4): «una sola vez» era por proceso, no por ruta: un
+     * intento en ERROR tras abrir el log y un reintento con otro
+     * juego (sin precarga, permitido) seguia escribiendo en el log
+     * del primer titulo y pn_arranque_ruta_registro apuntaba ahi.
+     * Misma ruta, nada que hacer; otra, se redirige 1/2 al nuevo
+     * archivo como en la primera apertura. Si la nueva no abre, el
+     * log viejo sigue puesto y el aviso de preparar lo dice. */
+    if (abierto && !strcmp(g_ruta_registro, ruta)) {
+        pthread_mutex_unlock(&mu); return 0;
+    }
+    /* r201 (01-10): prev[1024] truncaba con rutas de 1019+ y el
+     * .prev no se guardaba en silencio; y una ruta de 1200+
+     * truncaba g_ruta_registro, con lo que compartir el registro
+     * leia otra ruta. Ruta que no cabe: no se abre. */
+    if (strlen(ruta) >= sizeof g_ruta_registro) {
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
+    /* r204 (01-1): ruta como carpeta se renombraba a .prev (la
+     * carpeta del jugador cambiaba de sitio) y como FIFO/socket,
+     * si el rename fallaba (.prev es carpeta), el open O_WRONLY
+     * colgaba el arranque para siempre. Solo archivo regular o
+     * enlace (que el rename aparta, r200) se toca. */
+    struct stat st_log;
+    int habia_log = lstat(ruta, &st_log) == 0;   /* r244 (01-4) */
+    if (habia_log && !S_ISREG(st_log.st_mode) &&
+        !S_ISLNK(st_log.st_mode)) {
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
     /* El anterior se guarda como .prev, como log.prev.txt de main.m. */
-    char prev[1024];
+    char prev[sizeof g_ruta_registro + 8];
     if (snprintf(prev, sizeof prev, "%s.prev", ruta) < (int)sizeof prev) {
         unlink(prev);
-        rename(ruta, prev);
+        /* r244 (01-4): rename sin mirar: con .prev como carpeta el
+         * log anterior no se guardaba y el open de abajo lo
+         * truncaba en silencio, contra el .prev prometido. Aun
+         * se puede decir por la consola, antes del dup2. */
+        if (habia_log && rename(ruta, prev) != 0)
+            fprintf(stderr, "[arranque] aviso: no se pudo guardar "
+                            "el log anterior como .prev (%s); se "
+                            "sobrescribe\n", strerror(errno));
     }
-    int fd = open(ruta, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    /* r200 (01-10): sin O_NOFOLLOW, si el rename a .prev
+     * fallaba (p. ej. .prev es una carpeta) y ruta era un
+     * enlace, el open lo seguia y truncaba el destino
+     * fuera de logs/. Con el enlace apartado por el rename
+     * el archivo se crea igual; si no se pudo apartar, el
+     * aviso de log no abierto manda. */
+    int fd = open(ruta, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND |
+                        O_NOFOLLOW | O_CLOEXEC, 0644);
     /* Si open falla no se marca abierto: un reintento tras crear la
      * carpeta del log debe poder abrirlo (antes el primer fallo
      * envenenaba el log para todo el proceso). */
     if (fd < 0) { pthread_mutex_unlock(&mu); return -1; }
     fflush(stdout);
     fflush(stderr);
-    int d1 = dup2(fd, 1), d2 = dup2(fd, 2);
+    /* r205 (01-7): dup2 interrumpido por señal (EINTR) dejaba un
+     * solo flujo redirigido y marcado abierto para siempre, sin
+     * reintento posible. Reintentar el interrumpido, como las
+     * lecturas/escrituras de este archivo. */
+    int d1, d2;
+    do { d1 = dup2(fd, 1); } while (d1 < 0 && errno == EINTR);
+    do { d2 = dup2(fd, 2); } while (d2 < 0 && errno == EINTR);
     if (d1 < 0 || d2 < 0) {
         /* Si uno entró, stdout/stderr ya apunta al log: marcar
          * abierto o el reintento renombra el log bajo el fd vivo. */
-        if (d1 >= 0 || d2 >= 0) abierto = 1;
+        if (d1 >= 0 || d2 >= 0) {
+            abierto = 1;
+            snprintf(g_ruta_registro, sizeof g_ruta_registro, "%s", ruta);
+        }
         if (fd > 2) close(fd);
         pthread_mutex_unlock(&mu);
         return -1;
     }
     abierto = 1;
+    snprintf(g_ruta_registro, sizeof g_ruta_registro, "%s", ruta);
     if (fd > 2) close(fd);
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    setvbuf(stderr, NULL, _IOLBF, 0);
+    /* r244 (01-4): setvbuf sin mirar: sin line-buffered el log
+     * podia quedar en el buffer y perderse al morir el proceso. */
+    if (setvbuf(stdout, NULL, _IOLBF, 0) != 0 ||
+        setvbuf(stderr, NULL, _IOLBF, 0) != 0)
+        fprintf(stderr, "[arranque] aviso: el log no quedo con "
+                        "buffer por linea\n");
     pthread_mutex_unlock(&mu);
     return 0;
 }
@@ -1632,6 +1994,18 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
                         "Falta el title ID, la carpeta del pack construido, "
                         "el RomFS o el perfil del juego.",
                         error, capacidad_error);
+    /* r204 (01-4): un title ID que no es 16 hex pasaba tal cual al
+     * log (con saltos/controles forjaba lineas del registro que se
+     * comparte) y solo se comparaba si pack.tsv traia su fila. */
+    {
+        unsigned long long titulo_num = 0;
+        if (!titulo_hex16(p->title_id, &titulo_num))
+            return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                            "El title ID no es el de 16 dígitos "
+                            "hexadecimales de un juego. Vuelve a "
+                            "escanear la biblioteca.",
+                            error, capacidad_error);
+    }
     /* La precarga de un intento anterior ya cargó los módulos de su
      * pack y no se puede deshacer (dm_host_preload_start es una vez por
      * proceso): reintentar con el mismo pack vale, con otro se rechaza
@@ -1644,6 +2018,17 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
                         error, capacidad_error);
     /* Validación antes de comprometer el proceso: lo que falte se
      * dice aquí en español, no con un die() en la precarga. */
+    /* r204 (01-2): el pack mismo enlazado pasaba (stat sigue el
+     * enlace) y servia el pack de otra carpeta, contra
+     * packSinEnlaces de Swift; los enlaces de dentro ya se
+     * rechazaban (r201-r203), el de la raiz no. */
+    if (es_enlace(p->directorio_pack))
+        return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                        "La carpeta del pack construido es un enlace "
+                        "simbólico: tiene que ser la carpeta de verdad "
+                        "dentro de packs/. Quita el enlace o construye "
+                        "de nuevo.",
+                        error, capacidad_error);
     if (!es_directorio(p->directorio_pack)) {
         snprintf(motivo, sizeof motivo,
                  "La carpeta del pack construido no existe: %s. Construye "
@@ -1685,6 +2070,42 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
                         "El pack declara shaders pero falta shader_map.tsv. "
                         "Vuelve a construir el juego.",
                         error, capacidad_error);
+    /* r202 (01-9): en el hermano msl/ y shaders/spv-*
+     * enlazados se rechazan (r200), pero en el pack propio
+     * msl/ o shaders/ como enlace servian la libreria de
+     * otra carpeta (DM_MSL_DIR/PN_SPV_DIR a traves de el),
+     * contra packSinEnlaces de Swift. */
+    {
+        char ruta_shaders[1200];
+        int shaders_enlace =
+            snprintf(ruta_shaders, sizeof ruta_shaders, "%s/shaders",
+                     p->directorio_pack) < (int)sizeof ruta_shaders &&
+            es_enlace(ruta_shaders);
+        if (es_enlace(p->directorio_msl) || shaders_enlace)
+            return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                            "La carpeta msl/ o shaders/ del pack es un "
+                            "enlace simbólico: la librería de shaders "
+                            "tiene que ser una carpeta de verdad dentro "
+                            "del pack. Quita el enlace o construye de "
+                            "nuevo.",
+                            error, capacidad_error);
+    }
+    /* r203 (01-4): profile.bin/shader_map.tsv/seed.bin
+     * enlazados pasaban es_archivo_no_vacio (stat sigue
+     * el enlace) y DM_PROFILE_PATH/DM_NVN_SHMAP/
+     * DM_PROFILE_SEED servian el archivo de otra
+     * carpeta, contra archivoEnPack de Swift, que los
+     * rechaza; programs.bin ya va con O_NOFOLLOW. */
+    if (es_enlace(p->ruta_perfil) ||
+        es_enlace(p->ruta_mapa_shaders) ||
+        es_enlace(p->ruta_semilla))
+        return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                        "El profile.bin, el shader_map.tsv o el "
+                        "seed.bin del pack es un enlace simbólico: "
+                        "tienen que ser archivos de verdad dentro "
+                        "del pack. Quita el enlace o construye de "
+                        "nuevo.",
+                        error, capacidad_error);
     if (!es_archivo_no_vacio(p->ruta_perfil)) {
         snprintf(motivo, sizeof motivo,
                  "Falta el perfil del juego (%s): sin DM_PROFILE_PATH el "
@@ -1692,13 +2113,25 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
                  p->ruta_perfil);
         return rechazar(PN_ARRANQUE_FALTA_ARCHIVO, motivo, error, capacidad_error);
     }
-    /* DM_ROMFS puede ser especificación (nup:/nsp:/…:), no ruta. */
-    if (!strchr(p->romfs, ':') && !es_directorio(p->romfs) &&
-        !es_archivo_no_vacio(p->romfs)) {
+    /* DM_ROMFS puede ser especificación (nsp:/<archivo>.nup:…), no
+     * ruta. r204 (01-3): cualquier valor con ':' se daba por bueno
+     * sin mirar si existia («nsp:/borrado», «basura:x») y el fallo
+     * llegaba die() en la precarga; la misma existencia que ya se
+     * exige a las filas romfs_program (spec_romfs_existe). */
+    if (!spec_romfs_existe(p->romfs)) {
         snprintf(motivo, sizeof motivo,
                  "El RomFS del juego no existe: %s.", p->romfs);
         return rechazar(PN_ARRANQUE_FALTA_ARCHIVO, motivo, error, capacidad_error);
     }
+    /* r204 (01-6): prod.keys enlazado servia las claves de otra
+     * carpeta (stat sigue el enlace), como profile/seed/mapa ya
+     * rechazados en r203. */
+    if (es_enlace(p->ruta_claves))
+        return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                        "El prod.keys es un enlace simbólico: tiene que "
+                        "ser el archivo de verdad. Quita el enlace o "
+                        "vuelve a importar tus claves.",
+                        error, capacidad_error);
     if (!vacio(p->ruta_claves) && !es_archivo_no_vacio(p->ruta_claves)) {
         snprintf(motivo, sizeof motivo,
                  "Las claves (prod.keys) no están en %s.", p->ruta_claves);
@@ -1715,10 +2148,52 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
      * pack, comprobado arriba; dm_host_preload_start no relanzará). */
     if (g_pack_precargado) dm_host_preload_wait();
 
+    /* r204 (01-7): guardado/temporal/raiz/aoc enlazados pasaban
+     * crear_directorio (stat sigue el enlace) y la partida, el
+     * programs.tsv y los DLC se escribian en la carpeta apuntada,
+     * contra las guardas de enlace de Swift. r204 (01-8): HOME/
+     * TMPDIR/cwd como archivo o enlace se fijaban sin mirar y el
+     * chdir fallido solo avisaba, siguiendo con el cwd anterior. */
+    {
+        const char *enlazables[] = {p->directorio_guardado,
+                                    p->directorio_temporal,
+                                    p->directorio_raiz, p->directorio_aoc,
+                                    p->directorio_casa, p->directorio_tmp,
+                                    p->directorio_trabajo};
+        for (size_t i = 0; i < sizeof enlazables / sizeof *enlazables; i++)
+            if (es_enlace(enlazables[i]))
+                return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                                "Una carpeta del juego (partida, "
+                                "temporal, raíz, DLC, casa o trabajo) es "
+                                "un enlace simbólico: tiene que ser una "
+                                "carpeta de verdad. Quita el enlace y "
+                                "vuelve a jugar.",
+                                error, capacidad_error);
+        struct stat st_dir;
+        const char *deben_existir[] = {p->directorio_tmp,
+                                       p->directorio_trabajo};
+        for (size_t i = 0; i < sizeof deben_existir / sizeof *deben_existir;
+             i++)
+            if (!vacio(deben_existir[i]) &&
+                !es_directorio(deben_existir[i]))
+                return rechazar(PN_ARRANQUE_FALTA_ARCHIVO,
+                                "La carpeta temporal o de trabajo del "
+                                "juego no existe o no es una carpeta. "
+                                "Cierra la app y vuelve a abrirla.",
+                                error, capacidad_error);
+        if (!vacio(p->directorio_casa) &&
+            lstat(p->directorio_casa, &st_dir) == 0 &&
+            !S_ISDIR(st_dir.st_mode))
+            return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                            "La carpeta casa del juego no es una "
+                            "carpeta. Quita lo que haya en su sitio y "
+                            "vuelve a jugar.",
+                            error, capacidad_error);
+    }
     /* Carpetas del juego, como boot_env/GameActivity (mkdirs). */
     const char *carpetas[] = {p->directorio_guardado, p->directorio_temporal,
                               p->directorio_raiz, p->directorio_aoc,
-                              p->directorio_msl};
+                              p->directorio_msl, p->directorio_casa};
     for (size_t i = 0; i < sizeof carpetas / sizeof *carpetas; i++) {
         if (vacio(carpetas[i])) continue;
         if (crear_directorio(carpetas[i]) != 0) {
@@ -1757,32 +2232,93 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
     capturar_originales();
     tirar_env_txt_previo();
 
-    /* Rutas del launcher primero… */
-    fijar_env_launcher("DM_ROMFS", p->romfs);
-    fijar_env_launcher("DM_SAVE", p->directorio_guardado);
-    fijar_env_launcher("DM_TEMP", p->directorio_temporal);
-    fijar_env_launcher("DM_ROOT", p->directorio_raiz);
-    fijar_env_launcher("DM_AOC_DIR", p->directorio_aoc);
-    fijar_env_launcher("DM_PROFILE_PATH", p->ruta_perfil);
+    /* r204 (01-6): fuentes sin validar: directorio_fuentes o la
+     * fuente del firmware como enlace/FIFO/archivo vacio se
+     * fijaban tal cual y el lector de fuentes leia de otra
+     * carpeta o se colgaba; Swift ya los guarda, el host no.
+     * Invalidas: [RED] y no se fijan (son opcionales). */
+    const char *dir_fuentes = p->directorio_fuentes;
+    if (!vacio(dir_fuentes) &&
+        (es_enlace(dir_fuentes) || !es_directorio(dir_fuentes))) {
+        fprintf(stderr, "[arranque] [RED] la carpeta de fuentes (%s) "
+                        "no es una carpeta de verdad: DM_FONT_DIR no "
+                        "se fija\n", dir_fuentes);
+        dir_fuentes = NULL;
+    }
+    const char *fuente_fw = p->ruta_fuente_firmware;
+    if (!vacio(fuente_fw) &&
+        (es_enlace(fuente_fw) || !es_archivo_no_vacio(fuente_fw))) {
+        fprintf(stderr, "[arranque] [RED] la fuente del firmware "
+                        "(%s) no es un archivo de verdad: "
+                        "DM_SHARED_FONT no se fija\n", fuente_fw);
+        fuente_fw = NULL;
+    }
+    const char *fuente_fw_ext = p->ruta_fuente_firmware_ext;
+    if (!vacio(fuente_fw_ext) &&
+        (es_enlace(fuente_fw_ext) || !es_archivo_no_vacio(fuente_fw_ext))) {
+        fprintf(stderr, "[arranque] [RED] la fuente del firmware "
+                        "(%s) no es un archivo de verdad: "
+                        "DM_SHARED_FONT_EXT no se fija\n", fuente_fw_ext);
+        fuente_fw_ext = NULL;
+    }
+    /* Rutas del launcher primero… r204 (01-9): si una no entra en
+     * el entorno se rechaza aqui, sin precargar. */
+    int env_ok = 1;
+    env_ok &= fijar_env_launcher("DM_ROMFS", p->romfs);
+    env_ok &= fijar_env_launcher("DM_SAVE", p->directorio_guardado);
+    env_ok &= fijar_env_launcher("DM_TEMP", p->directorio_temporal);
+    env_ok &= fijar_env_launcher("DM_ROOT", p->directorio_raiz);
+    env_ok &= fijar_env_launcher("DM_AOC_DIR", p->directorio_aoc);
+    env_ok &= fijar_env_launcher("DM_PROFILE_PATH", p->ruta_perfil);
     fijar_programas_perfil(p->ruta_programas);
     /* Android pasa DM_PROFILE_SEED="" cuando no hay semilla: el host
      * lo distingue de no fijado solo en el log; se hace igual. */
-    setenv("DM_PROFILE_SEED", p->ruta_semilla ? p->ruta_semilla : "", 1);
-    registrar_env("DM_PROFILE_SEED", p->ruta_semilla ? p->ruta_semilla : "");
-    fijar_env_launcher("DM_NX_KEYS", p->ruta_claves);
-    fijar_env_launcher("DM_MSL_DIR", p->directorio_msl);
-    fijar_env_launcher("DM_NVN_SHMAP", p->ruta_mapa_shaders);
+    if (setenv("DM_PROFILE_SEED", p->ruta_semilla ? p->ruta_semilla : "",
+               1) != 0)
+        env_ok = 0;
+    /* r242 (01-3): se registraba como fijada aunque el setenv
+     * hubiera fallado y preparar se rechazara despues: el log
+     * compartido decia un entorno que el host nunca vio. */
+    else registrar_env("DM_PROFILE_SEED", p->ruta_semilla ? p->ruta_semilla : "");
+    env_ok &= fijar_env_launcher("DM_NX_KEYS", p->ruta_claves);
+    env_ok &= fijar_env_launcher("DM_MSL_DIR", p->directorio_msl);
+    env_ok &= fijar_env_launcher("DM_NVN_SHMAP", p->ruta_mapa_shaders);
     /* launcher, no fijar_env: un reintento sin el dato heredaba el
      * del intento en ERROR (misma clase que R1 tapó en las rutas).
      * DM_FONT_DIR sigue perdiendo contra el env.txt del jugador,
      * que se aplica después y no la protege. */
-    fijar_env_launcher("DM_FONT_DIR", p->directorio_fuentes);
+    env_ok &= fijar_env_launcher("DM_FONT_DIR", dir_fuentes);
+    /* Fuentes del firmware del jugador (r102): el constructor las
+     * extrae a trabajo/<title>/fuentes y nadie las fijaba, así que
+     * el juego degradaba a la de reserva y el "sysfont:" del
+     * companion leía ausente. Como DM_FONT_DIR, la línea del
+     * jugador en env.txt gana (no van protegidas); sin valor se
+     * limpian, no se heredan del intento anterior. */
+    env_ok &= fijar_env_launcher("DM_SHARED_FONT", fuente_fw);
+    env_ok &= fijar_env_launcher("DM_SHARED_FONT_EXT", fuente_fw_ext);
+    if (!env_ok)
+        return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                        "No se pudo fijar el entorno del juego (sin "
+                        "memoria): cierra la app y vuelve a intentarlo.",
+                        error, capacidad_error);
     /* Sin valor manda el original del proceso (el contenedor), no el
      * que fijara un intento en ERROR. */
-    if (!vacio(p->directorio_casa)) fijar_env("HOME", p->directorio_casa);
-    else restaurar_env_original("HOME", g_home_original);
-    if (!vacio(p->directorio_tmp)) fijar_env("TMPDIR", p->directorio_tmp);
-    else restaurar_env_original("TMPDIR", g_tmp_original);
+    if (!vacio(p->directorio_casa)) {
+        if (!fijar_env("HOME", p->directorio_casa))
+            return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                            "No se pudo fijar el entorno del juego (sin "
+                            "memoria): cierra la app y vuelve a "
+                            "intentarlo.",
+                            error, capacidad_error);
+    } else restaurar_env_original("HOME", g_home_original, g_home_capturado); /* r205 (01-1) */
+    if (!vacio(p->directorio_tmp)) {
+        if (!fijar_env("TMPDIR", p->directorio_tmp))
+            return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                            "No se pudo fijar el entorno del juego (sin "
+                            "memoria): cierra la app y vuelve a "
+                            "intentarlo.",
+                            error, capacidad_error);
+    } else restaurar_env_original("TMPDIR", g_tmp_original, g_tmp_capturado); /* r205 (01-1) */
 
     /* …y el env.txt del jugador al final, que gana salvo protegidas.
      * Ahí van los DM_* de ajustes (fps, present, thermal cap del
@@ -1798,7 +2334,27 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
 
     if (p->hz_pantalla > 0) {
         const char *present = getenv("DM_PRESENT_HZ");
-        int hz = present ? atoi(present) : 60;
+        /* r201 (01-3): atoi decia 120 para «120fps» y valores
+         * que el lector (nvn_present.c) convierte a 60, y con
+         * digitos enormes era UB. Mismo parseo acotado que el
+         * lector, solo para el log: vacio/invalido/negativo/
+         * >240/basura/1..14 -> 60; 0 y 15..240 tal cual. */
+        int hz = 60;
+        if (present) {
+            const char *s = present;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+            const char *fin = s + strlen(s);
+            while (fin > s && strchr(" \t\r\n", fin[-1])) fin--;
+            if (fin > s && fin - s <= 10) {
+                char buf[16];
+                memcpy(buf, s, (size_t)(fin - s)); buf[fin - s] = '\0';
+                char *resto = NULL;
+                long v = strtol(buf, &resto, 10);
+                if (resto && !*resto && v >= 0 && v <= 240 &&
+                    (v == 0 || v >= 15))
+                    hz = (int)v;
+            }
+        }
         fprintf(stderr, "[arranque] pantalla %d Hz, DM_PRESENT_HZ=%d%s\n",
                 p->hz_pantalla, hz,
                 hz > p->hz_pantalla
@@ -1806,14 +2362,29 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
                     : "");
     }
 
+    /* r244 (01-1): chdir fallido solo avisaba y preparar devolvia
+     * OK: la precarga corria con el cwd anterior (o el del intento
+     * en ERROR al restaurar) y las rutas relativas del host iban
+     * a otra carpeta con el arranque dado por bueno. Como el env
+     * que no entra (r204 (01-9)): se rechaza antes de precargar. */
     if (!vacio(p->directorio_trabajo)) {
         if (chdir(p->directorio_trabajo) != 0) {
-            fprintf(stderr, "[arranque] aviso: chdir %s: %s\n",
-                    p->directorio_trabajo, strerror(errno));
+            snprintf(motivo, sizeof motivo,
+                     "No se pudo entrar en la carpeta de trabajo "
+                     "del juego (%s): cierra la app y vuelve a "
+                     "intentarlo.", strerror(errno));
             if (g_cwd_original) (void)chdir(g_cwd_original);
+            return rechazar(PN_ARRANQUE_FALTA_ARCHIVO, motivo,
+                            error, capacidad_error);
         }
-    } else if (g_cwd_original) {
-        (void)chdir(g_cwd_original);   /* no el cwd del intento anterior */
+    } else if (g_cwd_original && chdir(g_cwd_original) != 0) {
+        /* no el cwd del intento anterior */
+        snprintf(motivo, sizeof motivo,
+                 "No se pudo volver a la carpeta de trabajo "
+                 "original (%s): cierra la app y vuelve a "
+                 "intentarlo.", strerror(errno));
+        return rechazar(PN_ARRANQUE_FALTA_ARCHIVO, motivo,
+                        error, capacidad_error);
     }
 
     /* strdup antes de comprometer el estado: si falla, el estado no
@@ -1842,6 +2413,7 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
     g_argv[1] = argv1;
     g_argv[2] = NULL;
     g_estado = PN_ARRANQUE_PREPARADO;
+    g_ultimo_foco = -1;   /* r103 (01-2): foco de un arranque anterior no se repite en este */
     g_mensaje[0] = '\0';
     pthread_mutex_unlock(&g_mu);
 
@@ -1906,9 +2478,23 @@ int pn_arranque_codigo_salida(void) {
     return rc;
 }
 
+/* r239 (01-6): ERROR con precarga (fallo al crear el hilo del
+ * host) es un juego comprometido sin arrancar, como ya trataba
+ * pn_arranque_parar (r105): la ventana debe poder volver a
+ * presentarse para reintentar front_ios_boot, no caer a la
+ * etiqueta de «no preparado» sin salida. ERROR sin precarga
+ * (validacion) sigue sin ventana. */
+static int arranque_error_comprometido(void) {
+    pthread_mutex_lock(&g_mu);
+    int r = g_estado == PN_ARRANQUE_ERROR && g_pack_precargado != NULL;
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
 void *pn_arranque_vista_raiz(void) {
-    if (pn_arranque_estado() == PN_ARRANQUE_SIN_PREPARAR ||
-        pn_arranque_estado() == PN_ARRANQUE_ERROR)
+    pn_arranque_estado_t e = pn_arranque_estado();
+    if (e == PN_ARRANQUE_SIN_PREPARAR ||
+        (e == PN_ARRANQUE_ERROR && !arranque_error_comprometido()))
         return NULL;
     return front_ios_root();
 }
@@ -1918,7 +2504,8 @@ void pn_arranque_evento_foco(int evento) {
     g_ultimo_foco = evento;
     pthread_mutex_unlock(&g_mu);
     /* front_ios_focus_event ignora hasta que hay capa Metal; el
-     * evento queda registrado arriba para el log de la UI. */
+     * evento queda registrado arriba y front_ios_boot lo repite
+     * si era resign/fondo (r102, 01-4). */
     front_ios_focus_event(evento);
 }
 
@@ -1929,8 +2516,17 @@ void pn_arranque_nota(const char *linea) {
 int pn_arranque_hz_pantalla(void) { return front_screen_max_fps(); }
 
 pn_arranque_resultado_t pn_arranque_parar(char *error, size_t capacidad_error) {
-    if (pn_arranque_estado() != PN_ARRANQUE_EN_MARCHA &&
-        pn_arranque_estado() != PN_ARRANQUE_PREPARADO) {
+    /* r105 (01-5): ERROR tras precargar (p. ej. no se pudo crear
+     * el hilo del host) dejaba «Parar» rechazado y la ventana sin
+     * salida aunque el proceso ya esta comprometido con el juego;
+     * ERROR sin precarga (validacion) sigue sin parar nada. */
+    pthread_mutex_lock(&g_mu);
+    pn_arranque_estado_t estado = g_estado;
+    int precargado = g_pack_precargado != NULL;
+    pthread_mutex_unlock(&g_mu);
+    if (estado != PN_ARRANQUE_EN_MARCHA &&
+        estado != PN_ARRANQUE_PREPARADO &&
+        !(estado == PN_ARRANQUE_ERROR && precargado)) {
         escribir_error(error, capacidad_error,
                        "No hay ningún juego en marcha que parar.");
         return PN_ARRANQUE_NO_PREPARADO;
@@ -1945,7 +2541,11 @@ pn_arranque_resultado_t pn_arranque_parar(char *error, size_t capacidad_error) {
 
 int front_ios_boot_ok(void) {
     pn_arranque_estado_t e = pn_arranque_estado();
-    return e == PN_ARRANQUE_PREPARADO || e == PN_ARRANQUE_EN_MARCHA;
+    /* r239 (01-6): ERROR comprometido tambien: front_ios_boot lo
+     * reintenta (g_hilo_lanzado se reseteo al fallar) en vez de
+     * que DmRootVC lo trate como «sin archivos» para siempre. */
+    return e == PN_ARRANQUE_PREPARADO || e == PN_ARRANQUE_EN_MARCHA ||
+           arranque_error_comprometido();
 }
 
 const char *front_ios_boot_message(void) {
@@ -1986,7 +2586,29 @@ void front_ios_boot(void) {
         return;
     }
     if (atomic_exchange(&g_hilo_lanzado, 1)) return;
-    front_ios_audio_session();
+    /* r102 (01-4): un resign/fondo durante la presentación de la
+     * ventana (antes de existir la capa Metal) se descartaba en
+     * front_ios_focus_event y nadie lo repetía: el host arrancaba
+     * como en primer plano y podía presentar Metal en segundo
+     * plano. La capa ya existe aquí (startGame la crea antes de
+     * llamar), así que se repite el último foco si era 0/1, antes
+     * de crear el hilo guest. dm_focus_set es idempotente en el
+     * mismo estado y los eventos llegan por el hilo principal,
+     * como esta llamada, así que no hay carrera con un evento
+     * nuevo entre la lectura y la repetición.
+     * r246 (01-5): la sesión de audio se activaba antes de la
+     * repetición, también naciendo en fondo: setActive en
+     * segundo plano puede fallar o interrumpir el audio de otra
+     * app con el juego aún sin verse, y la repetición solo
+     * suspendía la salida, no la sesión ya activada. Repetir
+     * primero y activar solo fuera de fondo; al volver, el
+     * foco 2 ya reactiva la sesión (front_ios.m). */
+    pthread_mutex_lock(&g_mu);
+    int ultimo_foco = g_ultimo_foco;
+    pthread_mutex_unlock(&g_mu);
+    if (ultimo_foco == 0 || ultimo_foco == 1)
+        front_ios_focus_event(ultimo_foco);
+    if (ultimo_foco != 1) front_ios_audio_session();
     /* EN_MARCHA antes de crear el hilo: un host que terminara al
      * instante ponía TERMINADO y este hilo lo pisaba a EN_MARCHA. */
     pthread_mutex_lock(&g_mu);

@@ -26,14 +26,17 @@ struct asp_plan {
 };
 // DM_VK_PICTURE_ASPECT=<w>:<h> -> w / h, or 0 (unset, invalid, outside 0.4..4, or within 0.02 of 16:9): wide_shape.h's rule
 static inline double asp_shape(const char *e) {
-  long w = 0, h = 0;   // r75: sscanf %d overflow is UB; no sign/space either
-  if (!e || *e < '1' || *e > '9')   // r77
+  long w = 0, h = 0;   // r75: sscanf %d overflow is UB; no sign either
+  if (!e || strnlen(e, 65) > 64) return 0;   /* r195 (04-2): recorte/strtol escaneaban un env enorme entero por un <w>:<h> corto */
+  while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;   // r139 (04-5); r171 (04-10): CRLF de cabeza, como la cola y el resto de lectores
+  if (*e < '1' || *e > '9')   // r77
     return 0;
   char *end;
   w = strtol(e, &end, 10);
   if (*end != ':' || end[1] < '1' || end[1] > '9')
     return 0;
   h = strtol(end + 1, &end, 10);
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;   // r139 (04-5)
   if (*end || w <= 0 || h <= 0 || w > 100000 || h > 100000)
     return 0;
   double a = (double)w / h;
@@ -130,14 +133,32 @@ static inline int asp_plan_parse(const char *spec, const char *build, struct asp
   char buf[ASP_TEXT];
   if (!out)
     return -1;
-  if (!spec || !*spec) {
+  *out = plan;   /* r229 (04-3): un parse rechazado dejaba el plan anterior en out */
+  if (!spec) {
     *out = plan;
     return 0;
   }
-  if (strlen(spec) >= sizeof buf || spec[0] == ';' ||
-      spec[strlen(spec) - 1] == ';' || strstr(spec, ";;"))
+  /* r142 (04-1): idem fpslocker_plan.h: recorte exterior del spec.
+   * r172 (04-4): la cabeza no recortaba CRLF (la cola si, y
+   * asp_shape desde r171): un spec con CRLF inicial de env.txt
+   * caia malformado entero. */
+  if (strnlen(spec, ASP_TEXT + 257) > ASP_TEXT + 256) return -1;   /* r195 (04-2): strlen/recorte escaneaban un spec enorme entero antes del tope ASP_TEXT (como fpslocker r194) */
+  while (*spec == ' ' || *spec == '\t' || *spec == '\r' || *spec == '\n') spec++;
+  size_t sl = strlen(spec);
+  while (sl && (spec[sl - 1] == ' ' || spec[sl - 1] == '\t' ||
+                spec[sl - 1] == '\r' || spec[sl - 1] == '\n')) sl--;
+  if (!sl) {
+    *out = plan;
+    return 0;
+  }
+  if (build) {   /* r193 (04-4): un build no-32hex-minuscula casaba cero filas en silencio como "otro build" */
+    if (strnlen(build, 33) != 32) return -1;   /* r195 (04-2): strlen escaneaba un build enorme entero por 32 hex */
+    for (unsigned i = 0; i < 32; i++) if (!strchr("0123456789abcdef", build[i])) return -1;
+  }
+  if (sl >= sizeof buf || spec[0] == ';' || spec[sl - 1] == ';')
     return -1;
-  strcpy(buf, spec);
+  memcpy(buf, spec, sl); buf[sl] = 0;
+  if (strstr(buf, ";;")) return -1;
   char *save = NULL;
   for (char *line = strtok_r(buf, ";", &save); line; line = strtok_r(NULL, ";", &save)) {
     char *f[4], *p = line;
@@ -166,7 +187,14 @@ static inline int asp_plan_parse(const char *spec, const char *build, struct asp
     if (strchr("wnflk", r.kind) && (r.off & 3))
       return -1;
     uint32_t probe;
-    if (!asp_word(&r, 21.0 / 9.0, &probe))   // the expected word must be one the kind takes, whatever the build
+    /* r136 (cierre r135 04-3): la sonda solo a 16:9 tumbaba el plan
+     * entero por una fila width_movz de imm 65535 (a 16:9 redondea a
+     * 65536 y no cabe en imm16), valida para una forma mas estrecha.
+     * La sonda valida la forma de la fila, no la forma de pantalla:
+     * basta que una de las tres formas la acepte; la real la
+     * comprueba apply, como dice r114. */
+    if (!asp_word(&r, ASP_K169, &probe) && !asp_word(&r, 1.0, &probe) &&
+        !asp_word(&r, 3.0, &probe))
       return -1;
     if (build && !strcmp(f[0], build)) {
       if (plan.n == ASP_ROWS)
@@ -193,10 +221,15 @@ static inline int asp_plan_apply(const struct asp_plan *plan, uint8_t *image, ui
       return -1;
     uint32_t old;
     memcpy(&old, image + r->off, 4);
-    if (old != r->expected)
-      return -2;
     if (!asp_word(r, shape, &words[i]))
       return -3;
+    /* r234 (04-2): reaplicar el mismo plan/forma (o reintentar tras
+     * una aplicacion a medias) daba -2 en la primera fila ya escrita
+     * y el loader moria, aunque la imagen ya estaba en el estado
+     * pedido. La palabra ya aplicada de esta forma vale como la
+     * esperada; otra forma calcula otra palabra y sigue dando -2. */
+    if (old != r->expected && old != words[i])
+      return -2;
     for (unsigned k = 0; k < i; k++)
       if (plan->row[k].off < r->off + 4 && r->off < plan->row[k].off + 4)   // r75: partial overlap, last silently won
         return -3;
