@@ -607,10 +607,37 @@ else:
 # Plantados tras el checkout (ronda 38): el barrido de
 for ruta_g in (os.path.join(gitdir, "info", "attributes"),
                os.path.join(gitdir, "objects", "info",
-                            "alternates"),
-               os.path.join(gitdir, "config.worktree")):
+                            "alternates")):
     if os.path.lexists(ruta_g):
         errores.append(f"configuración git plantada: {ruta_g}")
+# r306: actions/checkout crea .git/config.worktree legitimo;
+# se acepta solo regular y sin claves que ejecuten/redirijan,
+# mismo barrido que .git/config.
+ruta_wt = os.path.join(gitdir, "config.worktree")
+if os.path.lexists(ruta_wt):
+    cfg_wt = _leer_config(ruta_wt)
+    if cfg_wt is None:
+        errores.append(".git/config.worktree no afirmable "
+                       "(enorme, enlace o no regular)")
+    else:
+        for linea in cfg_wt.splitlines():
+            pelada = linea.strip().casefold()
+            if pelada.startswith(("[filter", "[credential",
+                                  "[include", "[url",
+                                  "[protocol", "[diff",
+                                  "[merge", "[mergetool",
+                                  "[difftool",
+                                  "[sendemail")) or any(
+                    k in pelada for k in (
+                        "fsmonitor", "hookspath",
+                        "sshcommand", "gitproxy",
+                        "attributesfile", "excludesfile",
+                        "insteadof", "external", "pager",
+                        "askpass", "editor",
+                        "worktreeconfig")):
+                errores.append(
+                    ".git/config.worktree con clave que "
+                    f"ejecuta o redirige: {linea.strip()}")
 stdlib_g = set(getattr(sys, "stdlib_module_names", ())) | {
     "sitecustomize", "usercustomize"}
 if len(stdlib_g) < 100:

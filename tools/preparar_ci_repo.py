@@ -2498,7 +2498,7 @@ def _main(check=False, solo_marcas=False):
              "json.py plantado tras el checkout no tapa " "la stdlib de los heredocs"),
             ("configuración git plantada", 1,
              "info/attributes/alternates/config.worktree " "plantados caen en la guardia"),
-            ('"[diff"', 1,
+            ('"[diff"', 2,
              "[diff] external en .git/config no ejecuta " "ni tapa el git diff del catálogo"),
             ("UNZIP ZIPINFO GZIP DESTDIR MAKEOVERRIDES", 1,
              "opciones zip/gzip, DESTDIR y MAKEOVERRIDES " "por entorno fuera"),
