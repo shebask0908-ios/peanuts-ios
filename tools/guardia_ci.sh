@@ -32,6 +32,25 @@ case "${AGENT_TEMPDIRECTORY:-}" in ''|"$RUNNER_TEMP") ;; *) echo "ERROR: AGENT_T
 case "${GITHUB_API_URL:-}" in ''|https://api.github.com) ;; *) echo "ERROR: GITHUB_API_URL=$GITHUB_API_URL != https://api.github.com (API desviada por el entorno)"; exit 1;; esac
 case "${GITHUB_SERVER_URL:-}" in ''|https://github.com) ;; *) echo "ERROR: GITHUB_SERVER_URL=$GITHUB_SERVER_URL != https://github.com (servidor desviado por el entorno)"; exit 1;; esac
 case "${GITHUB_GRAPHQL_URL:-}" in ''|https://api.github.com/graphql) ;; *) echo "ERROR: GITHUB_GRAPHQL_URL=$GITHUB_GRAPHQL_URL != https://api.github.com/graphql (API desviada por el entorno)"; exit 1;; esac
+# r305: el runner macos-26 legitimo trae PATH con carpetas
+# de HOME/hostedtoolcache/pipx/Mono/Android y config de
+# usuario preinstalada; rechazarlo todo tumbaba la CI sin
+# correr codigo nuestro. Neutralizar, no confiar: PATH se
+# reconstruye solo con rutas conocidas de herramientas
+# (sistema, brew, dotnet, cargo, Xcode) y el resto se
+# descarta y se registra; una carpeta plantada en
+# workspace/temp/HOME desconocido deja de resolver.
+PEANUTS_PATH_ORIGINAL=$PATH
+export PEANUTS_PATH_ORIGINAL
+PATH="$HOME/.cargo/bin:$HOME/.dotnet:$HOME/.dotnet/tools:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/local/share/dotnet:/opt/homebrew/share/dotnet:/opt/homebrew/opt/dotnet/libexec:/Library/Apple/usr/bin:/System/Cryptexes/App/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/local/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/appleinternal/bin"
+case ":$PEANUTS_PATH_ORIGINAL:" in
+  *:/Applications/Xcode*.app/Contents/Developer/usr/bin:*)
+    PEANUTS_XCODE_BIN=$(/usr/bin/python3 -I -S -c 'import os,re; print(next((e for e in os.environ["PEANUTS_PATH_ORIGINAL"].split(":") if re.fullmatch(r"/Applications/Xcode[^/]*\.app/Contents/Developer/usr/bin", e)), ""))' 2>/dev/null)
+    case "$PEANUTS_XCODE_BIN" in /Applications/Xcode*.app/Contents/Developer/usr/bin) PATH="$PEANUTS_XCODE_BIN:$PATH";; esac
+    unset PEANUTS_XCODE_BIN;;
+esac
+export PATH
+hash -r
 # PATH normalizado + ancestros + .git/config (ronda 34):
 # Ronda 73: lista de apps compartida (auto-imports,
 # sufijos, ancestros, config, env y barrido Xcode
@@ -130,7 +149,10 @@ for entrada in os.environ.get("PATH", "").split(":"):
         exentos = en_hogar[clave]
     elif clave in ("/opt/homebrew/bin", "/opt/homebrew/sbin",
                    "/usr/local/bin", "/usr/local/sbin"):
-        exentos = brew
+        # r305: brew/usr-local es la fuente designada de
+        # herramientas del runner (curl/openssl/tar/...);
+        # su contenido legitimo no es un plantado.
+        exentos = set(nombres)
     elif clave in ("/usr/local/share/dotnet",
                    "/opt/homebrew/share/dotnet",
                    "/opt/homebrew/opt/dotnet/libexec"):
@@ -189,6 +211,12 @@ auto = set((
 auto |= {a + "file" for a in apps}
 actual = os.path.normpath(pwd)
 while True:
+    # r305: HOME del runner trae rc/config legitimos; se
+    # neutralizan abajo apartandolos, no barriendo HOME
+    # como ancestro auto-importado. Workspace y padres
+    # intermedios si se barren.
+    if actual.casefold() == hogar_k:
+        break
     try:
         entradas = os.listdir(actual)
     except OSError:
@@ -506,8 +534,28 @@ for _rel in (
            ).rstrip("|").split("|"):
     ruta = os.path.join(hogar, *_rel.split("/"))
     if os.path.lexists(ruta):
-        errores.append(
-            f"config de usuario presente: {ruta}")
+        # r305: config preinstalada del runner macos-26:
+        # apartarla a RUNNER_TEMP para que ninguna
+        # herramienta la lea, en vez de tumbar la CI.
+        # Si no se puede apartar, sigue siendo error.
+        destino = os.path.join(
+            temp, "peanuts-config-apartada",
+            *_rel.split("/"))
+        try:
+            os.makedirs(os.path.dirname(destino),
+                        exist_ok=True)
+            if os.path.islink(os.path.join(
+                    temp, "peanuts-config-apartada")):
+                raise OSError("apartada es enlace")
+            if os.path.lexists(destino):
+                raise OSError("destino ya existe")
+            os.rename(ruta, destino)
+            print("config de usuario apartada: "
+                  f"{ruta} -> {destino}")
+        except OSError as _e305:
+            errores.append(
+                f"config de usuario presente: {ruta} "
+                f"(no apartable: {_e305})")
 # Override de rustup en HOME (ronda 47): la config de
 ruta_rustup = os.path.join(hogar, ".rustup", "settings.toml")
 if os.path.lexists(ruta_rustup):
@@ -634,6 +682,7 @@ else
   guardia_path || exit 1
 fi
 unset -f guardia_path
+unset PEANUTS_PATH_ORIGINAL
 # Herramientas del paso resueltas fuera del workspace/temp
 for T in $GUARDIA_HERRAMIENTAS; do
   R=$(command -v "$T" || true)
