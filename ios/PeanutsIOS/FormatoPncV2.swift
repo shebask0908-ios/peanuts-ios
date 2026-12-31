@@ -62,7 +62,7 @@ enum FormatoPncV2 {
             case .zipIlegible:
                 return "Este zip no se puede leer."
             case .demasiadosArchivos:
-                return "Este zip guarda más de \(FormatoPncV2.maxEntradas) archivos: no es de un mando."
+                return "Este zip guarda más de \(numeroEspanol(FormatoPncV2.maxEntradas)) archivos: no es de un mando." // r267-07.2
             case .demasiadoGrande(let que):
                 return que
             }
@@ -242,7 +242,7 @@ enum FormatoPncV2 {
                     // la lista entera y luego se tiraba.
                     if lista.count > 32 {
                         paquete.quedaFuera.append(
-                            "\(lista.count - 32) disposiciones con nombre más de un juego (se guardan 32)")
+                            "\(numeroEspanol(lista.count - 32)) disposiciones con nombre más de un juego (se guardan 32)")
                     }
                     var docs: [DocumentoControles] = []
                     docs.reserveCapacity(min(32, lista.count)) // r137 (06-6)
@@ -305,7 +305,13 @@ enum FormatoPncV2 {
                               .trimmingCharacters(
                                   in: .whitespaces)
                       },
-                      !nombre.isEmpty, nombre.count <= 64,
+                      // r266 (06-3): solo U+2800/
+                      // U+FFFC pasaba el recorte
+                      // de blancos y el diseno
+                      // salia en blanco.
+                      !DocumentoControles
+                          .enBlancoVisible(nombre),
+                      nombre.count <= 64,
                       case .objeto(let look)? = diseno["look"]
                 else {
                     throw ErrorPnc.danado("un diseño guardado no tiene nombre o no tiene colores")
@@ -791,6 +797,20 @@ struct DocumentoControles: Equatable {
     var extra: [String: ValorJSON] = [:]
     var extraPantalla: [String: [String: ValorJSON]] = [:]
 
+    /// En blanco visible (r266 06-3):
+    /// blancos y U+2800/U+FFFC, que se
+    /// pintan en blanco sin ser blanco
+    /// (KitsPnk r120, r265 05-3).
+    static func enBlancoVisible(
+        _ texto: String) -> Bool {
+        texto.unicodeScalars.allSatisfy({
+            CharacterSet.whitespacesAndNewlines
+                .contains($0)
+                || $0.value == 0x2800
+                || $0.value == 0xFFFC
+        })
+    }
+
     static func tipoDe(_ id: String) -> String? {
         switch id {
         case "dpad": return "dpad"
@@ -856,9 +876,17 @@ struct DocumentoControles: Equatable {
         guard v <= version else { throw ErrorPnc.versionMasNueva }
         var doc = DocumentoControles()
         if let nombre = m["name"]?.texto {
-            doc.nombre = ModsYTrucosAplicados
+            let seguro = ModsYTrucosAplicados
                 .nombreVisibleSeguro(textoAcotado(
                     nombre, maximo: 128))
+            // r266 (06-3): nombre vacio o en
+            // blanco visible pisaba el
+            // «Mi disposicion» por defecto y
+            // la fila salia en blanco, como
+            // el nombre companion de r262.
+            if !enBlancoVisible(seguro) {
+                doc.nombre = seguro
+            }
         }
         if case .objeto(let look)? = m["look"] {
             doc.look = try leerLook(look)
@@ -888,9 +916,15 @@ struct DocumentoControles: Equatable {
     static func leerLook(_ m: [String: ValorJSON]) throws -> Look {
         var look = Look()
         if let preset = m["preset"]?.texto {
-            look.preset = ModsYTrucosAplicados
+            let seguro = ModsYTrucosAplicados
                 .nombreVisibleSeguro(textoAcotado(
                     preset, maximo: 64))
+            // r266 (06-3): preset vacio o en
+            // blanco visible pisaba el
+            // «default» por defecto.
+            if !enBlancoVisible(seguro) {
+                look.preset = seguro
+            }
         }
         if let base = m["base"]?.texto {
             guard esColor(base) else {
@@ -1096,12 +1130,12 @@ struct DocumentoControles: Equatable {
             if let mantiene = paso["hold"] {
                 salida.mantiene = try entero(
                     mantiene, 10, 10000,
-                    "la macro del botón \(textoSeguroAcotado(id, maximo: 64)) mantiene un paso fuera de 10 a 10000 ms")
+                    "la macro del botón \(textoSeguroAcotado(id, maximo: 64)) mantiene un paso fuera de 10 a 10.000 ms") // r265-08.2
             }
             if let pausa = paso["pause"] {
                 salida.pausa = try entero(
                     pausa, 0, 10000,
-                    "la macro del botón \(textoSeguroAcotado(id, maximo: 64)) tiene una pausa fuera de 0 a 10000 ms")
+                    "la macro del botón \(textoSeguroAcotado(id, maximo: 64)) tiene una pausa fuera de 0 a 10.000 ms") // r265-08.2
             }
             salida.extra = paso.filter { !camposPaso.contains($0.key) }
             return salida
@@ -1218,7 +1252,9 @@ enum ZipPnc {
         throws -> Data {
         // Sin zip64: un nombre de skin larguísimo o demasiadas
         // entradas desbordaban UInt16/UInt32 y crasheaban al
-        // exportar en vez de rechazar el paquete.
+        // exportar en vez de rechazar el paquete. r281 (10-1):
+        // el total tras la última entrada también cuenta: el
+        // inicio del central pasaba de UInt32 y atrapaba.
         guard entradas.count <= Int(UInt16.max) else {
             throw ErrorPnc.demasiadosArchivos
         }
@@ -1227,8 +1263,12 @@ enum ZipPnc {
         for entrada in entradas {
             let nombre = Data(entrada.nombre.utf8)
             guard nombre.count <= Int(UInt16.max),
-                  entrada.datos.count <= Int(UInt32.max),
-                  salida.count <= Int(UInt32.max) else {
+                  entrada.datos.count
+                      <= Int(UInt32.max) - salida.count
+                          - nombre.count - 30,
+                  central.count
+                      <= Int(UInt32.max) - nombre.count
+                          - 46 else {
                 throw ErrorPnc.demasiadoGrande(
                     "una entrada pasa de lo que un zip sin zip64 guarda")
             }
@@ -1418,8 +1458,10 @@ enum ZipPnc {
     /// escribir el primer archivo. Aquí el directorio
     /// central se juzga primero —entradas, total
     /// descomprimido, método, cifrado, ZIP64— y
-    /// `antesDeEscribir` recibe ese total para el
-    /// preflight de espacio; después cada cabecera
+    /// `antesDeEscribir` recibe ese total y la cuenta
+    /// de entradas para el preflight de espacio
+    /// (r251: el bloque/metadatos por entrada también
+    /// ocupan, como cuenta la nube); después cada cabecera
     /// local casa con su central y la entrada se
     /// vuelca a disco en trozos (stored copiando del
     /// archivo, deflate inflando a un destino en
@@ -1435,7 +1477,7 @@ enum ZipPnc {
     /// es zip ilegible, no una entrada saltada.
     static func extraerEnFlujo(
         _ url: URL, maximoTotal: Int, maximoEntradas: Int,
-        antesDeEscribir: (Int) throws -> Void,
+        antesDeEscribir: (Int, Int) throws -> Void,
         entrada: (_ nombre: String, _ descomprimido: Int,
                   _ escribir: (URL) throws -> Void) throws -> Void)
         throws {
@@ -1542,7 +1584,7 @@ enum ZipPnc {
         guard en == centralBytes else {
             throw ErrorPnc.zipIlegible
         }
-        try antesDeEscribir(total)
+        try antesDeEscribir(total, entradas)
         var cursor = 0
         var leidas = 0
         var totalReal = 0
@@ -2413,8 +2455,15 @@ extension FormatoPncV2 {
 
     private static func aspecto(_ forma: String) -> Double {
         let partes = forma.split(separator: "x")
+        // r289 (03-1): solo el alto se juzgaba > 0; una
+        // clave importada «infx1» daba aspecto infinito y
+        // ganaba a la apaisada real al elegir pantalla, y
+        // «nanx1»/«-5x1»/«0x1» no son una forma. Ambos
+        // lados finitos y > 0, como el aspecto manual.
         guard partes.count == 2, let ancho = Double(partes[0]),
-              let alto = Double(partes[1]), alto > 0 else { return 0 }
+              let alto = Double(partes[1]),
+              ancho.isFinite, alto.isFinite,
+              ancho > 0, alto > 0 else { return 0 }
         return ancho / alto
     }
 

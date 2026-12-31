@@ -1136,21 +1136,83 @@ enum MiiCharInfo {
               (binAnterior != nil
                || !fm.fileExists(atPath: destino.path))
         else { return nil }
+        // La pareja ya es esta lista (r257, 06-2):
+        // reimportar los Miis que ya tienes, salir
+        // del editor sin tocar nada o repetir el
+        // guardado reescribía los dos archivos
+        // idénticos, y con el disco justo el aviso
+        // decía que la base no se pudo escribir
+        // estando ya escrita tal cual. Como
+        // sincronizarBase, lo que ya casa no se
+        // reescribe.
+        if binAnterior == base,
+           tsvAnterior == Data(contenido.tsv.utf8) {
+            return destino
+        }
+        // r260 (06-3): r257 solo saltaba con la pareja
+        // entera idéntica; con un archivo ya igual y
+        // el otro distinto se reescribían los dos, y
+        // si fallaba el segundo el rollback reescribía
+        // también el que ya estaba bien. Solo se
+        // escribe (y se repone) lo que difiere.
+        let datosTsv = Data(contenido.tsv.utf8)
+        var binEscrito = false
+        var tsvEscrito = false
         do {
-            try base.write(to: destino, options: .atomic)
-            try contenido.tsv
-                .write(to: urlTsv, atomically: true, encoding: .utf8)
+            if binAnterior != base {
+                try base.write(to: destino, options: .atomic)
+                binEscrito = true
+            }
+            if tsvAnterior != datosTsv {
+                try contenido.tsv
+                    .write(to: urlTsv, atomically: true,
+                           encoding: .utf8)
+                tsvEscrito = true
+            }
             return destino
         } catch {
-            if let tsvAnterior {
-                try? tsvAnterior.write(to: urlTsv, options: .atomic)
-            } else {
-                try? FileManager.default.removeItem(at: urlTsv)
+            if tsvEscrito {
+                if let tsvAnterior {
+                    try? tsvAnterior.write(
+                        to: urlTsv, options: .atomic)
+                } else {
+                    try? FileManager.default
+                        .removeItem(at: urlTsv)
+                }
             }
-            if let binAnterior {
-                try? binAnterior.write(to: destino, options: .atomic)
-            } else {
-                try? FileManager.default.removeItem(at: destino)
+            if binEscrito {
+                if let binAnterior {
+                    try? binAnterior.write(
+                        to: destino, options: .atomic)
+                } else {
+                    try? FileManager.default
+                        .removeItem(at: destino)
+                }
+            }
+            // r273 (06-2): la vuelta atras no se
+            // verificaba (gemelo del trio del feed,
+            // r268): si reponer un archivo tambien
+            // fallaba, la pareja mezclada (bin nuevo
+            // con tsv viejo o al reves) quedaba como
+            // base buena y sincronizarBase la daba por
+            // casada solo si coincidia entera; el motor
+            // leia la mezcla. Sin pareja repuesta
+            // verificada, fuera los dos: la lista
+            // guardada los regenera al sincronizar.
+            let repuesto = (binAnterior == nil
+                ? !fm.fileExists(atPath: destino.path)
+                    && !PartidasJuegoView.esEnlace(destino)
+                : destino.datosSiNoPasaDe(1 << 20)
+                    == binAnterior)
+                && (tsvAnterior == nil
+                    ? !fm.fileExists(atPath: urlTsv.path)
+                        && !PartidasJuegoView
+                            .esEnlace(urlTsv)
+                    : urlTsv.datosSiNoPasaDe(1 << 20)
+                        == tsvAnterior)
+            if !repuesto {
+                _ = borrarSoloArchivo(destino)
+                _ = borrarSoloArchivo(urlTsv)
             }
             return nil
         }
@@ -1190,7 +1252,13 @@ enum MiiCharInfo {
     /// lista (estado ilegible) no se pisa la base que
     /// haya con una vacía inventada.
     static func lineaEntorno(miis: [Mii]? = nil) -> String? {
-        if let miis { _ = sincronizarBase(miis) }
+        // r273 (06-1): el falso se descartaba y con una
+        // base anterior en disco se apuntaba al motor a
+        // ella: Miis borrados/editados resucitaban en el
+        // juego como si la sincronizacion hubiera ido.
+        // Sin base sincronizada no hay linea (el aviso
+        // ya lo dio guardarBaseYAvisar al editar).
+        if let miis, !sincronizarBase(miis) { return nil }
         // Solo si la base existe de verdad: sin Miis guardados no
         // se apunta al motor a un archivo que no está.
         guard let carpeta = carpeta() else { return nil }

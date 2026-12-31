@@ -517,9 +517,10 @@ static int cmd_cb_fault(void *addr, int is_write, void *uc_) {   // signal handl
 static void cmd_cb_hook(void) { dm_fault_hook_register(cmd_cb_fault); }
 static int cmd_cb_call(cmd_t *o, uint32_t need) {   // 1: the callback called a null function (cmd_cb_fault)
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, cmd_cb_hook);
-    uintptr_t outer = t_cmd_cb; t_cmd_cb = (uintptr_t)o->cb; t_cmd_cb_null = 0;   // outer: a callback that records on another command buffer
+    uintptr_t outer = t_cmd_cb; int outer_null = t_cmd_cb_null;   /* r248 (02-4): el flag del callback exterior se perdia si este reentraba tras su llamada nula y el exterior se re-llamaba hasta tries==2 */
+    t_cmd_cb = (uintptr_t)o->cb; t_cmd_cb_null = 0;   // outer: a callback that records on another command buffer
     o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, need, o->cb_data);
-    int null_call = t_cmd_cb_null; t_cmd_cb = outer; t_cmd_cb_null = 0;
+    int null_call = t_cmd_cb_null; t_cmd_cb = outer; t_cmd_cb_null = outer_null;   /* r248 (02-4) */
     static atomic_int logged;
     if (null_call && !atomic_exchange(&logged, 1)) { module_t *m = module_of((void *)o->cb);
         LOG("[nvn] command memory: the game's memory callback %s+%#llx called a null function (no out-of-memory handler set) for %u bytes: taken as adding none, the host lends a segment (logged once)",

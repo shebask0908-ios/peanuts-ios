@@ -2,6 +2,16 @@
 #define PEANUTS_MOTOR_H
 
 #include <stddef.h>
+/* r247: _Nullable/_Nonnull son de clang; con gcc (test local) se
+ * definen vacíos para que la cabecera compile igual. */
+#if !defined(__clang__) && !defined(__OBJC__)
+#ifndef _Nullable
+#define _Nullable
+#endif
+#ifndef _Nonnull
+#define _Nonnull
+#endif
+#endif
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -51,25 +61,26 @@ typedef enum {
 } pn_motor_resultado_t;
 
 /// Versión del original que se está traduciendo ("0.2.3-1").
-PN_PUENTE_API const char *pn_motor_version_original(void);
+/* r247 (01-4): nullability explicita, como ArranqueHost.h. */
+PN_PUENTE_API const char *_Nonnull pn_motor_version_original(void);
 
 /// Versión de esta frontera Swift<->motor (no del original).
-PN_PUENTE_API const char *pn_motor_version_puente(void);
+PN_PUENTE_API const char *_Nonnull pn_motor_version_puente(void);
 
 /// Estado actual del motor enlazado en la app.
 PN_PUENTE_API pn_motor_estado_t pn_motor_estado(void);
 
 /// Estado en palabras, en español, listo para mostrar.
-PN_PUENTE_API const char *pn_motor_estado_texto(void);
+PN_PUENTE_API const char *_Nonnull pn_motor_estado_texto(void);
 
 /// Parar el juego en marcha (Stop del menú de sesión).
-PN_PUENTE_API pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error);
+PN_PUENTE_API pn_motor_resultado_t pn_motor_parar(char *_Nullable error, size_t capacidad_error);
 
 /// Registro del motor en español/inglés tal cual lo emite el host.
 /// Copia como máximo capacidad-1 bytes y termina en NUL si capacidad > 0.
 /// Devuelve los bytes que harían falta sin el NUL final, para poder
 /// pedir el tamaño con pn_motor_registro(NULL, 0).
-PN_PUENTE_API size_t pn_motor_registro(char *buffer, size_t capacidad);
+PN_PUENTE_API size_t pn_motor_registro(char *_Nullable buffer, size_t capacidad);
 
 /// Sonda JIT/memoria: prueba de verdad, sin matar el proceso si algo
 /// falla (cada paso deja su veredicto y el motivo en `detalle`).
@@ -89,7 +100,7 @@ typedef struct {
 /// Rellena `salida` con la sonda. Devuelve PN_MOTOR_OK si la sonda se
 /// hizo (aunque el JIT falle: eso va en los campos), o
 /// PN_MOTOR_ARGUMENTO_INVALIDO si `salida` es NULL.
-PN_PUENTE_API pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida);
+PN_PUENTE_API pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *_Nullable salida);
 
 /// Huella física actual, sin sonda ni línea en el registro:
 /// la píldora del overlay la pide cada pocos segundos y la

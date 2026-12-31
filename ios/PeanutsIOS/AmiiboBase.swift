@@ -772,7 +772,11 @@ enum AmiiboBase {
                 // Saturar al campo real, 0..65535.
                 if par[0] == "writes" {
                     // Signo y dígitos, saturado a
-                    // 0..65535; lo demás, 0.
+                    // 0..65535; lo demás, 0. r299 (06-1):
+                    // el prefijo de 18 truncaba los ceros
+                    // a la izquierda («000…01» de 19
+                    // dígitos valía 0); mandan los
+                    // significativos, como claveVersion.
                     var resto = valor[...]
                     let negativo = resto.first == "-"
                     if negativo || resto.first == "+" {
@@ -783,7 +787,12 @@ enum AmiiboBase {
                             $0.isASCII && $0.isNumber
                         }) && !negativo
                         ? min(65535,
-                              Int(resto.prefix(18)) ?? Int.max)
+                              Int(resto.drop(while: {
+                                  $0 == "0"
+                              }).prefix(18))
+                                  ?? (resto.allSatisfy({
+                                      $0 == "0"
+                                  }) ? 0 : Int.max))
                         : 0
                 } else if par[0] == "written" {
                     // La última manda (r144, 06-6): vacía o
@@ -1141,8 +1150,10 @@ enum AmiiboBase {
     // MARK: - Soporte del motor (dlsym)
 
     private typealias FnColocar = @convention(c) (UnsafePointer<CChar>?) -> Int32
+    // r272 (05-2): size_t de la C ABI es UInt, no Int
+    // (gemelo de r123-08.15/r124-05.4 en KitsPnk/companion).
     private typealias FnEstado = @convention(c)
-        (UnsafeMutablePointer<CChar>?, Int) -> Int
+        (UnsafeMutablePointer<CChar>?, UInt) -> UInt
     private typealias FnQuitar = @convention(c) () -> Void
 
     /// Handle del proceso, abierto una vez: dlopen sin
@@ -1204,7 +1215,8 @@ enum AmiiboBase {
         var largo = 0
         let buffer = [CChar](unsafeUninitializedCapacity: 1024) {
             puntero, inicializados in
-            largo = funcion(puntero.baseAddress, puntero.count)
+            largo = Int(clamping: funcion(
+                puntero.baseAddress, UInt(puntero.count)))
             inicializados = largo > 0
                 ? min(largo, puntero.count) : 0
         }
@@ -1499,6 +1511,25 @@ enum AmiiboBase {
         return cache
     }()
 
+    /// Presión de memoria (r249, 10-4): las tres
+    /// NSCache (32+32+16 MiB de coste declarado) se
+    /// fiaban a la expulsión automática y los
+    /// derivados puros de la base (todos/paraJuego/
+    /// índice de búsqueda) quedaban residentes tras
+    /// el aviso de iOS, que sí soltaba las demás
+    /// cachés puras (r243). Todo se reconstruye al
+    /// pedirlo; la base cargada no se toca.
+    static func soltarCachesPresion() {
+        cacheImagenes.removeAllObjects()
+        cacheMiniaturasDueno.removeAllObjects()
+        cacheFotos.removeAllObjects()
+        cerrojoBase.lock()
+        todosCache = nil
+        paraJuegoCache = [:]
+        indiceBusqueda = nil
+        cerrojoBase.unlock()
+    }
+
     private static func esPNG(_ datos: Data) -> Bool {
         datos.count > 8
             && [UInt8](datos.prefix(8))
@@ -1607,6 +1638,18 @@ enum AmiiboBase {
             try? FileManager.default.removeItem(at: archivo)
         } else if let datos = archivo.datosSiNoPasaDe(4 * 1024 * 1024) {
             if esPNG(datos), esFotoSegura(datos) {
+                // r263 (06-4): morir entre escribir
+                // la foto bajada y retirar su
+                // .sin-foto (r259) dejaba el
+                // marcador caduco junto a la foto;
+                // si iOS purgaba la caché dentro de
+                // las 24 h, el marcador bloqueaba
+                // volver a bajarla. Con la foto en
+                // disco el marcador ya no dice
+                // nada: fuera al leerla.
+                _ = borrarSoloArchivo(
+                    carpeta.appendingPathComponent(
+                        "\(id).sin-foto"))
                 cacheFotos.setObject(CajaDatos(datos),
                                      forKey: id as NSString,
                                      cost: datos.count)
@@ -1651,6 +1694,16 @@ enum AmiiboBase {
                 .descargarAcotado(
                     peticion, maximo: 4 * 1024 * 1024,
                     anfitriones: ["raw.githubusercontent.com"])
+            // r258 (06-2): apagar las fotos (o amiibo)
+            // mientras bajaba no cortaba el guardado:
+            // la foto entraba en caché y los marcadores
+            // .sin-foto/.offline se escribían igual,
+            // como si el permiso siguiera encendido.
+            // Como ModKits.descargar tras bajar, el
+            // permiso se re-mira antes de tocar disco.
+            guard fotosPermitidas, amiiboEncendido else {
+                return nil
+            }
             if let http = respuesta as? HTTPURLResponse,
                http.statusCode == 404 {
                 // Atómico: sin él, un marcador enlace truncaba su destino.
@@ -1668,14 +1721,31 @@ enum AmiiboBase {
                 try? Data().write(to: pausa, options: .atomic)
                 return nil
             }
-            try? datos.write(to: archivo, options: .atomic)
+            let escrita = (try? datos.write(
+                to: archivo, options: .atomic)) != nil
+            // r251 (06-3): el marcador .sin-foto de un
+            // 404 anterior se quedaba para siempre tras
+            // bajar la foto; uno por amiibo que alguna
+            // vez no tuvo foto, sin poda que lo contara.
+            // r259 (06-1): solo si la foto entró en disco;
+            // si la escritura falló, quitar el marcador
+            // dejaba sin foto y sin anotación, y cada
+            // aparición de la fila volvía a bajarla.
+            if escrita {
+                try? FileManager.default.removeItem(at: sinFoto)
+            }
             cacheFotos.setObject(CajaDatos(datos),
                                  forKey: id as NSString,
                                  cost: datos.count)
             podarCacheFotos(carpeta)
             return datos
         } catch {
-            try? Data().write(to: pausa, options: .atomic)
+            // r258 (06-2): ni el marcador de pausa se
+            // escribe con el permiso ya apagado.
+            if fotosPermitidas, amiiboEncendido {
+                try? Data().write(to: pausa,
+                                  options: .atomic)
+            }
             return nil
         }
     }
@@ -1699,8 +1769,34 @@ enum AmiiboBase {
         var fotos: [(url: URL, bytes: Int, fecha: Date)] = []
         fotos.reserveCapacity(hijos.count) // r140 (06-10): una por hijo
         var total = 0
-        for hijo in hijos
-        where hijo.pathExtension.lowercased() == "png" {
+        for hijo in hijos {
+            // r251 (06-3): los marcadores .sin-foto
+            // caducados (24 h, o de un reloj adelantado
+            // más de un día) nunca se borraban: crecían
+            // sin tope en la misma carpeta y, pasado el
+            // escaneo de 20.000, las fotos tras el corte
+            // quedaban fuera de la cuenta de 64 MiB.
+            if hijo.pathExtension.lowercased() == "sin-foto" {
+                let valoresMarcador = try? hijo
+                    .resourceValues(forKeys: [
+                        .contentModificationDateKey,
+                        .isRegularFileKey,
+                        .isSymbolicLinkKey])
+                if valoresMarcador?.isRegularFile == true,
+                   valoresMarcador?.isSymbolicLink != true,
+                   let fechaMarcador = valoresMarcador?
+                       .contentModificationDate,
+                   fechaMarcador < Date()
+                       .addingTimeInterval(-24 * 3600)
+                       || fechaMarcador > Date()
+                           .addingTimeInterval(24 * 3600) {
+                    try? FileManager.default
+                        .removeItem(at: hijo)
+                }
+                continue
+            }
+            guard hijo.pathExtension.lowercased() == "png"
+            else { continue }
             // Solo archivos regulares: una carpeta llamada
             // «algo.png» en la caché se borraba entera,
             // recursiva, al podar por tamaño.

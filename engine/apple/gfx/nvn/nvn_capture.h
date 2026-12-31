@@ -13,6 +13,9 @@
 #include <stdatomic.h>
 #include <string.h>   /* r129 (02-1): strlen/strncmp de cap_layout_matches */
 #include "nvn_obj.h"
+#ifdef __cplusplus
+extern "C" {   /* r270 (02-3): verificacion de r269 (02-1), ausente en el arbol vivo; definiciones C, un includer C++ manglaba cada simbolo */
+#endif
 
 #define CAP_MAGIC "NVNCAP\0\0"
 #define CAP_VERSION 1u
@@ -133,3 +136,6 @@ void nvn_cap_present(const tex_t *t, const int crop[4]);
 // Called at logical enqueue, before the scheduler removes waits. Thread-safe; never waits for GPU work.
 void nvn_cap_queue(uint64_t serial, int waits);
 int nvn_cap_enabled(void);   /* r123 (03-8): la cola pregunta esto, no la env en crudo */
+#ifdef __cplusplus
+}   /* r270 (02-3) */
+#endif

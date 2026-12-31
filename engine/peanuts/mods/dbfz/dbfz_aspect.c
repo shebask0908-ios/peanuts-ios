@@ -28,12 +28,18 @@ static const char *live_env(const char *key, char *b, size_t n) {
 }
 static _Atomic int g_win_w, g_win_h;   // the game window's size as r.SetRes set it last (the UI hook moves only what is drawn into the window itself)
 
+static int float_hex_text(const char *s) {   /* r271 (04-4): gemelo de r270 (04-3) */
+    if (!s) return 0;
+    if (*s == '-' || *s == '+') s++;
+    return s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+}
 static double parse_shape(const char *e) {
-    if (!e || !*e) return 0;
+    if (!e || !*e || float_hex_text(e)) return 0;   /* r271 (04-4): «0x2» era forma 2 en hex */
     char *end = NULL;
     double w = strtod(e, &end);   // r35: sscanf/atof accepted nan/inf and trailing junk; NaN slipped every range check into lround (UB)
     if (end == e || !isfinite(w) || w <= 0) return 0;
     if (*end == ':') {
+        if (float_hex_text(end + 1)) return 0;   /* r271 (04-4) */
         double h = strtod(end + 1, &end);
         if (!isfinite(h) || h <= 0 || *end) return 0;
         double s = w / h;
@@ -84,9 +90,19 @@ static void view_constrain(uint64_t *r) {
     // (a fixed dolly, for measuring), _SHIFT. The view info is a copy made for each projection, so its
     // fields are set afresh every time (the cam log shows the game's own values, never these)
     static unsigned cn; static float zoom = 1.15f, d1 = 680.0f, d2 = 3650.0f, back = -1.0f, shift = -1.0f;
-    if (!(cn++ & 63)) { char b[32]; const char *e = live_env("DM_DBFZ_COVER", b, sizeof b); zoom = e ? strtof(e, NULL) : 1.15f;
-                        e = live_env("DM_DBFZ_CS_D1", b, sizeof b); d1 = e ? strtof(e, NULL) : 680.0f; e = live_env("DM_DBFZ_CS_D2", b, sizeof b); d2 = e ? strtof(e, NULL) : 3650.0f;
-                        e = live_env("DM_DBFZ_CS_BACK", b, sizeof b); back = e ? strtof(e, NULL) : -1.0f; e = live_env("DM_DBFZ_CS_SHIFT", b, sizeof b); shift = e ? strtof(e, NULL) : -1.0f; }
+    if (!(cn++ & 63)) {
+        /* r271 (04-4): strtof pelado aceptaba «inf»/«nan»/
+         * basura/hex y el infinito llegaba al FOV, al
+         * origen y al offset guest (zoom/back/shift inf);
+         * numero decimal entero y finito o el defecto,
+         * como parse_shape. */
+        char b[32];
+        #define DBFZ_LIVE(key, def) ({ const char *e_ = live_env(key, b, sizeof b); char *end_ = NULL; float v_ = e_ && !float_hex_text(e_) ? strtof(e_, &end_) : (def); e_ && end_ && end_ != e_ && !*end_ && isfinite(v_) ? v_ : (def); })
+        zoom = DBFZ_LIVE("DM_DBFZ_COVER", 1.15f);
+        d1 = DBFZ_LIVE("DM_DBFZ_CS_D1", 680.0f); d2 = DBFZ_LIVE("DM_DBFZ_CS_D2", 3650.0f);
+        back = DBFZ_LIVE("DM_DBFZ_CS_BACK", -1.0f); shift = DBFZ_LIVE("DM_DBFZ_CS_SHIFT", -1.0f);
+        #undef DBFZ_LIVE
+    }
     float *v = (float *)vi, *off = (float *)(vi + 0x550);
     int w = g_win_w, h = g_win_h; double win = w > 0 && h > 0 ? (double)w / h : shape(), fw = win / (16.0 / 9.0);   // fw > 1: wider than 16:9
     int pose = v[0] == 0.0f && v[1] == 800.0f && v[2] == 0.0f && v[3] == 0.0f && v[4] == -90.0f && v[5] == 0.0f;

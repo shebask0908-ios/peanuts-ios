@@ -47,7 +47,27 @@ final class TrabajoKitsUI: ObservableObject {
 
 struct AjustesView: View {
     @EnvironmentObject var tienda: Tienda
+    // Dynamic Type (r248-07.3/08.1): las filas
+    // hechas a mano (deslizadores, kit del feed)
+    // pasan a columna en tamanos accesibles;
+    // en el resto, la fila de siempre.
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto
+    @Environment(\.horizontalSizeClass)
+    private var claseHorizontal // r258-08.2
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
+
+    /// La fila del kit se ve (r258-08.2):
+    /// detalle en App y, en compacto, con
+    /// el detalle empujado; si no, devolver
+    /// el foco a su botón/progreso era
+    /// mandarlo a un elemento que no está
+    /// en pantalla y se perdía.
+    private var filaKitVisible: Bool {
+        seccion == "App"
+            && (claseHorizontal != .compact
+                || columnaCompacta == .detail)
+    }
     @Environment(\.dismiss) private var cerrar
     var esHoja: Bool = false
     /// nil al abrir: en ancho compacto (iPhone en vertical)
@@ -412,6 +432,13 @@ struct AjustesView: View {
     private static var calendarioGregoriano: Calendar {
         var calendario = Calendar(identifier: .gregorian)
         calendario.timeZone = TimeZone.autoupdatingCurrent
+        // Semana en lunes (r257-07.2): el gregoriano
+        // a secas nace en domingo y el DatePicker
+        // en español abría la semana en domingo,
+        // contra el resto de fechas es_ES.
+        calendario.locale = Locale(identifier: "es_ES")
+        calendario.firstWeekday = 2
+        calendario.minimumDaysInFirstWeek = 4
         return calendario
     }
     private static let formateadorFecha: DateFormatter = {
@@ -1275,6 +1302,10 @@ struct AjustesView: View {
                                     seccion == nombre
                                         ? tema.acento : tema.texto)
                                 .tag(nombre)
+                                .accessibilityFocused(
+                                    $focoKits,
+                                    equals: "seccion-"
+                                        + nombre)
                         }
                     } else if resultadosBusqueda.isEmpty {
                         Text("Sin resultados para «\(consultaAcotada(busqueda))»")
@@ -1285,6 +1316,15 @@ struct AjustesView: View {
                         // «Cancelar».
                         Button("Limpiar búsqueda") {
                             busqueda = ""
+                            // Desaparece al tocarlo
+                            // (r251-07.4): el foco va
+                            // a la primera sección,
+                            // sin abrir el teclado
+                            // del buscador del
+                            // sistema (residual de
+                            // r241-07.9 aquí).
+                            focoKits =
+                                "seccion-Biblioteca"
                         }
                         .accessibilityHint("Borra el texto buscado y vuelve a enseñar las secciones.")  // r127-07.7
                     } else {
@@ -1355,6 +1395,13 @@ struct AjustesView: View {
                 .navigationTitle("Ajustes")
                 .searchable(text: $busqueda,
                             prompt: "Buscar en todos los ajustes")
+                // Sin autocorrección ni mayúscula
+                // inicial (r252-07.5), como el
+                // buscador propio de Biblioteca:
+                // lo tecleado se busca tal cual,
+                // sin que el diccionario lo cambie.
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
             } detail: {
                 Form { contenido(seccion ?? "Biblioteca") }
                     .temaFormulario()
@@ -1368,14 +1415,15 @@ struct AjustesView: View {
             // recorrió otra parte de la pantalla).
             .onChange(of: trabajoKits.buscando) {
                 _, buscando in
-                if !buscando,
+                if !buscando, filaKitVisible,
                    focoKits == "cancelar-busqueda" {
                     focoKits = "buscar-kits"
                 }
             }
             .onChange(of: trabajoKits.instalando) {
                 antes, nuevo in
-                if nuevo == nil, let antes,
+                if nuevo == nil, filaKitVisible,
+                   let antes,
                    focoKits == "cancelar-kit-" + antes
                     || focoKits
                         == "progreso-kit-" + antes {
@@ -1387,7 +1435,7 @@ struct AjustesView: View {
                 // De descargar a instalar el
                 // «Cancelar» desaparece y queda el
                 // progreso con el kit.
-                if !descargando,
+                if !descargando, filaKitVisible,
                    let enCurso = trabajoKits.instalando,
                    focoKits == "cancelar-kit-" + enCurso {
                     focoKits = "progreso-kit-" + enCurso
@@ -1560,10 +1608,11 @@ struct AjustesView: View {
                 }
             } message: {
                 Text("«\(Self.sinComillasAngulares(kitSinFirmarPendiente?.entrada.nombre ?? ""))»"
-                     + ((kitSinFirmarPendiente?.versionKit
-                            .isEmpty ?? true)
+                     + (Self.versionVisibleKit(
+                            kitSinFirmarPendiente?
+                                .versionKit ?? "").isEmpty
                         ? ""
-                        : ", kit \(Self.sinComillasAngulares(kitSinFirmarPendiente?.versionKit ?? ""))")
+                        : ", kit \(Self.sinComillasAngulares(Self.versionVisibleKit(kitSinFirmarPendiente?.versionKit ?? "")))") // r255-08.1
                      // El tamaño otra vez en este sí
                      // (r111-07.10), como en el de
                      // descargar: era el único diálogo
@@ -1586,6 +1635,17 @@ struct AjustesView: View {
                             + "pero deja de ser el que "
                             + "manda al construir"
                         : "")
+                     // También sin kit del feed
+                     // registrado (r256-08.4): un
+                     // kit manual renombrado no
+                     // casa por el prefijo y el
+                     // diálogo callaba que puede
+                     // seguir mandando él.
+                     + ". Si tienes otro kit "
+                     + "importado a mano de este "
+                     + "juego con mejor nivel o "
+                     + "versión, ese sigue mandando "
+                     + "al construir"
                      + ". Puede "
                      + "cambiar los ajustes y las listas de shaders de este "
                      + "juego. No puede cambiar el código del juego: la app "
@@ -4683,13 +4743,13 @@ struct AjustesView: View {
             var conteo = ""
             switch Self.indice[indiceFila].0 {
             case "Juegos con perfil":
-                conteo = "(\(tienda.catalogoCompleto.count))"
+                conteo = "(\(numeroEspanol(tienda.catalogoCompleto.count))) \(tienda.catalogoCompleto.count)"
             case "Usuarios":
-                conteo = "(\(tienda.superficie.usuarios.count))"
+                conteo = "(\(numeroEspanol(tienda.superficie.usuarios.count))) \(tienda.superficie.usuarios.count)"
             case "Miis":
-                conteo = "(\(tienda.superficie.miis.count))"
+                conteo = "(\(numeroEspanol(tienda.superficie.miis.count))) \(tienda.superficie.miis.count)"
             case "Colección amiibo":
-                conteo = "(\(tienda.superficie.amiibos.count))"
+                conteo = "(\(numeroEspanol(tienda.superficie.amiibos.count))) \(tienda.superficie.amiibos.count)"
             case "Mis informes":
                 // Nombres e informes de dentro
                 // (r117-07.8): buscar el juego o su
@@ -4720,16 +4780,26 @@ struct AjustesView: View {
                 // biblioteca (10 000) en cada
                 // tecla con dígitos. Mismo
                 // conteo.
+                // Con miles y sin ellos
+                // (r260-07.5), como los conteos
+                // de r257-07.4: la fila enseña
+                // «10.000 listos» y buscarlo no
+                // la encontraba.
                 conteo = hayPalabraDigitos
-                    ? "\(tienda.listosBiblioteca)"
+                    ? "\(numeroEspanol(tienda.listosBiblioteca)) \(tienda.listosBiblioteca)"
                     : ""
             case "Kits de construcción":
-                conteo = hayPalabraDigitos
-                    ? "\(tienda.ajustes.kitsImportados.reduce(0) { $0 + (existeKitRegistrado($1) ? 1 : 0) })"
-                    : ""
+                if hayPalabraDigitos {
+                    let importados = tienda.ajustes
+                        .kitsImportados.reduce(0) {
+                            $0 + (existeKitRegistrado($1)
+                                  ? 1 : 0)
+                        }
+                    conteo = "\(numeroEspanol(importados)) \(importados)"
+                }
             case "Juegos encontrados":
                 conteo = hayPalabraDigitos
-                    ? "\(juegosEncontrados(tienda))" : ""
+                    ? "\(numeroEspanol(juegosEncontrados(tienda))) \(juegosEncontrados(tienda))" : ""
             // Valores dinámicos que la fila enseña
             // (r114-07.1): el nombre de la carpeta/
             // claves/firmware elegido y el tiempo
@@ -4846,8 +4916,18 @@ struct AjustesView: View {
                     + " "
                     + (tienda.avisoEscaneo ?? "")
             case "Idioma de la consola":
-                conteo = CatalogoInterruptores
-                    .etiquetaTelefono
+                // Lo que la fila enseña (r257-07.5):
+                // con un idioma fijo se buscaba por
+                // el resuelto del teléfono, que no
+                // manda, y no por el fijo que se ve.
+                conteo = tienda.ajustes.idiomaConsola
+                    == "Idioma del teléfono"
+                    ? CatalogoInterruptores
+                        .etiquetaTelefono
+                    : IdiomasConsola.nombre(
+                        tienda.ajustes.idiomaConsola)
+                        + " "
+                        + tienda.ajustes.idiomaConsola
             case "Tema":
                 conteo = TemaPeanuts.descripcion(
                     TemaPeanuts.nombreVisible(
@@ -5359,13 +5439,35 @@ struct AjustesView: View {
             yaInstalado: yaInstalado,
             hayRegistrado: hayRegistrado,
             baseJugador: baseJugador)
-        return HStack {
+        // En columna en tamanos accesibles
+        // (r248-08.1): nombre, detalle y
+        // «Descargar e instalar» en una fila
+        // se aplastaban/recortaban justo a
+        // quien mas grande lee; en el resto,
+        // la fila de siempre.
+        let disposicion = tamanoTexto
+            .isAccessibilitySize
+            ? AnyLayout(VStackLayout(
+                alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout())
+        return disposicion {
             VStack(alignment: .leading, spacing: 2) {
                 Text(entrada.nombre)
                 Text(detalle)
                     .font(.caption).foregroundStyle(tema.texto2)
             }
-            Spacer()
+            // Una parada (r262-08.5): nombre y
+            // detalle eran dos sueltas antes del
+            // botón, que ya los repite en su
+            // etiqueta; con hasta miles de kits
+            // en la lista, recorrerla costaba el
+            // triple por fila.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(
+                entrada.nombre + ". " + detalle)
+            if !tamanoTexto.isAccessibilitySize {
+                Spacer()
+            }
             if trabajoKits.instalando == entrada.titleID {
                 ProgressView()
                     // Con el kit (r110-07.6), como el
@@ -5490,6 +5592,105 @@ struct AjustesView: View {
             ? nil : partes.joined(separator: " ")
     }
 
+    /// Versión de kit enseñada sin la «v»
+    /// inicial (r252-08.5): el feed puede traer
+    /// «v1.2» en un kit y «1.1» en el instalado
+    /// de al lado, y el detalle salía «kit v1.2 ·
+    /// instalado 1.1», dos formatos para lo
+    /// mismo. Solo se quita ante dígito, como al
+    /// juzgarla (r249); el valor guardado y el
+    /// que se compara no cambian.
+    private static func versionVisibleKit(
+        _ version: String) -> String {
+        // Recortada y «v 1.2» sin la v (r257-08.3):
+        // una versión de solo espacios salía
+        // «kit    · oficial» y «v 1.2» junto a
+        // «1.1», dos formatos para lo mismo.
+        var texto = version.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if let primero = texto.first,
+           primero == "v" || primero == "V" {
+            let resto = texto.dropFirst()
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            if resto.first.map({
+                $0.isASCII && $0.isNumber
+            }) == true { // r255-08.1: dígito ASCII
+                texto = resto
+            }
+        }
+        return texto
+    }
+
+    /// Misma versión con otra grafía
+    /// (r256-08.1): sin la «v» inicial y
+    /// sin ceros finales de componente
+    /// («1.2» = «v1.2.0»); lo que no es
+    /// números y puntos solo casa
+    /// idéntico ya sin «v».
+    private static func versionesKitEquivalentes(
+        _ a: String, _ b: String) -> Bool {
+        func canonica(_ version: String) -> String {
+            // Componentes numéricos sin ceros a la
+            // izquierda (r257-08.3): «1.00»/«01.2»
+            // instalada frente a «1»/«1.2» salía
+            // dos veces la misma versión.
+            // Prerelease/build igual que al
+            // comparar (r260-08.4): el build no
+            // distingue («1.2+build» = «1.2») y
+            // el cero final del núcleo tampoco
+            // ante prerelease («1.2.0-beta» =
+            // «1.2-beta»); salían las dos.
+            var visible = versionVisibleKit(version)
+            if let mas = visible.firstIndex(of: "+"),
+               visible.index(after: mas)
+                   < visible.endIndex {
+                visible = String(visible[..<mas])
+            }
+            var prerelease: String? = nil
+            if let guion = visible.firstIndex(of: "-") {
+                prerelease = visible[
+                    visible.index(after: guion)...]
+                    .split(separator: ".",
+                           omittingEmptySubsequences: false)
+                    .map { parte -> String in
+                        guard !parte.isEmpty,
+                              parte.allSatisfy({
+                                  $0.isASCII && $0.isNumber
+                              }) else {
+                            return String(parte)
+                        }
+                        let sinCeros = parte.drop(
+                            while: { $0 == "0" })
+                        return sinCeros.isEmpty
+                            ? "0" : String(sinCeros)
+                    }
+                    .joined(separator: ".")
+                visible = String(visible[..<guion])
+            }
+            var partes = visible
+                .split(separator: ".",
+                       omittingEmptySubsequences: false)
+                .map { parte -> String in
+                    guard !parte.isEmpty,
+                          parte.allSatisfy({
+                              $0.isASCII && $0.isNumber
+                          }) else { return String(parte) }
+                    let sinCeros = parte.drop(
+                        while: { $0 == "0" })
+                    return sinCeros.isEmpty
+                        ? "0" : String(sinCeros)
+                }
+            while partes.count > 1,
+                  partes.last == "0" {
+                partes.removeLast()
+            }
+            return partes.joined(separator: ".")
+                + (prerelease.map { "-" + $0 } ?? "")
+        }
+        return canonica(a) == canonica(b)
+    }
+
     private func detalleKitFeed(
         _ entrada: FeedKits.Entrada,
         firmaVerificada: Bool,
@@ -5513,14 +5714,23 @@ struct AjustesView: View {
         // mismo detalle en las dos.
         let nivel = entrada.nivelConfianza == 0 ? "oficial"
             : entrada.nivelConfianza == 1 ? "de confianza" : "sin firmar"
-        var detalle = entrada.version.isEmpty
-            ? nivel : "kit \(entrada.version) · \(nivel)"
+        var detalle = Self.versionVisibleKit(
+                entrada.version).isEmpty
+            ? nivel
+            : "kit \(Self.versionVisibleKit(entrada.version)) · \(nivel)"
         if entrada.tamano > 0 {
             detalle += " · " + textoTamanoArchivo(entrada.tamano)
         }
         if let instalada = entrada.versionInstalada, !instalada.isEmpty,
-           instalada != entrada.version {
-            detalle += " · instalado \(instalada)"
+           // Equivalente, no idéntica
+           // (r256-08.1): «v1.2» instalada
+           // frente a kit «1.2» (o «1.2.0»)
+           // salía «kit 1.2 · instalado
+           // 1.2», dos veces la misma.
+           !Self.versionesKitEquivalentes(
+               instalada, entrada.version) {
+            detalle += " · instalado "
+                + Self.versionVisibleKit(instalada)
         }
         if (yaInstalado ?? kitFeedYaInstalado(entrada))
             || (entrada.accion == "up_to_date"
@@ -5542,10 +5752,13 @@ struct AjustesView: View {
             || entrada.accion == "incompatible_epoch" {
             // Versión vacía: sin «kit  ·» (r107-07.3),
             // como ya se omite el tamaño 0.
-            let kitVersion = entrada.version.isEmpty
-                ? "kit" : "kit \(entrada.version)"
+            let kitVersion = Self.versionVisibleKit(
+                    entrada.version).isEmpty
+                ? "kit"
+                : "kit \(Self.versionVisibleKit(entrada.version))"
             return entrada.versionMinimaApp.map {
-                "\(kitVersion) · necesita la app \($0) o más nueva"
+                "\(kitVersion) · necesita la app "
+                    + "\(Self.versionVisibleKit($0)) o más nueva"
             } ?? "\(kitVersion) · necesita una app más nueva"
         }
         // Botón apagado con su motivo: sin firma del feed
@@ -5593,7 +5806,7 @@ struct AjustesView: View {
             // Declarado mayor que el tope (r107-08.17):
             // el botón se apaga con su motivo, no baja
             // 64 MiB para morir por tamaño que no casa.
-            detalle += " · pasa de 64 MiB, el tamaño "
+            detalle += " · pasa de 64 MB, el tamaño "
                 + "máximo de un kit"
         } else if !direccionKitValida(
                     entrada, baseJugador: baseJugador)
@@ -5662,9 +5875,23 @@ struct AjustesView: View {
                   ruta.utf8.prefix(1025).count <= 1024,
                   !ruta.utf8.contains(0)
             else { return false }
+            // Como el constructor (r261-08.1):
+            // solo elige .pnk de 1 byte a
+            // 64 MiB; un registrado vacío,
+            // enorme o sin extensión (estado
+            // restaurado o archivo sustituido)
+            // se enseñaba importado/instalado
+            // y al construir no había kit.
+            let cola = Array(ruta.utf8.suffix(4)).map {
+                (65...90).contains($0) ? $0 + 32 : $0
+            }
+            guard cola == [46, 112, 110, 107]
+            else { return false }
             var st = stat()
             return Darwin.lstat(ruta, &st) == 0
                 && st.st_mode & S_IFMT == S_IFREG
+                && st.st_size >= 1
+                && st.st_size <= 64 * 1024 * 1024
         }
         // Soporte primero (r193-07.1): el
         // nombre pelado (lo normal, el kit
@@ -6202,7 +6429,14 @@ struct AjustesView: View {
             }
         }
         Self.cerrojoDireccion.lock()
-        if Self.cacheDireccion.count < 8192,
+        // r287 (01-1): dos hilos con la misma
+        // clave fallaban a la vez y ambos sumaban
+        // el coste aunque quedara una entrada: la
+        // cuota agregada se encogía para siempre
+        // (hasta soltar por presión) sin retener
+        // esos bytes. Solo suma quien estrena clave.
+        if Self.cacheDireccion[clave] == nil,
+           Self.cacheDireccion.count < 8192,
            Self.bytesCacheDireccion + coste
                <= 4 << 20 {
             Self.cacheDireccion[clave] = veredicto
@@ -6735,7 +6969,7 @@ struct AjustesView: View {
         guard let entrada else { return "" }
         var texto = entrada.version.isEmpty
             ? "«\(Self.sinComillasAngulares(entrada.nombre))»"
-            : "«\(Self.sinComillasAngulares(entrada.nombre))», kit \(Self.sinComillasAngulares(entrada.version))"
+            : "«\(Self.sinComillasAngulares(entrada.nombre))», kit \(Self.sinComillasAngulares(Self.versionVisibleKit(entrada.version)))"
         if entrada.tamano > 0 {
             texto += " (" + textoTamanoArchivo(entrada.tamano) + ")"
         }
@@ -6803,6 +7037,15 @@ struct AjustesView: View {
                 + "archivo queda, pero deja de ser el "
                 + "que manda al construir."
         }
+        // También sin kit del feed
+        // registrado (r256-08.4), como en
+        // el segundo sí: el manual
+        // renombrado no casa por el
+        // prefijo y puede seguir mandando.
+        texto += " Si tienes otro kit importado "
+            + "a mano de este juego con mejor "
+            + "nivel o versión, ese sigue "
+            + "mandando al construir."
         if !FeedKits.permitido {
             texto += " La búsqueda automática de kits sigue apagada: "
                 + "esto descarga solo este kit."
@@ -6893,8 +7136,14 @@ struct AjustesView: View {
         trabajoKits.instalando = preparado.entrada.titleID
         trabajoKits.esperandoSi = false
         instalandoAqui = true
-        focoKits = "progreso-kit-"
-            + preparado.entrada.titleID
+        // Solo si la fila se ve
+        // (r258-08.2): el sí sin firmar
+        // puede responderse desde otra
+        // sección y el progreso no está.
+        if filaKitVisible {
+            focoKits = "progreso-kit-"
+                + preparado.entrada.titleID
+        }
         do {
             let instalado = try await Task.detached(priority: .userInitiated) {
                 try FeedKits.instalarKitPreparado(
@@ -6935,8 +7184,11 @@ struct AjustesView: View {
             aviso = "Kit instalado: "
                 + Self.sinComillasAngulares(
                     preparado.entrada.nombre)
-                + (instalado.versionKit.isEmpty
-                   ? "" : ", versión \(instalado.versionKit)")
+                + (Self.versionVisibleKit(
+                       instalado.versionKit).isEmpty
+                   ? "" : ", versión "
+                       + Self.versionVisibleKit(
+                           instalado.versionKit)) // r255-08.1
                 + " (\(nivel)). El juego no cambia "
                 + "hasta que lo construyas."
         } catch {
@@ -6997,7 +7249,7 @@ struct AjustesView: View {
             segundosBiblioteca > 0
             ? TiempoJugado.texto(
                 segundos: segundosBiblioteca)
-                + " en \(juegosConTiempo) "
+                + " en \(numeroEspanol(juegosConTiempo)) " // r267-07.1
                 + (juegosConTiempo == 1
                     ? "juego" : "juegos")
             : nil
@@ -7084,7 +7336,7 @@ struct AjustesView: View {
         Section("Espacio") {
             Toggle("Cargar NSP/XCI directamente", isOn: $tienda.ajustes.directoNSP)
             nota("Sin efecto en iOS todavía: se guarda, pero hoy construir y jugar no leen tu NSP/XCI directamente sin segunda copia.")
-            LabeledContent("Juegos encontrados", value: "\(juegosEncontrados(tienda))")
+            LabeledContent("Juegos encontrados", value: numeroEspanol(juegosEncontrados(tienda))) // r260-07.5
             LabeledContent("Almacenamiento",
                            value: textoCantidad(
                         listosBiblioteca,
@@ -7178,7 +7430,7 @@ struct AjustesView: View {
         guard segundos > 0 else { return nil }
         let juegos = resumenTiempo.juegosConTiempo
         return TiempoJugado.texto(segundos: segundos)
-            + " en \(juegos) \(juegos == 1 ? "juego" : "juegos")"
+            + " en \(numeroEspanol(juegos)) \(juegos == 1 ? "juego" : "juegos")" // r267-07.1
     }
 
     @ViewBuilder private var consola: some View {
@@ -7519,7 +7771,16 @@ struct AjustesView: View {
                         .tag("Rellenar")
                 }
             }
-            HStack {
+            // En columna en tamanos accesibles
+            // (r248-07.3): etiqueta, deslizador
+            // y % en fila dejaban el recorrido
+            // del deslizador en nada.
+            let disposicionTamano = tamanoTexto
+                .isAccessibilitySize
+                ? AnyLayout(VStackLayout(
+                    alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout())
+            disposicionTamano {
                 // % ligado una vez (r186-07.10):
                 // normalizado y la interpolación
                 // se montaban dos veces por
@@ -7581,11 +7842,11 @@ struct AjustesView: View {
 
     @ViewBuilder private var usuarios: some View {
         Section("Usuarios") {
-            NavigationLink("Usuarios (\(tienda.superficie.usuarios.count))") {
+            NavigationLink("Usuarios (\(numeroEspanol(tienda.superficie.usuarios.count)))") {
                 UsuariosView()
             }
             .accessibilityHint("Abre la lista de usuarios.")  // r126-07.9
-            NavigationLink("Miis (\(tienda.superficie.miis.count))") {
+            NavigationLink("Miis (\(numeroEspanol(tienda.superficie.miis.count)))") {
                 MiisView()
             }
             .accessibilityHint("Abre la lista de Miis.")  // r126-07.9
@@ -7594,7 +7855,7 @@ struct AjustesView: View {
         }
         Section("amiibo") {
             Toggle("amiibo", isOn: $tienda.ajustes.amiiboGlobal)
-            NavigationLink("Colección amiibo (\(tienda.superficie.amiibos.count))") {
+            NavigationLink("Colección amiibo (\(numeroEspanol(tienda.superficie.amiibos.count)))") {
                 AmiiboColeccionView()
             }
             .accessibilityHint("Abre tu colección de amiibo virtuales.")  // r126-07.9
@@ -7677,7 +7938,16 @@ struct AjustesView: View {
             }
             nota("Como el original: los kits que esperan a la próxima versión de la app también se bajan por adelantado (encendido por defecto), y los companions se instalan y actualizan solos una vez al día. Sin efecto en iOS todavía: se guardan, pero la descarga de iOS aún no los lee. «Usar datos móviles» es la puerta de ambos: apagado, lo automático solo va por una red sin coste ni datos reducidos —un punto de acceso personal no cuenta como Wi-Fi a estos efectos—, también los companions; encendido, también va con datos reducidos.")
             if trabajoKits.buscando {
-                HStack(spacing: 8) {
+                // En columna en tamaños
+                // accesibles (r258-08.4).
+                let disposicionBuscando =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 8))
+                    : AnyLayout(HStackLayout(
+                        spacing: 8))
+                disposicionBuscando {
                     ProgressView()
                     Text("Buscando kits…")
                 }
@@ -7709,11 +7979,17 @@ struct AjustesView: View {
                     // respuesta es la guardada con el
                     // aviso de cancelada y pisaba la
                     // instantánea enseñada, más nueva.
-                    if feedKits == nil
+                    // Si se aplica o se descarta
+                    // (r250-08.1): el anuncio de
+                    // abajo decía el error/conteo
+                    // del resultado descartado,
+                    // no lo que queda en la lista.
+                    let aplicado = feedKits == nil
                         || (resultado.error
                             != "Ya hay una búsqueda de kits en curso."
                             && resultado.error
-                            != "Búsqueda cancelada: se queda la instantánea anterior.") {
+                            != "Búsqueda cancelada: se queda la instantánea anterior.")
+                    if aplicado {
                         feedKits = resultado
                     }
                     trabajoKits.marcaFeedCargado =
@@ -7721,6 +7997,38 @@ struct AjustesView: View {
                         .timeIntervalSince1970 ?? 0
                     trabajoKits.buscando = false
                     trabajoKits.tareaBusqueda = nil
+                    // Fin anunciado (r248-08.4): el
+                    // resultado (o el error) solo
+                    // aparecia en la lista y con
+                    // VoiceOver habia que recorrerla
+                    // para saber si la busqueda
+                    // termino o fallo; el foco ya
+                    // vuelve al boton (r240-08.1).
+                    AccessibilityNotification
+                        .Announcement(
+                            aplicado
+                            ? (resultado.error.map {
+                                "Búsqueda de kits "
+                                    + "terminada con "
+                                    + "error: " + $0
+                            } ?? "Búsqueda de kits "
+                                + "terminada: "
+                                + textoCantidad(
+                                    resultado.entradas
+                                        .count,
+                                    "kit", "kits")
+                                + " en la lista.")
+                            : (resultado.error
+                                == "Búsqueda cancelada: se queda la instantánea anterior."
+                                ? "Búsqueda de kits "
+                                    + "cancelada: se "
+                                    + "queda la lista "
+                                    + "anterior."
+                                : "Ya hay una búsqueda "
+                                    + "de kits en curso: "
+                                    + "se queda la lista "
+                                    + "anterior."))
+                        .post() // r250-08.1
                 }
             }
             .disabled(trabajoKits.buscando)
@@ -7896,7 +8204,16 @@ struct AjustesView: View {
                 let porcentaje =
                     porcentajeAtenuacion(
                         minima: minimaAtenuacion)
-                HStack {
+                // En columna en tamanos
+                // accesibles (r248-07.3), como
+                // el tamano de la imagen.
+                let disposicionAtenuacion =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 8))
+                    : AnyLayout(HStackLayout())
+                disposicionAtenuacion {
                     Text("Atenuación")
                         .accessibilityHidden(
                             minimaAtenuacion < 0.95)
@@ -7945,6 +8262,16 @@ struct AjustesView: View {
                 // selector cuya elección se
                 // descartaría.
                 .disabled(leyendoTema)
+                // Motivo en la etiqueta
+                // (r255-07.4), como r254-08.5:
+                // leyendo el tema anterior solo
+                // se oía el título en gris.
+                .accessibilityLabel(
+                    leyendoTema
+                    ? "Importar tema: espera a que "
+                        + "termine de leerse el "
+                        + "archivo anterior"
+                    : "Importar tema")
                 // r124-07.10: el efecto solo estaba en la nota.
                 .accessibilityHint("Toma el archivo que desbloquea el tema limitado Invierno. Exportar e importar el tema personalizado aún no están.")
             nota("Importar toma el archivo que desbloquea el tema limitado (Invierno), como en el original. Exportar e importar el tema personalizado aún no están.")
@@ -8116,7 +8443,7 @@ struct AjustesView: View {
                             .bookmarkCarpetaJuegos)
                     ? "elegida" : "sin elegir"
                 aviso = "Claves: \(claves) · Firmware: \(firmware) · "
-                    + "Carpeta: \(carpeta) · Juegos: \(juegosEncontrados(tienda)). "
+                    + "Carpeta: \(carpeta) · Juegos: \(numeroEspanol(juegosEncontrados(tienda))). " // r267-07.1
                     + "Motor: \(PuenteMotor.estadoTexto). La memoria ampliada "
                     + "y el JIT se comprueban en LiveContainer al jugar."
             }
@@ -8238,7 +8565,7 @@ struct AjustesView: View {
         let registroMotor = PuenteMotor.registro()
         return """
         Peanuts Native iOS 0.2.3-1
-        Juegos encontrados: \(juegosEncontrados(tienda))
+        Juegos encontrados: \(numeroEspanol(juegosEncontrados(tienda)))
         Motor: \(PuenteMotor.estadoTexto)
 
         Registro del motor:
@@ -8321,7 +8648,12 @@ struct AjustesView: View {
                 || resto.starts(with: [60, 47, 97, 114,
                                        114, 97, 121,
                                        62]) {
-                profundidad -= 1
+                // r277 (07-2): cierres falsos antes
+                // bajaban el contador bajo cero y
+                // luego 90 000 <dict> anidaban sin
+                // pasar de 64; suelo en cero, como
+                // anidamientoExcesivo del .pnc.
+                profundidad = max(0, profundidad - 1)
             } else if resto.starts(with: [60, 100, 105,
                                           99, 116, 62])
                 || resto.starts(with: [60, 97, 114, 114,
@@ -8381,7 +8713,7 @@ struct AjustesView: View {
         }
         return "Caduca el \(fecha) ("
             + (dias == 0 ? "hoy" : dias == 1 ? "mañana"
-               : "quedan \(dias) días")
+               : "quedan \(numeroEspanol(dias)) días")
             + "): renueva la firma en SideStore/LiveContainer "
             + "antes de esa fecha o la app dejará de abrir; "
             + "tus packs y partidas no se pierden."
@@ -8492,7 +8824,7 @@ struct AjustesView: View {
         Section("Peanuts Native") {
             LabeledContent("Versión", value: "peanuts-native-0.2.3-1")
             nota(textoFirma)
-            Button("Juegos con perfil (\(tienda.catalogoCompleto.count))") {
+            Button("Juegos con perfil (\(numeroEspanol(tienda.catalogoCompleto.count)))") {
                 mostrandoCatalogo = true
             }
             .accessibilityHint("Abre la lista de juegos con perfil.")  // r126-07.9

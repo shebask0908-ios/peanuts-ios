@@ -94,6 +94,7 @@ final class TareaFondoOperacion {
 /// automática de la viva. Nada sale del dispositivo.
 struct PartidasJuegoView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-08.1
     let juegoID: String
     @State private var importando = false
     // El usuario para el que se abrió el selector: al
@@ -105,6 +106,16 @@ struct PartidasJuegoView: View {
     @State private var confirmarBorrar: CopiaPartida?
     @State private var confirmarRestaurar: CopiaPartida?
     @State private var operando = false
+    /// Foco VoiceOver de la operación
+    /// (r268-08.3): copiar/restaurar/importar/
+    /// borrar apaga todos los botones y el
+    /// progreso nacía arriba sin foco, y al
+    /// terminar la fila borrada ya no está para
+    /// devolverlo; va al progreso y vuelve a
+    /// «Copia de seguridad de la partida», que
+    /// queda siempre.
+    @AccessibilityFocusState
+    private var focoVozPartidas: String?
     /// Carpeta de partidas en la nube elegida
     /// (CloudSaves.m): ruta que el bookmark resuelve
     /// hoy, o nil sin elegir / sin resolver.
@@ -302,6 +313,9 @@ struct PartidasJuegoView: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(
                         "Trabajando con las partidas")
+                    .accessibilityFocused(
+                        $focoVozPartidas,
+                        equals: "operando-partidas") // r268-08.3
                 }
             }
             Section("Usuario de este juego") {
@@ -324,16 +338,29 @@ struct PartidasJuegoView: View {
                     }
                 }
                 .disabled(operando)
+                .accessibilityLabel(
+                    operando
+                    ? "Usuario: espera a que "
+                        + "termine el trabajo "
+                        + "con las partidas"
+                    : "Usuario") // r265-08.5
                 NavigationLink("Usuarios y Miis") { UsuariosView() }
                     .disabled(operando)
+                    .accessibilityLabel(
+                        operando
+                        ? "Usuarios y Miis: espera "
+                            + "a que termine el "
+                            + "trabajo con las "
+                            + "partidas"
+                        : "Usuarios y Miis") // r265-08.5
                 Text("Partidas separadas por usuario, como en el original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-08.1
             }
             Section("Copias de seguridad") {
                 if copiasActuales.isEmpty {
                     Text("Sin copias todavía para \(nombreUsuarioSeguro). "
                          + "Crea una de la partida viva o importa la tuya.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-08.1
                 }
                 // Identidad por posición: con id repetido en
                 // datos viejos SwiftUI reutilizaba la fila
@@ -356,18 +383,39 @@ struct PartidasJuegoView: View {
                     crearCopiaSeguridad()
                 }
                 .disabled(operando)
+                .accessibilityLabel(
+                    operando
+                    ? "Copia de seguridad de la "
+                        + "partida: espera a que "
+                        + "termine el trabajo "
+                        + "con las partidas"
+                    : "Copia de seguridad de la partida") // r265-08.5
+                .accessibilityFocused(
+                    $focoVozPartidas,
+                    equals: "copia-partida") // r268-08.3
                 Button("Importar partida (archivo, zip o carpeta)") {
                     usuarioImportarID = usuarioActual?.id
                     importando = true
                 }
                 .disabled(operando)
+                .accessibilityLabel(
+                    operando
+                    ? "Importar partida: espera "
+                        + "a que termine el "
+                        + "trabajo con las "
+                        + "partidas"
+                    : "Importar partida (archivo, "
+                        + "zip o carpeta)") // r265-08.5
+                .accessibilityFocused(
+                    $focoVozPartidas,
+                    equals: "importar-partida") // r268-08.3
                 Text("La copia se hace de verdad, archivo a archivo, a "
                      + "importadas/ fuera de la carpeta viva. También valen "
                      + "partidas de emuladores: se copian tal cual y se "
                      + "registran con su fecha; si su formato no es el de "
                      + "la consola, el juego puede no reconocerlas al "
                      + "restaurar, y eso no se disimula.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-08.1
             }
             Section("Carpeta de partidas") {
                 LabeledContent("Dónde viven",
@@ -382,7 +430,7 @@ struct PartidasJuegoView: View {
                      + "parte de la partida. Elegir otra carpeta externa "
                      + "para la partida viva con selector aún no está: "
                      + "la ruta del motor es esta.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-08.1
             }
             Section("Partidas en la nube") {
                 LabeledContent(
@@ -398,6 +446,21 @@ struct PartidasJuegoView: View {
                 }
                 .disabled(operando
                           || ArranqueJuego.juegoEnMarchaID != nil)
+                // Apagado con su motivo
+                // (r265-08.5): operando o
+                // con juego en marcha
+                // solo se oía en gris.
+                .accessibilityLabel(
+                    (carpetaNube == nil && !nubePorReelegir
+                     ? "Elegir carpeta de la nube"
+                     : "Cambiar carpeta de la nube")
+                    + (operando
+                       ? ": espera a que termine "
+                           + "el trabajo con las "
+                           + "partidas"
+                       : ArranqueJuego.juegoEnMarchaID != nil
+                       ? ": hay un juego en marcha"
+                       : "…"))
                 // En el botón, no en el Form: dos
                 // fileImporter en la misma vista se
                 // pisaban y uno de los dos selectores
@@ -481,6 +544,15 @@ struct PartidasJuegoView: View {
                     }
                     .disabled(operando
                               || ArranqueJuego.juegoEnMarchaID != nil)
+                    .accessibilityLabel(
+                        "Quitar carpeta de la nube"
+                        + (operando
+                           ? ": espera a que "
+                               + "termine el trabajo "
+                               + "con las partidas"
+                           : ArranqueJuego.juegoEnMarchaID != nil
+                           ? ": hay un juego en marcha"
+                           : "")) // r265-08.5
                 }
                 Text("Elige una carpeta, por ejemplo de iCloud "
                      + "Drive: dentro, el motor guarda la partida "
@@ -492,10 +564,21 @@ struct PartidasJuegoView: View {
                      + "la envía de vuelta. Sin carpeta elegida "
                      + "no se sincroniza nada. Cámbiala o quítala "
                      + "antes de arrancar el juego.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-08.1
             }
         }.temaFormulario()
         .onAppear { refrescarNube() }
+        // Vuelta del foco al terminar
+        // (r268-08.3): el aviso de fin se enseña
+        // igual y al cerrarlo el foco queda en
+        // «Copia de seguridad», también si la
+        // operación borró la fila de origen.
+        .onChange(of: operando) { _, ahora in
+            if !ahora,
+               focoVozPartidas == "operando-partidas" {
+                focoVozPartidas = "copia-partida"
+            }
+        }
         .navigationTitle("Partidas")
         // Como companion (r88): salir a mitad dejaba la
         // operación sin pantalla donde avisar.
@@ -525,6 +608,10 @@ struct PartidasJuegoView: View {
                     + "archivo. Inténtalo de nuevo."
                 return
             }
+            // Origen del foco (r268-08.3): con el
+            // selector de por medio ya no estaba en
+            // «Importar partida».
+            focoVozPartidas = "importar-partida"
             ejecutarOperacion { vista, trabajo in
                 vista.importarPartidas(urls, usuario: usuario,
                                        trabajo: &trabajo)
@@ -541,7 +628,12 @@ struct PartidasJuegoView: View {
                             titleVisibility: .visible) {
             Button("Seguir sin borrar", role: .cancel) {}
             Button("Borrar copia", role: .destructive) {
-                if let copia = confirmarBorrar { borrarCopia(copia) }
+                if let copia = confirmarBorrar {
+                    // Origen del foco (r268-08.3).
+                    focoVozPartidas =
+                        "opciones-copia-" + copia.id
+                    borrarCopia(copia)
+                }
                 confirmarBorrar = nil
             }
         } message: {
@@ -554,14 +646,24 @@ struct PartidasJuegoView: View {
                             titleVisibility: .visible) {
             Button("Seguir sin restaurar", role: .cancel) {}
             Button("Restaurar", role: .destructive) {
-                if let copia = confirmarRestaurar { restaurar(copia) }
+                if let copia = confirmarRestaurar {
+                    focoVozPartidas =
+                        "opciones-copia-" + copia.id
+                    restaurar(copia)
+                }
                 confirmarRestaurar = nil
             }
         } message: {
             Text("Sustituye la partida viva de "
                  + "\(nombreUsuarioSeguro) por «"
-                 + "\(textoSeguroAcotado(confirmarRestaurar?.nombre ?? "", maximo: 128))». Antes se guarda " // r121 (06-1)
-                 + "una copia automática de la viva, por si quieres volver.")
+                 + "\(textoSeguroAcotado(confirmarRestaurar?.nombre ?? "", maximo: 128))». " // r121 (06-1)
+                 // r249 (06-1): sin partida viva (primer
+                 // arranque, importar y restaurar) no hay
+                 // previa que guardar; el diálogo la
+                 // prometía igual.
+                 + "Si hay partida viva, antes se guarda una "
+                 + "copia automática de ella, por si quieres "
+                 + "volver.")
         }
     }
 
@@ -653,6 +755,14 @@ struct PartidasJuegoView: View {
         Self.operacionEnCurso = true
         Self.juegoOperacionEnCursoID = juegoID
         operando = true
+        // Foco al progreso (r268-08.3), solo si
+        // seguía en un control de esta pantalla
+        // (copia/importar/opciones de una copia;
+        // con diálogo o selector de por medio el
+        // origen se marca antes de llamar aquí).
+        if focoVozPartidas != nil {
+            focoVozPartidas = "operando-partidas"
+        }
         // Que Usuarios se entere (r103, 06-1): borrar o
         // crear un usuario a mitad dejaba la previa
         // automática huérfana y un aviso sobre alguien
@@ -985,8 +1095,11 @@ struct PartidasJuegoView: View {
                         usuarioID: idUsuarioImportar,
                         trabajo: trabajo))
             } catch {
-                return error.localizedDescription
-                    + ": no se ha importado nada."
+                // r279 (06-1): el localizedDescription
+                // crudo salia en ingles en medio del
+                // aviso, contra motivoErrorArchivo.
+                return "No se ha importado nada: "
+                    + motivoErrorArchivo(error) + "."
             }
         }
         // r198 (06-2): min(urls.count, 100) se
@@ -1122,7 +1235,7 @@ struct PartidasJuegoView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(nombreSeguro).font(.subheadline.bold())
                     Text(detalle(copia)).font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-08.1
                 }
                 Spacer()
                 Menu {
@@ -1155,14 +1268,24 @@ struct PartidasJuegoView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                         .accessibilityLabel(
-                            "Opciones de la copia \(nombreSeguro)")
+                            "Opciones de la copia \(nombreSeguro)"
+                            + (operando
+                               ? ": espera a que "
+                                   + "termine el "
+                                   + "trabajo con las "
+                                   + "partidas"
+                               : "")) // r265-08.5
                 }
                 .disabled(operando)
+                .accessibilityFocused(
+                    $focoVozPartidas,
+                    equals: "opciones-copia-"
+                        + copia.id) // r268-08.3
             }
             if let restaurada = copia.restauradaEl {
                 Label("Restaurada el \(fecha(restaurada))",
                       systemImage: "clock.arrow.circlepath")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-08.1
             }
         }
         .padding(.vertical, 2)
@@ -1174,7 +1297,11 @@ struct PartidasJuegoView: View {
         // where neighbours bound names to 128 (r117 06-6).
         // r184 (06-1): array de partes + joined por fila
         // en cada render; directo con reserva, mismo texto.
-        var salida = fecha(copia.fecha)
+        // r262 (06-1): sin fecha es el centinela
+        // distantPast, no el año 1 que pintaba el
+        // formateador ni el 1970 de antes.
+        var salida = copia.fecha == .distantPast
+            ? "Sin fecha" : fecha(copia.fecha)
         // r191 (06-7): reserva de 320 por fila y render
         // tambien sin archivo ni tamano que pegar (la
         // fecha y el origen caben de sobra); solo cuando
@@ -1578,8 +1705,15 @@ struct PartidasJuegoView: View {
             }
         }
         if noRetirados > 0 {
-            throw fallo("no se pudieron retirar "
-                        + "\(noRetirados) resto(s) de una "
+            // r279 (06-2): El plural entre parentesis y el conteo crudo,
+            // contra textoCantidad (sin «truco(s)», con
+            // miles); el verbo concuerda con el numero.
+            throw fallo((noRetirados == 1
+                            ? "no se pudo retirar "
+                            : "no se pudieron retirar ")
+                        + textoCantidad(noRetirados,
+                                        "resto", "restos")
+                        + " de una "
                         + "operación cortada en «"
                         + textoSeguroAcotado(
                             carpeta.lastPathComponent,
@@ -1791,7 +1925,7 @@ struct PartidasJuegoView: View {
     /// enlaces/especiales y cuenta archivos de verdad.
     static func revisarArbolPartida(
         _ url: URL, saltar: Set<String> = []
-    ) throws -> (archivos: Int, bytes: Int) {
+    ) throws -> (archivos: Int, bytes: Int, entradas: Int) {
         func fallo(_ texto: String) -> NSError {
             NSError(domain: "Partidas", code: 11, userInfo: [
                 NSLocalizedDescriptionKey: texto])
@@ -1888,7 +2022,7 @@ struct PartidasJuegoView: View {
         guard !lecturaIncompleta else {
             throw fallo("no se pudo leer la partida completa")
         }
-        return (archivos, bytes)
+        return (archivos, bytes, entradas) // r251 (06-2)
     }
 
     /// Algún archivo regular de verdad dentro (una carpeta
@@ -2870,8 +3004,17 @@ struct PartidasJuegoView: View {
     /// contenedor anfitrión podían llenar el disco a
     /// mitad pese al preflight) y se exige como siempre,
     /// con el mismo aviso.
-    private func comprobarEspacio(bytes: Int, en carpeta: URL,
+    private func comprobarEspacio(bytes: Int, entradas: Int = 0,
+                                  en carpeta: URL,
                                   origen: URL? = nil) throws {
+        // r251 (06-2): el total de contenido no es el
+        // total en disco: hasta 100.000 entradas
+        // pequeñas ocupan su bloque/metadatos además de sus
+        // bytes y el margen fijo de 16 MiB pasaba el
+        // preflight para llenar el disco a mitad, como
+        // ya cuentan el companion (r110) y la nube
+        // (save_sync: total + 16 MiB + entradas*4096).
+        let bytesMetadatos = Int64(entradas) * 4096
         var ancestro = carpeta
         // r190 (06-7): pathComponents materializaba el
         // array entero por ancestro examinado; la cuenta
@@ -2900,7 +3043,7 @@ struct PartidasJuegoView: View {
             if let libre = (try? ancestro.resourceValues(
                     forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                     .volumeAvailableCapacityForImportantUsage,
-               libre < (16 << 20) {
+               libre < bytesMetadatos + (16 << 20) { // r251 (06-2)
                 throw NSError(domain: "Partidas", code: 12, userInfo: [
                     NSLocalizedDescriptionKey:
                         "no hay espacio libre para esa partida; "
@@ -2911,11 +3054,11 @@ struct PartidasJuegoView: View {
         if let libre = (try? ancestro.resourceValues(
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                 .volumeAvailableCapacityForImportantUsage,
-           libre < Int64(bytes) + (16 << 20) {
+           libre < Int64(bytes) + bytesMetadatos + (16 << 20) { // r251 (06-2)
             throw NSError(domain: "Partidas", code: 12, userInfo: [
                 NSLocalizedDescriptionKey:
                     "no hay espacio libre para esa partida "
-                    + "(necesita unos \(bytes / (1 << 20)) MiB); "
+                    + "(necesita unos \(numeroEspanol(Int((Int64(bytes) + bytesMetadatos) / (1 << 20)))) MiB); " // r251 (06-2)
                     + "libera espacio y vuelve a intentarlo"])
         }
     }
@@ -2988,8 +3131,12 @@ struct PartidasJuegoView: View {
         // el enlace interior tal cual (la copia nueva
         // apuntaba fuera) o se colgaba con un FIFO.
         let bytesOrigen: Int
+        var entradasOrigen = 1 // r251 (06-2)
         if origenEsCarpeta {
-            bytesOrigen = try Self.revisarArbolPartida(origen).bytes
+            let revisionOrigen =
+                try Self.revisarArbolPartida(origen)
+            bytesOrigen = revisionOrigen.bytes
+            entradasOrigen = revisionOrigen.entradas
         } else {
             // Tamaño nil no es 0 (r114, 06-8): pasaba el tope
             // y el preflight de espacio como archivo vacío y
@@ -3006,8 +3153,9 @@ struct PartidasJuegoView: View {
             }
             bytesOrigen = max(tamano, 0)
         }
-        try comprobarEspacio(bytes: bytesOrigen, en: carpeta,
-                             origen: origen)
+        try comprobarEspacio(bytes: bytesOrigen,
+                             entradas: entradasOrigen,
+                             en: carpeta, origen: origen) // r251 (06-2)
         let fm = FileManager.default
         let parcial = carpeta.appendingPathComponent(
             ".parcial-\(UUID().uuidString)")
@@ -3113,8 +3261,9 @@ struct PartidasJuegoView: View {
         // destino hasta llenar el disco, y un enlace dentro
         // quedaba en la viva apuntando fuera (el motor lo
         // sigue). Una partida de consola no trae enlaces.
-        let bytes = try Self.revisarArbolPartida(
-            origen, saltar: saltar).bytes
+        let revisionCopia = try Self.revisarArbolPartida(
+            origen, saltar: saltar) // r251 (06-2)
+        let bytes = revisionCopia.bytes
         // Espacio antes de copiar, como en zip/archivo:
         // una carpeta externa de hasta 4 GiB restaurada
         // sin sitio llenaba el disco a mitad (r71). En
@@ -3122,9 +3271,9 @@ struct PartidasJuegoView: View {
         // nada (clon APFS), así que la copia de la
         // viva y el escenificado no cambian.
         try comprobarEspacio(
-            bytes: bytes,
+            bytes: bytes, entradas: revisionCopia.entradas,
             en: destino.deletingLastPathComponent(),
-            origen: origen)
+            origen: origen) // r251 (06-2)
         try FileManager.default.createDirectory(
             at: destino, withIntermediateDirectories: true)
         let hijos = try hijosPartida(origen)
@@ -3730,8 +3879,9 @@ struct PartidasJuegoView: View {
                 en: destino.deletingLastPathComponent(),
                 prefijo: ".restaurar-")
         } catch {
-            return error.localizedDescription
-                + ": no se ha tocado la partida viva."
+            // r279 (06-1): idem, gemelo del de importar.
+            return "No se ha tocado la partida viva: "
+                + motivoErrorArchivo(error) + "."
         }
         var previa: CopiaPartida?
         var notaPrevia = ""
@@ -4403,13 +4553,15 @@ struct PartidasJuegoView: View {
                 try ZipPnc.extraerEnFlujo(
                     fuente, maximoTotal: 512 << 20,
                     maximoEntradas: 100_000,
-                    antesDeEscribir: { total in
+                    antesDeEscribir: { total, entradasZip in
                         // Total descomprimido según el
                         // central, antes de escribir la
                         // primera entrada: si no, el disco
                         // se llenaba a mitad de restaurar.
+                        // Con sus entradas (r251, 06-2).
                         try comprobarEspacio(
-                            bytes: total, en: temporal)
+                            bytes: total, entradas: entradasZip,
+                            en: temporal)
                     },
                     entrada: { nombre, descomprimido, escribir in
                         // r168 (06-5): utf8.count recorría
@@ -6418,8 +6570,10 @@ struct PartidasJuegoView: View {
                         + "emulador y no se elige una por ti: elige "
                         + "la carpeta \(tituloTexto) del usuario que "
                         + "jugó en el emulador"
-                    : "esa carpeta trae \(cuentaCandidatas) copias "
-                        + "de la partida de este juego del mismo "
+                    : "esa carpeta trae "
+                        + plural(cuentaCandidatas,
+                                 "copia", "copias") // r270-08.2
+                        + " de la partida de este juego del mismo "
                         + "usuario del emulador y no se elige una "
                         + "por ti: elige la carpeta \(tituloTexto) que "
                         + "quieres restaurar"])
@@ -7083,39 +7237,30 @@ enum ModsYTrucosAplicados {
     ) -> (fuente: String, valor: String)? {
         var encontrado: (fuente: String, valor: String)?
         if let ajustes = tienda.ajustesDeJuego(id: juegoID)?
-            .wrappedValue,
-           // Como envTxt al arrancar (gemelo de la huella
-           // r58): el fijado del juego con NUL se tira y
-           // gana el global, el valor va acotado a 4096
-           // bytes y con los saltos aplanados. Crudo, un
-           // DM_CHEATS/overlay con NUL contaba como
-           // manual que manda sin correr (nuestra línea
-           // no se emitía) y uno con saltos hasheaba en
-           // la huella distinto de lo que arranca.
-           let fijado = [ajustes.interruptores[clave],
-                         tienda.ajustes
-                             .interruptoresGlobales[clave]]
-               .compactMap { $0 }
-               .first { !$0.utf8.contains(0) } {
-            // r183 (06-3): components+joined copiaba cada
-            // trozo del valor fijado; cada escalar de salto
-            // pasa a un espacio en una pasada, mismo texto
-            // (los saltos seguidos dan espacios seguidos,
-            // como los trozos vacíos entre ellos).
-            var aplanado = ""
-            let acotado = textoAcotado(fijado, maximo: 4096)
-            aplanado.reserveCapacity(
-                acotado.utf8.prefix(4096).count)
-            for escalar in acotado.unicodeScalars {
-                switch escalar.value {
-                case 0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028,
-                     0x2029:
-                    aplanado.append(" ")
-                default:
-                    aplanado.unicodeScalars.append(escalar)
+            .wrappedValue {
+            // Como envTxt al arrancar (gemelo de la huella
+            // r58): el fijado del juego con NUL se tira y
+            // gana el global, el valor va acotado a 4096
+            // bytes y con los saltos aplanados. Crudo, un
+            // DM_CHEATS/overlay con NUL contaba como
+            // manual que manda sin correr (nuestra línea
+            // no se emitía) y uno con saltos hasheaba en
+            // la huella distinto de lo que arranca. Y
+            // con el juicio de tipo del catálogo
+            // (r253-07.4): un fijado fuera de tipo ya
+            // no sale al env y aquí seguía suprimiendo
+            // nuestra línea como manual que manda.
+            for crudo in [ajustes.interruptores[clave],
+                          tienda.ajustes
+                              .interruptoresGlobales[clave]]
+                .compactMap({ $0 }) {
+                if let sale = CatalogoInterruptores
+                    .valorQueSale(
+                        clave: clave, valor: crudo) {
+                    encontrado = ("interruptores", sale)
+                    break
                 }
             }
-            encontrado = ("interruptores", aplanado)
         }
         if let valor = paresEnvManual("env.txt")[clave] {
             encontrado = ("env.txt", valor)
@@ -7295,6 +7440,43 @@ enum ModsYTrucosAplicados {
                 tienda.guardarEstadoAhora()
             }
         }
+        // r268 (06-1): dos apartados del mismo mod
+        // (una recuperacion que no se dejo mover y
+        // otro intercambio cortado despues) con el
+        // destino ausente: el primero en orden de
+        // enumeracion volvia a su sitio y el otro
+        // se borraba en la misma limpieza, aunque
+        // fuera el staging mas nuevo. Manda el de
+        // fecha mas reciente; el viejo se conserva
+        // esta pasada y, con el destino ya puesto
+        // por el nuevo, la siguiente limpieza lo
+        // retira como apartado superado. Si el
+        // nuevo no se deja mover, el viejo sigue
+        // ahi para la proxima pasada.
+        var apartadoMasNuevo:
+            [String: (nombre: String, fecha: Date)] = [:]
+        for hijo in hijosRaiz {
+            let nombreHijo = hijo.lastPathComponent
+            guard ModKits.prefijoPlegadoAPFS(
+                      nombreHijo, ".viejo-"),
+                  nombreHijo.prefix(7 + 38).count > 7 + 37,
+                  !PartidasJuegoView.esEnlace(hijo)
+            else { continue }
+            let claveApartado = claveIDMod(String(
+                nombreHijo.dropFirst(7).dropLast(37)))
+            guard idsVivos.contains(claveApartado)
+            else { continue }
+            let fechaApartado = (try? hijo
+                .resourceValues(forKeys: [
+                    .contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            if apartadoMasNuevo[claveApartado]
+                .map({ fechaApartado > $0.fecha })
+                ?? true {
+                apartadoMasNuevo[claveApartado] =
+                    (nombreHijo, fechaApartado)
+            }
+        }
         for hijo in hijosRaiz {
             // r166 (06-5): lastPathComponent se pedía dos veces
             // por hijo huérfano (hasta 100.000); nombre una vez.
@@ -7375,6 +7557,19 @@ enum ModsYTrucosAplicados {
                         else { return false }
                         return !lecturaFallida
                     }()
+                    // r268 (06-1): no es el apartado
+                    // mas nuevo de este mod y el destino
+                    // aun esta libre: se conserva esta
+                    // pasada, el nuevo manda (arriba).
+                    if idsVivos.contains(
+                           claveIDMod(idApartado)),
+                       !PartidasJuegoView.esEnlace(hijo),
+                       destinoSoloMarca || !apartadoExiste,
+                       apartadoMasNuevo[
+                           claveIDMod(idApartado)]?.nombre
+                           != nombreHijo {
+                        continue
+                    }
                     if idsVivos.contains(claveIDMod(idApartado)),
                        !PartidasJuegoView.esEnlace(hijo),
                        apartadoEsEnlace
@@ -7685,8 +7880,14 @@ enum ModsYTrucosAplicados {
         // r139 (06-7): capas, manuales, notas acotadas y resumen.
         partes.reserveCapacity(manuales.count + 27)
         if activados.isEmpty {
-            partes.append("Sin mods activados: no se emite la capa "
-                          + "y el próximo arranque va sin mods.")
+            // r249 (05-1): con un overlay manual mandando,
+            // «el próximo arranque va sin mods» era falso
+            // aunque la nota del manual viniera detrás.
+            partes.append(manuales.isEmpty
+                ? "Sin mods activados: no se emite la capa "
+                    + "y el próximo arranque va sin mods."
+                : "Sin mods activados: no se emite la capa "
+                    + "de la lista.")
         } else {
             if !romfsDirs.isEmpty, emitidoRomfs {
                 partes.append("RomFS de "
@@ -8583,7 +8784,7 @@ enum ModsYTrucosAplicados {
                 try ZipPnc.extraerEnFlujo(
                     url, maximoTotal: 512 << 20,
                     maximoEntradas: 200_000,
-                    antesDeEscribir: { total in
+                    antesDeEscribir: { total, entradasZip in // r251 (05-2)
                         // Espacio antes de la primera
                         // entrada, como el preflight de
                         // abajo: sin él el disco se
@@ -8599,11 +8800,13 @@ enum ModsYTrucosAplicados {
                                 .resourceValues(forKeys: [
                                     .volumeAvailableCapacityForImportantUsageKey]))?
                                 .volumeAvailableCapacityForImportantUsage,
-                           libre < Int64(total) + (16 << 20) {
+                           libre < Int64(total)
+                               + Int64(entradasZip) * 4096
+                               + (16 << 20) { // r251 (05-2)
                             throw FalloMod(
                                 texto: "no hay espacio libre para "
                                     + "escenificarlo (necesita unos "
-                                    + "\(total / (1 << 20)) MiB además "
+                                    + "\(numeroEspanol(Int((Int64(total) + Int64(entradasZip) * 4096) / (1 << 20)))) MiB además " // r251 (05-2)
                                     + "de lo ya escenificado); libera "
                                     + "espacio o quita otros mods")
                         }
@@ -9024,10 +9227,17 @@ enum ModsYTrucosAplicados {
         if let libre = (try? ancestroLibre.resourceValues(
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                 .volumeAvailableCapacityForImportantUsage,
-           libre < bytesEntradas + (16 << 20) {
+           libre < bytesEntradas
+               + Int64(entradas.count) * 4096 + (16 << 20) {
+            // r251 (05-2): bloques/metadatos y manifiesto de
+            // hasta 200.000 entradas no entraban en el
+            // total; el manifiesto solo ya pasa de
+            // 16 MiB con nombres largos y el disco se
+            // llenaba tras pasar el preflight, como
+            // contaban companion (r110) y nube.
             throw FalloMod(texto: "no hay espacio libre para "
                 + "escenificarlo (necesita unos "
-                + "\(bytesEntradas / (1 << 20)) MiB además de lo "
+                + "\(numeroEspanol(Int((bytesEntradas + Int64(entradas.count) * 4096) / (1 << 20)))) MiB además de lo "
                 + "ya escenificado); libera espacio o quita "
                 + "otros mods")
         }
@@ -10498,6 +10708,17 @@ enum ModsYTrucosAplicados {
             }
         }
         let lineasAntes = lineas.count
+        // r267 (06-1): la linea propia exacta ya en su
+        // sitio se repone en el, no al final, como la
+        // de companion (r267 05-1): las tres claves de
+        // mods, la de trucos y la de companion se
+        // perseguian al final del entorno en cada
+        // sincronizacion, reescribiendolo sin cambio.
+        let lineaDeseada = dirs.isEmpty ? nil
+            : "\(clave)=\(dirs.joined(separator: ":"))"
+        var indiceLinea = 0
+        var propias = 0
+        var indiceExacta: Int?
         // r189 (06-4): clave juzgada una vez para todo el
         // bucle de lineas, no por linea en valorEnv.
         let claveValida = !clave.isEmpty
@@ -10508,6 +10729,7 @@ enum ModsYTrucosAplicados {
         // del entorno extra; en el sitio, mismo orden y
         // mismos efectos de la limpieza.
         func conservar(_ linea: Substring) -> Bool {
+            defer { indiceLinea += 1 }
             // Sin quitar el BOM: una línea «\u{FEFF}DM_…»
             // no pasa lineasManuales al arrancar, manual
             // o nuestra; reconocerla aquí dejaba de
@@ -10519,6 +10741,11 @@ enum ModsYTrucosAplicados {
                                                clave: clave)
             else { return true }
             if esNuestra(valor) {
+                propias += 1 // r267 (06-1)
+                if let lineaDeseada,
+                   linea == Substring(lineaDeseada) {
+                    indiceExacta = indiceLinea
+                }
                 // El staging del id retirado se va con su
                 // línea: quedaba huérfano en disco (y si la
                 // línea volvía a mano, servía mods viejos).
@@ -10680,12 +10907,23 @@ enum ModsYTrucosAplicados {
             juegoID: juegoID) != nil {
             manual = true
         }
-        if lineas.count != lineasAntes { cambio = true }
         if manual {
+            if lineas.count != lineasAntes { cambio = true }
             manuales.append(clave)
-        } else if !dirs.isEmpty {
-            lineas.append(Substring(
-                "\(clave)=\(dirs.joined(separator: ":"))"))
+        } else if let lineaDeseada {
+            if propias == 1, let indiceExacta {
+                // Unica y exacta: vuelve a su indice
+                // (todo lo anterior se conservo).
+                lineas.insert(Substring(lineaDeseada),
+                              at: indiceExacta)
+            } else {
+                lineas.append(Substring(lineaDeseada))
+            }
+            if lineas.count != lineasAntes { cambio = true }
+            else if propias != 1 || indiceExacta == nil {
+                cambio = true
+            }
+        } else if lineas.count != lineasAntes {
             cambio = true
         }
         return !manual && !dirs.isEmpty
@@ -12332,7 +12570,7 @@ enum ModsYTrucosAplicados {
             // puente; los principales no tienen interruptor
             // en vivo y quedan hasta el próximo arranque.
             if tienda.ajustesDeJuego(id: juegoID)?
-                .wrappedValue.trucosActivados == false {
+                .wrappedValue.trucosActivados != true {
                 var apagados = 0
                 // r244 (05-1): el código del puente se
                 // tragaba para los que no apagaban y la
@@ -12455,7 +12693,7 @@ enum ModsYTrucosAplicados {
         // repetia stat/enlace/lectura por sincronizacion.
         let carpetaExistia = RutasJuego.excluirDeCopia(carpeta)
         let ajustes = tienda.ajustesDeJuego(id: juegoID)
-        let encendidos = ajustes?.wrappedValue.trucosActivados ?? true
+        let encendidos = ajustes?.wrappedValue.trucosActivados ?? false
         // r170 (06-9/06-10): sin trucos del juego no se lee
         // el build del pack ni se copian los TrucoJuego.
         // r195 (06-6): indices del juego en una pasada y
@@ -12511,9 +12749,13 @@ enum ModsYTrucosAplicados {
         var quitarLinea = true
         var estado: String
         if !encendidos {
+            // r249 (05-2): acotado a la lista; con un
+            // DM_CHEATS manual mandando, «ningún truco se
+            // aplica» era falso (lo suyo sí corre).
             estado = "«Trucos activados» está apagado: DM_CHEATS no se "
-                + "emite y ningún truco (ni los principales) se aplica "
-                + "desde el próximo arranque."
+                + "emite desde la lista y ningún truco de la lista "
+                + "(ni los principales) se aplica desde el "
+                + "próximo arranque."
         // trucos, no trucosActuales (r93): ese nombre
         // solo existía en la vista y aquí no
         // compilaba; el vacío que manda es el de la
@@ -12522,7 +12764,8 @@ enum ModsYTrucosAplicados {
             estado = excluidos > 0
                 ? "Los trucos guardados son de otro build del "
                     + "juego: no se aplican a este."
-                : "Sin trucos importados: DM_CHEATS no se emite."
+                : "Sin trucos importados: DM_CHEATS no se emite "
+                    + "desde la lista." // r249 (05-2)
         } else if build == nil {
             estado = "Trucos guardados, pero aún no se aplican: falta "
                 + "el build del pack (construye el juego) para nombrar "
@@ -12968,7 +13211,7 @@ enum ModsYTrucosAplicados {
                                         "truco", "trucos")
                         + (fueraPorTope == 1
                            ? " no entra: " : " no entran: ")
-                        + "el motor admite 256 por archivo, 8192 "
+                        + "el motor admite 256 por archivo, 8.192 " // r265-08.2
                         + "palabras por truco y 4 MiB el archivo."
                 }
             } catch {
@@ -13003,8 +13246,16 @@ enum ModsYTrucosAplicados {
                 juegoID.utf8.prefix(1025).count <= 1024 // r165 (06-2)
                 ? ModKits.plegadoAPFS(juegoID) : nil
             let lineasAntes = lineas.count
+            // r267 (06-1): idem emitir/companion: la
+            // linea propia exacta se repone en su
+            // indice, no al final en cada sincronizacion.
+            let lineaDeseada = "DM_CHEATS=\(carpeta.path)"
+            var indiceLinea = 0
+            var propias = 0
+            var indiceExacta: Int?
             // r180 (06-2): gemelo del de emitir, en el sitio.
             func conservar(_ linea: Substring) -> Bool {
+                defer { indiceLinea += 1 }
                 // Sin quitar el BOM, como en emitir: esa
                 // línea no manda al arrancar (r45).
                 let limpia = ModKits.recortarJavaTrozo(linea)
@@ -13087,6 +13338,10 @@ enum ModsYTrucosAplicados {
                                 .removeItem(at: vieja)
                         }
                     }
+                    propias += 1 // r267 (06-1)
+                    if linea == Substring(lineaDeseada) {
+                        indiceExacta = indiceLinea
+                    }
                     return false
                 }
                 }
@@ -13119,9 +13374,14 @@ enum ModsYTrucosAplicados {
             }
             var cambio = lineas.count != lineasAntes
             if !manual, !quitarLinea {
-                lineas.append(Substring(
-                    "DM_CHEATS=\(carpeta.path)"))
-                cambio = true
+                if propias == 1, let indiceExacta {
+                    lineas.insert(Substring(lineaDeseada),
+                                  at: indiceExacta)
+                    cambio = lineas.count != lineasAntes
+                } else {
+                    lineas.append(Substring(lineaDeseada))
+                    cambio = true
+                }
             }
             if let nuevo = ModKits.reescribirEnv(
                 lineas, cambio: cambio,
@@ -13159,6 +13419,25 @@ enum ModsYTrucosAplicados {
 /// dice en vez de prometer que se aplican.
 struct ModsJuegoView: View {
     @EnvironmentObject var tienda: Tienda
+    // Tema y tamaño de texto (r264-08.1/08.4):
+    // captions en el texto tranquilo del tema y
+    // filas de mod/truco en columna en tamaños
+    // accesibles, como el resto de la app.
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto
+    // Foco al comprobar kits (r264-08.5): el botón
+    // se apaga al tocarlo y el foco caía al
+    // principio hasta el aviso del final.
+    @AccessibilityFocusState
+    private var focoKitsMods: String?
+    /// Foco VoiceOver al borrar (r268-08.1): la
+    /// fila de mod/truco borrada desaparece sin
+    /// diálogo y el foco caía al principio; va a
+    /// «Añadir mod»/«Importar trucos», que quedan
+    /// siempre en su sección.
+    @AccessibilityFocusState
+    private var focoVozMods: String?
     let juegoID: String
     @State private var selector: SelectorMods?
     enum SelectorMods { case mods, trucos, kit }
@@ -13249,6 +13528,16 @@ struct ModsJuegoView: View {
                 && tienda.superficie.mods[i].juegoID == juegoID
                 ? i : nil
         }
+        // r249 (05-4): sin title ID hex16 el catálogo y
+        // los kits no pueden casar nada; decir «no tiene
+        // mods probados / no trae kit» fingía haber
+        // mirado la lista para este juego.
+        let esTitleID = juegoID.utf8.prefix(17).count == 16
+            && juegoID.utf8.allSatisfy {
+                ($0 >= 48 && $0 <= 57)
+                    || ($0 >= 65 && $0 <= 70)
+                    || ($0 >= 97 && $0 <= 102)
+            }
         func globalTruco(_ posicion: Int) -> Int? {
             guard posicion >= 0,
                   posicion < indicesTruco.count else { return nil }
@@ -13269,13 +13558,13 @@ struct ModsJuegoView: View {
                 }
                 if let estadoTrucos {
                     Text(estadoTrucos)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                 }
             }
             Section("Mods (en orden: el de arriba gana)") {
                 if indicesMod.isEmpty {
                     Text("Ningún mod añadido todavía.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-08.4
                 }
                 ForEach(indicesMod.indices,
                         id: \.self) { posicion in
@@ -13284,13 +13573,25 @@ struct ModsJuegoView: View {
                     // fila y render; una vez, mismo texto.
                     let nombreSeguroMod = textoSeguroAcotado(
                         mod.nombre, maximo: 128)
-                    HStack {
+                    // En columna en tamaños
+                    // accesibles (r264-08.1):
+                    // nombre, detalle y el
+                    // interruptor se aplastaban.
+                    let disposicionMod =
+                        tamanoTexto.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 8))
+                        : AnyLayout(HStackLayout())
+                    disposicionMod {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(nombreSeguroMod)
                             Text(detalleMod(mod))
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                         }
-                        Spacer()
+                        if !tamanoTexto.isAccessibilitySize {
+                            Spacer()
+                        }
                         Toggle("", isOn: Binding<Bool>(
                             get: { globalMod(posicion).map {
                                 tienda.superficie.mods[$0].activado
@@ -13325,6 +13626,14 @@ struct ModsJuegoView: View {
                     where posicion < indicesMod.count {
                         globales.insert(indicesMod[posicion])
                     }
+                    // Nombres de ahora para el anuncio
+                    // (r268-08.1), antes de borrar.
+                    let nombresBorrados = globales.map {
+                        textoSeguroAcotado(
+                            tienda.superficie.mods[$0]
+                                .nombre,
+                            maximo: 128)
+                    }
                     tienda.superficie.mods
                         .remove(atOffsets: globales)
                     // r206 (06-9): el borrado se vuelca
@@ -13332,14 +13641,28 @@ struct ModsJuegoView: View {
                     // staging (ver sincronizarMods, 06-1).
                     tienda.guardarEstadoAhora()
                     sincronizarMods()
+                    if !nombresBorrados.isEmpty {
+                        focoVozMods = "anadir-mod"
+                        AccessibilityNotification
+                            .Announcement(
+                                nombresBorrados.count == 1
+                                ? "Mod \(nombresBorrados[0]) "
+                                    + "borrado."
+                                : "\(numeroEspanol(nombresBorrados.count)) "
+                                    + "mods borrados.")
+                            .post()
+                    }
                 }
                 .onMove { origen, destino in moverMods(origen, destino) }
                 Button("Añadir mod (archivo, zip o carpeta)") {
                     selector = .mods
                 }
+                .accessibilityFocused(
+                    $focoVozMods,
+                    equals: "anadir-mod") // r268-08.1
                 if let estadoMods {
                     Text(estadoMods)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                 }
                 Text("Formatos comunes: Atmosphère (romfs/exefs), parches "
                      + ".pchtxt, IPS y .mncf. El romfs y la SD de los "
@@ -13351,14 +13674,14 @@ struct ModsJuegoView: View {
                      + "normal: necesita construcción "
                      + "con mods, como en el original. Nada se "
                      + "descarga sin tu permiso.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
             }
             Section("Trucos") {
                 if indicesTruco.isEmpty {
                     Text("Sin trucos. Importa un archivo de trucos y cada "
                          + "sección [Nombre] entra con su interruptor; las "
                          + "{Nombre} principales entran siempre activos.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-08.4
                 }
                 ForEach(indicesTruco.indices,
                         id: \.self) { posicion in
@@ -13368,24 +13691,39 @@ struct ModsJuegoView: View {
                     // veces por fila y render; una vez.
                     let nombreSeguroTruco = textoSeguroAcotado(
                         truco.nombre, maximo: 128)
-                    HStack {
+                    // En columna en tamaños
+                    // accesibles (r264-08.1):
+                    // nombre, campo Valor e
+                    // interruptor en una fila
+                    // dejaban el nombre en una
+                    // franja.
+                    let disposicionTruco =
+                        tamanoTexto.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 8))
+                        : AnyLayout(HStackLayout())
+                    disposicionTruco {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(nombreSeguroTruco)
                             if esPrincipal {
                                 Text("Principal: siempre activo con "
                                      + "«Trucos activados»")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tema.texto2) // r264-08.4
                             } else if let archivo = truco.nombreArchivo {
                                 Text(textoSeguroAcotado(archivo, maximo: 128))
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tema.texto2) // r264-08.4
                             }
                         }
-                        Spacer()
+                        if !tamanoTexto.isAccessibilitySize {
+                            Spacer()
+                        }
                         if esPrincipal {
                             Image(systemName: "lock.fill")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(tema.texto2) // r264-08.4
+                                .accessibilityHidden(true) // r264-08.1: «Principal» ya va en el texto
                         } else {
                             TextField("Valor", text: Binding<String>(
                                 get: { globalTruco(posicion).map {
@@ -13409,7 +13747,9 @@ struct ModsJuegoView: View {
                             .textInputAutocapitalization(.never)
                             .accessibilityLabel(
                                 "Valor del truco \(nombreSeguroTruco)")
-                            .frame(width: 64)
+                            .frame(width:
+                                tamanoTexto.isAccessibilitySize
+                                ? 160 : 64) // r264-08.1
                             .multilineTextAlignment(.trailing)
                             Toggle("", isOn: Binding<Bool>(
                                 get: { globalTruco(posicion).map {
@@ -13440,14 +13780,36 @@ struct ModsJuegoView: View {
                     where posicion < indicesTruco.count {
                         globales.insert(indicesTruco[posicion])
                     }
+                    let nombresBorrados = globales.map {
+                        textoSeguroAcotado(
+                            tienda.superficie.trucos[$0]
+                                .nombre,
+                            maximo: 128)
+                    }
                     tienda.superficie.trucos
                         .remove(atOffsets: globales)
                     tienda.guardarEstadoAhora() // r206 (06-9)
                     sincronizarTrucos()
+                    // Foco y anuncio (r268-08.1), como
+                    // en mods.
+                    if !nombresBorrados.isEmpty {
+                        focoVozMods = "importar-trucos"
+                        AccessibilityNotification
+                            .Announcement(
+                                nombresBorrados.count == 1
+                                ? "Truco \(nombresBorrados[0]) "
+                                    + "borrado."
+                                : "\(numeroEspanol(nombresBorrados.count)) "
+                                    + "trucos borrados.")
+                            .post()
+                    }
                 }
                 Button("Importar trucos (archivo .txt)") {
                     selector = .trucos
                 }
+                .accessibilityFocused(
+                    $focoVozMods,
+                    equals: "importar-trucos") // r268-08.1
                 if !indicesTruco.isEmpty {
                     // Bajo demanda: ShareLink(item:) construía
                     // la exportación entera en cada render.
@@ -13489,6 +13851,18 @@ struct ModsJuegoView: View {
                             tienda.guardarEstadoAhora() // r206 (06-9)
                         }
                         sincronizarTrucos()
+                        // Fin anunciado (r264-08.3):
+                        // los interruptores de arriba
+                        // cambiaban en silencio, y
+                        // sin ninguno encendido el
+                        // botón no decía nada.
+                        AccessibilityNotification
+                            .Announcement(
+                                huboCambio
+                                ? "Todos los trucos apagados."
+                                : "No había trucos "
+                                    + "encendidos que apagar.")
+                            .post()
                     }
                 }
                 Text("Se escriben fusionados como <build>.txt + "
@@ -13497,7 +13871,7 @@ struct ModsJuegoView: View {
                      + "El campo Valor solo se guarda: aún no se sustituye "
                      + "en el código. Los trucos del perfil en "
                      + "pack/cheats aún no se fusionan con estos.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
             }
             Section("Obtener mods") {
                 if entradasCatalogo.isEmpty {
@@ -13505,18 +13879,29 @@ struct ModsJuegoView: View {
                          ? "Sin lista de kits de mods todavía: el catálogo viene "
                            + "en esa lista firmada. Permite las descargas y "
                            + "comprueba una vez."
+                         : !esTitleID // r249 (05-4)
+                         ? "Este juego aún no tiene title ID, así que el "
+                           + "catálogo no puede casar mods probados con él."
                          : "El catálogo no tiene mods probados para este juego.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                 }
                 ForEach(entradasCatalogo.indices,
                         id: \.self) { indiceEntrada in
                     let entrada = entradasCatalogo[indiceEntrada]
                     VStack(alignment: .leading, spacing: 4) {
+                        // Una parada por entrada
+                        // (r264-08.2): nombre, autor
+                        // y cada estado eran paradas
+                        // sueltas antes del enlace,
+                        // como la fila del feed de
+                        // r262-08.5. El enlace queda
+                        // aparte, con su nombre.
+                        VStack(alignment: .leading, spacing: 4) {
                         Text(entrada.nombre).font(.subheadline.bold())
                         Text("De \(entrada.por)"
                              + (entrada.kit != nil
                                 ? " · se convierte con su kit de mods" : ""))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                         ForEach(entrada.estados.indices,
                                 id: \.self) { indiceEstado in
                             let estado =
@@ -13524,9 +13909,11 @@ struct ModsJuegoView: View {
                             Text("\(estado.mod) en el juego \(estado.juego): "
                                  + "\(textoEstadoCatalogo(estado.estado)) — "
                                  + "\(estado.dice) (\(estado.dispositivo), "
-                                 + "\(estado.fecha))")
-                                .font(.caption).foregroundStyle(.secondary)
+                                 + "\(ModKits.fechaVisibleLista(estado.fecha)))")
+                                .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                         }
+                        }
+                        .accessibilityElement(children: .combine)
                         // Solo web (r94): la URL viene del
                         // catálogo y Link abría cualquier
                         // esquema (tel:, otra app) con el
@@ -13548,6 +13935,18 @@ struct ModsJuegoView: View {
                             Link("Obtener (página del mod en "
                                  + "\(pagina.host))",
                                  destination: pagina.url)
+                            // Con el mod (r262-08.2):
+                            // en el rotor todos los
+                            // «Obtener» del mismo
+                            // anfitrión eran iguales.
+                            .accessibilityLabel(
+                                "Obtener \(entrada.nombre) "
+                                + "(página del mod en "
+                                + "\(pagina.host))")
+                            .accessibilityHint(
+                                "Abre su página en tu "
+                                + "navegador; Peanuts no "
+                                + "descarga el mod.")
                         }
                     }
                     .padding(.vertical, 2)
@@ -13555,7 +13954,7 @@ struct ModsJuegoView: View {
                 Text("Peanuts nunca descarga un mod: «Obtener» abre su "
                      + "página en tu navegador y el archivo vuelve por "
                      + "«Añadir mod», como el original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
             }
             Section("Kits de mods") {
                 Toggle("Descargar kits de mods", isOn: $kitsPermitidos)
@@ -13566,12 +13965,58 @@ struct ModsJuegoView: View {
                     comprobarKits()
                 }
                 .disabled(!kitsPermitidos || comprobandoKits)
+                // Apagado con su motivo
+                // (r262-08.1), como r258-08.1:
+                // sin permiso o comprobando solo
+                // se oía el título en gris.
+                .accessibilityLabel(
+                    comprobandoKits
+                    ? "Comprobar kits de mods "
+                        + "ahora: ya se está "
+                        + "comprobando"
+                    : !kitsPermitidos
+                    ? "Comprobar kits de mods "
+                        + "ahora: enciende "
+                        + "«Descargar kits de mods» "
+                        + "primero"
+                    : "Comprobar ahora")
+                .accessibilityFocused(
+                    $focoKitsMods,
+                    equals: "comprobar-kits-mods") // r264-08.5
+                if comprobandoKits {
+                    // Progreso con foco
+                    // (r264-08.5), como «Buscando
+                    // kits» de Ajustes: el botón
+                    // apagado perdía el foco y
+                    // hasta el aviso no se oía
+                    // que se está comprobando.
+                    let disposicionComprobando =
+                        tamanoTexto.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 8))
+                        : AnyLayout(HStackLayout(
+                            spacing: 8))
+                    disposicionComprobando {
+                        ProgressView()
+                        Text("Comprobando la lista de kits de mods…")
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "Comprobando la lista de kits de mods")
+                    .accessibilityFocused(
+                        $focoKitsMods,
+                        equals: "comprobando-kits-mods")
+                }
                 Button("Usar un archivo de kit…") { selector = .kit }
                 if libroKits != nil {
                     let deEsteJuego = kitsDeEsteJuego
                     if deEsteJuego.isEmpty {
-                        Text("La lista firmada no trae kit de mods para este juego.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text(esTitleID // r249 (05-4)
+                             ? "La lista firmada no trae kit de mods para este juego."
+                             : "Este juego aún no tiene title ID, así que la "
+                               + "lista firmada no puede casar kits con él.")
+                            .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
                     }
                     ForEach(deEsteJuego) { kit in
                         LabeledContent(
@@ -13586,7 +14031,7 @@ struct ModsJuegoView: View {
                      + "del juego; trae solo la receta, nunca el mod. La "
                      + "lista va firmada y cada kit se comprueba por su "
                      + "huella antes de guardarse.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-08.4
             }
         }.temaFormulario()
         // Desplazar pliega el teclado (r91): este Form
@@ -13925,6 +14370,19 @@ struct ModsJuegoView: View {
             min(viejos.count, 1024))
         var cuentaMods = tienda.superficie.mods.count
         for nombre in viejos {
+            // r266 (06-4): nombre viejo vacio o
+            // en blanco visible (solo espacios,
+            // invisibles o U+2800/U+FFFC) es
+            // ninguno, como al decodificar la
+            // lista vieja (r260-08.2); migraba
+            // una fila de mod en blanco sin
+            // marcador. No queda en la lista
+            // vieja: no hay nada que migrar.
+            if ModKits.enBlancoVisible(
+                ModsYTrucosAplicados
+                    .nombreVisibleSeguro(nombre)) {
+                continue
+            }
             let clave = ModKits.claveAPFSResumida(nombre)
             if presentes.contains(clave) {
                 continue
@@ -13950,7 +14408,18 @@ struct ModsJuegoView: View {
                 // Solo se quita «.zip», como el nombre
                 // sugerido del original: una carpeta
                 // «Mi.Mod» se enseñaba «Mi» (r44).
-                nombre: ModsYTrucosAplicados.nombreElegido(nombre),
+                // r270 (06-4): «.zip» a secas
+                // migraba con nombre vacio (fila
+                // en blanco hasta reabrir, cuando
+                // el saneado pone «Mod»).
+                nombre: {
+                    let elegido = ModsYTrucosAplicados
+                        .nombreElegido(nombre)
+                    return ModKits.enBlancoVisible(
+                        ModsYTrucosAplicados
+                            .nombreVisibleSeguro(elegido))
+                        ? "Mod" : elegido
+                }(),
                 tipo: Self.tipo(deNombre: nombre),
                 activado: false,
                 nombreArchivo: nombre))
@@ -14121,6 +14590,7 @@ struct ModsJuegoView: View {
 
     private func comprobarKits() {
         if !comprobandoKits { comprobandoKits = true } // r195 (06-10)
+        focoKitsMods = "comprobando-kits-mods" // r264-08.5
         let juego = juegoID
         // r205 (05-4): Task a secas reanudaba fuera
         // del principal tras el await y asignaba los
@@ -14132,14 +14602,26 @@ struct ModsJuegoView: View {
                 texto = "Lista de kits de mods comprobada y verificada."
             } catch let error as ModKits.ErrorKits {
                 texto = error.texto
+                // r252 (05-1): actualizar puede fallar a
+                // medias con la lista nueva ya guardada y
+                // la poda hecha (kits fallidos/pendientes):
+                // sin releer el libro, el catálogo seguía
+                // enseñando la lista anterior hasta salir
+                // y reentrar. El de disco manda, haya o no
+                // llegado la nueva.
+                libroKits = ModKits.libroGuardado()
             } catch {
                 texto = "No se pudo comprobar: \(motivoErrorArchivo(error))"
+                libroKits = ModKits.libroGuardado() // r252 (05-1)
             }
             // El libro es global y vale para el juego que
             // se vea ahora; el aviso solo si sigue siendo
             // este, y el catálogo se refresca para el
             // visible, no para el que lanzó la tarea.
             if juegoVisibleID == juego { aviso = texto }
+            // Foco de vuelta al botón tras el
+            // aviso (r264-08.5).
+            focoKitsMods = "comprobar-kits-mods"
             refrescarCatalogo(para: juegoVisibleID ?? juego)
             // r194 (06-10): sin reasignar el mismo valor.
             if comprobandoKits != ModKits.actualizandoAhora {
@@ -14684,9 +15166,19 @@ struct ModsJuegoView: View {
             // Solo se quita «.zip», como el nombre
             // sugerido del original: una carpeta
             // «Mi.Mod» se enseñaba «Mi» (r44).
-            nombre: ModsYTrucosAplicados.nombreVisibleSeguro(
-                ModsYTrucosAplicados.nombreElegido(
-                    nombreArchivoMod)),
+            // r270 (06-4): idem al registrar:
+            // «.zip» a secas entraba con nombre
+            // vacio y la fila salia en blanco
+            // hasta reabrir (saneado: «Mod»).
+            nombre: {
+                let elegido = ModsYTrucosAplicados
+                    .nombreVisibleSeguro(
+                        ModsYTrucosAplicados
+                            .nombreElegido(
+                                nombreArchivoMod))
+                return ModKits.enBlancoVisible(elegido)
+                    ? "Mod" : elegido
+            }(),
             tipo: Self.tipo(deNombre: nombreArchivoMod),
             nombreArchivo: nombreArchivoMod,
             bookmark: marcador)
@@ -14697,8 +15189,15 @@ struct ModsJuegoView: View {
         var avisoKit: String? // r192 (06-2)
         if let conKit {
             mod.kitPort = conKit.port
-            mod.nombre = ModsYTrucosAplicados
+            // r270 (06-4): un nombre de kit en
+            // blanco visible pisaba el del
+            // archivo y la fila salia en blanco
+            // hasta reabrir; manda el anterior.
+            let nombreKit = ModsYTrucosAplicados
                 .nombreVisibleSeguro(conKit.nombre)
+            if !ModKits.enBlancoVisible(nombreKit) {
+                mod.nombre = nombreKit
+            }
             if let libroKits,
                let kit = ModKits.masNuevo(titleID: juegoID,
                                           port: conKit.port,
@@ -15116,8 +15615,16 @@ struct ModsJuegoView: View {
                     huella: huellaPrevia)] {
                 // Una fila vieja guardada con el nombre sin
                 // build aprende el declarado al reimportar.
-                trucosLocales[i].nombreArchivo =
-                    archivoGuardado
+                // r267 (06-2): reimportar lo ya presente
+                // marcaba cambio y republicaba la
+                // superficie entera (y su guardado) aunque
+                // ni el nombre ni el master cambiaran.
+                if trucosLocales[i].nombreArchivo
+                    != archivoGuardado {
+                    trucosLocales[i].nombreArchivo =
+                        archivoGuardado
+                    huboCambio = true
+                }
                 // Y el índice del lote también (r234,
                 // 06-1): sin esto, un segundo archivo del
                 // mismo lote con otro nombre (mismo build
@@ -15131,8 +15638,8 @@ struct ModsJuegoView: View {
                 if indice.previos[claveCanonica] == nil {
                     indice.previos[claveCanonica] = i
                 }
-                huboCambio = true
                 if esMaster(trucosLocales[i]) != maestro {
+                    huboCambio = true // r267 (06-2)
                     trucosLocales[i].codigo = maestro
                         ? Self.marcaMaster + "\n" + cuerpoPrevio
                         : cuerpoPrevio
@@ -15492,6 +15999,12 @@ struct ModsJuegoView: View {
                 salida += "\n"
                 bytesSalida += 8 + valor.utf8.count
             }
+        }
+        if primero {
+            // r249 (05-2): todos de otro build (o ninguno
+            // de este juego): salía solo la cabecera
+            // «build …» como si fuera la exportación.
+            salida += "Sin trucos de este build para exportar.\n"
         }
         if truncado {
             salida += "\nNota: la exportación se ha cortado a "

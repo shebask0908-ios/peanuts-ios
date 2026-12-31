@@ -34,7 +34,7 @@ enum AnuncioSalaLocal {
             trucos: tienda.superficie.trucos,
             trucosActivados: tienda.ajustesDeJuego(
                 id: juego.id)?.wrappedValue
-                .trucosActivados ?? true,
+                .trucosActivados ?? false,
             build: build)
         guard let txt = LocalRed.codificarTXT(
             titleID: juego.id, build: build,
@@ -63,11 +63,20 @@ struct LocalView: View {
         TemaPeanuts.efectivo(tienda.ajustes)
     }
     @Environment(\.scenePhase) private var faseEscena
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r264-07.4
     var juegoID: String? = nil
     @ObservedObject private var red = RedLocalBonjour.compartida
     @State private var aviso: String?
     @State private var nombreBorrador = ""
     @State private var salaMotor: LocalRed.SalaMotor?
+    /// Foco VoiceOver de Local (r268-07.2): crear,
+    /// cerrar y salir sustituyen el botón tocado por
+    /// otro (o lo quitan) y buscar lo apaga con el
+    /// «Buscando…» arriba; sin traspaso el foco caía
+    /// al principio en cada cambio de estado.
+    @AccessibilityFocusState
+    private var focoVozLocal: String?
 
     private var juego: JuegoBiblioteca? {
         guard let juegoID else { return nil }
@@ -234,7 +243,7 @@ struct LocalView: View {
     }
 
     private func notaSala(_ texto: String) -> some View {
-        Text(texto).font(.caption).foregroundStyle(.secondary)
+        Text(texto).font(.caption).foregroundStyle(tema.texto2) // r264-07.1
     }
 
     private func huella(build: String?) -> String {
@@ -244,7 +253,7 @@ struct LocalView: View {
             mods: tienda.superficie.mods,
             trucos: tienda.superficie.trucos,
             trucosActivados: tienda.ajustesDeJuego(id: juegoID)?
-                .wrappedValue.trucosActivados ?? true,
+                .wrappedValue.trucosActivados ?? false,
             build: build)
     }
 
@@ -356,23 +365,42 @@ struct LocalView: View {
                              + "para crear o buscar una sala; tu "
                              + "nombre se ve en «\(palabras[2])».")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r264-07.1
                     }
                 }
                 // Tu nombre es el de la sala («Sala de …»): es
                 // el nombre del usuario activo, como el apodo
                 // del original (LocalStart.nickname). Cambiarlo
                 // aquí renombra ese usuario.
-                HStack {
+                // En columna en tamaños
+                // accesibles (r264-07.4): la
+                // etiqueta y el campo de 180
+                // se aplastaban; y la etiqueta
+                // era una parada duplicada del
+                // campo, que ya se llama igual.
+                let disposicionNombre =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 8))
+                    : AnyLayout(HStackLayout())
+                disposicionNombre {
                     Text("Tu nombre")
-                    Spacer()
+                        .accessibilityHidden(true)
+                    if !tamanoTexto.isAccessibilitySize {
+                        Spacer()
+                    }
                     TextField("Tu nombre", text: $nombreBorrador)
                         .autocorrectionDisabled()
                         // Renombrar usuario: CAP_WORDS, como
                         // el nameDialog del original (r58).
                         .textInputAutocapitalization(.words)
-                        .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 180)
+                        .multilineTextAlignment(
+                            tamanoTexto.isAccessibilitySize
+                            ? .leading : .trailing)
+                        .frame(maxWidth:
+                            tamanoTexto.isAccessibilitySize
+                            ? .infinity : 180)
                         .onSubmit { confirmarNombreJugador() }
                         .onChange(of: nombreBorrador) { _, nuevo in
                             // Tope por prefijo (r246-07.2),
@@ -401,13 +429,13 @@ struct LocalView: View {
                              + "con las salas cercanas dirá «Construye el "
                              + "juego primero», porque sin pack no hay "
                              + "versión de código que comparar.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                     }
                 }
                 Text("Misma Wi-Fi, sin cuenta y sin salir de tu red local. "
                      + "Cada uno juega en su dispositivo con su copia; "
                      + "solo viaja el tráfico local del juego.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
             }
             Section("Crear una sala") {
                 // Sin nombre de sala ni máximo que ajustar: el
@@ -427,7 +455,7 @@ struct LocalView: View {
                          + "este juego y caduca a los 2 minutos. "
                          + "Mantén la pantalla encendida: si tu juego se "
                          + "para, la sala se cierra para todos.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                     Button("Cerrar la sala", role: .destructive) {
                         tienda.superficie.local.salaPreparada = false
                         if let juegoID {
@@ -436,9 +464,17 @@ struct LocalView: View {
                                     titleID: juegoID)
                         }
                         pararAnuncioSiNoEsSalaEnMarcha()
+                        // Vuelve «Crear sala» (r268-07.2).
+                        focoVozLocal = "crear-sala"
                     }
+                    .accessibilityFocused(
+                        $focoVozLocal,
+                        equals: "cerrar-sala")
                 } else {
                     Button("Crear sala") { crearSala() }
+                        .accessibilityFocused(
+                            $focoVozLocal,
+                            equals: "crear-sala") // r268-07.2
                 }
             }
             Section("Salas cercanas") {
@@ -448,7 +484,13 @@ struct LocalView: View {
                          : "Sin salas en esta Wi-Fi todavía. Comprueba que "
                            + "todos estáis en la misma Wi-Fi; algunas redes "
                            + "de invitados separan los dispositivos.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-07.1
+                        // Destino del foco buscando
+                        // (r268-07.2): el botón se apaga
+                        // y este texto dice que busca.
+                        .accessibilityFocused(
+                            $focoVozLocal,
+                            equals: "buscando-salas")
                 }
                 // Hoja del tema una vez
                 // (r159-07.10): cada fila de
@@ -466,6 +508,9 @@ struct LocalView: View {
                     red.buscar()
                 }
                 .disabled(red.buscando)
+                .accessibilityFocused(
+                    $focoVozLocal,
+                    equals: "buscar-salas") // r268-07.2
                 if let error = red.error {
                     Text(error).font(.caption).foregroundStyle(TemaPeanuts.aviso)
                 }
@@ -492,6 +537,9 @@ struct LocalView: View {
                         }
                     }
                 Button("Unirse") { unirseConCodigo() }
+                    .accessibilityFocused(
+                        $focoVozLocal,
+                        equals: "unirse-sala") // r268-07.2
                 if unionEste {
                     LabeledContent("Unión armada a",
                                    value: tienda.superficie.local.endpointUnion)
@@ -502,9 +550,16 @@ struct LocalView: View {
                          + "próximo arranque de este juego y caduca a "
                          + "los 2 minutos; al arrancar se consume y el "
                          + "siguiente arranque ya es normal.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                     Button("Salir de la sala", role: .destructive) {
                         salirDeLaSala()
+                        // Este botón desaparece
+                        // (r268-07.2): el foco va a
+                        // «Unirse», que queda arriba. Si
+                        // salir se rechazó con aviso, el
+                        // botón sigue y el foco vuelve
+                        // igual a «Unirse» tras el aviso.
+                        focoVozLocal = "unirse-sala"
                     }
                 }
             }
@@ -516,14 +571,40 @@ struct LocalView: View {
                                   ? "Jugador \(nodo.indice)" : nodo.nombre,
                                   systemImage: nodo.indice == 0
                                       ? "crown" : "person")
+                            // Anfitrión solo por la
+                            // corona (r264-07.3):
+                            // VoiceOver no lo decía,
+                            // y «Este dispositivo»
+                            // era otra parada suelta.
+                            .accessibilityValue(
+                                [nodo.indice == 0
+                                    ? "Anfitrión" : nil,
+                                 nodo.indice
+                                    == salaMotor.propio
+                                    ? "Este dispositivo"
+                                    : nil]
+                                    .compactMap { $0 }
+                                    .joined(
+                                        separator: ". "))
                             Spacer()
                             if nodo.indice == salaMotor.propio {
                                 Text("Este dispositivo").font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tema.texto2) // r264-07.1
+                                    .accessibilityHidden(true) // r264-07.3: va en el valor
                             } else if salaMotor.rol == "host" {
                                 Button("Expulsar", role: .destructive) {
                                     expulsar(nodo)
                                 }
+                                // Con el jugador
+                                // (r264-07.3): en el
+                                // rotor todos los
+                                // «Expulsar» eran
+                                // iguales.
+                                .accessibilityLabel(
+                                    "Expulsar a "
+                                    + (nodo.nombre.isEmpty
+                                        ? "Jugador \(nodo.indice)"
+                                        : nodo.nombre))
                                 .font(.caption)
                                 // Objetivo 44 pt (r91): en
                                 // el HStack de la fila.
@@ -535,26 +616,29 @@ struct LocalView: View {
                     Text("\(salaMotor.cuenta) de \(salaMotor.maximo) en la "
                          + "sala. Expulsar es del anfitrión; quien sale "
                          + "puede volver a unirse.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 } else if preparadaEste {
                     Label("\(nombreActual) (anfitrión)",
                           systemImage: "crown")
                     Text("Todavía solo estás tú. Los jugadores aparecen "
                          + "cuando entren en la sala del juego.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 } else {
-                    Text("Sin sala.").foregroundStyle(.secondary)
+                    Text("Sin sala.").foregroundStyle(tema.texto2) // r264-07.1
                 }
                 Button("Actualizar jugadores") {
                     salaMotor = otroJuegoEnMarcha
                         ? nil : LocalRed.salaDelMotor()
                 }
+                .accessibilityFocused(
+                    $focoVozLocal,
+                    equals: "actualizar-jugadores") // r268-07.2
             }
             Section("Peanuts Online") {
                 LabeledContent("Estado", value: "Apagado")
                 Text("Apagado también en Android: Nextendo cerró sus "
                      + "servidores. Local no depende de eso.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
             }
             } else {
                 Section("Peanuts Local") {
@@ -566,7 +650,7 @@ struct LocalView: View {
                          : "Este juego no ofrece Peanuts Local: su "
                            + "perfil no trae juego local inalámbrico "
                            + "para crear o unirse a una sala.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-07.1
                 }
             }
         }.temaFormulario()
@@ -650,7 +734,29 @@ struct LocalView: View {
                     .Announcement(nuevo).post()
             }
         }
+        // Ida y vuelta del foco al buscar
+        // (r268-07.2), como kits en Ajustes
+        // (r240-08.1): solo si seguía en el botón
+        // apagado o en el «Buscando…».
+        .onChange(of: red.buscando) { _, buscando in
+            // El texto «Buscando…» solo existe sin
+            // salas; con salas el foco se queda en
+            // el botón apagado, que ya lo dice.
+            if buscando, red.salas.isEmpty,
+               focoVozLocal == "buscar-salas" {
+                focoVozLocal = "buscando-salas"
+            } else if !buscando,
+                      focoVozLocal == "buscando-salas" {
+                focoVozLocal = "buscar-salas"
+            }
+        }
         .onChange(of: red.salas) { _, salas in
+            // Aparecen salas y el texto «Buscando…»
+            // enfocado desaparece (r268-07.2).
+            if !salas.isEmpty,
+               focoVozLocal == "buscando-salas" {
+                focoVozLocal = "buscar-salas"
+            }
             // Las salas encontradas van al nodo coop del motor para
             // que el juego las vea al buscar; sin nodo aún, se
             // reenvían al volver a esta pantalla.
@@ -705,6 +811,11 @@ struct LocalView: View {
             LocalRed.armarAnfitrion(titleID: juegoID)
         }
         anunciar()
+        // «Crear sala» se cambia por «Cerrar la sala»
+        // (r268-07.2), solo si el foco seguía ahí.
+        if focoVozLocal == "crear-sala" {
+            focoVozLocal = "cerrar-sala"
+        }
     }
 
     /// Anuncio Bonjour con el TXT del original; cuenta y puerto los
@@ -752,9 +863,9 @@ struct LocalView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sala.nombre.hasPrefix("Sala de ")
                          ? sala.nombre : "Sala de \(sala.nombre)")
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(tema.texto) // r264-07.1
                     Text(detalleSala(sala)).font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-07.1
                 }
                 Spacer()
                 if let compatibilidad {
@@ -762,7 +873,7 @@ struct LocalView: View {
                          : "Sala aún no abierta")
                         .font(.caption)
                         .foregroundStyle(compatibilidad == .bien
-                                         ? hojaTema : .secondary)
+                                         ? hojaTema : tema.texto2) // r264-07.1
                 }
             }
         }
@@ -954,6 +1065,9 @@ struct LocalView: View {
             || fresca.propio == nodo.indice
             || !fresca.nodos.contains(nodo) {
             salaMotor = fresca
+            // La fila tocada ya no es la de antes
+            // (r268-07.2).
+            focoVozLocal = "actualizar-jugadores"
             aviso = "La lista de jugadores cambió y ya "
                 + "no se ha expulsado a nadie: comprueba "
                 + "quién está en la sala y vuelve a "
@@ -962,6 +1076,9 @@ struct LocalView: View {
         }
         let codigo = LocalRed.expulsar(nodo: nodo.indice)
         salaMotor = LocalRed.salaDelMotor()
+        // La fila expulsada desaparece al refrescar
+        // (r268-07.2); el aviso dice el resultado.
+        focoVozLocal = "actualizar-jugadores"
         let nombre = nodo.nombre.isEmpty
             ? "Jugador \(nodo.indice)" : nodo.nombre
         switch codigo {

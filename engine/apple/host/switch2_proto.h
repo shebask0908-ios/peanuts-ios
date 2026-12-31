@@ -332,9 +332,17 @@ static inline void s2_side_quat(const uint8_t *m, float q[4]) {
     if (!m || !q) return;   // r33
     static const int at[3] = {41, 72, 103}, ord[4][4] = {{0, 1, 2, 3}, {1, 2, 3, 0}, {2, 3, 0, 1}, {3, 0, 1, 2}};
     int sel = (int)s2_bitfield(m, 32, 2); float c[3], k[4] = {0};
-    for (int i = 0; i < 3; i++) c[i] = (2.f * (float)s2_bitfield(m, at[i], 25) / (float)((1u << 25) - 1) - 1.f) / 1.41421356f;
+    /* r251 (04-3): el crudo de 25 bits pasaba por float
+     * (24 de mantisa) y perdia los bits bajos antes de
+     * escalar; en double el crudo y el cociente son exactos
+     * hasta el cast final, y la componente omitida no suma
+     * el redondeo float de cada cuadrado. El giro sale de
+     * la diferencia entre dos cuaterniones: ese ruido se
+     * amplificaba al dividir por dt. */
+    double sq = 0;
+    for (int i = 0; i < 3; i++) { double v = (2.0 * (double)s2_bitfield(m, at[i], 25) / (double)((1u << 25) - 1) - 1.0) / 1.4142135623730951; c[i] = (float)v; sq += v * v; }
     for (int i = 0; i < 3; i++) k[ord[sel][i]] = c[i];
-    k[ord[sel][3]] = sqrtf(fmaxf(0.f, 1.f - c[0] * c[0] - c[1] * c[1] - c[2] * c[2]));
+    k[ord[sel][3]] = (float)sqrt(fmax(0.0, 1.0 - sq));
     q[0] = k[3]; q[1] = k[0]; q[2] = k[1]; q[3] = k[2];
 }
 static inline int s2_side_to_common(const uint8_t *d, size_t n, int right, uint32_t clock_ms, float gyro_rad, s2_side_motion *sm, uint8_t out[63]) {

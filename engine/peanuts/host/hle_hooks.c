@@ -15,6 +15,7 @@
 #include <strings.h>
 #include <stdatomic.h>   /* r157 (04-4) */
 #include <unistd.h>
+#include "bounded_row.h"   /* r270 (04-3): reaplicada r267 (04-1), ausente en el arbol vivo */
 
 #define HOOK_LOG(...) do { static _Atomic int said_; if (atomic_load_explicit(&said_, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said_, 1, memory_order_relaxed) < 8 /* r164 (04-5): contador de log sin carga previa, envolvia y reabría el log */) LOG(__VA_ARGS__); } while (0)   /* r157 (04-4): log por escritura guest */
 typedef struct { uint32_t off, len, pos; } run_t;   // a changed run of main's text, and where its file bytes start in main.orig.bin
@@ -32,11 +33,12 @@ static void tables_load(void) {
     if (!f) { if (tfd >= 0) close(tfd); LOG("[RED] hooks: no %s: what a hook module writes into main is not checked", p); return; }
     int cap = 0, have_bid = 0; uint32_t pos = 0; unsigned long off, len; uint64_t prev_end = 0;
     size_t total = 0;   /* r199 (04-7): sin cota total, un main.changed.tsv de GiB de comentarios se leia entero en la primera vista de main; pasado el tope, como ilegible: hooks sin comprobar */
-    while (fgets(line, sizeof line, f)) {
-        size_t ll = strlen(line);   // r76: as hle_cheats.c's twin: junk lines were skipped, not refused whole
-        total += ll;
+    for (;;) {   /* r270 (04-3): gemelo de changed_load: fgets/strlen se detenian en un NUL embebido */
+        size_t got = 0; int bad = 0; int rc = pn_bounded_row(f, line, sizeof line, &got, &bad);
+        if (rc == 0) break;
+        total += got;
         if (total > (128u << 20)) { LOG("[RED] hooks: %s is over %d bytes: hooks into main are not checked", p, 128 << 20); fclose(f); g_nrun = 0; return; }
-        if ((ll == sizeof line - 1 && line[ll - 1] != '\n' && fgetc(f) != EOF) || ferror(f))   /* r166 (04-5): ultima linea de exactamente 127 bytes sin newline se rechazaba como ilegible entera */ { LOG("[RED] hooks: %s is not readable whole: hooks into main are not checked", p); fclose(f); g_nrun = 0; return; }
+        if (rc < 0 || bad) { LOG("[RED] hooks: %s is not readable whole: hooks into main are not checked", p); fclose(f); g_nrun = 0; return; }
         char *s = line; while (*s == ' ' || *s == '\t') s++;
         if (*s == '\n' || *s == '\r' || !*s) continue;
         if (!strncmp(s, "# BUILD_ID ", 11)) {

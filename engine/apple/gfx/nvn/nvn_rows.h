@@ -6,7 +6,13 @@
 #include <stdint.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __cplusplus
+extern "C" {   /* r270 (02-3): gemelo de r269 (02-1/02-2); un includer C++ manglaba getpagesize y no enlazaba con libSystem */
+#endif
 int getpagesize(void);   // tanda 23 (CI #47): _XOPEN_SOURCE=700 lo esconde en unistd.h de Darwin; el símbolo está en libSystem (como plat.h)
+#ifdef __cplusplus
+}   /* r270 (02-3) */
+#endif
 // A buffer over the same pages as [off, end of src), followed by zero pages up to need bytes from off; *at is where off lies in it. The pages are mapped a second time, not copied, so what
 // the CPU or the GPU writes to the pool is read here too. For reading only. nil when src has no page-aligned CPU mapping (private storage) or the system refuses one
 static inline id<MTLBuffer> nvn_rows_alias(id<MTLDevice> dev, id<MTLBuffer> src, size_t off, size_t need, size_t *at) {

@@ -1135,7 +1135,7 @@ for info in z.infolist():
 # r120-8: una linea por pieza sin tope (millones de
 # primer nivel plantados inundaban el log; r117-1
 # acoto errores, no este inventario) y nombre sin cota.
-for pieza in sorted(peso, key=peso.get, reverse=True)[:20]:
+for pieza in sorted(peso, key=lambda p: (-peso[p], p))[:20]:  # r270 cierre: desempate por nombre restaurado (r248)
     print(f"peso .app {_corto(pieza)}: {peso[pieza]} B")
 if len(peso) > 20:
     print(f"peso .app: ... y {len(peso) - 20} piezas mas")

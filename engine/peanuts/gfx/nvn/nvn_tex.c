@@ -392,6 +392,29 @@ int nvn_tex_write_linear(const nvn_texdesc *d, const nvn_texlayout *l, unsigned 
     if (out_src_stride) *out_src_stride = src_stride;
     uint8_t *dst = dst_base + dst_off;
     if (prepare) prepare(dst, span);
+    /* r252 (03-3): gemelo de la copia Apple (r149/r150), que esta
+     * no tenia: WriteTexels desde la propia memoria de la textura
+     * solapaba src/dst y el memcpy por filas embarraba las aun sin
+     * leer. Identidad y filas contiguas sin foto; con solape, foto
+     * temporal del extent fuente y, sin memoria para ella, memmove
+     * por filas en el sentido seguro (parcial con strides
+     * distintos, como la copia Apple). */
+    if (src == dst && src_stride == stride) return 1;
+    if (bytes == stride && bytes == src_stride) { memmove(dst, src, bytes * (size_t)height); return 1; }
+    size_t src_span = (size_t)(height - 1) * src_stride + bytes;
+    uintptr_t s0 = (uintptr_t)src, d0 = (uintptr_t)dst;
+    if (s0 < d0 + span && d0 < s0 + src_span) {
+        uint8_t *tmp = malloc(src_span);
+        if (tmp) {
+            memcpy(tmp, src, src_span);
+            for (int y = 0; y < height; y++) memcpy(dst + (size_t)y * stride, tmp + (size_t)y * src_stride, bytes);
+            free(tmp);
+            return 1;
+        }
+        if (d0 <= s0) for (int y = 0; y < height; y++) memmove(dst + (size_t)y * stride, src + (size_t)y * src_stride, bytes);
+        else for (int y = height - 1; y >= 0; y--) memmove(dst + (size_t)y * stride, src + (size_t)y * src_stride, bytes);
+        return 1;
+    }
     for (int y = 0; y < height; y++) memcpy(dst + (size_t)y * stride, src + (size_t)y * src_stride, bytes);
     return 1;
 }

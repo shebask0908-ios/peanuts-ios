@@ -284,12 +284,24 @@ NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f)
     { sync_t h; if (!sync_load((const sync_t *)s, &h)) { LOG8("[RED] QueueFenceSync on a sync that is not live: no fence"); return; } } /* r187 (03-7): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-7) */
     /* r122 (03-2): la queue se ignoraba: una nula/finalizada/ajena
      * fenceaba el sync como si hubiera habido submit en ella. */
-    queue_t qh; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) || qh.magic != MAGIC('Q', 'U', 'E', 'U') || !nvn_queue_serial_ok(q, qh.serial)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueueFenceSync on a queue that is not live: no fence"); return; }   /* r130 (03-7); r224 (03-1): registro de r221, una copia/forjada no fencea ni reclama el GL del sync */
+    /* r259 (02-5): validar la queue y leer el ultimo fence
+     * iba sin g_sub_mu, el cerrojo que QueueFinalize toma
+     * para limpiar magic/registro y olvidar el serial: un
+     * finalize intercalado dejaba fencear una queue muerta
+     * con el fence de una sumision posterior ajena. Validar
+     * y capturar el fence bajo g_sub_mu (se suelta antes de
+     * g_sync_mu: sin anidar); la publicacion se linealiza
+     * en la captura. */
+    pthread_mutex_lock(&g_sub_mu);
+    queue_t qh; int queue_live = q && !plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) && qh.magic == MAGIC('Q', 'U', 'E', 'U') && nvn_queue_serial_ok(q, qh.serial);
+    uint64_t fence = queue_live ? gpb_last_fence() : 0;
+    pthread_mutex_unlock(&g_sub_mu);
+    if (!queue_live) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueueFenceSync on a queue that is not live: no fence"); return; }   /* r130 (03-7); r224 (03-1): registro de r221, una copia/forjada no fencea ni reclama el GL del sync */
     (void)c; (void)f;
     pthread_mutex_lock(&g_sync_mu);   /* r127 (03-1): fencear sobre un kind 3 fugaba su handle y dejaba esperantes sobre el */
     sync_t h; int live = sync_load((const sync_t *)s, &h);
     uint64_t free_now = live ? sync_claim_gl((sync_t *)s) : 0;
-    if (live) { sync_publish_guest((sync_t *)s, 1, gpb_last_fence()); sync_gen_bump((const sync_t *)s); }
+    if (live) { sync_publish_guest((sync_t *)s, 1, fence); sync_gen_bump((const sync_t *)s); }   /* r259 (02-5): fence capturado bajo g_sub_mu */
     pthread_mutex_unlock(&g_sync_mu);
     if (free_now) nvn_gl_sync_free(free_now);
 }
@@ -324,9 +336,17 @@ NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
      * la espera se saltaba en silencio (QueueFenceSync ya lo dice
      * en rojo desde r122): el trabajo posterior corria sin la
      * ordenacion pedida y nada lo anunciaba. */
-    queue_t qh; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) || qh.magic != MAGIC('Q', 'U', 'E', 'U')) { static _Atomic int qonce; if (!atomic_exchange(&qonce, 1)) LOG("[RED] [nvn] QueueWaitSync on a queue that is not live: no wait"); return 1; }   /* r130 (03-7) */
-    if (!nvn_queue_serial_ok(q, qh.serial)) { LOG8("[RED] [nvn] QueueWaitSync: the serial is not the one Initialize gave this queue: no wait"); return 1; }   /* r221 (03-3) */
-    pthread_mutex_lock(&g_sub_mu); gpb_queue_wait_fence(qh.serial, fence); pthread_mutex_unlock(&g_sub_mu);
+    /* r260 (02-1): gemelo de r259 (02-5): validar la queue
+     * fuera de g_sub_mu y encolar la espera dentro con el
+     * serial capturado dejaba que un finalize intercalado
+     * olvidara el serial y la barrera cayera sobre una cola
+     * muerta (o resucitada por cola_de con ese serial).
+     * Validar y encolar bajo el mismo cerrojo. */
+    pthread_mutex_lock(&g_sub_mu);
+    queue_t qh; int queue_live = q && !plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) && qh.magic == MAGIC('Q', 'U', 'E', 'U') && nvn_queue_serial_ok(q, qh.serial);
+    if (queue_live) gpb_queue_wait_fence(qh.serial, fence);
+    pthread_mutex_unlock(&g_sub_mu);
+    if (!queue_live) { static _Atomic int qonce; if (!atomic_exchange(&qonce, 1)) LOG("[RED] [nvn] QueueWaitSync on a queue that is not live: no wait"); return 1; }   /* r130 (03-7); r221 (03-3); r260 (02-1) */
     return 1;
 }
 _Atomic uint64_t g_sync_ns;
@@ -556,8 +576,13 @@ static NVNboolean queue_initialize_locked(NVNqueue *q, const NVNqueueBuilder *b)
     if (had && plat_mem_write((uint64_t)(uintptr_t)q, &old, sizeof old)) { LOG8("[RED] QueueInitialize: the queue object is not writable: not initialized"); return 0; }   /* r190 (03-9): rechazo mudo */
     if (had) queue_finalize_locked(q);
     queue_t nh = {MAGIC('Q', 'U', 'E', 'U'), d, 0, dh.origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
-    if (plat_mem_write((uint64_t)(uintptr_t)q, &nh, sizeof nh)) { LOG8("[RED] QueueInitialize: the queue object is not writable: not initialized"); return 0; }   /* r190 (03-9) */
+    /* r253 (02-4): el objeto guest se publicaba antes de
+     * registrar su serial: un submit/present concurrente en
+     * ese hueco veia magic y serial validos pero el registro
+     * aun no, y se descartaba como forjado. Registrar antes
+     * de publicar y retirar si la publicacion no aterriza. */
     queue_reg_put(q, nh.serial);   /* r221 (03-3) */
+    if (plat_mem_write((uint64_t)(uintptr_t)q, &nh, sizeof nh)) { queue_reg_del(q, nh.serial); LOG8("[RED] QueueInitialize: the queue object is not writable: not initialized"); return 0; }   /* r190 (03-9) */
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
 NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
@@ -585,7 +610,7 @@ NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *in
 }
 NVN(nvnQueueFlush, void, NVNqueue *q) { queue_t h; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &h, sizeof h) || h.magic != MAGIC('Q', 'U', 'E', 'U')) LOG8("[RED] QueueFlush on a queue that is not live: nothing flushed"); else ONCE_LOG("QueueFlush: nothing to flush on the host (submits are not batched); later calls not logged"); }   /* r183 (03-2): no-op mudo con cualquier queue, a diferencia de QueueFinish/GetError */
 NVN(nvnQueueResetMemoryUsageCounts, void, NVNqueue *q) { queue_t h; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &h, sizeof h) || h.magic != MAGIC('Q', 'U', 'E', 'U')) LOG8("[RED] QueueResetMemoryUsageCounts on a queue that is not live: nothing reset"); else ONCE_LOG("QueueResetMemoryUsageCounts: the host keeps no queue memory totals; later calls not logged"); }   /* r183 (03-2) */   // the host keeps no queue memory totals (GetTotal*MemoryUsed), so there is nothing to reset; Village in the Shade calls it every frame
-NVN(nvnQueueFinish, void, NVNqueue *q) { queue_t h; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &h, sizeof h) || h.magic != MAGIC('Q', 'U', 'E', 'U') || !nvn_queue_serial_ok(q, h.serial)) { LOG8("[RED] QueueFinish on a queue that is not live: nothing finished"); return; }   /* r224 (03-1): registro de r221, una copia/forjada no acaba el trabajo de todas */ /* r187 (03-7): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-7) */   /* r120 (03-7): Finish de queue finalizada/nula acababa el trabajo de todas */ atomic_fetch_add_explicit(&nvn_sync_wait_n[4], 1, memory_order_relaxed); gpb_finish(); }
+NVN(nvnQueueFinish, void, NVNqueue *q) { /* r260 (02-3): gemelo de r259 (02-5): validar sin g_sub_mu dejaba finalizar la queue entre la validacion y gpb_finish, que acaba el trabajo de todas; validar bajo el cerrojo y soltar antes de gpb_finish (lo toma el), la validacion linealiza como la captura de r259 (02-5) */ pthread_mutex_lock(&g_sub_mu); queue_t h; int queue_live = q && !plat_mem_read((uint64_t)(uintptr_t)q, &h, sizeof h) && h.magic == MAGIC('Q', 'U', 'E', 'U') && nvn_queue_serial_ok(q, h.serial); pthread_mutex_unlock(&g_sub_mu); if (!queue_live) { LOG8("[RED] QueueFinish on a queue that is not live: nothing finished"); return; }   /* r224 (03-1): registro de r221, una copia/forjada no acaba el trabajo de todas */ /* r187 (03-7): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-7) */   /* r120 (03-7): Finish de queue finalizada/nula acababa el trabajo de todas */ atomic_fetch_add_explicit(&nvn_sync_wait_n[4], 1, memory_order_relaxed); gpb_finish(); }
 /* r170 (03-6): los getters leian el builder sin g_evb_mu (r166 lo
  * puso en defaults/storage/initialize): la foto podia mezclar el
  * pool de un SetStorage con el offset de otro. */

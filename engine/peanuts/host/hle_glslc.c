@@ -42,6 +42,7 @@ static void capture_init(void) {
  * through plat_mem_read into a host copy, and only the copy is used. */
 static int grd(uint64_t a, void *out, size_t n) { return a >= 0x1000 && !plat_mem_read(a, out, n); }
 static pthread_mutex_t g_capture_mu = PTHREAD_MUTEX_INITIALIZER;   /* r157 (03-8): dos compiles con el mismo hash se pisaban la guarda de colision de r118 */
+static uint64_t g_capture_bytes; static unsigned g_capture_files;   /* r262 (04-5): cuota de disco de la captura, bajo g_capture_mu */
 static void capture_locked(const void *obj) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (!obj) return;
@@ -121,12 +122,21 @@ static void capture_locked(const void *obj) {
      * seguia un symlink plantado ahi, truncando su destino; ademas
      * stat/fopen/rename era una carrera. mkstemp junto al destino
      * (O_EXCL, nombre impredecible) y fsync antes del rename. */
+    /* r262 (04-5): cada salida distinta de hasta 64 MiB se escribia a
+     * disco para siempre, sin cuota: compiles guest sin fin llenaban
+     * el disco por un diagnostico. Pasada la cuota no se captura mas
+     * en este proceso; el compile del juego no cambia. */
+    if (g_capture_files >= 4096 || g_capture_bytes > (256u << 20) - n) {
+        GLSLC_LOG("[RED] glslc: DM_GLSLC_CAPTURE quota reached (%u files, %llu bytes): capture off for this process", g_capture_files, (unsigned long long)g_capture_bytes);
+        free(out); return;
+    }
     char tmp[1056]; if (snprintf(tmp, sizeof tmp, "%s.tmpXXXXXX", path) >= (int)sizeof tmp) { free(out); return; }
     int fd = mkstemp(tmp); FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
     if (!f) { if (fd >= 0) { close(fd); remove(tmp); } GLSLC_LOG("[RED] glslc: cannot write the capture temporary"); free(out); return; }
     int wrote = fwrite(out, 1, n, f) == n; free(out);
     if (wrote && (fflush(f) || fsync(fileno(f)))) wrote = 0;
     if (fclose(f) || !wrote || rename(tmp, path)) { GLSLC_LOG("[RED] glslc: short write of a capture"); remove(tmp); return; }
+    g_capture_files++; g_capture_bytes += n;   /* r262 (04-5) */
     GLSLC_LOG("glslc: saved a run-time compile output (%u bytes)", n);
 }
 

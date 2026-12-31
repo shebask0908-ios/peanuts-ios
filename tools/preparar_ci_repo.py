@@ -945,8 +945,8 @@ def _main(check=False, solo_marcas=False):
         n for n in os.listdir(RAIZ)
         if n.startswith(".ci-repo.old-")]
     if not os.path.lexists(DESTINO) and viejos:
-        viejos.sort(key=lambda n: os.path.getmtime(
-            os.path.join(RAIZ, n)))
+        viejos.sort(key=lambda n: (os.path.getmtime(
+            os.path.join(RAIZ, n)), n))  # r270 cierre: desempate por nombre restaurado (r248)
         os.replace(os.path.join(RAIZ, viejos.pop()), DESTINO)
         _fd_rec = os.open(RAIZ, os.O_RDONLY)
         try:

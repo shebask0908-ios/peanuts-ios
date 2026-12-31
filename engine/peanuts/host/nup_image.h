@@ -306,7 +306,13 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
       int conv = end && end != mb;
       while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
       aux->budget = (uint64_t)(!conv && mb && *mb || end && *end || v < 0 || v > (1ll << 20) ? 128 : v) << 20; }
-    { const char *mb = getenv("DM_NUP_DISK_MB"); char *end = NULL; double v = mb && *mb ? strtod(mb, &end) : 64;
+    { const char *mb = getenv("DM_NUP_DISK_MB"); char *end = NULL;
+      /* r271 (04-3): gemelo de r270 (04-3): strtod aceptaba
+       * float hex («0x10» era 16 MiB, «0x1p6» 64) en un
+       * presupuesto decimal; hex = no puesto, defecto. */
+      const char *hx = mb; if (hx && (*hx == '-' || *hx == '+')) hx++;
+      int hex = hx && hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X');
+      double v = mb && *mb && !hex ? strtod(mb, &end) : 64; if (hex) end = (char *)mb;
       int conv = end && end != mb;
       while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
       aux->disk_min = (uint64_t)((!conv && mb && *mb || end && *end || !(v >= 0) || v > (double)(1u << 20) ? 64 : v) * 1048576.0); }   // (a fraction of a MiB: the unit test)
@@ -459,7 +465,7 @@ static const uint8_t *nup_z_get(romfs_img *m, uint64_t zi, char *why, size_t wn)
 static void nup_z_put(romfs_img *m, uint64_t zi) {
     if (!m || !m->aux || zi >= ((nup_aux *)m->aux)->nz) return;
     nup_aux *a = m->aux; pthread_mutex_lock(&a->lock);
-    if (a->z[zi].refs) a->z[zi].refs--;
+    if (a->z[zi].refs && !--a->z[zi].refs) a->z[zi].used = ++a->clock;   /* r270 (04-2): reaplicada r266 (04-4), ausente en el arbol vivo: el sello era de apertura y un archivo recien cerrado tras uso largo salia primero */
     nup_z_trim(a); pthread_mutex_unlock(&a->lock);
 }
 

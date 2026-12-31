@@ -185,8 +185,19 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
     // duplicada y mismos valores recortados.
     let mut filas: [Option<&str>; 4] = [None; 4];
     let mut repetida = false;
-    for (k, v) in head.lines().filter_map(|l| l.split_once('\t')) {
-        let indice = match k {
+    // BOM de editor de Windows y espacios junto al
+    // tabulador (r249-08.3): la primera clave
+    // («\u{feff}format» o «format ») no casaba y un
+    // kit viejo válido leía como no-kit. El valor
+    // ya se recortaba; la clave, ahora igual.
+    let head_sin_bom = head
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&head);
+    for (k, v) in head_sin_bom
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+    {
+        let indice = match k.trim() {
             "format" => 0,
             "title_id" => 1,
             "kind" => 2,
@@ -215,9 +226,30 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
     if row("format") != Some("1") || row("kind").is_some() {
         return Err(not_kit());
     }
-    let version = row("version")
-        .filter(|v| is_semver(v))
-        .unwrap_or(NO_VERSION);
+    // Versión con «v» inicial (r249-08.4): el
+    // comparador del constructor y pack_ios la
+    // quitan, pero aquí «v0.2.2» no era semver y
+    // el kit convertido quedaba como 0.0.0, el
+    // más viejo de todos al elegir kit.
+    let version_cruda = row("version").unwrap_or(NO_VERSION);
+    let version_sin_v = match version_cruda
+        .strip_prefix(['v', 'V'])
+    {
+        Some(resto)
+            if resto
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit()) =>
+        {
+            resto
+        }
+        _ => version_cruda,
+    };
+    let version = if is_semver(version_sin_v) {
+        version_sin_v
+    } else {
+        NO_VERSION
+    };
 
     let mut files = BTreeMap::new();
     let mut vistos = std::collections::HashSet::new();
@@ -237,10 +269,10 @@ fn convert(dir: &Path, out: &Path) -> Result<String, PnkError> {
     for entrada in paseo_kit(dir) {
         let (rel, path) = entrada.map_err(io_error)?;
         let Some(to) = place(&rel, id)? else {
-            if rel != "kit.tsv" {
+            if !rel.eq_ignore_ascii_case("kit.tsv") {
                 total_descartados += 1;
             }
-            if rel != "kit.tsv" {
+            if !rel.eq_ignore_ascii_case("kit.tsv") {
                 // Los 64 menores, no los 64
                 // primeros del paseo
                 // (r235-08.1): read_dir no
@@ -1490,6 +1522,22 @@ pub(crate) fn nombre_prohibido(lower: &str) -> bool {
 
 fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
     let lower = plegar_caso_apfs(rel);
+    // Metadatos de macOS al re-zipar el kit viejo
+    // (r249-08.1): __MACOSX/, .DS_Store y los
+    // AppleDouble «._» en la raíz o dentro de la
+    // carpeta no casaban con profiles/ ni dm/games/
+    // y rechazaban la conversión entera como de
+    // otro juego. Se dejan fuera y se nombran en
+    // descartados, como ya filtra ModKits; nunca
+    // entran en el .pnk.
+    let base_previa = lower.rsplit('/').next().unwrap_or(&lower);
+    if base_previa.starts_with("._")
+        || lower
+            .split('/')
+            .any(|p| p == "__macosx" || p == ".ds_store")
+    {
+        return Ok(None);
+    }
     // .so/.dylib y barra invertida también: el .pnk convertido
     // los llevaba y el packer lo rechazaba entero al colocarlo
     // (un kit es solo datos, como el zip local).
@@ -1502,16 +1550,32 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
             "Este kit trae código o archivos del juego, y un kit no puede traerlos.",
         ));
     }
-    if rel == "kit.tsv" {
+    // En otra caja también es el manifiesto
+    // (r249-08.2): en APFS convert() lo lee como
+    // kit.tsv aunque se llame KIT.TSV, y place()
+    // lo rechazaba como de otro juego.
+    if lower == "kit.tsv" {
         return Ok(None);
     }
-    // Prefijos por tramos (r161-08.8):
-    // format! asignaba dos cadenas por
-    // archivo (hasta 4 096) para casar
-    // prefijos fijos con el id.
-    if let Some(play) = rel
-        .strip_prefix("profiles/")
-        .and_then(|r| r.strip_prefix(id))
+    // Prefijos sin caja ASCII (r249-08.2): un kit
+    // re-zipado con DM/GAMES/<id>/ o Profiles/
+    // es el mismo kit en APFS, como ya se
+    // juzgaban sin caja las tablas y lo que se
+    // deja fuera; la comparación exacta lo
+    // rechazaba entero. El id en minúsculas en
+    // la carpeta también casa.
+    fn prefijo_sin_caja<'a>(
+        rel: &'a str,
+        prefijo: &str,
+    ) -> Option<&'a str> {
+        rel.get(..prefijo.len())
+            .filter(|cabeza| {
+                cabeza.eq_ignore_ascii_case(prefijo)
+            })
+            .map(|_| &rel[prefijo.len()..])
+    }
+    if let Some(play) = prefijo_sin_caja(rel, "profiles/")
+        .and_then(|r| prefijo_sin_caja(r, id))
         .and_then(|r| r.strip_prefix('.'))
     {
         return match plegar_caso_apfs(play).as_str() {
@@ -1520,9 +1584,8 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
             _ => Err(other_game()),
         };
     }
-    let sub = rel
-        .strip_prefix("dm/games/")
-        .and_then(|r| r.strip_prefix(id))
+    let sub = prefijo_sin_caja(rel, "dm/games/")
+        .and_then(|r| prefijo_sin_caja(r, id))
         .and_then(|r| r.strip_prefix('/'))
         .ok_or_else(other_game)?;
     // Base desde el plegado entero
@@ -1533,12 +1596,6 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
     // plegada tramo a tramo (el plegado es
     // por carácter y «/» no cambia).
     let base = lower.rsplit('/').next().unwrap_or(&lower);
-    if sub.contains(':')
-        || ((base == "game.tsv" || base == "patches.tsv")
-            && sub != base)
-    {
-        return Err(other_game());
-    }
     // Sin caso en lo que se deja fuera o va a shaders/base:
     // en APFS VK_PREWARM.BIN/Shader_Map.tsv/pc_build.tsv son
     // el archivo que el host/packer abre por el nombre en
@@ -1550,6 +1607,16 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
     // id ya viene en mayúsculas, así que su
     // plegado mide lo mismo en bytes.
     let sub_lower = &lower[rel.len() - sub.len()..];
+    // Game.tsv en la raíz es el game.tsv del kit
+    // (r249-08.2): sub != base exacto lo rechazaba
+    // como de otro juego aunque en APFS es el
+    // mismo archivo; en subcarpeta sigue fuera.
+    if sub.contains(':')
+        || ((base == "game.tsv" || base == "patches.tsv")
+            && sub_lower != base)
+    {
+        return Err(other_game());
+    }
     let build_output = |p: &str| {
         ["__pycache__", ".ds_store", "bin", "obj"].contains(&p)
     };
@@ -1559,6 +1626,12 @@ fn place(rel: &str, id: &str) -> Result<Option<String>, PnkError> {
             || sub_lower.split('/').any(build_output)
         {
             None
+        } else if sub_lower == "game.tsv"
+            || sub_lower == "patches.tsv"
+        {
+            // Nombre canónico en el .pnk, como las
+            // tablas de shaders de abajo.
+            Some(format!("profile/{sub_lower}"))
         } else if SHADER_TABLES.contains(&sub_lower.as_str()) {
             Some(format!("shaders/base/{sub_lower}"))
         } else {

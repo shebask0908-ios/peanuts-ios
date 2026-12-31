@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>  /* r113-15: strcasecmp */
 #include <stdatomic.h>
+#include <time.h>   /* r249 (01-2): clock_gettime monotónico para _tried */
 #include <os/lock.h>
 
 static dm_switch2_front g_front;
@@ -132,6 +133,7 @@ static void s2_rumble_limit(s2_haptic *v) { float lo = v->lf_amp / 1023.f, hi = 
 @property (nonatomic) int use;      // S2_ADV_PAIR, S2_ADV_TAKE or S2_ADV_WAKE: why it was connected
 @property (nonatomic) s2_pad *pad;
 @property (nonatomic) BOOL live;
+- (BOOL)rumbleSilencioPendiente;   /* r266 (02-2) */
 @end
 
 static NSMutableDictionary<NSUUID *, S2Session *> *g_sessions;
@@ -249,7 +251,16 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 - (void)readMemory:(uint8_t)len at:(uint32_t)addr done:(void (^)(NSData *))done {
     uint8_t p[8]; s2_memory_payload(p, len, addr);
     [self send:S2_CMD_MEMORY sub:S2_SUB_MEMORY_READ payload:p len:8 done:^(NSData *r) {
-        done(r.length >= S2_REPLY_DATA + len && ((const uint8_t *)r.bytes)[8] == len ? [r subdataWithRange:NSMakeRange(S2_REPLY_DATA, len)] : nil);
+        /* r257 (04-1): solo se miraba la longitud repetida; el eco
+         * entero que el protocolo repite (len, el 7E, 0, 0 y la
+         * direccion, switch2_proto.h) no se verificaba, asi que una
+         * respuesta tardia o de otra lectura con el mismo comando
+         * y longitud se aceptaba como identidad/calibracion/
+         * shipment de otra direccion. Eco completo o nada. */
+        const uint8_t *b = r.bytes;
+        done(r.length >= S2_REPLY_DATA + len && b[8] == len && b[9] == 0x7E && !b[10] && !b[11] &&
+             b[12] == (uint8_t)addr && b[13] == (uint8_t)(addr >> 8) && b[14] == (uint8_t)(addr >> 16) && b[15] == (uint8_t)(addr >> 24)
+             ? [r subdataWithRange:NSMakeRange(S2_REPLY_DATA, len)] : nil);
     }];
 }
 - (void)readCal:(int)slot done:(void (^)(void))done {   // the stick's factory block (its parameters and calibration), then the user's calibration (s2_cal_from_flash)
@@ -501,6 +512,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     g_rstat.sent++;
     [_peripheral writeValue:[NSData dataWithBytes:pk length:n] forCharacteristic:_vib type:CBCharacteristicWriteWithoutResponse];
 }
+- (BOOL)rumbleSilencioPendiente { return _offLeft > 0; }   /* r266 (02-2) */
 // A Joy-Con's side report as the common report (s2_side_to_common): its buttons, its stick and its motion; the clock is the host's, as the side report has no millisecond clock
 - (void)sideReport:(NSData *)d {
     uint8_t out[63];
@@ -579,7 +591,12 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 }
 - (void)leavePair {
     s2_pad *old = _pad; int was = s2_player(old), side = _pid == S2_PID_JOYCON_R;
-    s2_pad *p = calloc(1, sizeof *p); if (!p) return;
+    /* r263 (10-1): sin memoria para el pad nuevo se volvia en
+     * silencio y el gesto ya estaba marcado hecho: el Joy-Con
+     * seguia en la pareja sin decir por que. Decirlo una vez;
+     * soltar y volver a mantener reintenta. */
+    s2_pad *p = calloc(1, sizeof *p);
+    if (!p) { static int said; if (!said++) LOG("[sw2] %s: out of memory, it stays in the pair (let go and hold again)", s2_kind(_pid)); return; }
     snprintf(p->name, sizeof p->name, "%s", "Joy-Con 2");
     p->alone = 1; old->alone = 1;
     s2_dev *d = s2_dev_of(old, _pid), *nd = s2_dev_of(p, _pid); *nd = *d; memset(d, 0, sizeof *d);
@@ -648,7 +665,7 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
 @interface S2Central : NSObject <CBCentralManagerDelegate>
 @end
 @implementation S2Central {
-    NSMutableDictionary<NSUUID *, NSDate *> *_tried;   // a controller whose connection failed is not tried again at every advertisement
+    NSMutableDictionary<NSUUID *, NSNumber *> *_tried;   // a controller whose connection failed is not tried again at every advertisement; r249 (01-2): sello monotónico (s), no NSDate de pared: un salto de hora hacia atrás dejaba el mando sin reintentar hasta que la pared alcanzara el sello
     NSMutableSet<NSUUID *> *_told;                       // a controller in pairing mode that cannot be paired is logged once
 }
 - (void)scan:(CBCentralManager *)c {
@@ -663,7 +680,21 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
             asked = YES; __weak CBCentralManager *wc = c;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 const char *addr = IOBluetoothHostController.defaultController.addressAsString.UTF8String;   // "aa-bb-cc-dd-ee-ff"
-                unsigned a[6]; BOOL ok = addr && sscanf(addr, "%x%*c%x%*c%x%*c%x%*c%x%*c%x", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 6 && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
+                /* r277 (10-2): el sscanf aceptaba «1ff»
+                 * truncado, separadores mezclados y basura
+                 * tras el ultimo octeto, la forma laxa que
+                 * DM_SW2_HOST ya rechaza (r110-14); forma
+                 * exacta aa-bb-cc-dd-ee-ff (o con ':'). */
+                unsigned a[6] = {0}; BOOL ok = addr && strlen(addr) == 17;
+                char sep = ok ? addr[2] : 0;
+                if (sep != ':' && sep != '-') ok = NO;
+                for (int i = 0; i < 6 && ok; i++) {
+                    const char *o = addr + i * 3;
+                    if (!isxdigit((unsigned char)o[0]) || !isxdigit((unsigned char)o[1])
+                            || (i < 5 && o[2] != sep) || (i == 5 && o[2] != '\0')) ok = NO;
+                    else { char tmp[3] = {o[0], o[1], 0}; a[i] = (unsigned)strtoul(tmp, NULL, 16); }
+                }
+                ok = ok && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]);
                 uint8_t le[6]; for (int i = 0; i < 6; i++) le[i] = ok ? (uint8_t)a[5 - i] : 0;
                 NSData *leData = [NSData dataWithBytes:le length:6];
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -696,8 +727,10 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
         if (![_told containsObject:p.identifier]) { [_told addObject:p.identifier]; LOG("[sw2] a %s woke for another host: left alone (hold its Sync button to pair it with this Mac)", s2_kind(a.pid)); }
         return;
     }
-    if (_tried[p.identifier] && -[_tried[p.identifier] timeIntervalSinceNow] < 3) return;
-    _tried[p.identifier] = [NSDate date];
+    { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double ahora = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;   /* r249 (01-2) */
+      NSNumber *sello = _tried[p.identifier];
+      if (sello && ahora - sello.doubleValue < 3) return;
+      _tried[p.identifier] = @(ahora); }
     if (use == S2_ADV_TAKE && ![_told containsObject:p.identifier]) {
         [_told addObject:p.identifier];
         LOG("[sw2] this host's Bluetooth address is not known: the %s is used without pairing, and needs Sync again next time", s2_kind(a.pid));
@@ -712,9 +745,14 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
 #endif
     [c connectPeripheral:p options:opts];
     NSUUID *id = p.identifier; __weak CBCentralManager *wc = c;
+    /* r280 (10-2): el timeout buscaba la sesion por identificador al
+     * vencer: si esta caia y el mismo mando reconectaba con
+     * sesion nueva dentro de los 10 s, el plazo viejo
+     * cancelaba la conexion nueva aun sin conectar. Solo
+     * vence la sesion que lo armo. */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         S2Session *t = g_sessions[id];
-        if (t && t.peripheral.state != CBPeripheralStateConnected) { LOG("[sw2] connecting timed out"); [wc cancelPeripheralConnection:t.peripheral]; s2_session_closed(t); }
+        if (t == s && t.peripheral.state != CBPeripheralStateConnected) { LOG("[sw2] connecting timed out"); [wc cancelPeripheralConnection:t.peripheral]; s2_session_closed(t); }
     });
 }
 - (void)centralManager:(CBCentralManager *)c didConnectPeripheral:(CBPeripheral *)p { [g_sessions[p.identifier] begin]; }
@@ -731,6 +769,9 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
 
 void dm_switch2_active(int on) {
     g_active = on;
+    /* r266 (02-2): al volver, rearrancar el tick de rumble
+     * que se paro al drenar en inactiva (abajo). */
+    if (on) s2_rumble_timer();
     if (!on) for (s2_pad *p = g_pads; p; p = p->next) { int pl = s2_player(p); if (pl >= 0) { dm_motion_clear_hid(pl); s2_joy_release(pl, 0); s2_joy_release(pl, 1); } }
 }
 
@@ -747,6 +788,20 @@ static void s2_rumble_timer(void) {
         if (g_rstat.last && now - g_rstat.last > g_rstat.maxgap) g_rstat.maxgap = now - g_rstat.last;
         g_rstat.last = now; g_rstat.ticks++;
         for (S2Session *s in g_sessions.allValues) [s rumbleTick];
+        /* r266 (02-2): el tick de 15 ms seguia despertando
+         * main 66 veces/s resignada la app o con la pausa
+         * puesta, sin rumble que enviar tras el silencio.
+         * En inactiva se drenan los paquetes de silencio
+         * pendientes (cancelar en seco podia dejar el motor
+         * sonando) y el timer se para; dm_switch2_active(1)
+         * lo rearranca y attachPad en inactiva lo deja
+         * drenar y pararse en el primer tick. */
+        if (!g_active) {
+            BOOL pendiente = NO;
+            for (S2Session *s in g_sessions.allValues)
+                if (s.live && [s rumbleSilencioPendiente]) { pendiente = YES; break; }
+            if (!pendiente) { dispatch_source_cancel(g_rumble_timer); g_rumble_timer = nil; return; }
+        }
         if (!g_rstat.t0) g_rstat.t0 = now;
         if (now - g_rstat.t0 >= 1000000000ull) {
             if (g_verbose && g_rstat.sent) LOG("[sw2] rumble: %llu ticks (longest gap %.1f ms), %llu packets, %llu while Bluetooth was not ready", (unsigned long long)g_rstat.ticks, g_rstat.maxgap / 1e6, (unsigned long long)g_rstat.sent, (unsigned long long)g_rstat.busy);
@@ -817,15 +872,29 @@ int dm_switch2_start(const dm_switch2_front *front) {
     if (e && *e) {
         /* r124-20: la coma decimal («0,5») se rechazaba
          * aqui y shake/rumble si la aceptan (r21). */
+        /* r301 (10-2): sin recorte de env.txt (r140): « 500»/
+         * «500\r\n» caian al defecto con [RED]; bordes fuera,
+         * interior estricto como el resto de lectores. */
         char buf[64];
         const char *src = e;
-        if (strlen(e) < sizeof buf) {
-            snprintf(buf, sizeof buf, "%s", e);
-            if (!strchr(buf, '.')) {
-                char *cm = strchr(buf, ',');
-                if (cm) *cm = '.';
+        int en = 0;
+        while (en <= 256 && e[en]) en++;
+        if (en <= 256) {
+            while (en && (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n')) { e++; en--; }
+            while (en && (e[en - 1] == ' ' || e[en - 1] == '\t'
+                          || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+            if (en && en < sizeof buf) {
+                snprintf(buf, sizeof buf, "%.*s", (int)en, e);
+                if (!strchr(buf, '.')) {
+                    char *cm = strchr(buf, ',');
+                    if (cm) *cm = '.';
+                }
+                src = buf;
+            } else if (!en) {
+                src = buf; buf[0] = 0;   /* solo espacios: no puesto, sin [RED] abajo */
             }
-            src = buf;
+        } else {
+            src = "largo";   /* r301: no escanear un env enorme entero */
         }
         char *end = NULL;
         double v = strtod(src, &end);
@@ -838,7 +907,7 @@ int dm_switch2_start(const dm_switch2_front *front) {
                 && !(ini[0] == '0'
                      && (ini[1] == 'x' || ini[1] == 'X')))
             g_gyro = (float)v * 3.14159265358979323846f / 180.f;
-        else
+        else if (*src)   /* r301: solo-espacios es no puesto */
             LOG("[RED] [sw2] DM_SW2_GYRO_DPS=%s no es un numero en (0,1000]; queda el defecto", s2_nombre_log(e));
     }
     if (!g_central) {   // r114-17: solo la primera partida

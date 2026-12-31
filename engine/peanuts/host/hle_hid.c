@@ -49,10 +49,24 @@ static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn, g_sc_axes, g_sc_latch,
 // shared path each of its updates (a stick back to the centre, a button let go: whole states, as a connected controller publishes) wrote over a button held on the
 // on-screen controls, which the game then no longer read while the controls still drew it held, until the finger moved again
 static _Atomic uint64_t g_cp_btn, g_cp_axes, g_cp_latch;
+/* r257 (10-1): botones, latch y ejes de cada fuente se
+ * publicaban como atomicos sueltos: una lectura entre el
+ * exchange de botones y el fetch_or del latch veia la
+ * pulsacion y la siguiente la repetia desde el latch ya
+ * soltada, y los ejes podian ser de la tupla anterior.
+ * Publicar y fotografiar bajo el mismo mutex; las lecturas
+ * que no consumen latch tambien, para no mezclar tuplas. */
+static pthread_mutex_t g_hid_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
+/* r258 (10-1): pack truncaba el eje a uint16 sin acotar:
+ * 40000 salia -25536 y -40000 salia 25536 (signo dado la
+ * vuelta a plena inclinacion). Las vias actuales acotan a
+ * +-DM_STICK_MAX, pero el empaquetado es la frontera comun
+ * de las cuatro fuentes: saturar aqui, como axis_clamp. */
+static int32_t pack_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    return (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
+    return (uint64_t)(uint16_t)pack_axis(lx) | (uint64_t)(uint16_t)pack_axis(ly) << 16 | (uint64_t)(uint16_t)pack_axis(rx) << 32 | (uint64_t)(uint16_t)pack_axis(ry) << 48;
 }
 // Shake (DM_BTN_SHAKE on any player 1 path): whole side-to-side cycles on the guest clock, so the controller always comes back to rest. A press starts a shake (or continues one still
 // finishing), holding keeps shaking, and a release lets the current cycle finish: a tap of one frame is still one whole shake
@@ -68,22 +82,30 @@ static void shake_note(void) {
     else { uint64_t t0 = atomic_load(&g_shake_t0); atomic_store(&g_shake_end, t0 + ((t - t0) / SHAKE_CYCLE_NS + 1) * SHAKE_CYCLE_NS); }
 }
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    pthread_mutex_lock(&g_hid_mu);
     uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
     shake_note();
+    pthread_mutex_unlock(&g_hid_mu);
 }
 void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
+    pthread_mutex_lock(&g_hid_mu);
     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
     if (!p) shake_note();
+    pthread_mutex_unlock(&g_hid_mu);
 }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(0, buttons, lx, ly, rx, ry); }
 // the companion's pad (g_cp_*, above)
 void dm_companion_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    pthread_mutex_lock(&g_hid_mu);
     uint64_t old = atomic_exchange(&g_cp_btn, buttons); atomic_fetch_or(&g_cp_latch, buttons & ~old); atomic_store(&g_cp_axes, pack(lx, ly, rx, ry));
+    pthread_mutex_unlock(&g_hid_mu);
 }
 static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    pthread_mutex_lock(&g_hid_mu);
     uint64_t old = atomic_exchange(&g_sc_btn, buttons); atomic_fetch_or(&g_sc_latch, buttons & ~old); atomic_store(&g_sc_axes, pack(lx, ly, rx, ry));
     shake_note();
+    pthread_mutex_unlock(&g_hid_mu);
 }
 uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
 // DM_KEYS scripted input (for tests): "seconds:key[+key][~hold seconds][*count/interval seconds],...", e.g. "8:A,12:A,15:Down~0.5,16:A+B,40:A*80/2" (A every 2 s from 40 s on, 80 times). Key names A B X Y LS RS L R ZL ZR (plus the sticks LLeft LUp LRight LDown and RLeft RUp RRight RDown) Plus Minus Left Up Right Down, left stick LLeft LUp LRight LDown,
@@ -96,9 +118,9 @@ uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
 typedef struct { double at, hold; uint64_t btn; int32_t lx, ly, rx, ry; int frame, fhold, tap; float tx, ty; } key_step;   // tap: a touch at (tx, ty), normalized; fhold: hold in frames
 #define KEY_STEPS (1 << 20)
 static key_step *g_steps; static int g_nsteps, g_cap_steps;
-static int step_add(const key_step *st) {
+static int step_add(const key_step *st) {   /* 1 ok, 0 tope, -1 sin memoria */
     if (g_nsteps >= KEY_STEPS) return 0;
-    if (g_nsteps == g_cap_steps) { int cap = g_cap_steps ? g_cap_steps * 2 : 64; key_step *n = realloc(g_steps, (size_t)cap * sizeof *n); if (!n) return 0; g_steps = n; g_cap_steps = cap; }
+    if (g_nsteps == g_cap_steps) { int cap = g_cap_steps ? g_cap_steps * 2 : 64; key_step *n = realloc(g_steps, (size_t)cap * sizeof *n); if (!n) return -1; g_steps = n; g_cap_steps = cap; }
     g_steps[g_nsteps++] = *st; return 1;
 }
 // dm_keys_stop: the remaining DM_KEYS steps are dropped (DM_MARK_KEYS_STOP=1: when DM_MARK_DRAWS sees its scene, nvn_present.c), so presses that only had to get a run to its
@@ -164,8 +186,15 @@ static const char *const key_names[16] = {"A", "B", "X", "Y", "LS", "RS", "L", "
  * sscanf aceptaban el prefijo ("1junk" = 1, "~basura" = hold 0,
  * "L0.5/0.5junk") y el paso se ejecutaba como si estuviera bien
  * escrito, contra el parseo exacto de DM_CTL (r121). */
+static int hid_float_hex(const char *s);   /* definido con motion_env, abajo */
 static int keys_num(const char *s, double *out) {
     if (!s || !*s) return 0;
+    /* r299 (10-1): strtod/sscanf %f aceptaban float hex
+     * («0x1p4» = 16) en tiempos, holds, sticks, taps, drag
+     * y cvarf, contra los lectores decimales del resto
+     * (r270 en motion). El script que DM_REC escribe y el
+     * de DM_CTL son decimales: hex no es numero aqui. */
+    if (hid_float_hex(s)) return 0;
     char *e; errno = 0; double v = strtod(s, &e);
     if (errno || e == s || *e || !isfinite(v)) return 0;
     *out = v; return 1;
@@ -183,19 +212,32 @@ static void parse_keys(char *spec, key_step *st) {
         for (int d = 0; d < 4; d++) if (!strcasecmp(k, rsticks[d])) { if (sx[d]) st->rx = sx[d]; if (sy[d]) st->ry = sy[d]; found = 1; }
         // a stick tilted part way: L<x>/<y> or R<x>/<y>, each from -1 to 1 (y up), e.g. "L-0.6/-0.4". OCTOPATH TRAVELER II's traveler selection opens a traveler's card only while
         // its quill cursor rests on them; a fully tilted stick swept the cursor past every traveler (a tilt of 0.3 is inside its dead zone)
-        float fx, fy; int kn = 0; if ((k[0] == 'L' || k[0] == 'R') && strchr(k, '/') && sscanf(k + 1, "%f/%f%n", &fx, &fy, &kn) == 2 && !k[1 + kn] && fabsf(fx) <= 1 && fabsf(fy) <= 1) {   /* r172 (04-1) */
-            int32_t vx = (int32_t)lrintf(fx * 32767), vy = (int32_t)lrintf(fy * 32767);
+        double fx, fy; char *sep = (k[0] == 'L' || k[0] == 'R') ? strchr(k + 1, '/') : NULL;
+        if (sep) *sep = 0;
+        int stick_ok = sep && keys_num(k + 1, &fx) && keys_num(sep + 1, &fy) && fabs(fx) <= 1 && fabs(fy) <= 1;
+        if (sep) *sep = '/';
+        if (stick_ok) {
+            int32_t vx = (int32_t)lrint(fx * 32767), vy = (int32_t)lrint(fy * 32767);
             if (k[0] == 'L') { st->lx = vx; st->ly = vy; } else { st->rx = vx; st->ry = vy; } found = 1; }
         // a touch: T<x>x<y> with x, y normalized on the picture, origin top left ("f3000:T0.31x0.62", Super Mario Galaxy's file select in handheld mode)
-        float tx, ty; kn = 0; if ((k[0] == 'T' || k[0] == 't') && sscanf(k + 1, "%fx%f%n", &tx, &ty, &kn) == 2 && !k[1 + kn] && isfinite(tx) && isfinite(ty)) { st->tap = 1; st->tx = tx; st->ty = ty; found = 1; }   /* r172 (04-1) */
+        double tx, ty; char *xsep = (k[0] == 'T' || k[0] == 't') ? strchr(k + 1, 'x') : NULL;
+        if (xsep) *xsep = 0;
+        int tap_ok = xsep && keys_num(k + 1, &tx) && keys_num(xsep + 1, &ty) && isfinite((float)tx) && isfinite((float)ty);
+        if (xsep) *xsep = 'x';
+        if (tap_ok) { st->tap = 1; st->tx = (float)tx; st->ty = (float)ty; found = 1; }
         if (!strcasecmp(k, "Shake")) { st->btn |= DM_BTN_SHAKE; found = 1; }   // the six-axis sensor shaken (Super Mario Odyssey's cap throw)
         if (!found) LOG("[RED] DM_KEYS unknown key name: %s", k);
         k = plus ? plus + 1 : NULL; }
 }
 static int step_cmp(const void *a, const void *b) { double x = ((const key_step *)a)->at, y = ((const key_step *)b)->at; return (x > y) - (x < y); }
 // A DM_KEYS list into g_steps, in time order
-static void keys_parse(const char *spec) {
-    char *buf = strdup(spec), *save = NULL; if (!buf) return;
+/* r259 (10-3): el texto de DM_KEYS=@ ya es un buffer propio de
+ * hasta 64 MiB y keys_parse lo duplicaba con strdup: el pico de
+ * arranque era el doble justo bajo presion de memoria. El parseo
+ * trabaja sobre el buffer que le dan (lo trocea); solo la via de
+ * entorno, que no puede tocar getenv, duplica. */
+static void keys_parse_buf(char *buf) {
+    char *save = NULL;
     int full = 0;
     for (char *tok = strtok_r(buf, ", \t\r\n", &save); tok && !full; tok = strtok_r(NULL, ", \t\r\n", &save)) {
         char *c = strchr(tok, ':'); if (!c) { LOG("[RED] DM_KEYS step lacks 'seconds:': %s", tok); continue; }
@@ -206,21 +248,29 @@ static void keys_parse(const char *spec) {
         char *r = strchr(c + 1, '*');
         if (r) { *r = 0; char *sl = strchr(r + 1, '/'); if (sl) *sl = 0;
             char *e2; errno = 0; long rv = strtol(r + 1, &e2, 10);
-            if (e2 == r + 1 || *e2) bad = 1;   /* r172 (04-1): "*3junk" repetia 3 y "*basura" 1 */
+            /* r299 (10-2): sin mirar errno un conteo enorme
+             * saturaba y se capaba en silencio, y «*0»/«*-3»
+             * repetia una vez como si estuviera bien escrito;
+             * conteo exacto >= 1 o paso malo, como el resto
+             * del script. El tope KEY_STEPS sigue capando. */
+            if (errno || e2 == r + 1 || *e2 || rv < 1) bad = 1;   /* r172 (04-1): "*3junk" repetia 3 y "*basura" 1 */
             rep = rv < 1 ? 1 : rv > KEY_STEPS ? KEY_STEPS : (int)rv;
             every = 1; if (sl && !keys_num(sl + 1, &every)) bad = 1; }
         char *h = strchr(c + 1, '~'); if (h) { *h = 0; st.fhold = h[1] == 'f' || h[1] == 'F'; if (!keys_num(h + 1 + st.fhold, &st.hold)) bad = 1; }   /* r172 (04-1): "~basura" era hold 0 */
         if (bad || st.at < 0 || every < 0) { LOG("[RED] DM_KEYS step time is not a finite, non-negative number: %s", tok); continue; }
         if (st.hold < 0) st.hold = 0; else if (st.hold > 3600) st.hold = 3600;
         parse_keys(c + 1, &st);
-        for (int i = 0; i < rep && !full; i++) { key_step one = st; one.at = st.at + i * every; if (!step_add(&one)) { LOG("[RED] DM_KEYS: more than %d steps, the rest is dropped", KEY_STEPS); full = 1; } }
+        for (int i = 0; i < rep && !full; i++) { key_step one = st; one.at = st.at + i * every; int added = step_add(&one); if (!added) { LOG("[RED] DM_KEYS: more than %d steps, the rest is dropped", KEY_STEPS); full = 1; } else if (added < 0) { LOG("[RED] DM_KEYS: no memory for %d steps, the rest is dropped", g_nsteps + 1); full = 1; } }   /* r260 (10-3): un realloc fallido bajo presion se decia tope de pasos */
     }
-    free(buf);
     // Steps run in time order, so repeated groups interleave ("290:A*200/3,291:Left*200/3,291.5:A*200/3" = A, Left, A every 3 s): they used to run in list order, one group after the
     // other, and a group listed after a long repeat waited for all of it. A stable sort keeps the listed order of steps at the same time; times and frame numbers are not comparable, so a list
     // that mixes them keeps its listed order
     int mixed = 0; for (int i = 1; i < g_nsteps; i++) mixed |= g_steps[i].frame != g_steps[0].frame;
     if (!mixed && g_nsteps > 1) plat_sort_stable(g_steps, (size_t)g_nsteps, sizeof *g_steps, step_cmp);   // stable (BSD libc), and not quadratic for long interleaved repeats
+}
+static void keys_parse(const char *spec) {
+    char *buf = strdup(spec); if (!buf) { LOG("[RED] DM_KEYS: no memory for the step list; not run"); return; }   /* r260 (10-3): en silencio, contra la via de archivo */
+    keys_parse_buf(buf); free(buf);
 }
 // DM_KEYS=@<file>: the steps are read from the file (a DM_REC recording as it is). An environment value is capped by ARG_MAX (1 MiB for arguments and environment together on macOS,
 // about 40,000 recorded steps), and iOS's env.txt takes one line per switch; a relative path is from the working directory (Documents on iOS)
@@ -254,7 +304,7 @@ void hid_keys_init(void) {
     const char *e = getenv("DM_KEYS"); if (!e || !*e) return;
     if (e[0] == '@') {
         char *text = keys_file(e + 1); if (!text) { LOG("[RED] DM_KEYS: cannot read %s", e + 1); return; }
-        keys_parse(text); free(text);
+        keys_parse_buf(text); free(text);   /* r259 (10-3): sin strdup del texto entero */
     } else keys_parse(e);
     if (keys_framed()) { atomic_store(&g_sync_on, 1); LOG("DM_KEYS: %d steps, all in frames: applied at the game's input reads of their frames", g_nsteps); return; }
     /* r200 (04-7): create fallido dejaba los pasos parseados sin
@@ -284,22 +334,42 @@ static FILE *ctl_open(const char *path) {
     struct stat st; if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
     FILE *f = fdopen(fd, "r"); if (!f) close(fd); return f;
 }
+/* r267 (04-4): strtoull acepta signo: una direccion u offset
+ * con menos envolvia a un valor enorme y el comando se ejecutaba
+ * contra el, como los parsers de changed.tsv ya rechazan. La
+ * direccion empieza por un digito hex. */
+static int ctl_hex_start(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    return (*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F');
+}
 static void *ctl_main(void *arg) {
-    const char *path = arg; long off = 0; char line[1100]; int skipping = 0;   /* r97: descartando una línea más larga que el buffer */
+    const char *path = arg; long off = 0; char line[1100];
     { FILE *f = ctl_open(path); if (f) { if (!fseek(f, 0, SEEK_END)) off = ftell(f); fclose(f); } }
     for (;;) {
         FILE *f = ctl_open(path);
-        if (f && !fseek(f, 0, SEEK_END) && ftell(f) < off) { off = 0; skipping = 0; }
+        if (f && !fseek(f, 0, SEEK_END) && ftell(f) < off) off = 0;
         if (f && !fseek(f, off, SEEK_SET)) {
-            while (fgets(line, sizeof line, f)) {
-                size_t n = strlen(line);
-                /* r97: una línea completa más larga que el buffer nunca trae '\n' en la primera lectura: se releía el mismo prefijo cada 100 ms y DM_CTL quedaba atascado para siempre. Se descarta hasta su '\n' (también entre sondeos, para no ejecutar el resto como comando). */
-                if (skipping) { off += (long)n; if (n && line[n - 1] == '\n') skipping = 0; continue; }
-                if (!n || line[n - 1] != '\n') {
-                    if (n == sizeof line - 1) { skipping = 1; off += (long)n; LOG("[RED] DM_CTL: line over %zu bytes dropped", sizeof line - 1); continue; }
-                    break;   // a line still being written: read it next time
+            for (;;) {
+                /* r97: una linea mas larga que el buffer se
+                 * descarta hasta su salto, sin ejecutar el resto.
+                 * r267 (04-2): con fgets y strlen un NUL embebido
+                 * cortaba la linea antes del salto: no avanzaba
+                 * el offset y DM_CTL quedaba atascado releyendo
+                 * el mismo prefijo para siempre. Por bytes: la
+                 * fila entera se consume, una mala se tira, y
+                 * una sin salto aun se relee en el proximo sondeo
+                 * (se sigue escribiendo), como antes. */
+                size_t n = 0; long row_bytes = 0; int bad = 0, any = 0, c;
+                while ((c = fgetc(f)) != EOF) {
+                    any = 1; row_bytes++;
+                    if (c == '\n') break;
+                    if (c == '\0') bad = 1;
+                    if (n + 2 < sizeof line) line[n++] = (char)c; else bad = 1;
                 }
-                off += (long)n; line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0;
+                if (!any || c == EOF) break;   // a line still being written: read it next time
+                off += row_bytes;
+                if (bad) { LOG("[RED] DM_CTL: line over %zu bytes or with an embedded NUL dropped", sizeof line - 2); continue; }
+                line[n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0;
                 if (!n || line[0] == '#') continue;
                 if (!strcmp(line, "dump")) { crash_dump_now("DM_CTL dump"); continue; }
                 if (line[0] == 'p' && line[1] >= '2' && line[1] < '1' + DM_PLAYERS && line[2] == ' ') { players_script(line[1] - '1', line + 3); continue; }
@@ -310,16 +380,16 @@ static void *ctl_main(void *arg) {
                  * nan/inf. Linea invalida = rojo y no se ejecuta. */
                 if (!strncmp(line, "peek ", 5)) { void dm_ctl_peek(uint64_t a, int n); char *e2, *e3; errno = 0;
                     uint64_t a = strtoull(line + 5, &e2, 16); long n = e2 > line + 5 ? strtol(e2, &e3, 0) : -1;
-                    if (errno || e2 == line + 5 || e3 == e2 || *e3 || n < 1 || n > 4096) LOG("[RED] DM_CTL: peek wants <hex address> <1..4096 floats>")   /* r191 (04-4): n son floats, no bytes */;
+                    if (errno || !ctl_hex_start(line + 5) || e2 == line + 5 || e3 == e2 || *e3 || n < 1 || n > 4096)   /* r267 (04-4) */ LOG("[RED] DM_CTL: peek wants <hex address> <1..4096 floats>")   /* r191 (04-4): n son floats, no bytes */;
                     else dm_ctl_peek(a, (int)n); continue; }
                 if (!strncmp(line, "memdump ", 8)) { void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path); char *e2, *e3; errno = 0;
                     uint64_t a = strtoull(line + 8, &e2, 16), n = e2 > line + 8 ? strtoull(e2, &e3, 0) : 0;
                     if (e2 > line + 8) while (*e3 == ' ') e3++;
-                    if (errno || e2 == line + 8 || e3 == e2 || !n || !*e3) LOG("[RED] DM_CTL: memdump wants <hex address> <bytes> <path>");
+                    if (errno || !ctl_hex_start(line + 8) || !ctl_hex_start(e2) || e2 == line + 8 || e3 == e2 || !n || !*e3)   /* r267 (04-4): direccion y bytes sin signo */ LOG("[RED] DM_CTL: memdump wants <hex address> <bytes> <path>");
                     else dm_ctl_memdump(a, n, e3); continue; }
                 if (!strncmp(line, "cvari ", 6)) { void dm_ctl_cvar_i32(uint64_t off, int32_t v); char *e2, *e3; errno = 0;
                     uint64_t off = strtoull(line + 6, &e2, 16); long v = e2 > line + 6 ? strtol(e2, &e3, 0) : 0;
-                    if (errno || e2 == line + 6 || e3 == e2 || *e3 || v < INT32_MIN || v > INT32_MAX) LOG("[RED] DM_CTL: cvari wants <hex offset> <int32>");
+                    if (errno || !ctl_hex_start(line + 6) || e2 == line + 6 || e3 == e2 || *e3 || v < INT32_MIN || v > INT32_MAX)   /* r267 (04-4) */ LOG("[RED] DM_CTL: cvari wants <hex offset> <int32>");
                     else dm_ctl_cvar_i32(off, (int32_t)v); continue; }
                 if (!strncmp(line, "fps ", 4)) { void dm_fps_target_set(int t, const char *src); char *e2; errno = 0;
                     long t = strtol(line + 4, &e2, 10);
@@ -327,7 +397,7 @@ static void *ctl_main(void *arg) {
                     else { dm_fps_target_set((int)t, "DM_CTL fps"); LOG("DM_CTL: fps %ld", t); } continue; }
                 if (!strncmp(line, "cvarf ", 6)) { void dm_ctl_cvar_f32(uint64_t off, float v); char *e2, *e3; errno = 0;
                     uint64_t off = strtoull(line + 6, &e2, 16); float v = e2 > line + 6 ? strtof(e2, &e3) : 0;
-                    if (errno || e2 == line + 6 || e3 == e2 || *e3 || !isfinite(v)) LOG("[RED] DM_CTL: cvarf wants <hex offset> <finite float>");
+                    if (errno || !ctl_hex_start(line + 6) || e2 == line + 6 || hid_float_hex(e2) || e3 == e2 || *e3 || !isfinite(v))   /* r267 (04-4) */ LOG("[RED] DM_CTL: cvarf wants <hex offset> <finite float>");
                     else dm_ctl_cvar_f32(off, v); continue; }
                 // online play's keys (PN_ONLINE*, PN_NEXTENDO_*) are the launcher's alone (dev.peanuts.online.OnlineEnv); the host reads some at first use, so a
                 // control line must not set them during the run either
@@ -342,7 +412,7 @@ static void *ctl_main(void *arg) {
                      * que se ignoraba: el drag se ejecutaba igual. */
                     float x0, y0, x1, y1, s = 0.3f; int dn = 0, got = sscanf(line + 5, "%f %f %f %f %f%n", &x0, &y0, &x1, &y1, &s, &dn);
                     const char *rest = line + 5 + dn; while (*rest == ' ' || *rest == '\t') rest++;
-                    if (got < 4 || *rest || !isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || !isfinite(s)) { LOG("[RED] DM_CTL drag wants finite x0 y0 x1 y1 [seconds]"); continue; }
+                    if (got < 4 || *rest || strstr(line + 5, "0x") || strstr(line + 5, "0X") || !isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || !isfinite(s)) { LOG("[RED] DM_CTL drag wants finite x0 y0 x1 y1 [seconds]"); continue; }
                     if (s < 0.016f) s = 0.016f; else if (s > 3600) s = 3600;   // bounded before the step count and the usleep conversion (nan/inf/huge there is undefined)
                     int n = (int)(s / 0.008f); if (n < 2) n = 2;
                     LOG("DM_CTL: drag (%.3f,%.3f) → (%.3f,%.3f) over %.2f s", x0, y0, x1, y1, s);
@@ -550,7 +620,7 @@ static void rec_step(const rec_state *s, uint64_t from, uint64_t to) {   // appe
      * cada REC_FLUSH_MS; 16 MiB son horas de pasos sin vaciar):
      * pasado, se descartan pasos y se dice una vez. */
     if (g_rec_len + (size_t)n > (16u << 20)) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] DM_REC: recording text past 16 MiB unwritten; later steps are dropped"); return; }
-    if (g_rec_len + (size_t)n > g_rec_cap) { size_t cap = g_rec_cap ? g_rec_cap * 2 : 4096; while (cap < g_rec_len + (size_t)n) cap *= 2; char *b = realloc(g_rec_buf, cap); if (!b) return; g_rec_buf = b; g_rec_cap = cap; }
+    if (g_rec_len + (size_t)n > g_rec_cap) { size_t cap = g_rec_cap ? g_rec_cap * 2 : 4096; while (cap < g_rec_len + (size_t)n) cap *= 2; char *b = realloc(g_rec_buf, cap); if (!b) { static _Atomic int said_oom; if (!atomic_exchange(&said_oom, 1)) LOG("[RED] DM_REC: no memory for the recording text; later steps are dropped"); return; } g_rec_buf = b; g_rec_cap = cap; }   /* r260 (10-4): realloc fallido en silencio, contra el tope de 16 MiB */
     memcpy(g_rec_buf + g_rec_len, line, (size_t)n); g_rec_len += (size_t)n;
 }
 static void rec_frame_done(void) {   // the reads of frame g_rec_at are over: its state ends the open one when it differs (g_rec_mu held)
@@ -607,7 +677,12 @@ void dm_rec_finish(void) {
     pthread_mutex_unlock(&g_rec_mu);
     rec_flush();
 }
-static void *rec_main(void *arg) { (void)arg; for (;;) { usleep(REC_FLUSH_MS * 1000); rec_flush(); } return NULL; }
+static void *rec_main(void *arg) { (void)arg; for (;;) { usleep(REC_FLUSH_MS * 1000); rec_flush();
+        /* r298 (04-1): cortada la grabacion (disco lleno,
+         * r243 (04-3)) el hilo seguia despertando 4 veces/s
+         * para siempre tomando los dos cerrojos sin nada que
+         * vaciar; nadie relanza DM_REC en el proceso y el
+         * vaciado de salida va directo a rec_flush. */ if (!atomic_load(&g_rec_on)) return NULL; } }
 static int rec_open(const char *path) {   // a new recording (the file starts empty: one file, one run's timeline)
     /* r152 (04-8): fopen seguia un symlink plantado y truncaba su
      * destino; la ruta tampoco se ecoa. */
@@ -650,19 +725,27 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     // Player 1: keyboard / touch, script, its controller and the players merged into it; another player: its own controller path
     uint32_t src = pl ? 1u << pl : 1u | merged_players();
     uint64_t b = 0; int32_t a[4] = {0};
+    if (!pl) keys_sync();   // DM_KEYS frame steps due in this frame, before the read
+    /* r257 (10-1): foto entera bajo g_hid_mu, latch incluido;
+     * DM_REC y el guion se mezclan fuera con la foto tomada. */
+    uint64_t b_sc = 0, c_sc = 0, shake_src = 0;
+    pthread_mutex_lock(&g_hid_mu);
     if (!pl) {
-        keys_sync();   // DM_KEYS frame steps due in this frame, before the read
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0) | atomic_load(&g_cp_btn) | atomic_exchange(&g_cp_latch, 0);   // and the companion's pad
         uint64_t k = atomic_load(&g_axes), cp = atomic_load(&g_cp_axes); for (int i = 0; i < 4; i++) a[i] = pick(ax(k, i), ax(cp, i));
+        shake_src = (atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE;
+        b_sc = atomic_load(&g_sc_btn) | atomic_exchange(&g_sc_latch, 0);
+        c_sc = atomic_load(&g_sc_axes);
     }
     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
         b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
+    pthread_mutex_unlock(&g_hid_mu);
     if (!pl) {   // the physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
-        if (atomic_load_explicit(&g_rec_on, memory_order_relaxed)) rec_read((b & 0xffffull) | ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE), a);
-        b |= atomic_load(&g_sc_btn) | atomic_exchange(&g_sc_latch, 0);
-        uint64_t c = atomic_load(&g_sc_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
+        if (atomic_load_explicit(&g_rec_on, memory_order_relaxed)) rec_read((b & 0xffffull) | shake_src, a);
+        b |= b_sc;
+        for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c_sc, i));
     }
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];
     b &= 0xffffull;
@@ -689,10 +772,13 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
 // The gate runs on the game's reading threads and must not block; the pointer is set once (an atomic store) and stays
 void (*_Atomic dm_pad_gate)(int slot, uint64_t *buttons, int32_t axes[4]);
 void dm_pad_raw(uint32_t *npad, uint64_t *buttons, int32_t axes[4]) {
-    uint32_t src = 1u | merged_players(); uint64_t b = atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_cp_btn); int32_t a[4];
+    uint32_t src = 1u | merged_players(); int32_t a[4];
+    pthread_mutex_lock(&g_hid_mu);   /* r257 (10-1) */
+    uint64_t b = atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_cp_btn);
     uint64_t k = atomic_load(&g_axes), c = atomic_load(&g_sc_axes), cp = atomic_load(&g_cp_axes);
     for (int i = 0; i < 4; i++) a[i] = pick(pick(ax(k, i), ax(c, i)), ax(cp, i));
     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) { b |= atomic_load(&g_pad_btn[p]); uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i)); }
+    pthread_mutex_unlock(&g_hid_mu);
     b &= 0xffffull;
     if (a[0] < -STICK_THRESH) b |= 1u << 16;
     if (a[1] > STICK_THRESH) b |= 1u << 17;
@@ -708,19 +794,22 @@ void dm_pad_raw(uint32_t *npad, uint64_t *buttons, int32_t axes[4]) {
 }
 
 // The cheat VM's key mask (hle_cheats.c "all keys of the mask held"): the OR of every player's controller buttons
-// (the keyboard / touch source's bits included) plus the eight stick-direction pseudo buttons of the merged axes —
+// (the keyboard / touch, scripted and companion sources included, as fill and dm_pad_raw compose player 1) plus
+// the eight stick-direction pseudo buttons of the merged axes —
 // one flat bitset, not exactly any one npad read (fill() publishes per-npad states with attributes, merges and
 // latches), and nothing here consumes a latch or bumps the sampling: the game's own reads keep them both. Mask bits:
 // the buttons 0..15 in NpadButton order and the sticks' directions 16..23; SL / SR (bits 24 / 25) can never fire, no
 // input source of this host reports them
 uint64_t dm_cheats_keys(void) {
     uint64_t b = 0; int32_t a[4] = {0};
-    b |= atomic_load(&g_btn) | atomic_load(&g_cp_btn);
+    pthread_mutex_lock(&g_hid_mu);   /* r257 (10-1) */
+    b |= atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_cp_btn);   /* r260 (10-2): sin la scripted, un combo DM_KEYS/DM_CTL nunca disparaba el cheat */
     for (int p = 0; p < DM_PLAYERS; p++) {
         b |= atomic_load(&g_pad_btn[p]);
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
-    uint64_t k = atomic_load(&g_axes), cp = atomic_load(&g_cp_axes); for (int i = 0; i < 4; i++) a[i] = pick(pick(a[i], ax(k, i)), ax(cp, i));
+    uint64_t k = atomic_load(&g_axes), sc = atomic_load(&g_sc_axes), cp = atomic_load(&g_cp_axes); for (int i = 0; i < 4; i++) a[i] = pick(pick(pick(a[i], ax(k, i)), ax(sc, i)), ax(cp, i));
+    pthread_mutex_unlock(&g_hid_mu);
     b &= 0xffffull;
     if (a[0] < -STICK_THRESH) b |= 1u << 16;
     if (a[1] > STICK_THRESH) b |= 1u << 17;
@@ -746,7 +835,10 @@ static int states(NpadState *out, int n, uint32_t id, uint32_t style) {
     if (n <= 0 || !out) return 0;   // r103
     if (n > 1024) { HID_LOG("[RED] hid GetNpadStates: %d states asked, only 1024 written", n); n = 1024; }   /* r42: n guest escribía out[] sin cota; el historial real es de 16; r190 (04-8): corte mudo */
     NpadState stack_host[16], *host = stack_host;
-    if (n > 16) { host = malloc((size_t)n * sizeof *host); if (!host) return 0; }
+    /* r259 (10-1): bajo presion, malloc del historial entero
+     * fallaba y se devolvian 0 estados aunque el historial real
+     * es de 16 y cabe en pila: entregar esos 16, no ninguno. */
+    if (n > 16) { host = malloc((size_t)n * sizeof *host); if (!host) { host = stack_host; n = 16; } }
     fill(host, id, style);
     for (int i = 1; i < n; i++) { host[i] = host[0]; host[i].sampling = host[0].sampling - i; }
     int ok = hid_write(out, host, (size_t)n * sizeof *host);
@@ -761,6 +853,7 @@ HLE_FORCE("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", "supported controller ids; 
     /* r122 (04-2): ids[i] guest en sitio; array corto tumbaba el host.
      * Se lee entero acotado antes de aplicar nada. */
     uint32_t host_ids[256]; uint64_t hn = n > 256 ? 256 : n;
+    if (n > 256) HID_LOG("[RED] hid SetSupportedNpadIdType: %llu ids asked, only the first 256 read", (unsigned long long)n);   /* r255 (04-5): corte mudo, como GetNpadStates r190 */
     if (hn && !hid_read(ids, host_ids, (size_t)hn * sizeof *host_ids)) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] hid SetSupportedNpadIdType: the id array is not readable: dropped"); return; }
     uint32_t m = 0; for (uint64_t i = 0; i < hn; i++) m |= id_bit(host_ids[i]);   /* r42: n guest sin cota; ids reales <=10 */
     uint32_t was = 0; for (int p = 1; p < DM_PLAYERS; p++) was |= (uint32_t)reported(p) << p;
@@ -862,7 +955,13 @@ static Result ctrl_support(int32_t *info, const int8_t *arg) {
     // sees its controller go and asks for controllers again (The Legend of Zelda: Link's Awakening, a second after each change in the in-game panel: the join screen
     // came up every time, "1 to 1 players, 1 already joined"). Nothing changed about who plays, so the first applet within 5 s of the change is answered with the players
     // as they are when they are enough; too few, and the join screen opens as ever
-    if (atomic_exchange(&g_mode_changed, 0) && now_ns() - atomic_load(&g_mode_change_ns) < MODE_APPLET_NS) {
+    /* r280 (04-1): now se leia antes que el sello: un segundo
+     * cambio de modo entre ambas lecturas dejaba el sello por
+     * delante de now, la resta envolvia y la ventana de 5 s se
+     * perdia con el flag ya consumido. Sello primero, como el
+     * watchdog de crash.c. */
+    uint64_t mode_cambio = atomic_load(&g_mode_change_ns);
+    if (atomic_exchange(&g_mode_changed, 0) && now_ns() - mode_cambio < MODE_APPLET_NS) {
         usable_changed();
         int have = 0, lim = a.single ? 1 : a.max; for (int p = 0; p < DM_PLAYERS; p++) have += reported(p);
         if (have >= a.min && have >= 1) {
@@ -946,10 +1045,18 @@ static int hid_env_bool(const char *name, const char *e, int dflt) {
     LOG("[RED] %s: not a boolean; the default stands", name);
     return dflt;
 }
+/* r270 (04-3): gemelo de r267 (04-5): strtod aceptaba float hex
+ * («0x1p-1») en DM_MOTION_ACC_SIGN/SENS, contra el resto de
+ * lectores de env decimales (haptics/pad ya lo rechazan). */
+static int hid_float_hex(const char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s == '-' || *s == '+') s++;
+    return s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+}
 static void motion_env(void) {
     const char *e = getenv("DM_MOTION"); atomic_store(&g_motion_off, !hid_env_bool("DM_MOTION", e, 1));
     if (!motion_map_parse(&g_motion_map, getenv("DM_MOTION_AXES"))) LOG("[hid] DM_MOTION_AXES is not like \"x,-z,y\": using x,y,z");   // r139 (04-3): sin ecoar el valor
-    if ((e = getenv("DM_MOTION_ACC_SIGN")) && *e) { char *end; double v = strtod(e, &end);
+    if ((e = getenv("DM_MOTION_ACC_SIGN")) && *e) { char *end; double v = hid_float_hex(e) ? 0 : strtod(e, &end); if (hid_float_hex(e)) end = (char *)e;   /* r270 (04-3) */
         while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
         if (end != e && !*end && isfinite(v) && v) g_motion_map.acc_sign = v < 0 ? -1 : 1;
         else LOG("[RED] DM_MOTION_ACC_SIGN: not a non-zero number; sign unchanged"); }
@@ -959,7 +1066,7 @@ static void motion_env(void) {
         else { snprintf(buf, sizeof buf, "%s", e);
             { size_t bn = strlen(buf); while (bn && (buf[bn - 1] == ' ' || buf[bn - 1] == '\t' || buf[bn - 1] == '\r' || buf[bn - 1] == '\n')) buf[--bn] = 0; }   // r139 (04-3)
             if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
-            char *end; double sens = strtod(buf, &end);
+            char *end; double sens = hid_float_hex(buf) ? 0 : strtod(buf, &end); if (hid_float_hex(buf)) end = buf;   /* r270 (04-3) */
             if (end != buf && !*end && isfinite(sens) && sens > 0 && sens <= 3.4028235e38) {   /* r238 (10-3): saturar a 10 como motion_shape, dicho en el log */
                 if (sens > 10) LOG("[hid] DM_MOTION_SENS: %g over 10; clamped to 10", sens);
                 atomic_store(&g_motion_sens, (float)(sens > 10 ? 10 : sens)); }
@@ -1116,10 +1223,10 @@ static void six_sample(SixAxisState *s, int64_t samp, int shakes) {
 static int six_connected(uint32_t h) { return (h & 0xff) < 32 && (style_of(h >> 8 & 0xff) >> (h & 0xff) & 1); }
 static int six_states(SixAxisState *out, int n, uint32_t h) {
     if (n <= 0 || !out) return 0;   /* r112: memset/escribir sobre NULL */
-    if (n > 1024) n = 1024;   /* r42: como states() */
+    if (n > 1024) { HID_LOG("[RED] hid six-axis states: %d states asked, only 1024 written", n); n = 1024; }   /* r42: como states(); r261 (10-3): el corte a 1024 era mudo, contra GetNpadStates (r190) y SetSupportedNpadIdType (r255) */
     /* r122 (04-3): array guest en sitio; componer en host y entregar acotado. */
     SixAxisState stack_host[16], *host = stack_host;
-    if (n > 16) { host = malloc((size_t)n * sizeof *host); if (!host) return 0; }
+    if (n > 16) { host = malloc((size_t)n * sizeof *host); if (!host) { host = stack_host; n = 16; } }   /* r259 (10-1): como states(), 16 de pila antes que 0 */
     int result;
     if (!six_connected(h)) { memset(host, 0, sizeof *host * (size_t)n); result = 0; }
     else {
@@ -1189,44 +1296,67 @@ static uint32_t vib_targets(uint32_t h) {
     if (style_for_player(id, p) != (1u << (type - 3))) return 0;
     return dm_haptics_available() & (p == 0 ? 1u | merged_players() : 1u << p);
 }
-static void vib_send_host(const uint32_t *handles, const dm_vibration *values, int n) {
-    if (!handles || !values || n <= 0) return;
-    if (n > 256) n = 256;   /* r42: n guest leía handles/values sin cota; motores reales <= DM_PLAYERS*2 */
-    dm_vibration_update updates[DM_PLAYERS * 2];
-    uint32_t used = 0; int unrouted = 0;
+/* r255 (04-4): acumular por motor y enviar una sola vez. El
+ * envio por trozos de r254 mandaba estados intermedios al
+ * hardware (el lote del SDK es atomico: manda el ultimo valor
+ * por motor) y releia el array guest tras validarlo: si la
+ * segunda lectura fallaba a mitad, ya habia enviado parte. */
+typedef struct { dm_vibration_update updates[DM_PLAYERS * 2]; uint32_t used; int unrouted, n; float peak; uint32_t first; } vib_acc;
+static void vib_acc_add(vib_acc *a, const uint32_t *handles, const dm_vibration *values, int n) {
+    if (!a->n && n > 0) a->first = handles[0];
+    a->n += n;
     for (int i = 0; i < n; i++) {
         uint32_t targets = vib_targets(handles[i]);
-        if (!targets) unrouted++;
+        if (!targets) a->unrouted++;
+        a->peak = fmaxf(a->peak, fmaxf(values[i].amplitude_low, values[i].amplitude_high));
         for (int p = 0; p < DM_PLAYERS; p++) if (targets >> p & 1) {
             int m = handles[i] >> 16 & 1, k = p * 2 + m;
-            updates[k] = (dm_vibration_update){p, m, values[i]}; used |= 1u << k;
+            a->updates[k] = (dm_vibration_update){p, m, values[i]}; a->used |= 1u << k;
         }
     }
+}
+static void vib_acc_send(vib_acc *a) {
     int count = 0;
-    for (int k = 0; k < DM_PLAYERS * 2; k++) if (used >> k & 1) updates[count++] = updates[k];
+    for (int k = 0; k < DM_PLAYERS * 2; k++) if (a->used >> k & 1) a->updates[count++] = a->updates[k];
     { if (rumble_log_on()) {   // r21: =0 apaga; Count input values before deduplicating motors, including partially routed batches.
         static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
         static uint64_t sends, dropped, t0; static float peak; struct timespec ts;
         pthread_mutex_lock(&log_lock);   // SDK sends can arrive from several game threads.
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t now = ts.tv_sec; sends += n; dropped += unrouted;
-        for (int i = 0; i < n; i++) peak = fmaxf(peak, fmaxf(values[i].amplitude_low, values[i].amplitude_high));
-        if (now != t0) { LOG("rumble: %llu values sent, %llu with no output, peak amplitude %.2f, handle %#x", sends, dropped, peak, handles[0]); sends = dropped = 0; peak = 0; t0 = now; }
+        uint64_t now = ts.tv_sec; sends += a->n; dropped += a->unrouted; peak = fmaxf(peak, a->peak);
+        if (now != t0) { LOG("rumble: %llu values sent, %llu with no output, peak amplitude %.2f, handle %#x", sends, dropped, peak, a->first); sends = dropped = 0; peak = 0; t0 = now; }
         pthread_mutex_unlock(&log_lock);
     } }
-    dm_haptics_send(updates, count);
+    dm_haptics_send(a->updates, count);
+}
+static void vib_send_host(const uint32_t *handles, const dm_vibration *values, int n) {
+    if (!handles || !values || n <= 0) return;
+    if (n > 256) n = 256;   /* r42: n guest leía handles/values sin cota; motores reales <= DM_PLAYERS*2 */
+    vib_acc a = {0}; vib_acc_add(&a, handles, values, n); vib_acc_send(&a);
 }
 /* r122 (04-2): handles/values guest se leian en sitio; array corto
  * tumbaba el host. Se copian enteros acotados antes de enviar nada. */
-static void vib_send(const uint32_t *handles, const dm_vibration *values, int n) {
-    if (!handles || !values || n <= 0) return;
-    if (n > 256) n = 256;
+/* r254 (04-2): devuelve 1 solo si se envio todo lo pedido. Antes
+ * n > 256 se truncaba a los primeros 256 y un array nulo/ilegible se
+ * tragaba, y SendVibrationValues contestaba RES_OK igual: los
+ * ultimos valores (los que mandan por motor) se perdian con exito.
+ * Ahora se envia por trozos de 256 (validando primero que el array
+ * entero se lee, para no enviar nada si no) y el fallo se devuelve. */
+static int vib_send(const uint32_t *handles, const dm_vibration *values, int n) {
+    if (!n) return 1;
+    if (!handles || !values || n < 0 || n > (1 << 20)) return 0;
     uint32_t host_h[256]; dm_vibration host_v[256];
-    if (!hid_read(handles, host_h, (size_t)n * sizeof *host_h) || !hid_read(values, host_v, (size_t)n * sizeof *host_v)) {
-        static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] hid vibration: the handle/value array is not readable whole: dropped");
-        return;
+    vib_acc a = {0};   /* r255 (04-4): una sola lectura por trozo, acumular y enviar al final: array ilegible no envia nada y el lote entero llega de una vez */
+    for (int off = 0; off < n; off += 256) {
+        int k = n - off > 256 ? 256 : n - off;
+        if (!hid_read((const void *)((uintptr_t)handles + (size_t)off * sizeof *handles), host_h, (size_t)k * sizeof *host_h) || !hid_read((const void *)((uintptr_t)values + (size_t)off * sizeof *values), host_v, (size_t)k * sizeof *host_v)) {
+            static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] hid vibration: the handle/value array is not readable whole: dropped");
+            return 0;
+        }
+        vib_acc_add(&a, host_h, host_v, k);
     }
-    vib_send_host(host_h, host_v, n);
+    vib_acc_send(&a);
+    return 1;
 }
 HLE_FORCE("_ZN2nn3hid20IsVibrationPermittedEv", "vibration permission: enabled and an output available", unsigned, h_hid_VibPermit, void) { return dm_haptics_available() != 0; }
 // Games can cache handles once at startup, before GameController routes the pad's haptics (Unicorn Overlord kept an empty answer and sent every value to handle 0).
@@ -1249,10 +1379,10 @@ HLE_FORCE("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiR
 HLE_FORCE("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", "vibration: initialize one channel", void, h_hid_InitVib, const uint32_t *h) {
     const dm_vibration idle = {0, 160, 0, 320}; uint32_t hv; if (hid_id(h, &hv)) vib_send_host(&hv, &idle, 1);   /* r122 (04-2): handle guest, valor host */
 }
-HLE_FORCE("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", "vibration: update one channel", void, h_hid_SendVib, const uint32_t *h, const dm_vibration *v) { vib_send(h, v, 1); }
+HLE_FORCE("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", "vibration: update one channel", void, h_hid_SendVib, const uint32_t *h, const dm_vibration *v) { (void)vib_send(h, v, 1); }
 // Values queued by the vibration graph (VibrationNode::Update) reach it from the sdk's internal FlushEnqueuedVibrationValues through the PLT, into the hid service proxy (sm abort). Metroid Dread
 // sets handles on its VibrationTargets even when the host reports 0 devices, so values get queued; return success and the flush clears its count as usual
-HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", "vibration batch: update all channels atomically", Result, h_hid_SendVibs, const uint32_t *h, const dm_vibration *v, int n) { vib_send(h, v, n); return RES_OK; }
+HLE_FORCE("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", "vibration batch: update all channels atomically", Result, h_hid_SendVibs, const uint32_t *h, const dm_vibration *v, int n) { return vib_send(h, v, n) ? RES_OK : RES_FAIL; }   /* r254 (04-2): exito solo si se envio todo */
 // Mouse / keyboard: not connected
 HLE_FORCE("_ZN2nn3hid15InitializeMouseEv", "mouse; not provided by the host", void, h_hid_InitMouse, void) { HID_LOG("[RED] hid::InitializeMouse: the host provides no mouse (states keep reporting not connected)"); }   /* r185 (04-6): init mudo sin dispositivo; los getters ya responden honesto */
 HLE_FORCE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", "mouse states: 0 entries", int, h_hid_MouseStates, void *out, int n) { (void)out; (void)n; HID_LOG("[RED] hid::GetMouseStates: no mouse on the host, answering no entries anyway"); return 0; } /* r187 (04-6) */
@@ -1267,11 +1397,17 @@ HLE_FORCE("_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE", "keyboard state:
 // The history form (Monster Hunter Rise): every requested entry, newest first, with consecutive sampling numbers, as GetNpadStates fills them
 HLE_FORCE("_ZN2nn3hid17GetKeyboardStatesEPNS0_13KeyboardStateEi", "keyboard state history: not connected (each 0x30-byte entry zeroed)", int, h_hid_KbdStates, uint8_t *s, int n) {
     if (!s || n <= 0) return 0;   /* r122 (04-3) */
-    if (n > 1024) n = 1024;   /* r42: como states() */
-    uint8_t *host = calloc((size_t)n, 0x30); if (!host) return 0;
+    if (n > 1024) { HID_LOG("[RED] hid GetKeyboardStates: %d states asked, only 1024 written", n); n = 1024; }   /* r42: como states(); r261 (10-3): corte mudo */
+    /* r259 (10-2): calloc en cada lectura, tambien con n<=16
+     * (states/six_states ya usan pila): bajo presion fallaba y
+     * devolvia 0, y en caliente era churn por fotograma. Pila
+     * hasta 16 y, si calloc falla, esos 16 antes que ninguno. */
+    uint8_t stack_host[16 * 0x30], *host = stack_host;
+    if (n > 16) { host = calloc((size_t)n, 0x30); if (!host) { host = stack_host; n = 16; memset(host, 0, sizeof stack_host); } }
+    else memset(host, 0, (size_t)n * 0x30);
     int64_t top = atomic_fetch_add(&g_sampling, 1) + 1;
     for (int i = 0; i < n; i++) { int64_t v = top - i; memcpy(host + 0x30 * i, &v, 8); }
-    int ok = hid_write(s, host, (size_t)n * 0x30); free(host);
+    int ok = hid_write(s, host, (size_t)n * 0x30); if (host != stack_host) free(host);
     return ok ? n : 0;
 }
 // The key code map of the system keyboard layout, which the SDK asks the settings service for (settings::detail::GetKeyCodeMap, an abort without it). DRAGON QUEST VII Reimagined (Unreal Engine
@@ -1395,11 +1531,13 @@ HLE_FORCE("_ZN2nn3hid17GetDebugPadStatesEPNS0_13DebugPadStateEi", "debug pad sta
     /* r112: n guest sin cota escribia 32*n bytes sin limite (y s NULL
      * tumbaba el host); las demas historias HID capan a 1024. */
     if (!s || n <= 0) return 0;
-    if (n > 1024) n = 1024;
-    uint8_t *host = calloc((size_t)n, 32); if (!host) return 0;   /* r122 (04-3) */
+    if (n > 1024) { HID_LOG("[RED] hid GetDebugPadStates: %d states asked, only 1024 written", n); n = 1024; }   /* r261 (10-3): corte mudo, como six/teclado */
+    uint8_t stack_host[16 * 32], *host = stack_host;   /* r259 (10-2): pila hasta 16, como el teclado */
+    if (n > 16) { host = calloc((size_t)n, 32); if (!host) { host = stack_host; n = 16; memset(host, 0, sizeof stack_host); } }
+    else memset(host, 0, (size_t)n * 32);
     int64_t top = atomic_fetch_add(&g_sampling, 1) + 1;
     for (int i = 0; i < n; i++) { int64_t v = top - i; memcpy(host + 32 * i, &v, 8); }
-    int ok = hid_write(s, host, (size_t)n * 32); free(host);
+    int ok = hid_write(s, host, (size_t)n * 32); if (host != stack_host) free(host);
     return ok ? n : 0;
 }
 HLE_FORCE("_ZN2nn3hid20FinalizeSensorFusionEv", "end of sensor fusion (SDK 22): the host keeps no IMU state to disable", void, h_hid_FusionFin, void) { HID_LOG("[RED] hid::FinalizeSensorFusion: no sensor fusion state on the host"); } /* r187 (04-6) */

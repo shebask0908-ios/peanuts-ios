@@ -5,6 +5,10 @@
 #pragma once
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {   /* r264 (02-3): el simbolo compartido es C; en C++ se manglaba */
+#endif
+
 extern int nvn_timestamp_ns;   // 1: the raw unit is the nanosecond (NVN2); r128 (02-3): defined once in nvn_device.c, not weak in this header
 
 /* r31: the wide product does not overflow, but the quotient can pass
@@ -20,3 +24,6 @@ static inline uint64_t nvn_timestamp_to_ns(uint64_t ticks) {
     __uint128_t v = (__uint128_t)ticks * 625 / 384;
     return v > UINT64_MAX ? UINT64_MAX : (uint64_t)v;
 }
+#ifdef __cplusplus
+}
+#endif

@@ -233,7 +233,10 @@ static nq_event_write *nq_event_write_of(volatile uint32_t *word) {
 static uint64_t nq_event_pending(volatile uint32_t *word) { nq_event_write *w=nq_event_write_of(word); return w?w->fence:0; }
 static int nq_event_landed(const nq_event_write *w) { return !w || w->fence<=mtl_completed_fence(); }
 static int nq_ew_grow(void) {
-    size_t ncap=nq_ew_cap?nq_ew_cap*2:64;
+    /* r266 (03-4): duplicar tambien con la tabla llena de tumbas y
+     * pocos vivos hacia crecer la capacidad sin cota en ciclos de
+     * alta y poda. Con pocos vivos se rehashea a igual capacidad. */
+    size_t ncap=!nq_ew_cap?64:(nq_ew_live+1)*20<nq_ew_cap*7?nq_ew_cap:nq_ew_cap*2;
     nq_event_write *nt=calloc(ncap,sizeof *nt); if(!nt) return 0;
     if(!nq_ew_seed) arc4random_buf(&nq_ew_seed,sizeof nq_ew_seed);
     nq_event_write *ot=nq_ew_tab; size_t ocap=nq_ew_cap;
@@ -329,7 +332,8 @@ static size_t nq_qhash_slot(uint64_t serial) {
 static void nq_qhash_insert(nq_queue *p) {
     if(nq_qhash_off) return;
     if(!nq_qhash_cap || (nq_qhash_used+1)*10>=nq_qhash_cap*7) {
-        size_t ncap=nq_qhash_cap?nq_qhash_cap*2:64;
+        size_t vivos=0; for(size_t k=0;k<nq_qhash_cap;k++) vivos+=nq_qhash_vals[k] && nq_qhash_vals[k]!=(nq_queue *)(uintptr_t)1;   /* r266 (03-4): idem eventos */
+        size_t ncap=!nq_qhash_cap?64:(vivos+1)*20<nq_qhash_cap*7?nq_qhash_cap:nq_qhash_cap*2;
         uint64_t *nk=calloc(ncap,sizeof *nk); nq_queue **nv=calloc(ncap,sizeof *nv);
         if(!nk || !nv) { free(nk); free(nv); nq_qhash_off=1; return; }   /* sin indice: nq_get escanea la lista */
         if(!nq_qhash_seed) arc4random_buf(&nq_qhash_seed,sizeof nq_qhash_seed);

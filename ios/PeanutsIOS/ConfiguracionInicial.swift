@@ -22,6 +22,17 @@ struct ConfiguracionInicialView: View {
     @State private var selector: Selector?
     @State private var destino: Selector?   // copia para el cierre del selector
     @State private var bienvenidaVista = false
+    /// Foco VoiceOver del título de paso
+    /// (r251-07.5): al cambiar de paso el
+    /// foco quedaba en el botón de abajo,
+    /// que ya era de otro paso (o ya no
+    /// estaba: «Atrás» en el 1, «Más
+    /// tarde» al salir del 2/4), y un
+    /// doble toque accionaba el botón
+    /// nuevo sin haberlo oído. Vuelve
+    /// arriba, como el desplazamiento.
+    @AccessibilityFocusState
+    private var focoVozPaso: Bool
     /// Paso 5: encendido hasta que el jugador lo apaga, como el
     /// original; se guarda con «Continuar», nada se descarga antes.
     @State private var buscarKits = !FeedKits.respondido || FeedKits.permitido
@@ -99,6 +110,7 @@ struct ConfiguracionInicialView: View {
             }
             .onChange(of: paso) { _, nuevo in
                 lector.scrollTo("arriba", anchor: .top)
+                focoVozPaso = true // r251-07.5
                 AccessibilityNotification
                     .Announcement("Paso \(nuevo) de 5: "
                                   + tituloPaso).post()
@@ -111,6 +123,7 @@ struct ConfiguracionInicialView: View {
                 // se había llegado, como sí hace el
                 // cambio de paso de arriba.
                 if !ahora {
+                    focoVozPaso = true // r251-07.5
                     AccessibilityNotification
                         .Announcement(
                             "Paso \(paso) de 5: "
@@ -172,12 +185,17 @@ struct ConfiguracionInicialView: View {
                 Text("Peanuts Native")
                     .font(.title2.bold())
                     .foregroundStyle(tema.texto)
+                    // Encabezado del rotor
+                    // (r264-07.2), como los
+                    // estantes de r254-07.1.
+                    .accessibilityAddTraits(.isHeader)
                 Text("peanuts-native-0.2.3-1")
                     .font(.caption)
                     .foregroundStyle(tema.texto2)
                 Text(enBienvenida ? "Bienvenido" : "Paso \(paso) de 5")
                     .font(.subheadline.bold())
                     .foregroundStyle(tema.acento)
+                    .accessibilityFocused($focoVozPaso)
             }
         }
     }
@@ -208,16 +226,16 @@ struct ConfiguracionInicialView: View {
     }
 
     private func indicadoresPasos(tema: TemaPeanuts) -> some View {
-        HStack(spacing: 8) {
+        // Hechos una vez (r190-07.4): el 5 lee
+        // UserDefaults en cada juicio; la lista
+        // sirve a los indicadores y a su única
+        // parada VoiceOver (r262-07.3).
+        let hechos = (1...5).map {
+            tienda.configuracion.pasoHecho($0)
+        }
+        return HStack(spacing: 8) {
             ForEach(1...5, id: \.self) { numero in
-                // Hecho/actual una vez
-                // (r190-07.4): pasoHecho se
-                // juzgaba tres veces por paso y
-                // render (el 5 lee UserDefaults
-                // en cada juicio). Mismos
-                // indicadores.
-                let hecho =
-                    tienda.configuracion.pasoHecho(numero)
+                let hecho = hechos[numero - 1]
                 let actual = numero == paso
                 HStack(spacing: 6) {
                     ZStack {
@@ -236,11 +254,6 @@ struct ConfiguracionInicialView: View {
                         }
                     }
                     .frame(width: 26, height: 26)
-                    .accessibilityLabel(
-                        "Paso \(numero)"
-                        + (hecho
-                           ? ", hecho" : actual
-                               ? ", actual" : ""))
                     if numero < 5 {
                         Rectangle()
                             .fill(tema.bordeTarjeta)
@@ -249,6 +262,19 @@ struct ConfiguracionInicialView: View {
                 }
             }
         }
+        // Una parada (r262-07.3): eran cinco
+        // sueltas («Paso 1, hecho», «Paso 2»…)
+        // antes del título del paso, que la
+        // cabecera ya anuncia; el resumen dice
+        // lo mismo de una vez.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            "Pasos: " + (1...5).map { numero in
+                "paso \(numero) "
+                    + (hechos[numero - 1]
+                       ? "hecho" : numero == paso
+                           ? "actual" : "pendiente")
+            }.joined(separator: ", "))
     }
 
     private func tarjetaBienvenida(tema: TemaPeanuts) -> some View {
@@ -289,6 +315,7 @@ struct ConfiguracionInicialView: View {
             Label(tituloPaso, systemImage: iconoPaso)
                 .font(.title3.bold())
                 .foregroundStyle(tema.texto)
+                .accessibilityAddTraits(.isHeader) // r264-07.2
             Text(textoPaso)
                 .foregroundStyle(tema.texto2)
                 .fixedSize(horizontal: false, vertical: true)

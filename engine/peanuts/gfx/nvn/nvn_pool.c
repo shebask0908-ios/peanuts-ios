@@ -31,7 +31,8 @@ static int pc_hash_find(const pool_t *p) {   // g_pc_mu held; -1: no esta (o ind
 static void pc_hash_put(const pool_t *p, int idx) {   // g_pc_mu held
     if (g_pc_hoff) return;
     if (!g_pc_hcap || (g_pc_hused+1)*10>=g_pc_hcap*7) {
-        size_t ncap=g_pc_hcap?g_pc_hcap*2:512;
+        size_t vivos=0; for (size_t k=0;k<g_pc_hcap;k++) vivos+=g_pc_keys[k] && g_pc_keys[k]!=(const pool_t *)1;   /* r266 (03-5): idem indice de texturas */
+        size_t ncap=!g_pc_hcap?512:(vivos+1)*20<g_pc_hcap*7?g_pc_hcap:g_pc_hcap*2;
         const pool_t **nk=calloc(ncap,sizeof *nk); int *ni=calloc(ncap,sizeof *ni);
         if (!nk || !ni) { free(nk); free(ni); g_pc_hoff=1; return; }
         if (!g_pc_seed) arc4random_buf(&g_pc_seed,sizeof g_pc_seed);
@@ -399,7 +400,8 @@ static size_t reback_slot(const uint8_t *mem) { uint64_t x=(uint64_t)(uintptr_t)
 static int reback_add(uint8_t *mem, uint8_t *orig, size_t alen) {   /* r146 (03-2): 0 = sin registro (el llamante no usa el reback) */
     pthread_mutex_lock(&g_reback_mu);
     if (!g_creback || (g_reback_used+1)*10 >= g_creback*7) {
-        size_t nc = g_creback ? 2 * g_creback : 64;
+        size_t vivos=0; for (size_t k=0;k<g_creback;k++) vivos+=g_reback[k].mem && g_reback[k].mem!=(uint8_t *)1;   /* r266 (03-5) */
+        size_t nc = !g_creback ? 64 : (vivos+1)*20<g_creback*7 ? g_creback : 2 * g_creback;
         reback_t *grown = calloc(nc, sizeof *grown);
         if (!grown) { pthread_mutex_unlock(&g_reback_mu); return 0; }
         if (!g_reback_seed) arc4random_buf(&g_reback_seed, sizeof g_reback_seed);
@@ -794,7 +796,14 @@ NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *buf) { buf_t h; if (!b
  * invalidate_wait) no tenia ningun llamante: la maquinaria de
  * escritores GPU estaba muerta. Debil: en iOS la cola no se compila
  * y el submit es sincrono, sin escritores en vuelo que esperar. */
+/* r247 (02-2): weak_import en Apple (weak a secas no es
+ * referencia debil en Mach-O): sin la cola, NULL y no espera,
+ * como promete el comentario de arriba. */
+#if defined(__APPLE__)
+__attribute__((weak_import)) void nvn_queue_wait_range(uint64_t lo, uint64_t hi);
+#else
 __attribute__((weak)) void nvn_queue_wait_range(uint64_t lo, uint64_t hi);
+#endif
 static void pool_range_flush(const NVNmemoryPool *p, int64_t base, ptrdiff_t off, size_t n, uint64_t limit) {
     pool_t hs; if (!pool_snap(p, &hs) || base < 0 || off < 0) return;
     /* r151 (03-6): el flush de buffer solo se acotaba al pool: un

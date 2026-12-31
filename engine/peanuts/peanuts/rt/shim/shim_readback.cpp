@@ -156,9 +156,25 @@ bool FakeSubmit(Pending* pending) {
     const char* const spec = std::getenv("PNRT_FAKE_TEXTURE");
     unsigned w = 0, h = 0;
     int at = 0;
-    if (spec == nullptr || std::sscanf(spec, "%ux%u:%n", &w, &h, &at) < 2 || at == 0 || w == 0 || h == 0 || w > VKA_RB_MAX_SIDE || h > VKA_RB_MAX_SIDE) {
+    // r277 (03-5): sscanf %u de un lado enorme es UB y
+    // aceptaba signo («-1x…»); digitos exactos acotados
+    // al parsear, sin pasar del lado maximo.
+    auto lado = [](const char* p, unsigned& v, int& usado) {
+        v = 0; usado = 0;
+        while (p[usado] >= '0' && p[usado] <= '9') {
+            v = v * 10 + unsigned(p[usado] - '0');
+            if (v > VKA_RB_MAX_SIDE) return false;
+            usado++;
+        }
+        return usado > 0 && v > 0;
+    };
+    int usados_w = 0, usados_h = 0;
+    if (spec == nullptr || !lado(spec, w, usados_w) || spec[usados_w] != 'x'
+        || !lado(spec + usados_w + 1, h, usados_h)
+        || spec[usados_w + 1 + usados_h] != ':') {
         return false;
     }
+    at = usados_w + 1 + usados_h + 1;
     static u64 generation = 0;
     std::vector<u8> pixels(size_t{w} * h * 4);
     bool have = false;

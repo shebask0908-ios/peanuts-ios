@@ -70,6 +70,7 @@ typedef struct {
     _Atomic uint64_t frames;
     pthread_t tick; int ticking;
     pthread_mutex_t mu;                      // the state below: RequestUpdate writes it, the render thread reads it (never held across the output's wait)
+    pthread_mutex_t espera_mu; pthread_cond_t espera_cv;   /* r276 (04-2): renderer parado: esperar Start/cierre sin sondear */
     vstate *v; int nv;
     float (*res)[MIXBUF];                    // channel resource volumes, RES_MAX × 24
     rmix mix[MIX_MAX]; int nmix;
@@ -348,7 +349,13 @@ static void *ren_tick(void *arg) {
     if (frame_ns < 1000000ull) frame_ns = 1000000ull;
     if (frame_ns > 20000000ull) frame_ns = 20000000ull;
     while (atomic_load(&r->open)) {
-        if (!atomic_load(&r->started)) { was = 0; struct timespec ts = {0, FRAME_NS}; while (nanosleep(&ts, &ts) && errno == EINTR) {} continue; }   /* r201 (04-7): senales repetidas convertian la espera en busy-loop */
+        if (!atomic_load(&r->started)) {   /* r276 (04-2): parado sondeaba cada FRAME_NS (200 despertares/s) hasta el Start; con la cond el Start y el cierre despiertan en el acto y parado no despierta */
+            was = 0;
+            pthread_mutex_lock(&r->espera_mu);
+            while (atomic_load(&r->open) && !atomic_load(&r->started)) pthread_cond_wait(&r->espera_cv, &r->espera_mu);
+            pthread_mutex_unlock(&r->espera_mu);
+            continue;
+        }
         if (!was) { next = now_ns(); was = 1; }
         int held = 0;
         while (!nfree) {   // wait for the output to hand a block back
@@ -379,6 +386,7 @@ static void *ren_tick(void *arg) {
 static void ren_close(ren_t *r) {
     if (r->kind == 1) {
         atomic_store(&r->open, 0);
+        pthread_mutex_lock(&r->espera_mu); pthread_cond_broadcast(&r->espera_cv); pthread_mutex_unlock(&r->espera_mu);   /* r276 (04-2) */
         if (r->ticking) pthread_join(r->tick, NULL);
         LOG("audren: renderer closed (%llu frames)", (unsigned long long)atomic_load(&r->frames));
         /* r235 (04-1): los extremos del evento (ev_r/ev_w) no se
@@ -391,6 +399,7 @@ static void ren_close(ren_t *r) {
         hle_close_event_token(r->ev_w, r->ev_token);
         r->ev_r = r->ev_w = 0; r->ev_token = 0;
         pthread_mutex_destroy(&r->mu);   /* r235 (04-1): idem, el mutex del renderer */
+        pthread_cond_destroy(&r->espera_cv); pthread_mutex_destroy(&r->espera_mu);   /* r276 (04-2) */
     }
     free(r->v); free(r->res); r->v = NULL; r->res = NULL;
     /* used lo pone a 0 el cierre bajo g_ren_mu (r20): hasta entonces el
@@ -440,6 +449,7 @@ static Result open_renderer(sf_req *q) {
      * abria con RES_OK y log de mezcla, pero sin hilo tick no hay
      * audio ni evento, en silencio (ticking solo evitaba el join). */
     if (pthread_mutex_init(&r->mu, NULL)) { free(r->v); free(r->res); r->v = NULL; r->res = NULL; r->used = 0; pthread_mutex_unlock(&g_ren_mu); sf_abandon_session(sess); AR_LOG("[RED] audren: cannot create the renderer lock"); return RES_FAIL; }   /* r235 (04-3) */
+    if (pthread_mutex_init(&r->espera_mu, NULL) || pthread_cond_init(&r->espera_cv, NULL)) { pthread_mutex_destroy(&r->mu); free(r->v); free(r->res); r->v = NULL; r->res = NULL; r->used = 0; pthread_mutex_unlock(&g_ren_mu); sf_abandon_session(sess); AR_LOG("[RED] audren: cannot create the renderer wait"); return RES_FAIL; }   /* r276 (04-2) */
     r->ev_r = hle_new_event_token(&r->ev_w, &r->ev_token);   /* r221 (04-4) */
     atomic_store(&r->open, 1);
     r->ticking = !pthread_create(&r->tick, NULL, ren_tick, r);
@@ -634,7 +644,7 @@ Result dm_audren_serve(sf_req *q) {
         case 2: put32(q, (uint32_t)r->mixbufs); res = RES_OK; break;
         case 3: put32(q, atomic_load(&r->started) ? 0 : 1); res = RES_OK; break;
         case 4: res = request_update(r, q); break;
-        case 5: atomic_store(&r->started, 1); res = RES_OK; break;
+        case 5: atomic_store(&r->started, 1); pthread_mutex_lock(&r->espera_mu); pthread_cond_broadcast(&r->espera_cv); pthread_mutex_unlock(&r->espera_mu); res = RES_OK; break;   /* r276 (04-2): el store va antes del cerrojo: el tick o ve started o ya espera y recibe el aviso */
         case 6: atomic_store(&r->started, 0); res = RES_OK; break;
         case 7: q->copy = hle_dup_readable_token(r->ev_r, r->ev_token); res = q->copy ? RES_OK : RES_FAIL; break;   /* r221 (04-4) */
         case 8: if (q->nin >= 4) { memcpy(&r->limit, q->in, 4); res = RES_OK; } else { AR_LOG("[RED] audren: SetRenderingTimeLimit with %zu input bytes: not set", q->nin); res = RES_FAIL; } break;   /* r181 (04-10): corto respondia exito sin guardar */

@@ -1,3 +1,4 @@
+import Darwin // r256-08.2: lstat de la fila de kit
 import Foundation // r133 (06-10): Date/CharacterSet/URL abajo, no vía SwiftUI/UIKit
 import Metal
 import SwiftUI
@@ -11,14 +12,36 @@ import UniformTypeIdentifiers
 /// quedarse ahí no enseñaba ni que trabajaba ni por
 /// qué la carpeta no se pudo abrir.
 struct SenalEscaneo: View {
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r258-08.4
     @EnvironmentObject var tienda: Tienda
+    // texto2 del tema (r248-07.4), como nota() de
+    // Ajustes (r137-07.1): .secondary claro da
+    // ~3,4:1 sobre la tarjeta clara; texto2,
+    // >=5,27:1 sobre fondo y >=5,57:1 sobre
+    // tarjeta en todos los temas.
+    private var tema: TemaPeanuts {
+        TemaPeanuts.efectivo(tienda.ajustes)
+    }
     var body: some View {
         Group {
         if tienda.escaneando {
-            HStack(spacing: 8) {
+            // En columna en tamaños
+            // accesibles (r258-08.4):
+            // rueda y texto largo en fila
+            // se aplastaban, como las
+            // filas de r254.
+            let disposicion = tamanoTexto
+                .isAccessibilitySize
+                ? AnyLayout(VStackLayout(
+                    alignment: .leading,
+                    spacing: 8))
+                : AnyLayout(HStackLayout(
+                    spacing: 8))
+            disposicion {
                 ProgressView()
                 Text("Escaneando tu carpeta de juegos…")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2)
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(
@@ -31,7 +54,7 @@ struct SenalEscaneo: View {
             Text(error).foregroundStyle(TemaPeanuts.aviso)
         }
         if let aviso = tienda.avisoEscaneo {
-            Text(aviso).foregroundStyle(.secondary)
+            Text(aviso).foregroundStyle(tema.texto2)
         }
         }
     }
@@ -136,12 +159,24 @@ struct BibliotecaView: View {
     @State private var busqueda = ""
     @State private var buscando = false
     @FocusState private var focoBuscador: Bool
-    /// Foco VoiceOver del buscador (r240-07.6):
-    /// «Limpiar búsqueda» desaparece al tocarlo
-    /// y el foco caía al principio; vuelve al
-    /// campo sin abrir el teclado.
+    /// Foco VoiceOver de Biblioteca
+    /// (r240-07.6, generalizado
+    /// r251-07.1/07.2 y 08.3): los
+    /// controles que desaparecen al
+    /// tocarlos («Limpiar búsqueda»,
+    /// «Cancelar», «Ver todos los
+    /// juegos», «Mostrar los ocultos»,
+    /// el permiso de la tarjeta de
+    /// construcción) dejaban el foco
+    /// al principio; cada uno lo
+    /// devuelve a su ancla (campo,
+    /// «Buscar», chip, interruptor de
+    /// ocultos, progreso o cabecera)
+    /// sin abrir el teclado. Solo se
+    /// mueve si el foco seguía en el
+    /// control que desaparece.
     @AccessibilityFocusState
-    private var focoVozBuscador: Bool
+    private var focoVozBiblioteca: String?
     /// Foco pedido al abrir el buscador, consumido al
     /// aparecer: el onAppear a secas reenfocaba y
     /// reabría el teclado al volver de otra pestaña o
@@ -276,6 +311,7 @@ struct BibliotecaView: View {
         cantidad: Int,
         indice: (Int) -> Int,
         nombre: (Int) -> String,
+        id: (Int) -> String,
         primariaDe: (Int, Orden) -> Double) -> [Int] {
         if cantidad < 2 {
             return (0..<cantidad).map(indice)
@@ -343,7 +379,21 @@ struct BibliotecaView: View {
                         }
                         i += 1
                     }
-                    return largos[a] < largos[b]
+                    if largos[a] != largos[b] {
+                        return largos[a] < largos[b]
+                    }
+                    // Empate de nombre (r256-07.1):
+                    // dos juegos con la misma
+                    // clave (regional o solo otra
+                    // caja) quedaban en el orden
+                    // de llegada del escaneo o de
+                    // huérfanos y se cambiaban de
+                    // sitio entre escaneos; el
+                    // title ID desempata siempre
+                    // igual, como en la biblioteca
+                    // guardada.
+                    return antesUTF16(
+                        id(indice(a)), id(indice(b)))
                 }
             }
         }
@@ -415,6 +465,7 @@ struct BibliotecaView: View {
             cantidad: juegos.count,
             indice: { $0 },
             nombre: { juegos[$0].catalogo.nombre },
+            id: { juegos[$0].id },
             primariaDe: { i, orden in
                 Self.clavePrimaria(
                     ultimoJugado: juegos[i].ultimoJugado,
@@ -575,14 +626,49 @@ struct BibliotecaView: View {
             if estadoJuego == .listo,
                let jugado = tienda
                    .biblioteca[indiceBiblioteca]
-                   .ultimoJugado,
-               continuarJugado == nil
-                   || jugado > (continuarJugado
-                       ?? .distantPast) {
-                continuarJugado = jugado
-                continuarIndice = descartaHuerfanos
-                    ? visiblesAhora.count - 1
-                    : indiceBiblioteca
+                   .ultimoJugado {
+                // Empate de fecha con desempate
+                // (r261-07.1): mandaba el primero
+                // en el orden guardado de la
+                // biblioteca, que antes del
+                // primer escaneo (o restaurado)
+                // no es el de nombre y cambiaba
+                // el «Continuar» enseñado entre
+                // arranques. Como el orden
+                // «Último jugado»: nombre y,
+                // a igual clave, title ID.
+                let gana: Bool
+                if let previo = continuarJugado,
+                   let indicePrevio = continuarIndice {
+                    if jugado != previo {
+                        gana = jugado > previo
+                    } else {
+                        let claveNueva = claveNombreJava(
+                            tienda.biblioteca[
+                                indiceBiblioteca]
+                                .catalogo.nombre)
+                        let clavePrevia = claveNombreJava(
+                            visiblesAhora[indicePrevio]
+                                .catalogo.nombre)
+                        gana = claveNueva != clavePrevia
+                            ? claveNueva
+                                .lexicographicallyPrecedes(
+                                    clavePrevia)
+                            : antesUTF16(
+                                tienda.biblioteca[
+                                    indiceBiblioteca].id,
+                                visiblesAhora[
+                                    indicePrevio].id)
+                    }
+                } else {
+                    gana = true
+                }
+                if gana {
+                    continuarJugado = jugado
+                    continuarIndice = descartaHuerfanos
+                        ? visiblesAhora.count - 1
+                        : indiceBiblioteca
+                }
             }
         }
         // Chips de HomeFilters.chips y filtro mostrado
@@ -702,6 +788,45 @@ struct BibliotecaView: View {
                 }
             }
             return false
+        }
+        // Cuentas de los chips dentro de la
+        // búsqueda (r256-07.5): enseñaban el
+        // total de la biblioteca y al tocar
+        // «Listos 10» buscando salían los 2
+        // que casan, contra los chips del
+        // Catálogo, que cuentan dentro de
+        // la búsqueda. Los chips que hay
+        // siguen saliendo del total: un
+        // filtro sin resultados en la
+        // búsqueda se queda con su 0 y no
+        // resetea a Todos.
+        if !texto.isEmpty, !chips.isEmpty {
+            var enBusqueda: [Filtro: Int] = [:]
+            for opcion in chips {
+                enBusqueda[opcion] = 0
+            }
+            for indiceVisible in visiblesAhora.indices
+            where nombreCasa(
+                visiblesAhora[indiceVisible]
+                    .catalogo.nombre) {
+                enBusqueda[.todos, default: 0] += 1
+                let estadoVisible =
+                    visiblesAhora[indiceVisible].estado
+                if estadoVisible == .construyendo {
+                    enBusqueda[.construyendo,
+                               default: 0] += 1
+                } else if estadoVisible == .listo {
+                    enBusqueda[.listos, default: 0] += 1
+                } else if visiblesAhora[indiceVisible]
+                            .tienePerfil {
+                    enBusqueda[.faltaConstruir,
+                               default: 0] += 1
+                } else {
+                    enBusqueda[.sinPerfil,
+                               default: 0] += 1
+                }
+            }
+            cuentas = enBusqueda
         }
         let juegos: [JuegoBiblioteca]
         var nuevosTodos: [JuegoBiblioteca] = []
@@ -904,6 +1029,7 @@ struct BibliotecaView: View {
                     nombre: {
                         base[$0].catalogo.nombre
                     },
+                    id: { base[$0].id },
                     primariaDe: { i, orden in
                         Self.clavePrimaria(
                             ultimoJugado:
@@ -994,8 +1120,9 @@ struct BibliotecaView: View {
         // recientemente, solo en Todos y sin búsqueda.
         // Candidato de la pasada de cuentas
         // (r150-07.4): filter+max recorría los
-        // visibles otra vez; en empate manda el
-        // primero, como max(by:).
+        // visibles otra vez; en empate manda
+        // el nombre y el title ID
+        // (r261-07.1), no el orden guardado.
         let continuar: JuegoBiblioteca? =
             filtroMostrado == .todos && texto.isEmpty
             ? continuarIndice.map { visiblesAhora[$0] }
@@ -1027,7 +1154,22 @@ struct BibliotecaView: View {
                         cabecera(r)
                         if buscando { buscador }
                         if tienda.escaneando {
-                            HStack(spacing: 8) {
+                            // En columna en
+                            // tamaños accesibles
+                            // (r258-08.4), como
+                            // SenalEscaneo.
+                            let disposicionEscaneo =
+                                tamanoTexto
+                                    .isAccessibilitySize
+                                ? AnyLayout(
+                                    VStackLayout(
+                                        alignment:
+                                            .leading,
+                                        spacing: 8))
+                                : AnyLayout(
+                                    HStackLayout(
+                                        spacing: 8))
+                            disposicionEscaneo {
                                 ProgressView()
                                 Text("Escaneando tu carpeta de juegos…")
                                     .foregroundStyle(tema.texto2)
@@ -1142,6 +1284,14 @@ struct BibliotecaView: View {
                         tienda.quitarDeBiblioteca(id: juego.id)
                     }
                     confirmarQuitar = nil
+                    // La tarjeta quitada
+                    // desaparece (r258-07.2),
+                    // gemelo de la página de
+                    // r254-07.4: el foco va a
+                    // la cabecera, que queda
+                    // siempre.
+                    focoVozBiblioteca =
+                        "cabecera-biblioteca"
                 }
             } message: {
                 Text("«\(confirmarQuitar?.catalogo.nombre ?? "")» ya no se "
@@ -1215,18 +1365,50 @@ struct BibliotecaView: View {
                 guard paginaJuegoID == nil else {
                     return
                 }
+                // Foco de la tarjeta (r251-08.3):
+                // «Permitir»/«No descargar nada»
+                // desaparecen al responder; si el
+                // foco seguía en ellos va al
+                // progreso, o a la cabecera si la
+                // tarjeta entera se va (error o
+                // cancelada). Si espera otro
+                // permiso, los botones siguen.
+                if focoVozBiblioteca
+                    == "permiso-kit-biblioteca"
+                    || focoVozBiblioteca
+                        == "no-descargar-biblioteca" {
+                    switch nuevo {
+                    case .enMarcha, .enCola:
+                        focoVozBiblioteca =
+                            "progreso-biblioteca"
+                    case .esperandoPermisoKit:
+                        break
+                    default:
+                        focoVozBiblioteca =
+                            "cabecera-biblioteca"
+                    }
+                }
+                // Con el juego (r262-08.3),
+                // como la tarjeta.
+                let deJuego = constructor
+                    .nombreJuego.isEmpty ? ""
+                    : " de "
+                        + constructor.nombreJuego
                 let texto: String? = switch nuevo {
                 case .listo:
-                    "Construcción lista para jugar."
+                    "Construcción\(deJuego) lista "
+                        + "para jugar."
                 case .error:
-                    "La construcción ha fallado. "
+                    "La construcción\(deJuego) ha "
+                        + "fallado. "
                         + constructor.detalle
                 case .esperandoPermisoKit:
-                    "La construcción espera tu "
-                        + "permiso para descargar "
-                        + "el kit."
+                    "La construcción\(deJuego) "
+                        + "espera tu permiso para "
+                        + "descargar el kit."
                 case .cancelado:
-                    "Construcción cancelada."
+                    "Construcción\(deJuego) "
+                        + "cancelada."
                 default:
                     nil
                 }
@@ -1271,6 +1453,7 @@ struct BibliotecaView: View {
                   systemImage: "hammer.fill")
                 .font(.headline)
                 .foregroundStyle(tema.texto)
+                .accessibilityAddTraits(.isHeader) // r254-08.3
             if !constructor.nombreJuego.isEmpty {
                 Text(constructor.nombreJuego)
                     .foregroundStyle(tema.texto2)
@@ -1279,16 +1462,30 @@ struct BibliotecaView: View {
                 ProgressView(
                     value: Double(constructor.porcentaje),
                     total: 100)
+                    .accessibilityFocused(
+                        $focoVozBiblioteca,
+                        equals: "progreso-biblioteca")
                     // Etiqueta propia (r108-07.10): sin
                     // ella VoiceOver paraba en la barra
                     // con el porcentaje a secas y el
                     // texto de abajo lo repetía.
-                    .accessibilityLabel("Construcción")
+                    // Con el juego (r258-08.3),
+                    // como el cancelar del
+                    // feed: en el rotor todo
+                    // era «Construcción» a
+                    // secas.
+                    .accessibilityLabel(
+                        "Construcción"
+                        + (constructor.nombreJuego
+                            .isEmpty ? ""
+                         : " de "
+                            + constructor
+                                .nombreJuego))
                     .accessibilityValue(
                         "\(constructor.porcentaje) %")
                 Text("\(constructor.porcentaje) %"
                      + (constructor.enCola > 0
-                        ? " · en cola: \(constructor.enCola)"
+                        ? " · en cola: \(numeroEspanol(constructor.enCola))" // r279 (07-1)
                         : ""))
                     .font(.caption)
                     .foregroundStyle(tema.texto2)
@@ -1299,7 +1496,7 @@ struct BibliotecaView: View {
                         constructor.enCola == 0)
                     .accessibilityLabel(
                         constructor.enCola > 0
-                            ? "en cola: \(constructor.enCola)"
+                            ? "en cola: \(numeroEspanol(constructor.enCola))" // r279 (07-1)
                             : "")
             }
             if constructor.esperandoPermiso {
@@ -1313,11 +1510,31 @@ struct BibliotecaView: View {
                 }
                 .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
+                // Con el juego (r258-08.3).
+                .accessibilityLabel(
+                    "Permitir descargar kits "
+                    + "de construcción"
+                    + (constructor.nombreJuego
+                        .isEmpty ? ""
+                     : " de "
+                        + constructor.nombreJuego))
+                .accessibilityFocused(
+                    $focoVozBiblioteca,
+                    equals: "permiso-kit-biblioteca")
                 Button("No descargar nada", role: .cancel) {
                     constructor.responderPermisoKit(permitir: false)
                 }
                 .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
+                .accessibilityLabel(
+                    "No descargar nada"
+                    + (constructor.nombreJuego
+                        .isEmpty ? ""
+                     : " para "
+                        + constructor.nombreJuego))
+                .accessibilityFocused(
+                    $focoVozBiblioteca,
+                    equals: "no-descargar-biblioteca")
             }
         }
         .padding(16)
@@ -1344,13 +1561,34 @@ struct BibliotecaView: View {
             HStack(spacing: 12) {
                 ZStack {
                     Circle().fill(tema.primario)
+                    // Decorativa (r258-07.4):
+                    // sin ocultar era una
+                    // parada suelta antes del
+                    // encabezado.
                     Image(systemName: "leaf.fill")
-                        .foregroundStyle(tema.hoja)
+                        .accessibilityHidden(true)
+                        // sobrePrimario (r248-07.1):
+                        // hoja sobre primario daba
+                        // 1,03-1,40:1 en todos los
+                        // temas salvo Clasico claro
+                        // (5,64:1) y la hoja casi no
+                        // se veia; la pareja del
+                        // primario da >=5,24:1.
+                        .foregroundStyle(tema.sobrePrimario)
                 }
                 .frame(width: 44, height: 44)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Peanuts Native")
                         .font(.headline)
+                        // Encabezado del rotor
+                        // (r255-07.3), gemelo de
+                        // r254-07.1: la cabecera a
+                        // mano no salía al saltar
+                        // por encabezados.
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused(
+                            $focoVozBiblioteca,
+                            equals: "cabecera-biblioteca")
                         .foregroundStyle(tema.texto)
                     Text("peanuts-native-0.2.3-1")
                         .font(.caption)
@@ -1405,6 +1643,9 @@ struct BibliotecaView: View {
                             enfoqueBuscadorPendiente = true
                             focoBuscador = true
                         }
+                        .accessibilityFocused(
+                            $focoVozBiblioteca,
+                            equals: "buscar")
                     }
                     if hayJuegos && varios {
                     Menu {
@@ -1425,6 +1666,23 @@ struct BibliotecaView: View {
                         Toggle("Mantener Listos, Falta construir y Sin perfil aparte",
                                isOn: $agrupado)
                     } label: { etiquetaCabecera("Ordenar", icono: "arrow.up.arrow.down", tema: tema) }
+                    // Valor actual (r258-07.5): el
+                    // menú solo se oía «Ordenar» y
+                    // el orden puesto había que
+                    // abrirlo para saberlo.
+                    // Y el apartado por estado
+                    // (r260-07.4): el valor de
+                    // r258-07.5 solo decía el
+                    // orden y el interruptor del
+                    // menú no se oía sin abrirlo.
+                    .accessibilityValue(
+                        ordenActual.etiqueta
+                        + (agrupado
+                           ? ", con Listos, Falta "
+                               + "construir y Sin "
+                               + "perfil aparte"
+                           : ", sin apartar por "
+                               + "estado"))
                     }
                     if hayJuegos {
                     Menu {
@@ -1465,6 +1723,17 @@ struct BibliotecaView: View {
                                       systemImage: "minus")
                             }
                             .disabled(columnas <= 2)
+                            // Motivo en la etiqueta
+                            // (r255-07.4), como
+                            // r254-08.5: en el límite
+                            // solo se oía en gris.
+                            .accessibilityLabel(
+                                columnas <= 2
+                                ? "Menos columnas (ahora "
+                                    + "\(columnasVista)): "
+                                    + "ya es el mínimo"
+                                : "Menos columnas (ahora "
+                                    + "\(columnasVista))")
                             Button {
                                 tienda.ajustes
                                     .columnasBiblioteca =
@@ -1475,8 +1744,30 @@ struct BibliotecaView: View {
                                       systemImage: "plus")
                             }
                             .disabled(columnas >= 6)
+                            .accessibilityLabel(
+                                columnas >= 6
+                                ? "Más columnas (ahora "
+                                    + "\(columnasVista)): "
+                                    + "ya es el máximo"
+                                : "Más columnas (ahora "
+                                    + "\(columnasVista))")
                         }
                     } label: { etiquetaCabecera("Vista", icono: "square.grid.2x2", tema: tema) }
+                    // Valor actual (r258-07.5),
+                    // como Ordenar: la vista
+                    // puesta no se oía sin abrir
+                    // el menú.
+                    // Y las columnas puestas
+                    // (r260-07.4), como el
+                    // apartado de Ordenar: en
+                    // Cuadrícula/Carátulas el
+                    // valor no decía cuántas hay.
+                    .accessibilityValue(
+                        vista.rawValue
+                        + (vista == .cuadricula
+                               || vista == .caratulas
+                           ? ", \(vista == .caratulas ? columnas + 2 : columnas) columnas"
+                           : ""))
                     }
                     if hayJuegos && puedeConstruirTodo {
                         botonCabecera("Construir todo", icono: "hammer",
@@ -1497,12 +1788,29 @@ struct BibliotecaView: View {
 
     private var buscador: some View {
         let tema = self.tema  // una vez (r158-07.4)
-        return HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(tema.texto2)
+        // En columna en tamaños accesibles
+        // (r254-07.2): campo, limpiar (44) y
+        // «Cancelar» en una fila dejaban el
+        // campo en una franja de pocos
+        // caracteres; la lupa, decorativa,
+        // solo sale en fila. En el resto,
+        // la fila de siempre.
+        let disposicion = tamanoTexto
+            .isAccessibilitySize
+            ? AnyLayout(VStackLayout(
+                alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return disposicion {
+            if !tamanoTexto.isAccessibilitySize {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(tema.texto2)
+                    .accessibilityHidden(true)
+            }
             // Find del original: «A game's name», solo el nombre.
             TextField("El nombre de un juego", text: $busqueda)
                 .focused($focoBuscador)
-                .accessibilityFocused($focoVozBuscador)
+                .accessibilityFocused(
+                    $focoVozBiblioteca, equals: "campo")
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .onChange(of: busqueda) { _, nuevo in
@@ -1513,7 +1821,7 @@ struct BibliotecaView: View {
             if !busqueda.isEmpty {
                 Button {
                     busqueda = ""
-                    focoVozBuscador = true
+                    focoVozBiblioteca = "campo"
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(tema.texto2)
@@ -1525,6 +1833,10 @@ struct BibliotecaView: View {
             Button("Cancelar") {
                 busqueda = ""
                 buscando = false
+                // El buscador entero desaparece
+                // (r251-07.1): el foco vuelve a
+                // «Buscar», de donde se abrió.
+                focoVozBiblioteca = "buscar"
             }
             .foregroundStyle(tema.acento)
             // Objetivo 44 pt (r90): texto plano fuera de
@@ -1539,6 +1851,11 @@ struct BibliotecaView: View {
             if enfoqueBuscadorPendiente {
                 enfoqueBuscadorPendiente = false
                 focoBuscador = true
+                // También el de VoiceOver
+                // (r251-07.1): el teclado se
+                // abría con el foco aún en
+                // «Buscar», sobre la lista.
+                focoVozBiblioteca = "campo"
             }
         }
     }
@@ -1680,8 +1997,8 @@ struct BibliotecaView: View {
                 : "No se encontró ningún juego en tu carpeta."
             return
         }
-        aviso = "Encolados para construir: \(encolados) de "
-            + "\(pendientes). Los pasos están en el área Construir "
+        aviso = "Encolados para construir: \(numeroEspanol(encolados)) de " // r267-07.1
+            + "\(numeroEspanol(pendientes)). Los pasos están en el área Construir "
             + "de cada juego."
             // Acotado: con miles de juegos sin perfil el
             // aviso era una alerta de megabytes con todos
@@ -1690,7 +2007,7 @@ struct BibliotecaView: View {
                : " No entraron: "
                  + saltados.joined(separator: "; ")
                  + (saltadosCuenta > 20
-                    ? " y \(saltadosCuenta - 20) más" : "")
+                    ? " y \(numeroEspanol(saltadosCuenta - 20)) más" : "") // r267-07.1
                  + ".")
             + (primerMotivo.map { " Motivo: \($0)" } ?? "")
     }
@@ -1830,7 +2147,7 @@ struct BibliotecaView: View {
                         // del catálogo.
                         let elegido = r.filtro == opcion
                         Button { filtro = opcion } label: {
-                            Text("\(opcion.rawValue) \(r.cuentas[opcion] ?? 0)")
+                            Text("\(opcion.rawValue) \(numeroEspanol(r.cuentas[opcion] ?? 0))")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(elegido
                                                  ? tema.sobrePrimario : tema.texto)
@@ -1851,6 +2168,10 @@ struct BibliotecaView: View {
                                 ? AccessibilityTraits(
                                     [.isButton, .isSelected])
                                 : .isButton)
+                        .accessibilityFocused(
+                            $focoVozBiblioteca,
+                            equals: "filtro-"
+                                + opcion.rawValue)
                     }
                     if r.huerfanosOcultos > 0 {
                         Button { mostrarHuerfanos.toggle() } label: {
@@ -1872,6 +2193,9 @@ struct BibliotecaView: View {
                                 ? AccessibilityTraits(
                                     [.isButton, .isSelected])
                                 : .isButton)
+                        .accessibilityFocused(
+                            $focoVozBiblioteca,
+                            equals: "ocultos")
                     }
                 }
             }
@@ -2177,7 +2501,15 @@ struct BibliotecaView: View {
                         : "Hay \(r.huerfanosOcultos) que ya no se encontraron "
                             + "en el último escaneo y están ocultos."))
                     .foregroundStyle(tema.texto2)
-                Button("Mostrar los ocultos") { mostrarHuerfanos = true }
+                Button("Mostrar los ocultos") {
+                    mostrarHuerfanos = true
+                    // Este botón desaparece
+                    // (r251-07.2): el foco va a
+                    // su interruptor de la fila
+                    // de filtros, ya en
+                    // «Ocultar».
+                    focoVozBiblioteca = "ocultos"
+                }
                     .foregroundStyle(tema.acento)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -2213,7 +2545,7 @@ struct BibliotecaView: View {
                     // sin abrir el teclado.
                     Button("Limpiar búsqueda") {
                         busqueda = ""
-                        focoVozBuscador = true
+                        focoVozBiblioteca = "campo"
                     }
                         .foregroundStyle(tema.acento)
                         .frame(minHeight: 44)
@@ -2222,6 +2554,12 @@ struct BibliotecaView: View {
                 if r.filtro != .todos {
                     Button("Ver todos los juegos") {
                         filtro = .todos
+                        // Desaparece al tocarlo
+                        // (r251-07.2): el foco va
+                        // al chip «Todos» que
+                        // acaba de ponerse.
+                        focoVozBiblioteca =
+                            "filtro-Todos"
                     }
                     .foregroundStyle(tema.acento)
                     .frame(minHeight: 44)
@@ -2247,9 +2585,17 @@ struct BibliotecaView: View {
         let tema = self.tema  // una vez (r158-07.4)
         return VStack(alignment: .leading, spacing: 12) {
             Image(systemName: "folder.badge.questionmark")
+                .accessibilityHidden(true) // r258-07.4
                 .font(.largeTitle)
                 .foregroundStyle(tema.acento)
             Text(titulo).font(.title3.bold()).foregroundStyle(tema.texto)
+                // Encabezado para el rotor
+                // (r254-07.1): sin rasgo, los
+                // títulos hechos a mano no
+                // salían al saltar por
+                // encabezados, como sí los
+                // de Section.
+                .accessibilityAddTraits(.isHeader)
             Text(texto).foregroundStyle(tema.texto2)
             Button(action: accion) {
                 Label(boton, systemImage: "folder")
@@ -2287,6 +2633,7 @@ struct BibliotecaView: View {
         let tema = self.tema  // una vez (r158-07.4)
         return VStack(alignment: .leading, spacing: 10) {
             Text(titulo).font(.headline).foregroundStyle(tema.texto)
+                .accessibilityAddTraits(.isHeader) // r254-07.1
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(juegos) { juego in
@@ -2370,8 +2717,27 @@ struct BibliotecaView: View {
                     .accessibilityValue(valorAccesible(juego))
                     .accessibilityAddTraits(.isButton)
                     .accessibilityHint(
-                        "Toca dos veces para jugar o construir; "
-                        + "mantén pulsado para la página del juego")
+                        pistaTarjeta(juego)) // r258-07.1
+                    // Acciones de verdad (r248-07.2):
+                    // toque y mantener eran solo
+                    // gestos; VoiceOver no tenia
+                    // accion por defecto ni la de
+                    // la pagina en el rotor.
+                    .accessibilityAction(.default) {
+                        accionPrincipal(juego)
+                    }
+                    .accessibilityAction(
+                        named: "Página del juego") {
+                        paginaJuegoID = juego.id
+                    }
+                    .modifier(AccionQuitarHuerfano(
+                        esHuerfano: !tienda
+                            .idsHuerfanos.isEmpty
+                            && tienda.idsHuerfanos
+                                .contains(juego.id),
+                        accion: {
+                            confirmarQuitar = juego
+                        })) // r258-07.1
                     .id("juego-\(juego.id)")
                 }
             }
@@ -2401,7 +2767,34 @@ struct BibliotecaView: View {
             salida += ", Jugado: "
                 + textoTiempo(juego.tiempoJugadoSegundos)
         }
+        // Marca «Nuevo» de la carátula
+        // (r258-07.3): con los hijos
+        // ignorados no llegaba a
+        // VoiceOver y el juego nuevo se
+        // oía como uno más.
+        if CaratulaJuego.esNuevo(juego) {
+            salida = "Nuevo, " + salida
+        }
         return salida
+    }
+
+    /// Pista de tarjeta/fila/carrusel/
+    /// carátula (r258-07.1): en huérfanos
+    /// nombra también la acción de quitar
+    /// del rotor, como la de la página.
+    private func pistaTarjeta(
+        _ juego: JuegoBiblioteca) -> String {
+        let base = "Toca dos veces para jugar "
+            + "o construir; la acción «Página "
+            + "del juego» del rotor abre su "
+            + "página"
+        return !tienda.idsHuerfanos.isEmpty
+            && tienda.idsHuerfanos
+                .contains(juego.id)
+            ? base + " y «Quitar de la "
+                + "biblioteca» lo quita de la "
+                + "lista"
+            : base
     }
 
     // Posición del elegido en Fila,
@@ -2458,12 +2851,25 @@ struct BibliotecaView: View {
                     : AnyLayout(HStackLayout(alignment: .top,
                                              spacing: 16))
                 disposicion {
+                    // Suelta era paradas de
+                    // iniciales/icono/marca
+                    // (r258-07.4); nombre,
+                    // estado y versión van al
+                    // lado y «Nuevo» en la
+                    // etiqueta del estado.
                     CaratulaJuego(juego: elegido)
                         .frame(width: 150, height: 150)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(elegido.catalogo.nombre)
                             .font(.title3.bold()).foregroundStyle(tema.texto)
+                            .accessibilityAddTraits(.isHeader) // r255-07.3
                         Text(elegido.textoEstado)
+                            .accessibilityLabel(
+                                (CaratulaJuego
+                                    .esNuevo(elegido)
+                                 ? "Nuevo, " : "")
+                                + elegido.textoEstado)
                             .font(.subheadline.bold())
                             .foregroundStyle(elegido.estaListo ? tema.hoja : tema.texto)
                         Text(elegido.textoVersion)
@@ -2567,8 +2973,27 @@ struct BibliotecaView: View {
                     .accessibilityValue(valorAccesible(juego))
                     .accessibilityAddTraits(.isButton)
                     .accessibilityHint(
-                        "Toca dos veces para jugar o construir; "
-                        + "mantén pulsado para la página del juego")
+                        pistaTarjeta(juego)) // r258-07.1
+                    // Acciones de verdad (r248-07.2):
+                    // toque y mantener eran solo
+                    // gestos; VoiceOver no tenia
+                    // accion por defecto ni la de
+                    // la pagina en el rotor.
+                    .accessibilityAction(.default) {
+                        accionPrincipal(juego)
+                    }
+                    .accessibilityAction(
+                        named: "Página del juego") {
+                        paginaJuegoID = juego.id
+                    }
+                    .modifier(AccionQuitarHuerfano(
+                        esHuerfano: !tienda
+                            .idsHuerfanos.isEmpty
+                            && tienda.idsHuerfanos
+                                .contains(juego.id),
+                        accion: {
+                            confirmarQuitar = juego
+                        })) // r258-07.1
                     .contextMenu {
                         Button("Página del juego") { paginaJuegoID = juego.id }
                         // La acción principal también aquí,
@@ -2609,8 +3034,27 @@ struct BibliotecaView: View {
             .accessibilityValue(valorAccesible(juego))
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(
-                "Toca dos veces para jugar o construir; "
-                + "mantén pulsado para la página del juego")
+                pistaTarjeta(juego)) // r258-07.1
+            // Acciones de verdad (r248-07.2):
+            // toque y mantener eran solo
+            // gestos; VoiceOver no tenia
+            // accion por defecto ni la de
+            // la pagina en el rotor.
+            .accessibilityAction(.default) {
+                accionPrincipal(juego)
+            }
+            .accessibilityAction(
+                named: "Página del juego") {
+                paginaJuegoID = juego.id
+            }
+            .modifier(AccionQuitarHuerfano(
+                esHuerfano: !tienda
+                    .idsHuerfanos.isEmpty
+                    && tienda.idsHuerfanos
+                        .contains(juego.id),
+                accion: {
+                    confirmarQuitar = juego
+                })) // r258-07.1
         .contextMenu {
             Button("Página del juego") { paginaJuegoID = juego.id }
             Button(juego.estaListo ? "Jugar"
@@ -2636,8 +3080,27 @@ struct BibliotecaView: View {
             .accessibilityValue(valorAccesible(juego))
             .accessibilityAddTraits(.isButton)
             .accessibilityHint(
-                "Toca dos veces para jugar o construir; "
-                + "mantén pulsado para la página del juego")
+                pistaTarjeta(juego)) // r258-07.1
+            // Acciones de verdad (r248-07.2):
+            // toque y mantener eran solo
+            // gestos; VoiceOver no tenia
+            // accion por defecto ni la de
+            // la pagina en el rotor.
+            .accessibilityAction(.default) {
+                accionPrincipal(juego)
+            }
+            .accessibilityAction(
+                named: "Página del juego") {
+                paginaJuegoID = juego.id
+            }
+            .modifier(AccionQuitarHuerfano(
+                esHuerfano: !tienda
+                    .idsHuerfanos.isEmpty
+                    && tienda.idsHuerfanos
+                        .contains(juego.id),
+                accion: {
+                    confirmarQuitar = juego
+                })) // r258-07.1
         .contextMenu {
             Button("Página del juego") { paginaJuegoID = juego.id }
             Button(juego.estaListo ? "Jugar"
@@ -2654,6 +3117,29 @@ struct BibliotecaView: View {
     }
 }
 
+/// Acción «Quitar de la biblioteca» del rotor
+/// (r258-07.1): solo en huérfanos, como su
+/// entrada del menú contextual; sin ella
+/// VoiceOver no podía quitarlo desde la
+/// tarjeta/fila/carrusel/carátula (el menú
+/// contextual no es acción del rotor y la
+/// pulsación larga ya abre la página).
+private struct AccionQuitarHuerfano: ViewModifier {
+    let esHuerfano: Bool
+    let accion: () -> Void
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if esHuerfano {
+            content.accessibilityAction(
+                named: "Quitar de la biblioteca") {
+                accion()
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Carátula real leída de la carpeta del jugador; si no trae ninguna,
 /// marcador con el tema y las iniciales, como el hueco del original.
 struct CaratulaJuego: View {
@@ -2666,10 +3152,22 @@ struct CaratulaJuego: View {
     /// de 14 días, nunca arrancado, con perfil y sin construir; la
     /// marca va hasta su primer arranque.
     private var esNuevo: Bool {
-        guard juego.tienePerfil, juego.estado != .construyendo,
-              juego.ultimoJugado == nil else { return false }
-        let edad = Date().timeIntervalSince(juego.fechaAnadido)
-        return edad >= 0 && edad < 14 * 24 * 60 * 60
+        Self.esNuevo(juego)
+    }
+
+    /// La misma marca para VoiceOver
+    /// (r258-07.3): valorAccesible la
+    /// nombra sin duplicar el juicio.
+    static func esNuevo(
+        _ juego: JuegoBiblioteca) -> Bool {
+        guard juego.tienePerfil,
+              juego.estado != .construyendo,
+              juego.ultimoJugado == nil
+        else { return false }
+        let edad = Date()
+            .timeIntervalSince(juego.fechaAnadido)
+        return edad >= 0
+            && edad < 14 * 24 * 60 * 60
     }
 
     var body: some View {
@@ -2728,6 +3226,17 @@ struct CaratulaJuego: View {
                     .padding(6)
             }
         }
+        // Decorativa siempre (r297 (05-1)):
+        // en Biblioteca/Pagina ya se ocultaba
+        // al usarla (r258-07.4), pero en el
+        // menu de sesion y en el panel sin
+        // companion de EnJuego quedaba suelta
+        // y VoiceOver paraba en la imagen,
+        // las iniciales, la marca y «Nuevo»
+        // junto al nombre que ya lo dice.
+        // Oculta aqui, ningun uso la resucita;
+        // «Nuevo» va en el valor de la tarjeta.
+        .accessibilityHidden(true)
     }
 
     private var iniciales: String {
@@ -2882,9 +3391,10 @@ struct AyudaBibliotecaView: View {
                     LabeledContent("Firmware", value: tienda.firmwareImportado ? "Añadido" : "Falta")
                     LabeledContent("Carpeta de juegos",
                                    value: tienda.configuracion.nombreCarpetaJuegos ?? "Sin elegir")
-                    LabeledContent("Juegos encontrados", value: "\(juegosEncontrados(tienda))")
+                    LabeledContent("Juegos encontrados", value: numeroEspanol(juegosEncontrados(tienda))) // r260-07.5
                     Text("Para jugar hará falta el JIT de LiveContainer y la memoria ampliada activada.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        // texto2 (r248-07.4), como SenalEscaneo.
+                        .font(.caption).foregroundStyle(tema.texto2)
                 }
             }.temaFormulario()
             .navigationTitle("Ayuda")
@@ -2902,6 +3412,13 @@ struct AyudaBibliotecaView: View {
 
 struct ImportarView: View {
     @EnvironmentObject var tienda: Tienda
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r254-08.1
+    // Para los captions (r248-08.2): texto2 del
+    // tema, no .secondary (~3,4:1 en claro).
+    private var tema: TemaPeanuts {
+        TemaPeanuts.efectivo(tienda.ajustes)
+    }
     /// Kit del feed en curso en Ajustes (r97): abrir
     /// la configuración inicial cambia la raíz y
     /// destruye Ajustes, y el segundo sí de un kit
@@ -2912,6 +3429,17 @@ struct ImportarView: View {
     @State private var aviso: String?
     @State private var confirmarQuitarKit: String?
     @State private var importandoKit = false
+    /// Foco VoiceOver de Importar
+    /// (r251-08.1/08.2): quitar un kit
+    /// borra su fila y el botón de
+    /// importar se apaga importando
+    /// con el progreso apareciendo
+    /// sin foco; el foco va al botón
+    /// de importar o al progreso,
+    /// solo si seguía en el control
+    /// que desaparece o se apaga.
+    @AccessibilityFocusState
+    private var focoVozImportar: String?
 
     enum Selector: String, Identifiable {
         case carpeta, kit
@@ -2940,19 +3468,37 @@ struct ImportarView: View {
                     .disabled(trabajoKits.instalando != nil
                               || trabajoKits.esperandoSi
                               || importandoKit)
+                    // Motivo en la etiqueta
+                    // (r254-08.5), como «Volver a
+                    // escanear» de abajo: apagado
+                    // solo se oía el título en
+                    // gris y el porqué iba en la
+                    // nota siguiente.
+                    .accessibilityLabel(
+                        trabajoKits.instalando != nil
+                            || trabajoKits.esperandoSi
+                        ? "Abrir la configuración "
+                            + "inicial: espera a que "
+                            + "termine el kit en curso"
+                        : importandoKit
+                        ? "Abrir la configuración "
+                            + "inicial: espera a que "
+                            + "termine la importación"
+                        : "Abrir la configuración "
+                            + "inicial")
                     if trabajoKits.instalando != nil
                         || trabajoKits.esperandoSi {
                         Text("Un kit se está descargando o espera tu sí en Ajustes: termina eso antes de abrir la configuración inicial, o ese sí se perdería.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2)
                     }
                     if importandoKit {
                         Text("Se está importando un kit: espera a que termine antes de abrir la configuración inicial, o su aviso de fin se perdería.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2)
                     }
                     Text("Solo tus propios archivos, volcados de tu consola. La app no contiene ni descarga claves, firmware ni juegos.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2)
                 }
                 Section("Juegos") {
                     Button("Elegir carpeta de juegos") { eligiendo = .carpeta }
@@ -2978,14 +3524,14 @@ struct ImportarView: View {
                                         + "la carpeta")
                     SenalEscaneo()
                     LabeledContent("Juegos encontrados",
-                                   value: "\(juegosEncontrados(tienda))")
+                                   value: numeroEspanol(juegosEncontrados(tienda))) // r260-07.5
                     Text("Se detectan NSP, XCI, NSZ, XCZ y .nup, subcarpetas por ID del juego y carpetas volcadas (romfs/exefs). Al construir, la app reescribe el código del juego y traduce sus shaders a Metal en el propio iPhone.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2)
                 }
                 Section("Kits de construcción (.pnk)") {
                     if tienda.ajustes.kitsImportados.isEmpty {
                         Text("Ningún kit importado todavía.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2)
                     } else {
                         // Quitar de la lista (r93): un kit
                         // importado por error quedaba
@@ -3015,9 +3561,39 @@ struct ImportarView: View {
                                 return seguro.isEmpty
                                     ? "kit" : seguro
                             }()
-                            HStack {
-                                Text(nombreVisibleKit)
-                                Spacer()
+                            // En columna en tamaños
+                            // accesibles (r254-08.1):
+                            // nombre largo y papelera
+                            // (44) en fila aplastaban
+                            // el nombre, como la fila
+                            // del feed antes de
+                            // r248-08.1.
+                            let disposicionKit =
+                                tamanoTexto
+                                    .isAccessibilitySize
+                                ? AnyLayout(VStackLayout(
+                                    alignment: .leading,
+                                    spacing: 8))
+                                : AnyLayout(
+                                    HStackLayout())
+                            disposicionKit {
+                                // Falta el archivo
+                                // (r256-08.2): la fila
+                                // enseñaba el kit como
+                                // importado igual que
+                                // los demás, el conteo
+                                // de Ajustes ya lo
+                                // excluía y el
+                                // constructor no lo
+                                // puede elegir.
+                                Text(nombreVisibleKit
+                                     + (Self.faltaArchivoKit(kit)
+                                        ? " · falta el archivo"
+                                        : ""))
+                                if !tamanoTexto
+                                    .isAccessibilitySize {
+                                    Spacer()
+                                }
                                 Button(role: .destructive) {
                                     confirmarQuitarKit = kit
                                 } label: {
@@ -3066,14 +3642,38 @@ struct ImportarView: View {
                     }
                     Button("Importar kit (.pnk o kit antiguo .zip)") { eligiendo = .kit }
                         .disabled(importandoKit)
+                        .accessibilityLabel(
+                            importandoKit
+                            ? "Importar kit: espera a "
+                                + "que termine la "
+                                + "importación en curso"
+                            : "Importar kit (.pnk o kit "
+                                + "antiguo .zip)") // r254-08.5
+                        .accessibilityFocused(
+                            $focoVozImportar,
+                            equals: "importar-kit")
                     if importandoKit {
-                        HStack(spacing: 8) {
+                        // En columna en tamaños
+                        // accesibles
+                        // (r258-08.4).
+                        let disposicionImportando =
+                            tamanoTexto
+                                .isAccessibilitySize
+                            ? AnyLayout(VStackLayout(
+                                alignment: .leading,
+                                spacing: 8))
+                            : AnyLayout(HStackLayout(
+                                spacing: 8))
+                        disposicionImportando {
                             ProgressView()
                             Text("Importando el kit… "
                                  + "espera a que termine.")
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Importando el kit")
+                        .accessibilityFocused(
+                            $focoVozImportar,
+                            equals: "importando-kit")
                     }
                     // Sin prometer firma (r246-08.2):
                     // un .pnk importado a mano puede
@@ -3082,7 +3682,7 @@ struct ImportarView: View {
                     // antiguo se convierte sin firmar
                     // siempre.
                     Text("Los kits dicen cómo construir y ejecutar cada juego; cada .pnk se comprueba antes de registrarlo y el resumen dice su nivel de confianza. Un kit antiguo .zip se convierte a .pnk sin firmar en el propio iPhone. Nada se descarga sin tu permiso.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2)
                 }
             }.temaFormulario()
             .navigationTitle("Importar")
@@ -3130,11 +3730,25 @@ struct ImportarView: View {
             .onAppear {
                 importandoKit = Self.hayImportacionKitEnCurso
             }
+            .onChange(of: importandoKit) { _, ahora in
+                // Ida y vuelta del foco
+                // (r251-08.2), como el feed
+                // en Ajustes (r240-08.2).
+                if ahora,
+                   focoVozImportar == "importar-kit" {
+                    focoVozImportar = "importando-kit"
+                } else if !ahora,
+                          focoVozImportar
+                              == "importando-kit" {
+                    focoVozImportar = "importar-kit"
+                }
+            }
             .task(id: importandoKit) {
                 guard importandoKit else { return }
                 while Self.hayImportacionKitEnCurso {
                     try? await Task.sleep(
-                        for: .milliseconds(500))
+                        for: .milliseconds(500),
+                        tolerance: .milliseconds(100)) // r266 (01-4)
                     if Task.isCancelled { return }
                 }
                 importandoKit = false
@@ -3181,6 +3795,12 @@ struct ImportarView: View {
                             }
                     }
                     confirmarQuitarKit = nil
+                    // La fila quitada desaparece
+                    // (r251-08.1): el foco va al
+                    // botón de importar, que
+                    // queda siempre en la
+                    // sección.
+                    focoVozImportar = "importar-kit"
                 }
             } message: {
                 // Nombre saneado como en la fila
@@ -3248,6 +3868,45 @@ struct ImportarView: View {
     /// `kits` —el mismo archivo en APFS—.
     /// Una ruta de fuera con el mismo nombre
     /// no es este kit y no se toca.
+    /// ¿El archivo de este registro ya no
+    /// está (r256-08.2)? Como
+    /// existeKitRegistrado de Ajustes: el
+    /// nombre pelado se resuelve contra
+    /// kits/ de hoy y una carpeta o un
+    /// enlace con ese nombre no es el kit.
+    /// Ni uno vacío, de más de 64 MiB o
+    /// sin .pnk (r261-08.1): el
+    /// constructor no lo puede elegir y
+    /// la fila lo enseñaba importado.
+    static func faltaArchivoKit(
+        _ registrada: String) -> Bool {
+        func esArchivo(_ ruta: String) -> Bool {
+            guard !ruta.isEmpty,
+                  ruta.utf8.prefix(1025).count <= 1024,
+                  !ruta.utf8.contains(0)
+            else { return false }
+            let cola = Array(ruta.utf8.suffix(4)).map {
+                (65...90).contains($0) ? $0 + 32 : $0
+            }
+            guard cola == [46, 112, 110, 107]
+            else { return false }
+            var st = stat()
+            return Darwin.lstat(ruta, &st) == 0
+                && st.st_mode & S_IFMT == S_IFREG
+                && st.st_size >= 1
+                && st.st_size <= 64 * 1024 * 1024
+        }
+        if !registrada.contains("/"),
+           let soporte = FileManager.default.urls(
+               for: .applicationSupportDirectory,
+               in: .userDomainMask).first,
+           esArchivo(soporte.path + "/kits/"
+                     + registrada) {
+            return false
+        }
+        return !esArchivo(registrada)
+    }
+
     static func esMismoKitRegistrado(
         _ registrada: String,
         nombreKit: String) -> Bool {
@@ -3374,7 +4033,7 @@ struct ImportarView: View {
         // llenaba el disco con cualquier archivo renombrado
         // a .pnk y bloqueaba la app mientras tanto.
         guard let datosElegidos = url.datosSiNoPasaDe(64 << 20) else {
-            return ("Ese kit pesa más de 64 MiB o no se pudo "
+            return ("Ese kit pesa más de 64 MB o no se pudo "
                 + "leer: no se ha copiado.", false, nil, nil)
         }
         var nombreKit = url.lastPathComponent
@@ -3458,9 +4117,16 @@ struct ImportarView: View {
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                 .volumeAvailableCapacityForImportantUsage,
            libre < Int64(datosKit.count) {
+            // Con cantidades (r255-08.3),
+            // como el feed: sin ellas no se
+            // sabía cuánto liberar.
             return ("No hay espacio libre para copiar el kit "
-                + "«\(nombreVisibleKit)» a la app: libera "
-                + "espacio y vuelve a importarlo.",
+                + "«\(nombreVisibleKit)» a la app: "
+                + textoEspacioInsuficiente(
+                    libre: libre,
+                    necesario: Int64(datosKit.count))
+                + ". Libera espacio y vuelve a "
+                + "importarlo.",
                 false, nil, nil)
         }
         do {
@@ -3558,8 +4224,12 @@ struct ImportarView: View {
            libre < necesarioConvertir {
             return (nil, "No hay espacio libre para "
                 + "desempaquetar y convertir el kit "
-                + "antiguo: libera espacio y vuelve "
-                + "a importarlo.")
+                + "antiguo: "
+                + textoEspacioInsuficiente(
+                    libre: libre,
+                    necesario: necesarioConvertir)
+                + ". Libera espacio y vuelve "
+                + "a importarlo.") // r255-08.3
         }
         let raiz = fm.temporaryDirectory.appendingPathComponent(
             "kit-antiguo-\(UUID().uuidString)", isDirectory: true)
@@ -3751,10 +4421,29 @@ struct ImportarView: View {
                 KitsPnk.enteroJSON(
                     objeto["total_descartados"])
                     .map { Int(clamping: $0) } ?? 0)
-            let nombres = descartados.prefix(8).compactMap {
-                ($0 as? String).map {
-                    textoSeguroAcotado($0, maximo: 128)
+            // Sin truncar antes de filtrar
+            // (r261-08.4): no-texto, blancos
+            // o repetidos entre los ocho
+            // primeros ocupaban su hueco (o
+            // salían como nombre en blanco)
+            // y los descartados de verdad
+            // que venían detrás no se
+            // nombraban en el aviso.
+            var nombres: [String] = []
+            var vistos: Set<String> = []
+            for elemento in descartados.prefix(256) {
+                if nombres.count >= 8 { break }
+                guard let texto = elemento as? String
+                else { continue }
+                let nombre = textoSeguroAcotado(
+                    texto, maximo: 128)
+                if nombre.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .isEmpty
+                    || !vistos.insert(nombre).inserted {
+                    continue
                 }
+                nombres.append(nombre)
             }
             aviso = "Al convertir se dejaron fuera "
                 + textoCantidad(totalDescartados,
@@ -3810,7 +4499,7 @@ struct ImportarView: View {
                 let resultado = KitsPnk.verificar(ruta: ruta)
                 var correcto = false
                 var titleID = ""
-                var faltan: [String] = []
+                var hayFaltan = false
                 var missingVacio = false
                 var nivel = 2
                 if let datos = resultado.json.data(using: .utf8),
@@ -3823,11 +4512,14 @@ struct ImportarView: View {
                         // elementos no texto no es «no falta
                         // nada» aunque no se puedan nombrar.
                         missingVacio = lista.isEmpty
-                        faltan = lista.prefix(64).compactMap {
-                            ($0 as? String).map {
-                                textoSeguroAcotado($0, maximo: 128)
-                            }
-                        }
+                        // Hay faltantes aunque los
+                        // primeros 64 no sean texto
+                        // (r261-08.3): la explicación
+                        // de abajo se decidía con
+                        // esos textos y un missing
+                        // no legible se quedaba sin
+                        // decir qué declara esta app.
+                        hayFaltan = !lista.isEmpty
                     }
                     titleID = diccionario["title_id"] as? String ?? ""
                     nivel = KitsPnk.nivelConfianza(
@@ -3874,7 +4566,7 @@ struct ImportarView: View {
                         resumen += " " + aviso
                     }
                 }
-                if !faltan.isEmpty {
+                if hayFaltan {
                     resumen += " " + explicacionFaltan()
                 }
                 if correcto {
@@ -4015,14 +4707,35 @@ struct ImportarView: View {
            let objeto = try? JSONSerialization
                .jsonObject(with: crudo) as? [String: Any],
            let lista = objeto["features"] as? [Any] {
-            let nombres = lista.prefix(16).compactMap {
-                ($0 as? String).map {
-                    textoSeguroAcotado($0, maximo: 64)
+            // Vacías fuera (r257-08.1): una
+            // característica en blanco salía
+            // «Esta app declara: .» Y sin
+            // truncar antes de filtrar
+            // (r261-08.3): 16 no-texto, en
+            // blanco o repetidas al principio
+            // tapaban las declaradas de
+            // verdad que venían detrás.
+            var nombres: [String] = []
+            var vistos: Set<String> = []
+            for elemento in lista.prefix(256) {
+                if nombres.count >= 16 { break }
+                guard let texto = elemento as? String
+                else { continue }
+                let nombre = textoSeguroAcotado(
+                    texto, maximo: 64)
+                if nombre.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .isEmpty
+                    || !vistos.insert(nombre).inserted {
+                    continue
                 }
+                nombres.append(nombre)
             }
             if !nombres.isEmpty {
                 partes.append("Esta app declara: "
-                    + nombres.joined(separator: ", ") + ".")
+                    // En español (r247-08.1), como
+                    // los faltantes de abajo.
+                    + KitsPnk.textoFaltan(nombres) + ".")
             }
         }
         let nombreGPU = MTLCreateSystemDefaultDevice()?.name
@@ -4034,7 +4747,13 @@ struct ImportarView: View {
            let objeto = try? JSONSerialization
                .jsonObject(with: crudo) as? [String: Any],
            let grupo = objeto["group"] as? String,
-           let driver = objeto["driver"] as? String {
+           let driver = objeto["driver"] as? String,
+           // En blanco no es grupo/driver
+           // (r257-08.1): salía «GPU: Apple ( / )».
+           !grupo.trimmingCharacters(
+               in: .whitespacesAndNewlines).isEmpty,
+           !driver.trimmingCharacters(
+               in: .whitespacesAndNewlines).isEmpty {
             partes.append("GPU: "
                 + textoSeguroAcotado(nombreGPU, maximo: 64)
                 + " (\(textoSeguroAcotado(grupo, maximo: 32))/"
@@ -4109,17 +4828,42 @@ struct ImportarView: View {
                 valor = KitsPnk.enteroJSON(numero)
                     .map { String($0) }
             case let lista as [Any]:
-                let textos = lista.prefix(8).compactMap {
-                    ($0 as? String).map {
-                        textoSeguroAcotado($0, maximo: 64)
+                // Sin truncar antes de filtrar
+                // (r261-08.5): no-texto, blancos
+                // o repetidos entre los ocho
+                // primeros salían como huecos
+                // («a, , a») o tapaban los
+                // valores de verdad de detrás.
+                var textos: [String] = []
+                var vistos: Set<String> = []
+                for elemento in lista.prefix(256) {
+                    if textos.count >= 8 { break }
+                    guard let texto = elemento as? String
+                    else { continue }
+                    let limpio = textoSeguroAcotado(
+                        texto, maximo: 64)
+                    if limpio.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                        .isEmpty
+                        || !vistos.insert(limpio)
+                            .inserted {
+                        continue
                     }
+                    textos.append(limpio)
                 }
                 valor = textos.isEmpty ? nil
                     : textos.joined(separator: ", ")
             default:
                 valor = nil
             }
-            guard let valor, !valor.isEmpty else { continue }
+            // En blanco tampoco es un campo
+            // (r261-08.5): «clave:    » ocupaba
+            // uno de los ocho y tapaba un
+            // campo con valor de verdad.
+            guard let valor,
+                  !valor.trimmingCharacters(
+                      in: .whitespacesAndNewlines)
+                      .isEmpty else { continue }
             var posicion = elegidos.count
             while posicion > 0,
                   antesUTF16(clave,
@@ -4205,7 +4949,7 @@ struct ImportarView: View {
                 return "elemento no legible"
             }
             if lista.count > 64 {
-                faltan.append("y \(lista.count - 64) más")
+                faltan.append("y \(numeroEspanol(lista.count - 64)) más")
             }
         } else if let texto = diccionario["missing"] as? String,
                   case let limpio = textoSeguroAcotado(
@@ -4218,12 +4962,12 @@ struct ImportarView: View {
             // verificarDetallado: el resumen lo
             // decía y correcto ya era false por
             // no venir la lista vacía.
-            faltan = ["respuesta del verificador sin missing"]
+            faltan = ["respuesta del verificador sin la lista de faltantes"]
         }
         return "Nivel: \(tier). "
             + (faltan.isEmpty
                ? "No falta nada."
-               : "Falta: \(faltan.joined(separator: ", ")).")
+               : "Falta: \(KitsPnk.textoFaltan(faltan)).") // r247-08.1
     }
 }
 
@@ -4233,10 +4977,24 @@ struct ImportarView: View {
 /// contadores. No es la biblioteca: aquí están todos los perfiles.
 struct CatalogoView: View {
     @EnvironmentObject var tienda: Tienda
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r254-07.5
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @Environment(\.dismiss) private var cerrar
     @State private var busqueda = ""
     @State private var filtro = "Todos"
+    /// Foco VoiceOver del Catálogo
+    /// (r251-07.3): «Limpiar búsqueda»
+    /// y «Ver todos los juegos» del
+    /// vacío desaparecen al tocarlos
+    /// y el foco caía al principio;
+    /// va al chip del filtro puesto,
+    /// sin abrir el teclado del
+    /// buscador del sistema (el
+    /// residual de r241-07.9 para
+    /// esta pantalla).
+    @AccessibilityFocusState
+    private var focoVozCatalogo: String?
 
     // trim() de Java (r68): un NBSP solo es
     // búsqueda sin resultados allí; el recorte
@@ -4448,7 +5206,7 @@ struct CatalogoView: View {
                     if buscandoAhora, !encontrados.isEmpty {
                         Text("Ningún juego de esta búsqueda "
                              + "pasa este filtro.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r250-07.2
                     } else if buscandoAhora,
                        JuegoCatalogo
                            .consultaEsTitleIDDesconocido(
@@ -4457,15 +5215,15 @@ struct CatalogoView: View {
                         Text("Ningún juego de esta app tiene "
                              + "ese title ID. Puede ser de un "
                              + "juego que aún no tiene perfil.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r250-07.2
                     } else if buscandoAhora {
                         Text("Ningún juego con perfil se llama "
                              + "así. Prueba con su nombre corto "
                              + "o su title ID.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r250-07.2
                     } else {
                         Text("Ningún juego con este filtro.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r250-07.2
                     }
                     // Salida en pantalla (r93): el vacío
                     // no ofrecía limpiar y el «Cancelar»
@@ -4474,11 +5232,15 @@ struct CatalogoView: View {
                     if buscandoAhora {
                         Button("Limpiar búsqueda") {
                             busqueda = ""
+                            focoVozCatalogo =
+                                "filtro-" + filtro
                         }
                     }
                     if filtro != "Todos" {
                         Button("Ver todos los juegos") {
                             filtro = "Todos"
+                            focoVozCatalogo =
+                                "filtro-Todos"
                         }
                     }
                     // Parecidos por errata, apartados como
@@ -4510,12 +5272,19 @@ struct CatalogoView: View {
                 }
             }.temaFormulario()
             .searchable(text: $busqueda, prompt: "Buscar por nombre o ID del juego")
+            // Sin autocorrección ni mayúscula
+            // inicial (r252-07.5), como el
+            // buscador propio de Biblioteca: un
+            // nombre de juego o un title ID no
+            // es una palabra del diccionario.
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
         .onChange(of: busqueda) { _, nuevo in
             if nuevo.utf8.prefix(257).count > 256 {
                 busqueda = textoAcotado(nuevo, maximo: 256)
             }
         }
-            .navigationTitle("Juegos (\(tienda.catalogoCompleto.count))")
+            .navigationTitle("Juegos (\(numeroEspanol(tienda.catalogoCompleto.count)))")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Cerrar") { cerrar() }
@@ -4535,7 +5304,7 @@ struct CatalogoView: View {
         return Button {
             filtro = valor
         } label: {
-            Text("\(texto) (\(conteo))")
+            Text("\(texto) (\(numeroEspanol(conteo)))")
                 .font(.caption.bold())
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -4550,7 +5319,7 @@ struct CatalogoView: View {
                         : Color.secondary.opacity(0.15),
                     in: Capsule())
                 .foregroundStyle(
-                    elegido ? tema.sobrePrimario : Color.primary)
+                    elegido ? tema.sobrePrimario : tema.texto) // r265-07.3
         }
         .frame(minHeight: 44)
         .contentShape(Rectangle())
@@ -4561,6 +5330,9 @@ struct CatalogoView: View {
             elegido
                 ? AccessibilityTraits([.isButton, .isSelected])
                 : .isButton)
+        .accessibilityFocused(
+            $focoVozCatalogo,
+            equals: "filtro-" + valor)
     }
 
     @ViewBuilder
@@ -4595,8 +5367,22 @@ struct CatalogoView: View {
                 Text("\(juego.titleID) · versión con perfil "
                      + (juego.textoVersionesPantalla
                         ?? "sin registrar"))
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack(spacing: 6) {
+                    .font(.caption).foregroundStyle(tema.texto2) // r250-07.2
+                // En columna en tamaños
+                // accesibles (r254-07.5): las
+                // dos cápsulas en fila se
+                // repartían el ancho y cada
+                // una partía su texto en
+                // sílabas; en el resto, la
+                // fila de siempre.
+                let disposicionEtiquetas =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 6))
+                    : AnyLayout(HStackLayout(
+                        spacing: 6))
+                disposicionEtiquetas {
                     // Una etiqueta, como la tarjeta del
                     // original: nuevo manda sobre companion.
                     if juego.esNuevo {

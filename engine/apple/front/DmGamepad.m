@@ -471,6 +471,12 @@ static CMMotionManager *g_motion;
 // g_mu (si el handler ya tenia el mutex, el clear va
 // despues y gana; si no, ve la bandera apagada).
 static _Atomic int g_shake_activo = 1;
+/* r263 (01-2): nivel de inactividad del mando (resign, fondo
+ * o pausa del panel, vía dm_gamepad_inactive/active). El
+ * observer de DidBecomeActive reactivaba el shake sin
+ * mirarlo y, si llegaba tras reaplicar la pausa, el shake
+ * publicaba en plena pausa. */
+static _Atomic int g_pad_inactivo;
 /* r117-15: el low-pass de gravedad y last/peak vivian
  * en el handler sin reset al resignar: tras un rato en
  * fondo con el telefono girado, la primera muestra
@@ -533,6 +539,16 @@ static _Atomic uint64_t g_accel_gen;
 static pthread_mutex_t g_accel_mu = PTHREAD_MUTEX_INITIALIZER;
 static void motion_start(void) {
     if (g_motion && atomic_load(&g_accel_on)) {   // r108-13: otra partida, env reaplicado
+        /* r265 (01-5): la siembra de r263 (01-2) quedaba tras
+         * este retorno: vista nueva con el handler ya en marcha
+         * heredaba shake e intervalo de la partida anterior
+         * (apagado tras resignar o a 1 s tras inactivar) hasta
+         * el proximo cambio de foco. Sembrar aqui tambien. */
+        int activo = UIApplication.sharedApplication.applicationState
+                == UIApplicationStateActive
+            && !atomic_load(&g_pad_inactivo);
+        atomic_store(&g_shake_activo, activo);
+        g_motion.accelerometerUpdateInterval = activo ? 1.0 / 60 : 1.0;
         float thr = (float)shake_thr_env(); atomic_store(&g_shake_thr, thr);   /* r172 (01-2): el umbral guardado se releia para el log */
         LOG("front end: shaking the phone shakes the controller (threshold %.2f G)", (double)thr);
         return;
@@ -541,16 +557,25 @@ static void motion_start(void) {
      * acelerometro, g_motion quedaba creado y las
      * siguientes partidas solo reaplicaban el umbral: el
      * shake moria para siempre sin reintentar el sensor. */
-    if (!g_motion) {
-        atomic_store(&g_shake_activo,
-            UIApplication.sharedApplication.applicationState
-                == UIApplicationStateActive);
-        g_motion = [CMMotionManager new];
-    }
+    if (!g_motion) g_motion = [CMMotionManager new];
+    /* r263 (01-2): el nivel se siembra en cada arranque del
+     * handler, no solo al crear el gestor: tras parar la
+     * partida anterior quedaba el de entonces y una ventana
+     * nacida en fondo/inactiva o con pausa puesta muestreaba
+     * shake hasta el próximo cambio de foco. */
+    int activo = UIApplication.sharedApplication.applicationState
+            == UIApplicationStateActive
+        && !atomic_load(&g_pad_inactivo);
+    atomic_store(&g_shake_activo, activo);
     if (!g_motion.accelerometerAvailable) { LOG("front end: no accelerometer, shaking the phone does nothing"); return; }
     float thr = (float)shake_thr_env(); atomic_store(&g_shake_thr, thr);   /* r172 (01-2) */
     LOG("front end: shaking the phone shakes the controller (threshold %.2f G)", (double)thr);
-    g_motion.accelerometerUpdateInterval = 1.0 / 60;
+    /* r266 (01-2): el arranque fresco ponia 60 Hz aunque la
+     * ventana naciera inactiva o con pausa puesta; el handler
+     * descartaba por g_shake_activo pero el sensor muestreaba
+     * hasta el proximo cambio de foco. Como el retorno
+     * anticipado de r265 (01-5): intervalo segun el nivel. */
+    g_motion.accelerometerUpdateInterval = activo ? 1.0 / 60 : 1.0;
     NSOperationQueue *q = [NSOperationQueue new]; q.maxConcurrentOperationCount = 1;
     __block double gx = 0, gy = 0, gz = 0, last = -1, peak = 0; __block BOOL init = NO;
     __block int seen_gen = atomic_load(&g_shake_gen);   // r117-15
@@ -711,6 +736,12 @@ static void phone_motion_start(UIView *body) {
 #if defined(__IPHONE_27_0)
         if (@available(iOS 27.0, *)) { g_motion.deviceMotionBody = body; atomic_store(&g_motion_body, 1); }
 #endif
+        /* r265 (01-5): idem el intervalo del gyro, que el
+         * inactive dejo a 1 s y solo el active reponia. */
+        if (g_motion) g_motion.deviceMotionUpdateInterval =
+            UIApplication.sharedApplication.applicationState
+                    == UIApplicationStateActive
+                && !atomic_load(&g_pad_inactivo) ? 1.0 / 100 : 1.0;
         return;
     }
     if (!g_motion || !g_motion.deviceMotionAvailable) { LOG("front end: no device motion, the phone's gyro is not used"); return; }
@@ -718,7 +749,12 @@ static void phone_motion_start(UIView *body) {
     uint64_t phone_gen = atomic_fetch_add(&g_phone_gen, 1) + 1;
     atomic_store(&g_phone_motion_on, 1);   // r117-11: antes de arrancar, como g_accel_on (r115-12)
     LOG("front end: the phone's gyro drives the controller's six-axis sensor %s", mode < 0 ? "while no controller supplies fresh motion" : "always (DM_PHONE_MOTION=1)");
-    g_motion.deviceMotionUpdateInterval = 1.0 / 100;
+    /* r266 (01-2): gemelo del acelerometro, arranque fresco
+     * a 100 Hz con la ventana inactiva o en pausa. */
+    g_motion.deviceMotionUpdateInterval =
+        UIApplication.sharedApplication.applicationState
+                == UIApplicationStateActive
+            && !atomic_load(&g_pad_inactivo) ? 1.0 / 100 : 1.0;
 #if defined(__IPHONE_27_0)   // tanda 23: deviceMotionBody es API iOS 27; el SDK 26.5 de CI no la declara
     if (@available(iOS 27.0, *)) { g_motion.deviceMotionBody = body; atomic_store(&g_motion_body, 1); LOG("front end: the phone's motion comes in the pad view's frame (deviceMotionBody)"); }
 #endif
@@ -844,6 +880,7 @@ static __weak DmGamepad *g_kbd_owner;
 static void pads_start(void);   // Physical controllers, below
 static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet prompt, below
 
+static void sensores_y_poll_parar(void);   /* r251 (01-2): definida tras el poll Joy-Con */
 @implementation DmGamepad {
     NSMapTable<UITouch *, NSNumber *> *_owner;     // touch → control (with the key for C_BTN or the stick for C_STICK, << 8)
     UITouch *_stick[2]; CGPoint _stickNow[2];      // the touch holding each stick and where it is now (0 left, 1 right)
@@ -1041,6 +1078,14 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
      * vista recomputara; solo si esta sigue siendo la
      * vista vigente (una nueva ya manda). */
     if (g_view == self) {
+        /* r251 (01-2): los sensores (acelerometro 60 Hz y
+         * device motion 100 Hz) y el poll Joy-Con (120 Hz)
+         * son globales y nadie los paraba al morir la vista:
+         * seguian muestreando en el lanzador tras parar la
+         * partida, hasta resignar o matar la app. Solo si
+         * esta sigue siendo la vista vigente: una partida
+         * nueva ya los rearranco en su init. */
+        sensores_y_poll_parar();
         pthread_mutex_lock(&g_mu);
         g_touch_btn = 0;
         g_touch_lx = g_touch_ly = g_touch_rx = g_touch_ry = 0;
@@ -2197,6 +2242,11 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     } else if (g_kbd_owner == self) {
         g_kbd_owner = nil;
     }
+    /* r302 (01-1): un teclado que llega con una tecla ya
+     * mantenida no genera evento por ella; sin relectura
+     * tras instalar la escucha, el boton no existia hasta
+     * soltarla y repulsar, como tras el menu o el texto. */
+    if (now && kbd_changed) [self kbdReread];
     [self updateControlsVisibility];
 }
 - (void)keyboardTextChanged:(NSNotification *)note {
@@ -2228,7 +2278,11 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 }
 - (void)appDidBecome:(NSNotification *)note {
     (void)note;
-    atomic_store(&g_shake_activo, 1);   // r107-12
+    /* r263 (01-2): sin pisar la inactividad vigente (pausa
+     * del panel reaplicada tras el foco); dm_gamepad_active
+     * ya lo pone al volver de verdad. */
+    if (!atomic_load(&g_pad_inactivo))
+        atomic_store(&g_shake_activo, 1);   // r107-12
 }
 
 // ---- Physical controllers ----
@@ -2426,9 +2480,9 @@ static BOOL pad_lone_joycon(GCController *c) {
     return joy_category_has(cat, @"Joy-Con") ||   /* r154 (01-6) */
            joy_category_has(cat, @"JoyCon");
 }
-static GCControllerLiveInput *pad_live_input(GCController *c) {
-    return pad_lone_joycon(c) ? c.input : nil;
-}
+/* r261 (01-1): pad_live_input estatico sin llamante (los sitios
+ * leen c.input tras pad_lone_joycon): fuera, sin aviso de funcion
+ * no usada ni superficie muerta. */
 static id pad_stick_from(NSDictionary *dpads) {
     // r107-11: sin nombre conocido, nil (centrado), no
     // allValues.firstObject: el orden de NSDictionary no
@@ -2583,11 +2637,19 @@ static void read_pad(GCController *c) {
 // pad_report while the Joy-Con sits still.
 static NSMutableArray<GCController *> *g_joy_polled;
 static NSMutableArray<NSValue *> *g_joy_keys;   /* r151 (01-7): clave de g_joy_last por mando, paralela a g_joy_polled: crearla por mando y tick (120 Hz) era un NSValue por tick aunque nada cambiara */
-// r104 (10-16): último estado crudo (bits y ejes cuantizados a
-// 1/256, como antes), comparado sin formatear cadena por tick.
+// r104 (10-16): último estado crudo (bits y ejes cuantizados,
+// comparado sin formatear cadena por tick. r262 (10-2): a
+// 1/256 un movimiento menor no se republicaba (error de hasta
+// ~128 unidades de stick, mas grueso que el sensor de 12
+// bits); a 1/1024 el error baja a ~32 sin inundar el poll.
 typedef struct { uint64_t m; int32_t x, y; } joy_poll_state;
 static NSMutableDictionary<NSValue *, NSValue *> *g_joy_last;
 static NSTimer *g_joy_timer;
+static _Atomic uint64_t g_joy_gen;   /* r252 (01-1): arranque del poll encolado antes de parar la partida */
+static _Atomic uint64_t g_act_gen;   /* r252 (01-5): declarada aqui, la usa sensores_y_poll_parar; definida su logica abajo */
+static _Atomic int g_act_reset_pendiente;   /* r252 (01-5): idem */
+static _Atomic uint64_t g_parada_gen;   /* r255 (01-1): partida vigente para el bloque reset */
+static _Atomic uint64_t g_reset_para_gen;   /* r255 (01-1): partida que pidio el reset pendiente */
 static NSArray<GCController *> *g_joy_conectados; static unsigned g_joy_tick;   /* r158 (01-5): GCController.controllers (array nuevo) en cada tick a 120 Hz solo para el contains; foto refrescada 1 vez/s y al arrancar el timer, la desconexion por notificacion sigue parando el poll en el acto */
 static void joy_poll_stop(GCController *c) {
     NSUInteger ki = [g_joy_polled indexOfObject:c];   /* r151 (01-7) */
@@ -2595,6 +2657,44 @@ static void joy_poll_stop(GCController *c) {
     [g_joy_polled removeObject:c];
     [g_joy_last removeObjectForKey:[NSValue valueWithPointer:(__bridge const void *)c]];
     if (!g_joy_polled.count) { [g_joy_timer invalidate]; g_joy_timer = nil; }
+}
+/* r251 (01-2): fin de la partida (dealloc de la vista
+ * vigente): parar sensores y poll, que son globales. Las
+ * generaciones suben y los on se reclaman bajo sus mutex,
+ * como en el apagado por modo/error (r231 (01-2)), para que
+ * un handler encolado no resucite ni pare el arranque
+ * siguiente; motion_start/phone_motion_start del init de la
+ * proxima partida los rearrancan. El poll se vacia entero:
+ * pad_listen de un Joy-Con ya en g_joy_polled retorna sin
+ * rearrancar el timer, asi que dejar la lista lo mataba
+ * para la partida siguiente. */
+static void sensores_y_poll_parar(void) {
+    /* r252 (01-5): un bloque active encolado antes del dealloc
+     * corria despues y republicaba mandos/Switch 2 en el
+     * lanzador (g_view ya nulo, pero pads_reread y
+     * dm_switch2_active(1) no lo miran). Subir la generacion
+     * lo caduca; el active de la partida siguiente encola el
+     * suyo con generacion nueva. */
+    atomic_fetch_add(&g_act_gen, 1);
+    atomic_store(&g_pad_inactivo, 0);   /* r263 (01-2): la inactividad era de esta partida */
+    atomic_fetch_add(&g_parada_gen, 1);   /* r255 (01-1): caduca el reset de esta partida */
+    atomic_store(&g_act_reset_pendiente, 0);
+    atomic_fetch_add(&g_joy_gen, 1);   /* r252 (01-1) */
+    pthread_mutex_lock(&g_accel_mu);
+    atomic_fetch_add(&g_accel_gen, 1);
+    if (atomic_exchange(&g_accel_on, 0) && g_motion)
+        [g_motion stopAccelerometerUpdates];
+    pthread_mutex_unlock(&g_accel_mu);
+    pthread_mutex_lock(&g_phone_mu);
+    atomic_fetch_add(&g_phone_gen, 1);
+    if (atomic_exchange(&g_phone_motion_on, 0) && g_motion)
+        [g_motion stopDeviceMotionUpdates];
+    pthread_mutex_unlock(&g_phone_mu);
+    [g_joy_timer invalidate]; g_joy_timer = nil;
+    [g_joy_polled removeAllObjects];
+    [g_joy_keys removeAllObjects];
+    [g_joy_last removeAllObjects];
+    g_joy_conectados = nil;
 }
 static void joy_poll_start(GCController *c) {
     /* r116-16 (sospecha): scheduledTimer se agenda en
@@ -2610,16 +2710,34 @@ static void joy_poll_start(GCController *c) {
          * ocupado y encolar sin cota. Un pendiente por mando (el
          * bloque lo retiene, como antes); mandos distintos no se
          * tapan entre si. */
-        static NSMutableSet<NSValue *> *joy_pending;
+        /* r259 (01-5): la generacion se capturaba tras anotar
+         * el pendiente: un parar (dealloc en main) entre la
+         * anotacion y la captura la dejaba ya subida y el
+         * bloque resucitaba el poll en el lanzador, contra
+         * r252 (01-1). Capturar al entrar. */
+        uint64_t joy_gen = atomic_load(&g_joy_gen);   /* r259 (01-5) */
+        /* r260 (01-3): el pendiente no llevaba generacion: un
+         * arranque de la partida siguiente, antes de que main
+         * drenara el bloque caducado de la anterior, se
+         * descartaba por duplicado y ese bloque moria por
+         * generacion sin rearrancar el poll. Pendiente por
+         * generacion: el de otra generacion encola el suyo. */
+        static NSMutableDictionary<NSValue *, NSNumber *> *joy_pending;
         NSValue *key = [NSValue valueWithPointer:(__bridge const void *)c];
         @synchronized ([DmGamepad class]) {
-            if (!joy_pending) joy_pending = [NSMutableSet set];
-            if ([joy_pending containsObject:key]) return;
-            [joy_pending addObject:key];
+            if (!joy_pending) joy_pending = [NSMutableDictionary dictionary];
+            if (joy_pending[key].unsignedLongLongValue == joy_gen && joy_pending[key]) return;
+            joy_pending[key] = @(joy_gen);
         }
+        /* r252 (01-1): el bloque podia correr tras el dealloc
+         * que paro sensores/poll [r251 (01-2)] y resucitar el
+         * poll de 120 Hz en el lanzador, sin vista que lo pare
+         * ya. Generacion al encolar: si parar la subio, este
+         * arranque era de la partida muerta; el arranque de la
+         * siguiente lo rearranca por padsChanged. */
         dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized ([DmGamepad class]) { [joy_pending removeObject:key]; }
-            joy_poll_start(c);
+            @synchronized ([DmGamepad class]) { if (joy_pending[key].unsignedLongLongValue == joy_gen) [joy_pending removeObjectForKey:key]; }   /* r260 (01-3): no borrar el pendiente de la generacion siguiente */
+            if (joy_gen == atomic_load(&g_joy_gen)) joy_poll_start(c);
         });
         return;
     }
@@ -2628,10 +2746,19 @@ static void joy_poll_start(GCController *c) {
     if (!g_joy_last) g_joy_last = [NSMutableDictionary dictionary];
     if (![g_joy_polled containsObject:c]) { [g_joy_polled addObject:c]; [g_joy_keys addObject:[NSValue valueWithPointer:(__bridge const void *)c]]; }
     if (g_joy_timer) return;
+    /* r266 (01-3): un Joy-Con que entra resignada la app o con
+     * la pausa puesta (padsChanged no mira el foco) rearrancaba
+     * el poll de 120 Hz que dm_gamepad_inactive paro, leyendo
+     * sin que la entrada llegue al juego hasta el proximo
+     * ciclo. Queda anotado en g_joy_polled y dm_gamepad_active
+     * lo rearranca al volver, como tras el inactive. */
+    if (atomic_load(&g_pad_inactivo)
+            || UIApplication.sharedApplication.applicationState
+                != UIApplicationStateActive) return;
     g_joy_tick = 0; g_joy_conectados = nil;   /* r158 (01-5) */
     g_joy_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 120.0
                                                   repeats:YES
-                                                    block:^(NSTimer *timer) {
+                                                    block:^(NSTimer *timer) {   /* r251 (01-5): tolerancia abajo */
         (void)timer;
         /* r150 (01-1): GCController.controllers se pedia por mando y
          * tick (120 Hz): un array nuevo y un escaneo por cada uno.
@@ -2660,8 +2787,8 @@ static void joy_poll_start(GCController *c) {
              * reporta basura) desbordaba lroundf (UB);
              * pad_lone_state solo filtraba NaN/inf. */
             joy_poll_state now = { m,
-                (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, lx)) * 256),
-                (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, ly)) * 256) };
+                (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, lx)) * 1024),
+                (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, ly)) * 1024) };   /* r262 (10-2) */
             NSValue *key = ji < keys_n ? keys[ji] : [NSValue valueWithPointer:(__bridge const void *)joy];   /* r151 (01-7); r165 (01-5) */
             NSValue *prev = g_joy_last[key];
             if (prev) {
@@ -2674,6 +2801,18 @@ static void joy_poll_start(GCController *c) {
             read_pad(joy);
         }
     }];
+    /* r251 (01-5): sin tolerancia el poll despertaba main
+     * 120 veces/s en el instante exacto, sin poder coalescer
+     * con el display link ni con otro trabajo; un decimo del
+     * intervalo (0,83 ms, como el 0,1 s del contador fps de
+     * r240) deja agruparlo y el poll ya cuantiza la entrada
+     * a 8,3 ms. */
+    /* r257 (01-1): scheduledTimer solo va en el modo por
+     * defecto: durante el seguimiento de un scroll/menu el
+     * poll de 120 Hz se paraba entero (el contador fps y
+     * TiempoJugado ya van en common por esto mismo). */
+    [NSRunLoop.mainRunLoop addTimer:g_joy_timer forMode:NSRunLoopCommonModes];
+    g_joy_timer.tolerance = (1.0 / 120.0) / 10.0;
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
 static int s2pad_blocked(void);
@@ -2957,7 +3096,15 @@ static void cp_buttons_waiting(int *a, int *b, int *waiting) {
 }
 /* r159 (01-1): cp_buttons/cp_waiting, sin llamantes tras la pasada unica, fuera. */
 static UILabel *cp_label(const char *text, CGFloat size, UIFontWeight w, CGFloat alpha) {
-    UILabel *l = [UILabel new]; l.text = @(text); l.font = [UIFont systemFontOfSize:size weight:w]; l.textColor = [UIColor colorWithWhite:1 alpha:alpha];
+    UILabel *l = [UILabel new]; l.text = @(text);
+    /* r275 (10-2): la tarjeta era la unica superficie
+     * UIKit con fuente fija; escala con la categoria
+     * del sistema (la ventana fuerza Small para el
+     * menu, como en front_scaled_font de r240), con
+     * tope para que la tarjeta no desborde. */
+    __auto_type tc = [UITraitCollection traitCollectionWithPreferredContentSizeCategory:UIApplication.sharedApplication.preferredContentSizeCategory];
+    l.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont systemFontOfSize:size weight:w] maximumPointSize:size * 1.6 compatibleWithTraitCollection:tc];
+    l.textColor = [UIColor colorWithWhite:1 alpha:alpha];
     l.numberOfLines = 0; l.textAlignment = NSTextAlignmentCenter; return l;
 }
 static UIButton *cp_button(const char *title, SEL action, int primary) {
@@ -3041,6 +3188,11 @@ static int cp_show(void) {   // the card once per prompt; its count and its Done
         if (!g_cp_target) g_cp_target = [DmCtrlPrompt new];
         UIView *scrim = [[UIView alloc] initWithFrame:w.bounds]; scrim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         scrim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+        /* r275 (10-2): la tarjeta bloquea el juego pero
+         * VoiceOver seguia en el mando de debajo y el
+         * foco no entraba; modal y foco a su titulo
+         * al montarla (abajo, ya en ventana). */
+        scrim.accessibilityViewIsModal = YES;
         g_cp_count = cp_label(t[CP_TEXT_COUNT], 20, UIFontWeightSemibold, 0.9);
         g_cp_done_btn = cp_button(t[CP_TEXT_DONE], @selector(done), 1);
         UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[g_cp_done_btn, cp_button(t[CP_TEXT_CANCEL], @selector(cancel), 0)]];
@@ -3061,6 +3213,7 @@ static int cp_show(void) {   // the card once per prompt; its count and its Done
             [card.widthAnchor constraintLessThanOrEqualToAnchor:scrim.widthAnchor constant:-32],
             [card.heightAnchor constraintLessThanOrEqualToAnchor:scrim.heightAnchor constant:-32], wide]];
         [w addSubview:scrim]; g_cp_view = scrim;
+        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, card.arrangedSubviews.firstObject);   /* r275 (10-2) */
     }
     g_cp_count.text = @(t[CP_TEXT_COUNT]);
     g_cp_done_btn.enabled = cp_can_confirm(&g_cp);
@@ -3255,10 +3408,8 @@ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arra
  * re-despacho async a main (en main, como siempre,
  * sin cambio). Getters: lectura en main, sincrona
  * solo si vienen de otro hilo. */
-static void dm_pad_set_en_main(void (^set)(void)) {
-    if (NSThread.isMainThread) set();
-    else dispatch_async(dispatch_get_main_queue(), set);
-}
+/* r261 (01-1): dm_pad_set_en_main estatico sin llamante desde que
+ * los setters van por dm_pad_bool_set_en_main/custom: fuera. */
 /* r163 (01-3): los setters bool (tap/swap/feedback) encolaban un
  * bloque por llamada fuera de main, como escala/opacidad antes de
  * r161 (01-10); ultimo valor gana con un solo bloque pendiente.
@@ -3454,7 +3605,8 @@ void dm_pad_tap_set(bool on) {   /* r163 (01-3) */
  * secuencia por operacion de personalizacion (swap, controles,
  * escala, opacidad, reset): en main se anota la aplicada y un
  * bloque encolado solo aplica si su ultimo valor es posterior. */
-static _Atomic uint64_t g_custom_seq; static uint64_t g_custom_applied;   /* applied: solo main */
+static _Atomic uint64_t g_custom_seq;
+static int g_custom_pending;   /* r268 (01-1): bloques encolados, bajo g_custom_mu */
 /* r231 (01-1): seq, want y want_seq se publicaban como atomicos
  * sueltos: dos llamantes fuera de main sobre el mismo setter se
  * entrelazaban (A seq 1, B seq 2 guarda valor+seq, A guarda
@@ -3463,28 +3615,40 @@ static _Atomic uint64_t g_custom_seq; static uint64_t g_custom_applied;   /* app
  * atomica la tupla (seq, want, want_seq, pending) y la foto que
  * el bloque aplica; apply corre fuera, en main como siempre. */
 static pthread_mutex_t g_custom_mu = PTHREAD_MUTEX_INITIALIZER;
+/* r268 (01-1): la marca global aplicada de r190 descartaba
+ * operaciones independientes anteriores aun encoladas (escala
+ * fuera de main seq 1, opacidad en main seq 2: el bloque de la
+ * escala ya no aplicaba; idem un reset encolado tras un setter
+ * en main). Orden de secuencia real: cada bloque captura su
+ * valor, el despacho va bajo el mutex (orden de cola = orden de
+ * secuencia), en main solo se aplica en el acto sin bloques
+ * pendientes y un valor coalescido posterior se reencola tras
+ * lo ya encolado (un reset intermedio no lo pisa ni lo pierde). */
+static void dm_pad_custom_enqueue(_Atomic int *want, _Atomic int *pending, _Atomic uint64_t *want_seq, uint64_t seq, int v, void (^apply)(int)) {
+    /* g_custom_mu tomado; pending de este setter ya reclamado */
+    g_custom_pending++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pthread_mutex_lock(&g_custom_mu);
+        g_custom_pending--; atomic_store(pending, 0);
+        if (atomic_load(want_seq) != seq) {
+            atomic_store(pending, 1);
+            dm_pad_custom_enqueue(want, pending, want_seq, atomic_load(want_seq), atomic_load(want), apply);
+        }
+        pthread_mutex_unlock(&g_custom_mu);
+        apply(v);
+    });
+}
 static void dm_pad_custom_int_set(_Atomic int *want, _Atomic int *pending, _Atomic uint64_t *want_seq, int v, void (^apply)(int)) {
     pthread_mutex_lock(&g_custom_mu);
     uint64_t seq = atomic_fetch_add(&g_custom_seq, 1) + 1;
     atomic_store(want, v); atomic_store(want_seq, seq);
-    if (NSThread.isMainThread) {
-        g_custom_applied = seq;
+    if (NSThread.isMainThread && !g_custom_pending) {
         pthread_mutex_unlock(&g_custom_mu);
         apply(v); return;
     }
-    int encolar = !atomic_exchange(pending, 1);
+    if (!atomic_exchange(pending, 1))
+        dm_pad_custom_enqueue(want, pending, want_seq, seq, v, apply);
     pthread_mutex_unlock(&g_custom_mu);
-    if (encolar)
-        dispatch_async(dispatch_get_main_queue(), ^{
-            pthread_mutex_lock(&g_custom_mu);
-            atomic_store(pending, 0);
-            uint64_t s = atomic_load(want_seq);
-            int valor = atomic_load(want);
-            int aplicar = s > g_custom_applied;
-            if (aplicar) g_custom_applied = s;
-            pthread_mutex_unlock(&g_custom_mu);
-            if (aplicar) apply(valor);
-        });
 }
 bool dm_pad_custom_offered(void) { return dm_pad_get_bool(^{ return (BOOL)(g_view && [g_view customOffered]); }); }
 bool dm_pad_swap_face(void) { return dm_pad_get_bool(^{ return (BOOL)(g_view && [g_view swapFace]); }); }
@@ -3521,29 +3685,33 @@ void dm_pad_opacity_set(int pct) {
     if (!validOpacity(pct)) { if (NSThread.isMainThread) [g_view setPadOpacity:pct]; return; }
     dm_pad_custom_int_set(&want, &pending, &want_seq, pct, ^(int v) { [g_view setPadOpacity:v]; });
 }
+static void dm_pad_custom_reset_enqueue(_Atomic int *pending, _Atomic uint64_t *want_seq, uint64_t seq) {
+    /* g_custom_mu tomado; pending ya reclamado, como el setter */
+    g_custom_pending++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pthread_mutex_lock(&g_custom_mu);
+        g_custom_pending--; atomic_store(pending, 0);
+        if (atomic_load(want_seq) != seq) {
+            atomic_store(pending, 1);
+            dm_pad_custom_reset_enqueue(pending, want_seq, atomic_load(want_seq));
+        }
+        pthread_mutex_unlock(&g_custom_mu);
+        [g_view resetCustomPrefs];
+    });
+}
 bool dm_pad_custom_changed(void) { return dm_pad_get_bool(^{ return (BOOL)(g_view && [g_view customChanged]); }); }
 void dm_pad_custom_reset(void) {   /* r190 (01-7): en la misma secuencia que los setters, coalescido */
     static _Atomic int pending; static _Atomic uint64_t want_seq;
     pthread_mutex_lock(&g_custom_mu);   /* r231 (01-1): idem setters */
     uint64_t seq = atomic_fetch_add(&g_custom_seq, 1) + 1;
     atomic_store(&want_seq, seq);
-    if (NSThread.isMainThread) {
-        g_custom_applied = seq;
+    if (NSThread.isMainThread && !g_custom_pending) {   /* r268 (01-1): idem setters */
         pthread_mutex_unlock(&g_custom_mu);
         [g_view resetCustomPrefs]; return;
     }
-    int encolar = !atomic_exchange(&pending, 1);
+    if (!atomic_exchange(&pending, 1))
+        dm_pad_custom_reset_enqueue(&pending, &want_seq, seq);   /* r268 (01-1) */
     pthread_mutex_unlock(&g_custom_mu);
-    if (encolar)
-        dispatch_async(dispatch_get_main_queue(), ^{
-            pthread_mutex_lock(&g_custom_mu);
-            atomic_store(&pending, 0);
-            uint64_t s = atomic_load(&want_seq);
-            int aplicar = s > g_custom_applied;
-            if (aplicar) g_custom_applied = s;
-            pthread_mutex_unlock(&g_custom_mu);
-            if (aplicar) [g_view resetCustomPrefs];
-        });
 }
 /* r243 (10-1): cada resign/active encolaba su bloque entero
  * (releer mandos, rearmar motion, reset/soltar) aunque main
@@ -3556,15 +3724,16 @@ void dm_pad_custom_reset(void) {   /* r190 (01-7): en la misma secuencia que los
  * relee/suelta segun el estado al correr) y lo sincrono de
  * inactive (shake/tactil a cero) va en cada llamada, como
  * antes. */
-static _Atomic uint64_t g_act_gen;
-/* r245 (10-3): si el bloque inactive quedaba superado por
+/* r252 (01-5): g_act_gen declarada junto al poll Joy-Con,
+ * para que sensores_y_poll_parar pueda caducar el bloque.
+ * r245 (10-3): si el bloque inactive quedaba superado por
  * el active, su [g_view reset] nunca corria y los duenos
  * tactiles/extTap de antes de resignar seguian vivos al
  * volver (un dedo que se mueve re-pulsaba sin re-tocar);
  * el resto del inactive lo rehace el active al releer.
  * El reset pendiente lo consume el bloque que corra. */
-static _Atomic int g_act_reset_pendiente;
 void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 transport
+    atomic_store(&g_pad_inactivo, 0);   /* r263 (01-2) */
     atomic_store(&g_shake_activo, 1);   // r107-12
     uint64_t gen = atomic_fetch_add(&g_act_gen, 1) + 1;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -3603,6 +3772,7 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
     });
 }
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
+    atomic_store(&g_pad_inactivo, 1);   /* r263 (01-2) */
     atomic_store(&g_act_reset_pendiente, 1);   /* r245 (10-3) */
     uint64_t gen = atomic_fetch_add(&g_act_gen, 1) + 1;   /* r243 (10-1) */
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -3642,8 +3812,15 @@ void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert
      * pendiente corre tras la ultima llamada que lo pidio y suelta
      * lo mismo; el limpiado sincrono de abajo va en cada llamada. */
     static _Atomic int reset_pending;
+    /* r255 (01-1): gemelo del bloque active de r252 (01-5) sin
+     * caducar: encolado antes de parar la partida, corria en la
+     * siguiente y soltaba sus mandos ya en marcha. La peticion
+     * anota la partida vigente y el bloque solo suelta si sigue
+     * siendo esa; una peticion de la partida nueva reanota la
+     * suya y el mismo bloque pendiente la sirve. */
+    atomic_store(&g_reset_para_gen, atomic_load(&g_parada_gen));
     if (!atomic_load(&reset_pending) && !atomic_exchange(&reset_pending, 1))
-        dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&reset_pending, 0); [g_view reset]; pads_release(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&reset_pending, 0); if (atomic_load(&g_reset_para_gen) == atomic_load(&g_parada_gen)) { [g_view reset]; pads_release(); } });
     /* r112-12: como dm_gamepad_inactive, el tactil se
      * suelta ya, no en el reset async. r116-12: sin el
      * transitorio de ext_clear() antes de limpiar. */

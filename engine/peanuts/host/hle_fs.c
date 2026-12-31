@@ -19,6 +19,7 @@ size_t strnlen(const char *, size_t);   /* r201 (04-5) */
 #include "../peanuts/peanuts_nsp.h"   // DM_ROMFS=nsp:<dump>[|<dump>]: the RomFS read straight from the player's dumps (an image whose file entries have IMG_ENT_NSP)
 #include "save_sync.h"
 #include "../../apple/host/programs_tsv.h"   /* DM_PROGRAMS: el RomFS de cada programa de una aplicación multiprograma */
+#include "bounded_row.h"   /* r267 (04-1) */
 
 // Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
 #undef HLE_FORCE
@@ -270,11 +271,32 @@ static void fslog_check(int rc) {
 // DM_FSLOG names files of an image mount (a .nup package, a RomFS image) too: their handles carry (image slot, gen, entry), not an fd, so the path
 // each entry was opened by is kept per image slot while the log is on (it printed "?" for every read of a .nup game: a replay could not tell the files apart)
 static char **g_imgpath[MAX_IMG_SLOTS];
+/* r256 (04-4): la cache de rutas del diagnostico no tenia cuota
+ * agregada: el array de punteros por slot es img->n entradas
+ * (una imagen con millones de entradas = decenas de MiB de
+ * punteros al primer open) y cada ruta abierta un strdup, entre
+ * hasta MAX_IMG_SLOTS slots, retenido hasta desmontar. Es solo
+ * diagnostico: pasado el presupuesto agregado no se cachea mas
+ * y el log imprime "?", como antes de existir la cache. */
+enum { FSLOG_IMG_BYTES_MAX = 16 << 20 };
+static size_t g_imgpath_bytes, g_imgpath_slot_bytes[MAX_IMG_SLOTS];
 static void fslog_img_open(int si, int64_t k, const char *path) {
     if (!g_fslog || si < 0 || si >= MAX_IMG_SLOTS || k < 0 || !g_imgs[si].img || (uint64_t)k >= g_imgs[si].img->n) return;
     pthread_mutex_lock(&g_fslog_lock);
-    if (!g_imgpath[si]) g_imgpath[si] = calloc(g_imgs[si].img->n, sizeof(char *));
-    if (g_imgpath[si] && !g_imgpath[si][k]) g_imgpath[si][k] = strdup(path);
+    if (!g_imgpath[si]) {
+        size_t arr = (size_t)g_imgs[si].img->n * sizeof(char *);
+        if (g_imgs[si].img->n <= FSLOG_IMG_BYTES_MAX / sizeof(char *) && arr <= FSLOG_IMG_BYTES_MAX - g_imgpath_bytes) {
+            g_imgpath[si] = calloc(g_imgs[si].img->n, sizeof(char *));
+            if (g_imgpath[si]) { g_imgpath_bytes += arr; g_imgpath_slot_bytes[si] += arr; }
+        }
+    }
+    if (g_imgpath[si] && !g_imgpath[si][k]) {
+        size_t len = strlen(path) + 1;
+        if (len <= FSLOG_IMG_BYTES_MAX - g_imgpath_bytes) {
+            g_imgpath[si][k] = strdup(path);
+            if (g_imgpath[si][k]) { g_imgpath_bytes += len; g_imgpath_slot_bytes[si] += len; }
+        }
+    }
     pthread_mutex_unlock(&g_fslog_lock);
 }
 /* r150 (04-7): la ruta se imprimia cruda en el TSV: un tab/CR/LF
@@ -294,6 +316,7 @@ static char **fslog_img_detach(int si) {
     pthread_mutex_lock(&g_fslog_lock);
     char **p = g_imgpath[si];
     g_imgpath[si] = NULL;
+    g_imgpath_bytes -= g_imgpath_slot_bytes[si]; g_imgpath_slot_bytes[si] = 0;   /* r256 (04-4) */
     pthread_mutex_unlock(&g_fslog_lock);
     return p;
 }
@@ -382,7 +405,7 @@ static uint64_t img_open_hash(uint64_t h) {   // splitmix64
     h = (h ^ (h >> 27)) * 0x94d049bb133111ebull; return h ^ (h >> 31);
 }
 static int img_open_grow(void) {   // caller holds g_img_open_mu
-    size_t ncap = g_img_open_cap ? g_img_open_cap * 2 : 64;
+    size_t ncap = !g_img_open_cap ? 64 : (g_img_open_n + 1) * 20 < g_img_open_cap * 7 ? g_img_open_cap : g_img_open_cap * 2;   /* r266 (04-1): tumbas sin vivos no duplican la capacidad */
     void *nd = calloc(ncap, sizeof *g_img_open);
     if (!nd) return 0;
     __typeof__(g_img_open) old = g_img_open; size_t ocap = g_img_open_cap;
@@ -804,7 +827,7 @@ static int guest_name(const char *parent, const char *physical, char *out, size_
 // Engage's voice bank directories have 38,000 entries, and walking the whole RomFS at boot (9,680 directories) took about 17 s of black screen on the Mac and longer on the phone;
 // in play every audio file Wwise opened also took tens of milliseconds, all while holding the global path lock. Callers all hold PATH_LOCK (like host_path_ex), so the index takes no lock of its own.
 typedef struct { const char *guest, *phys; } name_ent;
-typedef struct dir_index { struct dir_index *next; uint64_t hash; char *path; size_t n; name_ent *e; char *pool; ino_t ino; time_t mt_sec; long mt_nsec; off_t dsize; } dir_index;   /* r147 (04-2): stamp para directorios escribibles */
+typedef struct dir_index { struct dir_index *next; uint64_t hash; char *path; size_t n, bytes; name_ent *e; char *pool; ino_t ino; time_t mt_sec; long mt_nsec; off_t dsize; } dir_index;   /* r147 (04-2): stamp para directorios escribibles; r248 (04-1): bytes = pool + entradas, para la cota agregada */
 #define DIR_INDEX_SLOTS 8192
 static dir_index *g_dir_index[DIR_INDEX_SLOTS];
 /* r149 (04-8): FNV determinista de la ruta: rutas artesanales
@@ -815,8 +838,15 @@ static dir_index *g_dir_index[DIR_INDEX_SLOTS];
  * de insertar (un guest que alterne mas directorios que el tope
  * reconstruye: parcial declarado; Engage indexa 9.680 directorios,
  * el tope queda muy por encima). Callers hold PATH_LOCK. */
-static uint64_t g_dir_seed; static size_t g_dir_n, g_dir_entries;
-enum { DIR_INDEX_MAX = 32768, DIR_INDEX_ENTRIES_MAX = 4194304 };
+static uint64_t g_dir_seed; static size_t g_dir_n, g_dir_entries, g_dir_bytes;   /* r248 (04-1) */
+/* r248 (04-1): las cotas contaban directorios y entradas, no
+ * bytes: 4,19 M entradas con nombres largos (guest+fisico de
+ * hasta 0x301 cada uno) retenian varios GB de pool sin tocar
+ * ninguna cota. Cota agregada de bytes (pool + array de
+ * entradas) con la misma limpieza entera; un solo directorio
+ * siempre cabe (su pool ya se corta a 256 MiB al construir y
+ * sus entradas a 4,19 M). */
+enum { DIR_INDEX_MAX = 32768, DIR_INDEX_ENTRIES_MAX = 4194304, DIR_INDEX_BYTES_MAX = 512 << 20 };
 static uint64_t fnv1a(const char *s) {
     if (!g_dir_seed) arc4random_buf(&g_dir_seed, sizeof g_dir_seed);
     uint64_t h = 1469598103934665603ull ^ g_dir_seed; while (*s) { h ^= (uint8_t)*s++; h *= 1099511628211ull; }
@@ -828,7 +858,7 @@ static void dir_index_clear(void) {   // PATH_LOCK held; ningun indice en uso fu
         dir_index *x = g_dir_index[i]; g_dir_index[i] = NULL;
         while (x) { dir_index *nx = x->next; free(x->path); free(x->e); free(x->pool); free(x); x = nx; }
     }
-    g_dir_n = 0; g_dir_entries = 0;
+    g_dir_n = 0; g_dir_entries = 0; g_dir_bytes = 0;   /* r248 (04-1) */
 }
 static int name_ent_cmp(const void *a, const void *b) { return strcmp(((const name_ent *)a)->guest, ((const name_ent *)b)->guest); }
 // Returns NULL when it cannot be built (the directory cannot be opened, reading an entry's xattr fails); the caller then takes the original path
@@ -852,7 +882,7 @@ static const dir_index *dir_index_get(const char *dir) {
         dir_index *x = *pp;
         if (x->hash != h || strcmp(x->path, dir)) continue;
         if (x->ino == dst.st_ino && x->mt_sec == mt_sec && x->mt_nsec == mt_nsec && x->dsize == dst.st_size) return x;
-        *pp = x->next; g_dir_n--; g_dir_entries -= x->n; free(x->path); free(x->e); free(x->pool); free(x);
+        *pp = x->next; g_dir_n--; g_dir_entries -= x->n; g_dir_bytes -= x->bytes; free(x->path); free(x->e); free(x->pool); free(x);   /* r248 (04-1) */
         break;
     }
     DIR *d = opendir(dir); if (!d) return NULL;
@@ -884,6 +914,12 @@ static const dir_index *dir_index_get(const char *dir) {
     }
     closedir(d);
     if (!ok) { free(off); free(pool); return NULL; }
+    /* r250 (04-2): bytes contaba plen, pero el pool retenido es
+     * pcap (el doble por duplicacion, hasta 512 MiB en un solo
+     * directorio): la cota agregada de r248 retenia en real
+     * hasta ~el doble de lo contado. Encoger el pool a plen
+     * antes de fijar los punteros de las entradas. */
+    if (plen && plen < pcap) { char *np = realloc(pool, plen); if (np) { pool = np; pcap = plen; } }
     dir_index *x = calloc(1, sizeof *x); if (!x || !(x->path = strdup(dir)) || !(x->e = malloc((n ? n : 1) * sizeof *x->e))) { if (x) { free(x->path); free(x->e); free(x); } free(off); free(pool); return NULL; }   /* r146 (04-3) */
     for (size_t i = 0; i < n; i++) { x->e[i].guest = pool + off[i][0]; x->e[i].phys = pool + off[i][1]; }
     free(off); qsort(x->e, n, sizeof *x->e, name_ent_cmp);
@@ -892,13 +928,23 @@ static const dir_index *dir_index_get(const char *dir) {
      * el bsearch en un duplicado arbitrario, no el primero del
      * escaneo original. Con duplicados no hay indice. */
     for (size_t i = 1; i < n; i++) if (!strcmp(x->e[i - 1].guest, x->e[i].guest)) { free(x->path); free(x->e); free(x); free(pool); return NULL; }
-    x->hash = h; x->n = n; x->pool = pool; x->ino = dst.st_ino; x->mt_sec = mt_sec; x->mt_nsec = mt_nsec; x->dsize = dst.st_size;
-    if (g_dir_n >= DIR_INDEX_MAX || g_dir_entries + n > DIR_INDEX_ENTRIES_MAX) {
+    x->hash = h; x->n = n; x->bytes = pcap + n * sizeof *x->e + strlen(dir) + 1 + sizeof *x;   /* r250 (04-2): capacidad retenida, ruta y struct, no solo plen */ x->pool = pool; x->ino = dst.st_ino; x->mt_sec = mt_sec; x->mt_nsec = mt_nsec; x->dsize = dst.st_size;   /* r248 (04-1) */
+    /* r256 (04-5): un solo directorio puede pasar la cuota
+     * entera (pool sin encoger de 512 MiB si el realloc de r250
+     * falla, o plen ~256 MiB + 4M entradas): se limpiaba toda la
+     * cache y se insertaba igual, retenido por encima del tope
+     * agregado. Si solo ya pasa, no hay indice y las busquedas
+     * escanean, como un directorio sobre el tope de entradas. */
+    if (x->bytes > DIR_INDEX_BYTES_MAX) {
+        static _Atomic int said_big; if (!atomic_exchange(&said_big, 1)) LOG("[RED] directory name index: one directory over the %d MiB cap is not indexed; lookups scan it", DIR_INDEX_BYTES_MAX >> 20);
+        free(x->path); free(x->e); free(x); free(pool); return NULL;
+    }
+    if (g_dir_n >= DIR_INDEX_MAX || g_dir_entries + n > DIR_INDEX_ENTRIES_MAX || g_dir_bytes + x->bytes > DIR_INDEX_BYTES_MAX) {   /* r248 (04-1) */
         static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[RED] directory name index: cap reached (%zu directories); cache cleared", g_dir_n);
         dir_index_clear();
         slot = &g_dir_index[h % DIR_INDEX_SLOTS];   /* la limpieza vacio la cadena */
     }
-    x->next = *slot; *slot = x; g_dir_n++; g_dir_entries += n;
+    x->next = *slot; *slot = x; g_dir_n++; g_dir_entries += n; g_dir_bytes += x->bytes;   /* r248 (04-1) */
     return x;
 }
 static int path_component(char *parent, size_t n, const char *name, int create, int ro) {
@@ -1432,11 +1478,16 @@ static int cache_exists(int index, int64_t *size, int64_t *journal) {
      * no negativos exactos o legado sin marcador (2), sin entregar
      * valores. */
     char ln[64]; long long s = 0, j = 0; int ok = 0;
-    if (fgets(ln, sizeof ln, f)) {
-        char *e1, *e2; errno = 0;
+    int row_bad = 0;   /* r267 (04-1): un NUL tras los numeros escondia la basura de su fila y el marcador se fiaba igual */
+    if (pn_bounded_row(f, ln, sizeof ln, NULL, &row_bad) == 1 && !row_bad) {
+        /* r299 (04-1): con ERANGE en el primer numero e2
+         * quedaba sin inicializar y la guarda lo comparaba
+         * antes de mirar errno: lectura indeterminada ante
+         * un marcador artesanal enorme. */
+        char *e1, *e2 = ln; errno = 0;
         s = strtoll(ln, &e1, 10);
         j = e1 > ln && !errno ? strtoll(e1, &e2, 10) : 0;
-        if (e1 > ln && e2 > e1 && !errno && s >= 0 && j >= 0) {
+        if (e1 > ln && !errno && e2 > e1 && s >= 0 && j >= 0) {
             while (*e2 == ' ' || *e2 == '\t' || *e2 == '\r' || *e2 == '\n') e2++;
             ok = !*e2 && fgetc(f) == EOF && !ferror(f);
         }
@@ -1799,6 +1850,27 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKPKci", "fsp-srv; commit a validated mount list sha
         }
         if (target < 0) target = i;
     }
+    /* r260 (05-1): el Commit de un nombre llama al hook de
+     * mods antes de comprometer (dm_mod_save_commit_extra:
+     * el records de cups extra entra en la partida), pero
+     * el de lista no: un juego que compromete por lista
+     * guardaba su partida con el records anterior y los
+     * de esta sesion se perdian en silencio con RES_OK.
+     * Mismo hook, una vez por nombre transaccional de la
+     * lista ya validada (sin repetir un nombre duplicado),
+     * antes del commit como en el de un nombre. */
+    if (target >= 0) {
+        for (int k = 0; k < count; k++) {
+            int dup = 0;
+            for (int j = 0; j < k; j++) if (!strcmp(names[j], names[k])) dup = 1;
+            if (dup) continue;
+            int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, names[k])) i++;
+            /* Tambien un nombre sin transaccion de la lista: la
+             * transaccion compartida compromete su partida igual
+             * (p. ej. UserSave) y el hook juzga por nombre. */
+            if (i < g_nmnt) dm_mod_save_commit_extra(names[k], g_mnt[i].dir);
+        }
+    }
     r = target < 0 ? RES_OK : commit_mount_locked(target, &notify_error);
 out:
     pthread_mutex_unlock(&g_lock);
@@ -1967,7 +2039,12 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (!mode || (mode & ~(MODE_READ | MODE_WRITE | MODE_APPEND))) FS_LOG("[RED] fs OpenFile mode %#x: bits outside read/write/append (or none) are dropped, GetFileOpenMode answers the kept mode", (unsigned)mode);   /* r206 (04-8): modo 0/desconocido abria READ mudo */
     if (!path || fs_put_u64(out, 0) != RES_OK) return RES_FAIL;   /* r130 (04-2): out probado antes de abrir nada */
     int mi, si = -1; uint16_t gen = 0; int64_t k; uint64_t fst0 = now_ns();
-    { int lf = labels_open(path, mode); if (lf >= 0) { g_fmode[lf] = fs_mode_stored(mode); if (fs_put_u64(out, fh_out_fd(lf)) != RES_OK) { g_fmode[lf] = 0; close(lf); return RES_FAIL; } return RES_OK; } }   /* r220 (04-5) */
+    { int lf = labels_open(path, mode); if (lf >= 0) { g_fmode[lf] = fs_mode_stored(mode); if (fs_put_u64(out, fh_out_fd(lf)) != RES_OK) { g_fmode[lf] = 0; close(lf); return RES_FAIL; }
+        /* r260 (04-3): esta apertura salia antes del registro
+         * fslog del fd: si el fd reusaba uno anterior, ReadFile
+         * nombraba en el log la ruta vieja de otro archivo. */
+        fslog_init(); if (g_fslog && lf < 4096) { pthread_mutex_lock(&g_fslog_lock); free(g_fdpath[lf]); g_fdpath[lf] = strdup(path); pthread_mutex_unlock(&g_fslog_lock); }
+        return RES_OK; } }   /* r220 (04-5) */
     if (img_path_ref(path, &mi, &k, &si, &gen)) {
         if (k < 0) return err_res("open", path);
         romfs_img *m = g_imgs[si].img;
@@ -2026,7 +2103,11 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
      * en los dos, como pread. Y un offset+sz que desborda int64
      * se acota antes del bucle (base+off+got era UB). */
     if (off < 0) { if (fs_put_size(out, 0) != RES_OK) FS_LOG("[RED] fs ReadFile: the zero bytes-read out is not writable: the guest keeps its previous count"); return RES_FAIL; }   /* r130 (04-3); r162 (04-4): out de fallo mudo (este y los tres siguientes) */
-    if (!IMG_H(h) && sz && off > INT64_MAX - (int64_t)(sz - 1)) sz = (size_t)(INT64_MAX - off);
+    /* r253 (04-5): con sz > INT64_MAX el cast (int64_t)(sz-1)
+     * salia negativo y INT64_MAX menos ese negativo desbordaba
+     * con signo (UB) en la propia guarda. Comparacion en
+     * uint64, mismo umbral y mismo recorte que antes. */
+    if (!IMG_H(h) && sz && (uint64_t)(sz - 1) > (uint64_t)(INT64_MAX - off)) sz = (size_t)(INT64_MAX - off);
     if (!h) { if (fs_put_size(out, 0) != RES_OK) FS_LOG("[RED] fs ReadFile: the zero bytes-read out is not writable: the guest keeps its previous count"); return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
     if (!IMG_H(h) && !fs_fd_ok(h)) { if (fs_put_size(out, 0) != RES_OK) FS_LOG("[RED] fs ReadFile: the zero bytes-read out is not writable: the guest keeps its previous count"); return RES_FAIL; }   // a forged/stale handle names no file the game opened
     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
@@ -2125,7 +2206,8 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
     /* r111: offset negativo (no append) u offset+sz desbordando
      * int64: pwrite fallaba o el off+put del bucle era UB tras una
      * escritura parcial enorme. Se rechaza antes de escribir. */
-    if (!append && (off < 0 || (sz && off > INT64_MAX - (int64_t)(sz - 1)))) return RES_FAIL;
+    /* r253 (04-5): idem ReadFile, la guarda en uint64. */
+    if (!append && (off < 0 || (sz && (uint64_t)(sz - 1) > (uint64_t)(INT64_MAX - off)))) return RES_FAIL;
     if (txn >= 0) dm_thread_save_request();   // save fd only, before txn_guard lock (#299)
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
     if (txn >= 0) { txn_guard = &g_txn_lock[txn]; pthread_rwlock_rdlock(txn_guard); }
@@ -2184,9 +2266,25 @@ HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)
     if (txn >= 0) save_poison_txn(txn, errno);
     return err_res("ftruncate", "fd");
 }
-HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request();
+HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv -> fsync(2) on a writable file", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request();
     uint64_t fh = FH_IN(h); if (!IMG_H(fh) && !fs_fd_ok(fh)) return RES_FAIL;
-    if (!IMG_H(fh) && atomic_load(&g_ftxn[(int)fh])) dm_thread_save_request();   // save fd only (#299)
+    if (IMG_H(fh)) return RES_OK;   // an image entry holds no writable descriptor
+    uint16_t token = atomic_load(&g_ftxn[(int)fh]); int txn = token ? token - 1 : -1;
+    if (txn >= 0) dm_thread_save_request();   // save fd only (#299)
+    /* r270 (04-5): sin el guard de transaccion de WriteFile/
+     * SetFileSize, un Commit concurrente podia intercambiar work/
+     * committed entre el fsync y el envenenado, y el fallo caia
+     * sobre la transaccion nueva ya aprobada. */
+    pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
+    if (txn >= 0) { txn_guard = &g_txn_lock[txn]; pthread_rwlock_rdlock(txn_guard); }
+    /* r269 (04-1): era un no-op con RES_OK: un error de writeback
+     * diferido (disco lleno al vaciar la page cache) no salia en
+     * ningun sitio y en un mount sin transaccion (sd) no habia
+     * Commit que lo descubriera despues. fsync de verdad en un
+     * fd escribible; el fallo envenena la transaccion como un
+     * pwrite fallido y se devuelve al guest. */
+    if (!(g_fmode[(int)fh] & (MODE_WRITE | MODE_APPEND))) return RES_OK;
+    while (fsync((int)fh)) { if (errno == EINTR) continue; if (txn >= 0) save_poison_txn(txn, errno); return err_res("fsync", "fd"); }
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
@@ -2553,7 +2651,7 @@ static uint64_t dir_register(dirh_t *h) {   // caller holds PATH_LOCK; 0 = sin r
      * se repite (0/1 reservados: hueco/tumba). */
     uint64_t hh = ++g_dir_seq; if (hh <= 1) hh = g_dir_seq = 2;
     if ((g_ndirs + g_tombdirs + 1) * 10 >= g_capdirs * 7) {
-        size_t ncap = g_capdirs ? g_capdirs * 2 : 64;
+        size_t ncap = !g_capdirs ? 64 : (g_ndirs + 1) * 20 < g_capdirs * 7 ? g_capdirs : g_capdirs * 2;   /* r266 (04-1): idem aperturas de imagen */
         void *nd = calloc(ncap, sizeof *g_dirs);
         if (!nd) return 0;
         __typeof__(g_dirs) old = g_dirs; size_t ocap = g_capdirs;

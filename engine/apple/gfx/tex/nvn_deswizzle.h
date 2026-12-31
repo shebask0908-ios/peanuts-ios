@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../nvn/nvn_tex.h"
+#ifdef __cplusplus
+extern "C" {   /* r270 (02-3): verificacion de r269 (02-2), ausente en el arbol vivo; definiciones C, un includer C++ manglaba cada simbolo */
+#endif
 
 // Decode level number level, layer number layer (layer of an array / cube; 0 for non-layered textures) from the whole-texture storage src_storage into linear dst_linear.
 // dst is laid out by block rows: dst_pitch bytes per row (≥ width in blocks of this level × bytes per block); for compressed formats one row = one row of blocks.
@@ -49,3 +52,6 @@ int nvn_deswizzle_geom_gobs_layout(const nvn_texdesc *d, const nvn_texlayout *la
 // Each span preserves 2-, 4-, 8-, and 16-byte element alignment whenever row_bytes is a multiple of the element size. Stops early and returns 1 when fn returns non-zero; returns 0 if all spans return 0, or -1 on unsupported geometry.
 int nvn_deswizzle_visit(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage,
                         int (*fn)(const uint8_t *p, size_t n, void *ctx), void *ctx);
+#ifdef __cplusplus
+}   /* r270 (02-3) */
+#endif

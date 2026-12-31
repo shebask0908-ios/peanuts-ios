@@ -351,12 +351,19 @@ static void cups_save_commit_extra(const char *name, const char *work_dir) {
         }
     }
     if (changed) {
-        char path[1100], tmp[1110]; snprintf(path, sizeof path, "%s/%s", work_dir, REC_FILE); snprintf(tmp, sizeof tmp, "%s.tmp", path);
-        FILE *f = fopen(tmp, "wb"); uint32_t n = (uint32_t)g_nsaved; int ok = f && fwrite(REC_MAGIC, 1, 8, f) == 8 && fwrite(&n, 4, 1, f) == 1;
+        char path[1100], tmp[1110]; snprintf(path, sizeof path, "%s/%s", work_dir, REC_FILE); snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", path);
+        /* r282 (05-1): the predictable .tmp was fopen("wb"): a
+         * planted link there truncated its target and the rename
+         * then put the link itself where the records go. A
+         * mkstemp sibling, as the Mii database write. */
+        int fd = mkstemp(tmp);
+        FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+        if (!f && fd >= 0) close(fd);
+        uint32_t n = (uint32_t)g_nsaved; int ok = f && fwrite(REC_MAGIC, 1, 8, f) == 8 && fwrite(&n, 4, 1, f) == 1;
         for (int i = 0; ok && i < g_nsaved; i++)
             ok = fwrite(&g_saved[i], offsetof(rec_saved_t, data), 1, f) == 1 && fwrite(g_saved[i].data, g_saved[i].stride, 1, f) == 1 && fwrite(g_saved[i].tag, (g_saved[i].stride + 7) / 8, 1, f) == 1;
         if (f && fclose(f)) ok = 0;
-        if (!ok || rename(tmp, path)) { LOG("[RED] mk8 cups: could not write %s (%s): the extra tracks' records of this run are not saved", path, strerror(errno)); remove(tmp); }
+        if (!ok || rename(tmp, path)) { LOG("[RED] mk8 cups: could not write %s (%s): the extra tracks' records of this run are not saved", path, strerror(errno)); if (fd >= 0) remove(tmp); }
     }
     pthread_mutex_unlock(&g_rec_lock);
 }

@@ -243,7 +243,18 @@ void dm_oodle_job_maybe(void) {
      * como de un job entero que no era el del archivo. */
     if (fgetc(in) != EOF || ferror(in)) { fclose(in); fclose(out); remove(tmpp); die("DM_OODLE_JOB: trailing bytes after the %u records", n); }
     fclose(in);
+    /* r261 (04-5): sin fsync del archivo ni de la carpeta, un
+     * corte dejaba el .out vacio/truncado/ausente con salida 0,
+     * como r246 cerro en el publicador SPIR-V. */
+    if (fflush(out) != 0 || fsync(fileno(out)) != 0) { fclose(out); remove(tmpp); die("DM_OODLE_JOB: cannot finish the output file"); }
     if (fclose(out) != 0 || rename(tmpp, outp)) { remove(tmpp); die("DM_OODLE_JOB: cannot finish the output file"); }   // r88: a full disk on flush read as success; r126 (04-10): rename al final
+    { char dir[1024]; const char *slash = strrchr(outp, '/');
+      if (slash && (size_t)(slash - outp) < sizeof dir) { memcpy(dir, outp, slash == outp ? 1 : (size_t)(slash - outp)); dir[slash == outp ? 1 : (size_t)(slash - outp)] = 0; }
+      else snprintf(dir, sizeof dir, ".");
+      int dfd = open(dir, O_RDONLY | O_CLOEXEC);
+      int durable = dfd >= 0 && fsync(dfd) == 0;
+      if (dfd >= 0) close(dfd);
+      if (!durable) die("DM_OODLE_JOB: cannot fsync the output folder"); }   /* r261 (04-5): ya publicado, no se borra; la salida no es 0 */
     free(scratch);
     LOG("DM_OODLE_JOB: %u records decoded with the game's %s (%u failed, %.1f MB out)", n - bad, g_dec.name, bad, raw_total / 1048576.0);   /* r146 (04-9): sin eco de ruta */
     fflush(stderr); _exit(bad ? 1 : 0);

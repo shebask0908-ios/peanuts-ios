@@ -713,7 +713,14 @@ static void au_request_start(aout *a);
 // Quiesce the callback and start the silent sink immediately, then stop the unit on a GCD worker.
 static void au_stop_device(void *p) {
     aout *a = p;
-    AudioOutputUnitStop(a->au);
+    /* r261 (04-3): el status se tragaba y la salida pasaba a IDLE
+     * (o se liberaba/reemplazaba la unidad) como si hubiera
+     * parado. Reintentar una vez y decirlo en rojo si ni asi; el
+     * callback ya esta aquietado (hold_device), asi que seguir
+     * como hasta ahora no toca la cola PCM. */
+    OSStatus stop_st = AudioOutputUnitStop(a->au);
+    if (stop_st) stop_st = AudioOutputUnitStop(a->au);
+    if (stop_st) LOG("[RED] audio #%d: the AudioUnit did not stop (status %d): it stays quiesced on the silent sink", a->id, (int)stop_st);
     pthread_mutex_lock(&g_aos_lock);
     if (a->closed) {   // unregistered by Close, which no other path reaches: free outside the lock
         pthread_mutex_unlock(&g_aos_lock);
@@ -845,20 +852,46 @@ static void au_watchdog_output(aout *a, uint64_t t, uint64_t gap) {
 }
 static void *au_watchdog(void *p) {
     (void)p; uint64_t last = now_ns();
+    /* r276 (04-1): el watchdog despertaba 20 veces/s para
+     * siempre desde la primera salida, tambien sin ninguna
+     * salida que vigilar (cerrada, en pausa o en el
+     * lanzador tras la partida). Sin nada activo duerme
+     * 500 ms, acotado por el proximo reintento de una
+     * salida en el sumidero; con una salida sonando o
+     * esperando callback sigue a WD_TICK_MS, que es lo que
+     * la deteccion de atasco de 200 ms necesita. El hueco
+     * largo ya se trata como suspension (gap arriba). */
+    uint64_t dormir_ms = WD_TICK_MS;
     for (;;) {
-        usleep(WD_TICK_MS * 1000);
+        usleep((useconds_t)dormir_ms * 1000);
         pthread_mutex_lock(&g_aos_lock);
         uint64_t t = now_ns(), gap = t - last; last = t;
+        int activo = 0; dormir_ms = 500;
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i]; if (!a || !a->au) continue;
             au_watchdog_output(a, t, gap);
+            if (g_paused) continue;
+            if (a->start_phase == AU_WAIT_CALLBACK || a->backend == BK_AU
+                    || (a->backend == BK_NULL && a->route_until)) activo = 1;
+            else if (a->backend == BK_NULL && a->retry_at > t) {
+                uint64_t falta_ms = (a->retry_at - t) / 1000000ull;
+                if (falta_ms < dormir_ms) dormir_ms = falta_ms;
+            }
         }
+        if (activo || dormir_ms < WD_TICK_MS) dormir_ms = WD_TICK_MS;
         pthread_mutex_unlock(&g_aos_lock);
         stats_drain();
     }
     return NULL;
 }
-static void au_watchdog_start(void) { pthread_t t; if (!pthread_create(&t, NULL, au_watchdog, NULL)) pthread_detach(t); }
+static void au_watchdog_start(void) {
+    /* r261 (04-2): pthread_create fallido en silencio (pthread_once:
+     * no se reintenta nunca): sin watchdog no hay recuperacion de
+     * un AudioUnit que deja de llamar, y nada lo decia. */
+    pthread_t t; int e = pthread_create(&t, NULL, au_watchdog, NULL);
+    if (e) LOG("[RED] audio: cannot start the AudioUnit watchdog (error %d): a stalled output will not be recovered", e);
+    else if ((e = pthread_detach(t))) LOG("[RED] audio: the AudioUnit watchdog could not be detached (error %d); it runs, its exit state is kept", e);
+}
 
 // AudioOutParameter = { int32 sampleRate; uint16 channelCount; uint16 _r; ... }, 0 = system default (48 kHz / 2 channels)
 HLE_FORCE("_ZN2nn5audio27InitializeAudioOutParameterEPNS0_17AudioOutParameterE", "audio output parameter defaults", void, h_au_InitParam, uint8_t *p) {

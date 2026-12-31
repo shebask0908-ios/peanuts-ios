@@ -1,6 +1,113 @@
 import Foundation // r133 (06-3): Bundle/Data/JSONDecoder/FileManager abajo, no vía SwiftUI
 import SwiftUI
 
+/// Decimal enseñado en español (r252-07.2): el valor
+/// guardado/emitido va con punto (lo que lee el
+/// motor), pero en pantalla un «0.75» propio, un
+/// rango «0.5..2» o un ejemplo «1.5» salían con
+/// punto en medio de la UI en español, donde el
+/// resto de decimales van con coma. Solo se
+/// enseña: no toca el valor. Un hexadecimal
+/// («0x1.8p1») se queda tal cual, que su punto
+/// no es el decimal que se teclea en español.
+private func decimalEnEspanol(_ valor: String) -> String {
+    if valor.utf8.contains(120)
+        || valor.utf8.contains(88) {
+        return valor
+    }
+    // Miles en español (r263-07.3), como
+    // numeroEspanol: un rango o valor propio
+    // de cinco cifras salía sin agrupar junto
+    // a los conteos ya agrupados. Solo la
+    // forma plana signo/dígitos/fracción; el
+    // exponente sigue con su coma.
+    var texto = valor
+    var signo = ""
+    if texto.hasPrefix("-") || texto.hasPrefix("+") {
+        signo = String(texto.prefix(1))
+        texto = String(texto.dropFirst())
+    }
+    let partes = texto.split(
+        separator: ".", omittingEmptySubsequences: false)
+    func digitos(_ parte: Substring) -> Bool {
+        !parte.isEmpty && parte.utf8.allSatisfy {
+            (48...57).contains($0)
+        }
+    }
+    guard !partes.isEmpty, partes.count <= 2,
+          digitos(partes[0]),
+          partes.count == 1 || digitos(partes[1])
+    else {
+        return valor.utf8.contains(46)
+            ? valor.replacingOccurrences(
+                of: ".", with: ",") : valor
+    }
+    var entero = String(partes[0])
+    if entero.count >= 5, entero.first != "0" {
+        var agrupado = ""
+        for (indice, caracter) in entero.enumerated() {
+            if indice > 0,
+               (entero.count - indice) % 3 == 0 {
+                agrupado += "."
+            }
+            agrupado.append(caracter)
+        }
+        entero = agrupado
+    }
+    return signo + entero
+        + (partes.count > 1 ? "," + partes[1] : "")
+}
+
+/// Inverso de la forma agrupada de arriba
+/// (r266-07.1): el rango/valor de cinco cifras
+/// se enseña «10.000»/«10.000,5» y teclearlo tal
+/// cual se leía 10 (o no parseaba con la coma),
+/// así que lo enseñado no era lo aplicado. Solo
+/// la forma que decimalEnEspanol produce (entero
+/// de cinco o más cifras agrupado de tres en
+/// tres, fracción con coma si la hay): «1.500»
+/// sigue siendo el decimal 1,5 de siempre.
+private func numeroAgrupadoEnEspanol(
+    _ valor: String) -> String? {
+    var texto = valor[...]
+    var signo = ""
+    if texto.hasPrefix("-") || texto.hasPrefix("+") {
+        signo = String(texto.prefix(1))
+        texto = texto.dropFirst()
+    }
+    var sufijo = ""
+    if let ultimo = texto.utf8.last,
+       ultimo == 102 || ultimo == 70
+        || ultimo == 100 || ultimo == 68 {
+        sufijo = String(texto.suffix(1))
+        texto = texto.dropLast()
+    }
+    let partes = texto.split(
+        separator: ",", omittingEmptySubsequences: false)
+    guard partes.count <= 2 else { return nil }
+    if partes.count == 2,
+       partes[1].isEmpty
+        || !partes[1].utf8.allSatisfy({
+            (48...57).contains($0) }) {
+        return nil
+    }
+    let grupos = partes[0].split(
+        separator: ".", omittingEmptySubsequences: false)
+    guard grupos.count >= 2,
+          (1...3).contains(grupos[0].count),
+          grupos[0].first != "0",
+          grupos.dropFirst().allSatisfy({
+              $0.count == 3 }),
+          grupos.allSatisfy({ grupo in
+              grupo.utf8.allSatisfy({
+                  (48...57).contains($0) }) }),
+          grupos.reduce(0, { $0 + $1.count }) >= 5
+    else { return nil }
+    return signo + grupos.joined()
+        + (partes.count == 2 ? "." + String(partes[1]) : "")
+        + sufijo
+}
+
 /// Un interruptor avanzado del original (`advanced_settings.tsv` +
 /// `env_switches.tsv`, 662 filas). La clave DM_ queda tal cual;
 /// la etiqueta, el área y la explicación se muestran en español
@@ -435,18 +542,61 @@ enum CatalogoInterruptores {
     // diccionario hasheaba el nombre de
     // cada fila (662) en cada tecla para
     // leer su texto de búsqueda.
+    /// Plegado del buscador de Avanzado
+    /// (r252-07.3): el folding solo no translitera
+    /// ß/æ/ø/œ/ł/đ/þ/ð ni las ligaduras, y una
+    /// fila con «Straße»/«Æsop» en su texto no
+    /// salía buscando «strasse»/«aesop», mientras
+    /// el buscador de Ajustes sí las baja así
+    /// desde r115. Mismo plegado en el índice y
+    /// en la consulta, o no casan entre sí.
+    static func plegadoBusqueda(
+        _ texto: String) -> String {
+        if texto.utf8.allSatisfy({ $0 < 128 }) {
+            return texto.lowercased()
+        }
+        var ancho = ""
+        ancho.reserveCapacity(texto.utf8.count)
+        for escalar in texto.unicodeScalars {
+            switch escalar.value {
+            case 0x00DF, 0x1E9E: ancho.append("ss")
+            case 0x00E6, 0x00C6: ancho.append("ae")
+            case 0x00F8, 0x00D8: ancho.append("o")
+            case 0x0153, 0x0152: ancho.append("oe")
+            case 0x0111, 0x0110: ancho.append("d")
+            case 0x0142, 0x0141: ancho.append("l")
+            case 0x00FE, 0x00DE: ancho.append("th")
+            case 0x00F0, 0x00D0: ancho.append("d")
+            case 0xFB00: ancho.append("ff")
+            case 0xFB01: ancho.append("fi")
+            case 0xFB02: ancho.append("fl")
+            case 0xFB03: ancho.append("ffi")
+            case 0xFB04: ancho.append("ffl")
+            case 0xFB05, 0xFB06: ancho.append("st")
+            case 0x0131, 0x0130: ancho.append("i")
+            case 0x014B, 0x014A: ancho.append("n")
+            case 0x0127, 0x0126: ancho.append("h")
+            case 0x0167, 0x0166: ancho.append("t")
+            case 0x017F: ancho.append("s")
+            default:
+                ancho.unicodeScalars.append(escalar)
+            }
+        }
+        return ancho.folding(
+            options: [.diacriticInsensitive,
+                      .caseInsensitive], locale: nil)
+    }
+
     static let busquedaPlana: [String] = todos.map { i in
         // El hay de AdvancedTable.visible (nombre,
         // etiqueta, pruebaSi y área) más el título y
         // el área en español: sin pruebaSi, buscar por
         // el síntoma («black screen») no encontraba
         // aquí lo que allí sí (r58).
-        [i.nombre, i.titulo, i.etiqueta,
-         i.pruebaSi, i.area, i.areaEs]
-            .joined(separator: " ")
-            .folding(options: [.diacriticInsensitive,
-                               .caseInsensitive],
-                     locale: nil)
+        plegadoBusqueda(
+            [i.nombre, i.titulo, i.etiqueta,
+             i.pruebaSi, i.area, i.areaEs]
+                .joined(separator: " "))
     }
 
     /// Hay ASCII alineado (r198-07.7):
@@ -514,6 +664,28 @@ enum CatalogoInterruptores {
     /// los 662 en cada envTxt de arranque.
     private static let ambitoJuego: Set<String> = Set(
         todos.filter { $0.ambito == "game" }.map { $0.nombre })
+
+    /// Índice por nombre y rango numérico
+    /// alineado, una vez (r253-07.1): juzgar
+    /// un valor guardado contra su tipo al
+    /// emitir el env buscaba la fila y
+    /// reparseaba su rango por clave.
+    /// `todos` ya viene sin nombres
+    /// repetidos del cargador.
+    private static let indicePorNombre:
+        [String: Int] = Dictionary(
+            uniqueKeysWithValues: todos.enumerated()
+                .map { ($1.nombre, $0) })
+    private static let rangosNumericos:
+        [(minimo: Double, maximo: Double)?] =
+        todos.map { interruptor in
+            guard interruptor.tipo == "number",
+                  let rango = interruptor.rango,
+                  let minimo = Double(rango.minimo),
+                  let maximo = Double(rango.maximo)
+            else { return nil }
+            return (minimo, maximo)
+        }
 
     /// Las `toggle` cuyo lector no es booleano (ver
     /// `InterruptorAvanzado.opcionesDelMotor`).
@@ -606,7 +778,17 @@ enum CatalogoInterruptores {
             let etiqueta = texto.utf8.contains(95)
                 ? texto.replacingOccurrences(of: "_", with: "-")
                 : texto
-            let partes = etiqueta.split(separator: "-", omittingEmptySubsequences: false)
+            var partes = etiqueta.split(separator: "-", omittingEmptySubsequences: false)
+            // Extensión BCP-47 (r263-07.1): el
+            // singleton y su cola no son idioma
+            // ni región, como ya cortan el
+            // teléfono y su emisión; a mano se
+            // rechazaba la etiqueta entera.
+            if let corte = partes.indices.first(
+                where: { partes[$0].utf8.count == 1 }),
+               corte > 0 {
+                partes = Array(partes[..<corte])
+            }
             // Por bytes (r196-07.10): count
             // y allSatisfy por grafemas en
             // cada fila/render; con todo
@@ -628,7 +810,34 @@ enum CatalogoInterruptores {
             else { return nil }
             // Una etiqueta desconocida haría que el lector saltara
             // a en-US y pisase una elección válida de la pantalla.
-            return codigoTelefono(etiqueta)
+            guard codigoTelefono(etiqueta) != nil
+            else { return nil }
+            // La etiqueta entera, no el código de
+            // consola (r252-07.1): devolver
+            // codigoTelefono normalizaba «en-AU» a
+            // «en-GB», «es-MX» a «es-419» y «zh-CN» a
+            // «zh-Hans», y la región que el jugador
+            // escribió se perdía al emitir DM_LANG,
+            // mientras la vía «Idioma del teléfono»
+            // sí escribe la etiqueta entera para que
+            // GetRegionCode lea la región real
+            // (r245). El lector mapea la etiqueta al
+            // código, como dice el comentario de
+            // arriba; se emite en su caja BCP-47
+            // (idioma en minúsculas, escritura con
+            // inicial, región en mayúsculas) para
+            // no depender de la caja tecleada.
+            return partes.enumerated().map { indice, parte in
+                if indice == 0 { return parte.lowercased() }
+                if parte.utf8.count == 4 {
+                    return parte.prefix(1).uppercased()
+                        + parte.dropFirst().lowercased()
+                }
+                if parte.utf8.count == 2 {
+                    return parte.uppercased()
+                }
+                return parte.lowercased()
+            }.joined(separator: "-")
         case "DM_MOTION_SENS":
             // Tope antes de copiar (r165-07.4), como
             // DM_LANG: la coma y el punto miden lo
@@ -771,6 +980,155 @@ enum CatalogoInterruptores {
         return salida
     }
 
+    /// Valor de catálogo listo para el env,
+    /// o nil si no cumple lo que el editor
+    /// exige al guardarlo (r253-07.1): solo
+    /// las siete no booleanas se juzgaban
+    /// al emitir, y un valor restaurado o
+    /// editado fuera de tipo (toggle «2»,
+    /// choice ajena, número fuera de rango
+    /// o no finito, vacío o con controles)
+    /// salía crudo y pisaba la línea amable
+    /// con algo que el lector leía como
+    /// otra cosa. Mismo juicio que
+    /// `errorValor`: recorte de Java, coma
+    /// decimal a punto en number, sufijo
+    /// f/F/d/D y hexadecimal solo con «p».
+    /// Las claves que no son del catálogo
+    /// no pasan por aquí: son el entorno
+    /// manual del jugador y salen como
+    /// hasta ahora. Los saltos se aplanan
+    /// antes, como en el resto del env.
+    private static func valorDeCatalogoValido(
+        clave: String, valor: String) -> String? {
+        guard let indice = indicePorNombre[clave]
+        else { return nil }
+        let interruptor = todos[indice]
+        let v = ModKits.recortarJavaTrozo(
+            aplanarSaltos(
+                textoAcotado(valor, maximo: 4096))[...])
+        guard !v.isEmpty,
+              !v.unicodeScalars.contains(where: {
+                  switch $0.value {
+                  case 0...0x1F, 0x7F...0x9F:
+                      return true
+                  default:
+                      return false
+                  }
+              })
+        else { return nil }
+        switch interruptor.tipo {
+        case "toggle":
+            return v == "0" || v == "1"
+                ? String(v) : nil
+        case "number":
+            // Con punto, como lo guarda el
+            // editor; el sufijo se queda, que
+            // es lo que el jugador fijó.
+            // Agrupado enseñado (r266-07.1):
+            // un «10.000,5» guardado/restaurado
+            // no parseaba y no salía.
+            let crudo = numeroAgrupadoEnEspanol(
+                String(v)) ?? (v.utf8.contains(44)
+                ? v.replacingOccurrences(
+                    of: ",", with: ".")
+                : String(v))
+            var sinSufijo = crudo[...]
+            if let ultimo = crudo.utf8.last,
+               ultimo == 102 || ultimo == 70
+                || ultimo == 100 || ultimo == 68,
+               crudo.utf8.count > 1 {
+                sinSufijo = crudo.dropLast()
+            }
+            let sinSigno = sinSufijo.utf8.first == 43
+                || sinSufijo.utf8.first == 45
+                ? sinSufijo.dropFirst() : sinSufijo
+            let bytes = Array(sinSigno.utf8.prefix(2))
+            let hexSinP = bytes.count == 2
+                && bytes[0] == 48
+                && (bytes[1] == 120 || bytes[1] == 88)
+                && !sinSigno.utf8.contains(112)
+                && !sinSigno.utf8.contains(80)
+            guard !hexSinP,
+                  let n = Double(String(sinSufijo)),
+                  n.isFinite
+            else { return nil }
+            if let rango = rangosNumericos[indice],
+               n < rango.minimo || n > rango.maximo {
+                return nil
+            }
+            return crudo
+        case "choice":
+            // Sin opciones parseadas el
+            // editor acepta cualquier valor:
+            // aquí igual, no se inventa una
+            // lista que el catálogo no trae.
+            return opcionesTexto[indice].isEmpty
+                || etiquetasTexto[indice][String(v)]
+                    != nil
+                ? String(v) : nil
+        default:
+            return String(v)
+        }
+    }
+
+    /// El valor tal cual saldría en el env
+    /// para esta clave, o nil si no sale
+    /// (r253-07.4): la huella Local, el
+    /// detector de manual que manda y el
+    /// aviso de DM_PAD_MAP espejan envTxt
+    /// y cada uno repetía su mitad del
+    /// juicio; con el catálogo juzgado al
+    /// emitir, un fijado corrupto contaba
+    /// en la huella y en los avisos sin
+    /// correr. Fuera del catálogo sale
+    /// como hasta ahora, aplanado y
+    /// acotado.
+    static func valorQueSale(
+        clave: String, valor: String) -> String? {
+        if valor.utf8.contains(0) { return nil }
+        if clavesNoBooleanas.contains(clave) {
+            return valorDelMotor(
+                clave: clave,
+                valor: aplanarSaltos(
+                    textoAcotado(valor, maximo: 4096)))
+        }
+        if nombres.contains(clave) {
+            return valorDeCatalogoValido(
+                clave: clave, valor: valor)
+        }
+        return aplanarSaltos(
+            textoAcotado(valor, maximo: 4096))
+    }
+
+    /// Cuántos fijados salen de verdad al
+    /// env (r256-07.4): «Fijados» contaba
+    /// todo el diccionario, también un
+    /// valor no válido que la fila ya
+    /// enseña «(no válido)» y no sale, una
+    /// clave protegida que envTxt tira y,
+    /// en global, una de ámbito solo-por-
+    /// juego que fuera del juego no
+    /// existe. El botón de restablecer
+    /// sigue saliendo con cualquier
+    /// fijado, válido o no.
+    static func cuentaQueSalen(
+        _ valores: [String: String],
+        esGlobal: Bool) -> Int {
+        var cuenta = 0
+        for indice in valores.indices
+        where claveDeJugador(valores[indice].key)
+            && !(esGlobal && ambitoJuego.contains(
+                valores[indice].key))
+            && valorQueSale(
+                clave: valores[indice].key,
+                valor: valores[indice].value)
+                != nil {
+            cuenta += 1
+        }
+        return cuenta
+    }
+
     static func envTxt(_ valores: [String: String]) -> String {
         // Una clave guardada por una versión anterior no puede
         // colar líneas: solo claves [A-Z0-9_] y nunca las que
@@ -839,6 +1197,17 @@ enum CatalogoInterruptores {
                         textoAcotado(crudo, maximo: 4096)))
                 else { continue }
                 normalizado = delMotor
+            } else if nombres.contains(clave) {
+                // El resto del catálogo, con el
+                // mismo juicio que el editor
+                // (r253-07.1): fuera de tipo no
+                // sale ni ocupa hueco del tope,
+                // como las no booleanas.
+                guard let valido =
+                    valorDeCatalogoValido(
+                        clave: clave, valor: crudo)
+                else { continue }
+                normalizado = valido
             }
             if nombres.contains(clave) {
                 delCatalogo.append((clave, crudo, normalizado))
@@ -927,15 +1296,14 @@ enum CatalogoInterruptores {
         }
         // Un «Encendido» antiguo en una opción que ya no es
         // booleana tampoco debe tapar la elección global válida.
+        // Ni un valor de catálogo fuera de tipo por juego
+        // (r253-07.4): tapaba el global válido en la
+        // fusión y luego envTxt lo descartaba, perdiendo
+        // los dos.
         for indice in juego.indices
-        where !juego[indice].value.utf8
-                .contains(0)
-            && (!clavesNoBooleanas.contains(
-                    juego[indice].key)
-                || valorDelMotor(
-                    clave: juego[indice].key,
-                    valor: juego[indice].value)
-                    != nil) {
+        where valorQueSale(
+            clave: juego[indice].key,
+            valor: juego[indice].value) != nil {
             fusion[juego[indice].key] =
                 juego[indice].value
         }
@@ -1407,43 +1775,65 @@ enum CatalogoInterruptores {
         let interruptor = todos[indice]
         let largoMaximo =
             largosEtiquetasTexto[indice]
+        // Etiqueta del valor que sale, no del
+        // crudo (r261-07.5): la etiqueta se
+        // buscaba con el guardado tal cual y
+        // un « 60 »/« 0 » de fps, un « 1 » de
+        // toggle o una choice con blanco en
+        // los bordes salían como número/clave
+        // cruda aunque al env va el valor
+        // normalizado que sí tiene etiqueta
+        // en español («60 fps», «El del
+        // juego», «Encendido»).
         if opcionesSonDelMotor[indice] {
-            if valor.utf8.prefix(largoMaximo + 1).count
-                <= largoMaximo,
-               let etiqueta = etiquetasTexto[indice][valor] {
+            // Lo que sale, no lo crudo
+            // (r255-07.2): un « es_mx » o un
+            // « 0,75 » se enseñaban tal cual
+            // aunque al env va la etiqueta
+            // normalizada / el factor con
+            // punto (y aquí, con coma).
+            guard let delMotor = valorDelMotor(
+                clave: interruptor.nombre,
+                valor: valor) else {
+                return "\(valor) (no válido)"
+            }
+            if delMotor.utf8.prefix(largoMaximo + 1)
+                .count <= largoMaximo,
+               let etiqueta =
+                etiquetasTexto[indice][delMotor] {
                 return etiqueta
             }
-            return valorDelMotor(
-                clave: interruptor.nombre,
-                valor: valor) == nil
-                ? "\(valor) (no válido)" : valor
+            return interruptor.nombre == "DM_MOTION_SENS"
+                ? decimalEnEspanol(delMotor) : delMotor
         }
-        // Sin coma no se copia (r167-07.8):
-        // replacingOccurrences copiaba el
-        // valor de cada fila number en cada
-        // render aunque no llevara coma.
-        // Ni buscar la coma en megas
-        // (r192-07.6): pasado el mayor
-        // valor con etiqueta, el
-        // comparable (mismo largo) no
-        // puede casar y no se monta.
-        let comparable = interruptor.tipo == "number"
-            && valor.utf8.prefix(largoMaximo + 1).count
-                <= largoMaximo
-            && valor.utf8.contains(44)
-            ? valor.replacingOccurrences(of: ",", with: ".")
-            : valor
-        if comparable.utf8.prefix(largoMaximo + 1).count
+        // Valor propio con el juicio de la
+        // emisión (r255-07.2): r253 dejó de
+        // emitir toggle/choice/number fuera
+        // de tipo, pero la fila los enseñaba
+        // como fijados buenos («2» en un
+        // toggle, una choice ajena, un
+        // número fuera de rango), sin el
+        // «no válido» de las claves del
+        // motor. El válido se enseña como
+        // sale (recortado; number con coma,
+        // r252-07.2).
+        guard let valido = valorDeCatalogoValido(
+            clave: interruptor.nombre,
+            valor: valor) else {
+            return "\(valor) (no válido)"
+        }
+        if valido.utf8.prefix(largoMaximo + 1).count
             <= largoMaximo,
            let etiqueta =
-            etiquetasTexto[indice][comparable] {
+            etiquetasTexto[indice][valido] {
             return etiqueta
         }
         if interruptor.tipo == "toggle" {
-            if valor == "1" { return "Encendido" }
-            if valor == "0" { return "Apagado" }
+            if valido == "1" { return "Encendido" }
+            if valido == "0" { return "Apagado" }
         }
-        return valor
+        return interruptor.tipo == "number"
+            ? decimalEnEspanol(valido) : valido
     }
 
     // MARK: Ajustes amables → env (settingsEnv del original)
@@ -1816,13 +2206,50 @@ enum CatalogoInterruptores {
             // (Australia/China) en vez de deducirla del codigo.
             for etiqueta in Locale.preferredLanguages
             where codigoTelefono(etiqueta) != nil {
-                return etiqueta
+                return etiquetaEmitible(etiqueta)
             }
             let actual = Locale.current.identifier
-            return codigoTelefono(actual) != nil ? actual : nil
+            return codigoTelefono(actual) != nil
+                ? etiquetaEmitible(actual) : nil
         default:
             return nil
         }
+    }
+
+    /// Etiqueta del teléfono lista para emitir
+    /// (r255-07.1): r252-07.4 cortó la cola
+    /// «@…» y la extensión al parsear, pero la
+    /// emisión seguía escribiendo la etiqueta
+    /// cruda («es_MX@calendar=…» de
+    /// Locale.current, «es-ES-u-nu-latn» de las
+    /// preferencias) y el lector recibía eso,
+    /// no la región limpia que el parseo sí
+    /// veía. Se emite idioma/escritura/región
+    /// en caja BCP-47, como el DM_LANG manual
+    /// de r252-07.1; la región real se conserva.
+    private static func etiquetaEmitible(
+        _ etiqueta: String) -> String {
+        var partes: [String] = []
+        for parteCruda in etiqueta.split(
+            whereSeparator: { $0 == "-" || $0 == "_" }) {
+            let parte = parteCruda.split(separator: "@")
+                .first ?? ""
+            if parte.count == 1 { break }
+            if !parte.isEmpty {
+                partes.append(String(parte))
+            }
+        }
+        return partes.enumerated().map { indice, parte in
+            if indice == 0 { return parte.lowercased() }
+            if parte.utf8.count == 4 {
+                return parte.prefix(1).uppercased()
+                    + parte.dropFirst().lowercased()
+            }
+            if parte.utf8.count == 2 {
+                return parte.uppercased()
+            }
+            return parte.lowercased()
+        }.joined(separator: "-")
     }
 
     /// `GameLanguage.code` del original, tal cual: de una
@@ -1839,10 +2266,30 @@ enum CatalogoInterruptores {
         let partes = etiqueta.split(
             whereSeparator: { $0 == "-" || $0 == "_" })
         guard let primera = partes.first else { return nil }
-        let idioma = primera.lowercased()
+        // Sin la cola «@…» de Locale.current
+        // (r252-07.4): con calendario budista u
+        // otra palabra clave el identificador es
+        // «es_MX@calendar=buddhist» y la parte
+        // «MX@calendar=buddhist» no mide 2 ni 3,
+        // así que la región se perdía y un
+        // teléfono en español de México caía a
+        // «es» (España) y uno en inglés británico
+        // a «en-US». La cola no es idioma ni
+        // región: se corta en cada parte.
+        let idioma = primera.split(separator: "@")
+            .first?.lowercased() ?? ""
         var escritura = ""
         var region = ""
-        for parte in partes.dropFirst() {
+        for parteCruda in partes.dropFirst() {
+            let parte = parteCruda.split(separator: "@")
+                .first ?? ""
+            // Extensión BCP-47 (r252-07.4): tras el
+            // singleton («u», «t», «x») ya no hay
+            // escritura ni región, y su valor de
+            // dos letras («es-ES-u-nu-latn» trae
+            // «nu») se tomaba por región y mandaba
+            // el español de España a Latinoamérica.
+            if parte.count == 1 { break }
             if parte.count == 4 && escritura.isEmpty && region.isEmpty {
                 escritura = parte.lowercased()
             } else if (parte.count == 2 || parte.count == 3)
@@ -1927,13 +2374,110 @@ enum CatalogoInterruptores {
 /// al motor antes de la precarga (ArranqueHost); las claves sin lector
 /// en iPhone se marcan «Sin efecto en iOS» con el motivo exacto.
 struct InterruptoresView: View {
+    @EnvironmentObject var tienda: Tienda // r265-07.3
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.3
     // Claves que no salen al compartir env.txt,
     // una vez (r163-07.10).
     private static let clavesNoCompartidas: Set<String> = [
         "DM_UID", "DM_USER", "DM_USERS",
         "DM_COOP_JOIN", "DM_COOP_ROOM", "DM_COOP_RELAY",
+        // r248 (05-1/06-2): rutas y nombres de
+        // mods/trucos, huella de mods, carpeta de nube
+        // elegida y rutas de datos del jugador salían
+        // en el env.txt compartido; la redacción del
+        // registro (PuenteMotor) ya las oculta y esta
+        // hoja promete lo mismo («sin tu ID ni tu
+        // nombre»). DM_AOC_OVERLAY_<n> va por prefijo
+        // en el filtro.
+        "DM_CHEATS", "DM_CHEATS_ON", "DM_MOD_LIBS",
+        "DM_ROMFS_OVERLAY", "DM_SDCARD_OVERLAY",
+        "DM_COOP_MODS", "DM_SAVE_SYNC", "DM_MII_DB",
+        // r250 (05-2): gemela de los overlay en
+        // emitir() (rutas escenificadas con nombre
+        // de mod); fuera de la lista r248 salía en
+        // el env.txt compartido.
+        "DM_EXEFS_PATCHES",
+        "DM_USER_IMAGES",
+        // r254 (05-1/05-4/06-1): claves de ruta que
+        // salían en el env.txt compartido si el
+        // jugador las fijó: sdcard de mods, álbum,
+        // fuentes, RomFS/DLC/claves y las protegidas
+        // del launcher (partida, raíz, temp, perfil,
+        // HOME/TMPDIR). La redacción del registro
+        // (PuenteMotor) oculta las mismas;
+        // DM_ROMFS_PROGRAM_<n> va por prefijo en el
+        // filtro, como DM_AOC_OVERLAY_<n>.
+        "DM_SDCARD", "DM_ALBUM_DIR", "DM_FONT_DIR",
+        "DM_ROMFS", "DM_AOC_DIR", "DM_NX_KEYS",
+        "DM_SAVE", "DM_ROOT", "DM_TEMP",
+        "DM_PROFILE_PATH", "DM_PROFILE_SEED",
+        "DM_PROFILE_PAIRS", "DM_PROFILE_PROGRAMS",
+        "DM_PROFILE_MANIFEST", "DM_MSL_DIR",
+        "DM_NVN_SHMAP", "PN_SPV_DIR",
+        "DM_GUEST_VULKAN", "HOME", "TMPDIR",
+        // r255 (05-1/06-1): las mismas gemelas de
+        // ruta que la redacción del registro
+        // (PuenteMotor) ahora oculta, y
+        // DM_SW2_HOST/DM_LAN_PEERS, que el registro
+        // ya ocultaba (r200) pero esta lista no:
+        // la MAC Bluetooth del anfitrión y las IP
+        // de los peers salían en el env.txt
+        // compartido si el jugador las fijó.
+        "DM_SHARED_FONT", "DM_SHARED_FONT_EXT",
+        "DM_PROGRAMS", "DM_MII_MODEL",
+        "DM_LAUNCH_PARAM", "DM_AUDIO_DUMP",
+        "DM_OPUS_DUMP", "DM_GLSLC_CAPTURE",
+        "DM_SW2_HOST", "DM_LAN_PEERS",
+        // r261 (05-2/05-3): las mismas gemelas de
+        // ruta y de valor libre/anidado que la
+        // redacción del registro (PuenteMotor)
+        // ahora oculta: salían en el env.txt
+        // compartido si el jugador las fijó, y
+        // DM_GAME_ENV podía llevar un DM_UID
+        // anidado que el filtro por clave
+        // superior no veía.
+        "DM_FSLOG", "DM_REC", "DM_PROBE_DUMP",
+        "DM_GL_CAPTURE", "DM_GL_CAPTURE_COMPILER",
+        "DM_GL_CAPTURE_PYTHON", "DM_NVN_CAPTURE",
+        "NXIMPORT_TMPDIR", "DM_GAME_ENV",
+        "DM_GAME_ARGS_ADD", "DM_CTRL_PROMPT_TEXT",
+        // r264 (05-1/05-2/05-3): las mismas claves
+        // de ruta/spec/guion que la redaccion del
+        // registro (PuenteMotor) ahora oculta:
+        // salian en el env.txt compartido si el
+        // jugador las fijo.
+        "DM_VK_CAPTURE", "DM_NVN_TSV",
+        "DM_NVN_VSDUMP", "DM_NSP_ROMFS",
+        "DM_ROMFS_SUBST", "DM_KEYS", "DM_CTL",
+        // r265 (05-1): las mismas de texto/ruta/
+        // nombre que la redaccion del registro
+        // (PuenteMotor) ahora oculta: el texto
+        // del teclado, la ruta de traspaso, el
+        // nombre del dispositivo de audio y la
+        // spec con archivo salian en el env.txt
+        // compartido si el jugador las fijo.
+        "DM_KBD", "DM_EXEC_OUT",
+        "DM_AUDIO_DEVICE", "PNRT_FAKE_TEXTURE",
+        // r270 (05-1, restaurado en el cierre
+        // desde la copia r269): rutas de
+        // construccion/librerias gemelas de los
+        // dump y de memoria/regiones/hilos.
+        "DM_NVN_SHDUMP_DIR", "DM_TABLES_STORE",
+        "DM_CRA_LIB", "DM_ZBIC_LIB", "DM_MEMSTAT", "DM_PROBE_HEAPNAME", // r274 (10-1)
+        "DM_REGIONS", "DM_THRCPU",
+        // r296 (02-2): las mismas guion/spec/
+        // mapa/fecha que la redaccion del
+        // registro (PuenteMotor) ahora oculta:
+        // salian en el env.txt compartido si
+        // el jugador las fijo.
+        "DM_OE_SCRIPT", "DM_ASPECT_PLAN",
+        "DM_FPSLOCKER_PLAN", "DM_OPTION_PATCHES",
+        "DM_PAD_MAP", "DM_SW2_MAP", "DM_TIME",
+        "DM_FIXED_TIME",
     ]
     let titulo: String
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r255-07.5
     @Binding var valores: [String: String]
     var mostrarDesarrollador: Bool = false
     /// true en Ajustes globales: los de ámbito solo-por-juego
@@ -1943,6 +2487,16 @@ struct InterruptoresView: View {
     @State private var editando: InterruptorAvanzado?
     @State private var exportandoEnv = false
     @State private var confirmarRestablecer = false
+    /// Foco VoiceOver de Avanzado
+    /// (r251-07.4): «Limpiar búsqueda»
+    /// desaparece al tocarlo y
+    /// «Restablecer todo» se va con
+    /// sus botones al confirmar; el
+    /// foco va a «Fijados», que queda
+    /// siempre arriba, sin abrir el
+    /// teclado del buscador.
+    @AccessibilityFocusState
+    private var focoVozAvanzado: String?
 
     /// Grupos enseñados por índice en el
     /// catálogo, enseñados y total: el corte
@@ -2025,10 +2579,8 @@ struct InterruptoresView: View {
                         String(trozo))
                 }
             } else {
-                let plegada = String(trozo).folding(
-                    options: [.diacriticInsensitive,
-                              .caseInsensitive],
-                    locale: nil)
+                let plegada = CatalogoInterruptores
+                    .plegadoBusqueda(String(trozo))
                 if !palabrasSinOrdenar.contains(
                         plegada) {
                     palabrasSinOrdenar.append(plegada)
@@ -2208,8 +2760,11 @@ struct InterruptoresView: View {
         return List {
             Section {
                 Text("Valor «Auto» por defecto: no se escribe nada y decide la app o el perfil del juego. Lo que fijes forma el env.txt y al jugar se aplica al motor antes de que cargue (la última línea gana; después van tu env.txt de Documents/Peanuts, el entorno extra del juego y env-<ID del juego>.txt). Las claves PN_ y NX las pone la app y no se editan aquí. Las marcadas «Sin efecto en iOS» se pasan igual, pero en iPhone nadie las lee: toca una para ver el motivo.")
-                    .font(.caption).foregroundStyle(.secondary)
-                LabeledContent("Fijados", value: "\(valores.count)")
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
+                LabeledContent("Fijados", value: "\(CatalogoInterruptores.cuentaQueSalen(valores, esGlobal: esGlobal))")
+                    .accessibilityFocused(
+                        $focoVozAvanzado,
+                        equals: "fijados")
                 LabeledContent("Motor", value: PuenteMotor.estadoTexto)
                 if !valores.isEmpty {
                     // Bajo demanda: envTxt de miles de valores
@@ -2235,7 +2790,10 @@ struct InterruptoresView: View {
                         Button("Seguir sin restablecer",
                                role: .cancel) {}
                         Button("Restablecer todo",
-                               role: .destructive) { valores = [:] }
+                               role: .destructive) {
+                            valores = [:]
+                            focoVozAvanzado = "fijados"
+                        }
                     } message: {
                         // También caen las claves sin fila
                         // (protegidas o fuera de catálogo que
@@ -2259,12 +2817,31 @@ struct InterruptoresView: View {
                             let i = CatalogoInterruptores
                                 .todos[indice]
                             Button { editando = i } label: {
-                                HStack {
+                                // En columna en
+                                // tamaños accesibles
+                                // (r255-07.5): título
+                                // y valor en fila se
+                                // repartían el ancho
+                                // y ambos partían su
+                                // texto, como las
+                                // etiquetas de
+                                // r254-07.5.
+                                let disposicionFila =
+                                    tamanoTexto
+                                        .isAccessibilitySize
+                                    ? AnyLayout(
+                                        VStackLayout(
+                                            alignment:
+                                                .leading,
+                                            spacing: 4))
+                                    : AnyLayout(
+                                        HStackLayout())
+                                disposicionFila {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(CatalogoInterruptores.titulos[indice]).foregroundStyle(.primary)
+                                        Text(CatalogoInterruptores.titulos[indice]).foregroundStyle(tema.texto) // r265-07.3
                                         Text("\(i.nombre) · \(CatalogoInterruptores.areasEs[indice])")
                                             .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(tema.texto2) // r265-07.3
                                         if !CatalogoInterruptores
                                             .honrados[indice] {
                                             Text("Sin efecto en iOS")
@@ -2272,7 +2849,10 @@ struct InterruptoresView: View {
                                                 .foregroundStyle(TemaPeanuts.aviso)
                                         }
                                     }
-                                    Spacer()
+                                    if !tamanoTexto
+                                        .isAccessibilitySize {
+                                        Spacer()
+                                    }
                                     // Valor una vez (r160-07.4):
                                     // dos hash del nombre por
                                     // fila y render.
@@ -2284,7 +2864,7 @@ struct InterruptoresView: View {
                                                     valor: $0)
                                         } ?? "Auto")
                                         .foregroundStyle(fijado == nil
-                                                         ? .secondary : .primary)
+                                                         ? tema.texto2 : tema.texto) // r265-07.3
                                         .font(.callout)
                                 }
                             }
@@ -2294,18 +2874,29 @@ struct InterruptoresView: View {
             }
             if resultado.total > resultado.ensenados {
                 Text("Se enseñan los \(resultado.ensenados) primeros de \(resultado.total): afina la búsqueda para ver el resto.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
             }
             if resultado.total == 0 {
                 Text("Sin resultados. Los de desarrollador se muestran con «Mostrar opciones de desarrollador» en Ajustes › Desarrollador.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.3
                 if !busqueda.isEmpty {
-                    Button("Limpiar búsqueda") { busqueda = "" }
+                    Button("Limpiar búsqueda") {
+                        busqueda = ""
+                        focoVozAvanzado = "fijados"
+                    }
                 }
             }
         }.temaFormulario()
         .navigationTitle(titulo)
         .searchable(text: $busqueda, prompt: "Nombre o DM_…")
+        // Sin autocorrección ni mayúscula inicial
+        // (r252-07.5), como el buscador propio de
+        // Biblioteca: el del sistema corregía y
+        // capitalizaba lo tecleado, y una clave
+        // DM_ o un nombre de juego no es una
+        // palabra del diccionario español.
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
         .onChange(of: busqueda) { _, nuevo in
             if nuevo.utf8.prefix(257).count > 256 {
                 busqueda = textoAcotado(nuevo, maximo: 256)
@@ -2346,6 +2937,20 @@ struct InterruptoresView: View {
                                 // con solo token/pin/pid.
                                 if clave.hasPrefix(
                                     "PN_NEXTENDO_") {
+                                    return false
+                                }
+                                // r248 (05-1): overlay de
+                                // DLC con índice, como en
+                                // la redacción del registro.
+                                if clave.hasPrefix(
+                                    "DM_AOC_OVERLAY_") {
+                                    return false
+                                }
+                                // r254 (05-4): RomFS de
+                                // programa con índice,
+                                // ruta/spec del juego.
+                                if clave.hasPrefix(
+                                    "DM_ROMFS_PROGRAM_") {
                                     return false
                                 }
                                 // DM_COOP=join:<IP> lleva la
@@ -2425,7 +3030,7 @@ struct InterruptoresView: View {
                          + "tu ID ni tu nombre de jugador. "
                          + "Compártelo solo con quien quieras que "
                          + "lo vea.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 }.temaFormulario()
                 .navigationTitle("Compartir env.txt")
                 .toolbar {
@@ -2440,6 +3045,8 @@ struct InterruptoresView: View {
 }
 
 private struct EditorInterruptor: View {
+    @EnvironmentObject var tienda: Tienda // r265-07.3
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.3
     let interruptor: InterruptorAvanzado
     // Del interruptor fijo de la hoja,
     // una vez al nacer (r191-07.1):
@@ -2468,6 +3075,8 @@ private struct EditorInterruptor: View {
     private let motivo: String?
     private let nota: String?
     @Binding var valores: [String: String]
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r254-07.3
     @Environment(\.dismiss) private var cerrar
     @FocusState private var editandoValor: Bool
     @State private var texto: String
@@ -2520,6 +3129,10 @@ private struct EditorInterruptor: View {
         // por render/tecla y en el de
         // Guardar; el byte 44 solo es
         // la coma.
+        if interruptor.tipo == "number",
+           let agrupado = numeroAgrupadoEnEspanol(v) {
+            return agrupado // r266-07.1
+        }
         return (interruptor.nombre == "DM_MOTION_SENS"
             || interruptor.tipo == "number")
             && v.utf8.contains(44)
@@ -2561,7 +3174,7 @@ private struct EditorInterruptor: View {
                     }
                     if !interruptor.pruebaSi.isEmpty {
                         Text("El original lo recomienda solo en un caso concreto; si no es el tuyo, déjalo en Auto.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                     }
                     if !interruptor.aviso.isEmpty {
                         Text("Aviso del original: puede afectar a la estabilidad, a la memoria o al aspecto del juego. Pruébalo solo si buscas ese efecto.")
@@ -2578,7 +3191,7 @@ private struct EditorInterruptor: View {
                         Label("Se aplica al motor al arrancar el juego.",
                               systemImage: "checkmark.circle")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.3
                     }
                 }
                 Section("Valor") {
@@ -2590,6 +3203,7 @@ private struct EditorInterruptor: View {
                             Spacer()
                             if sinValor {
                                 Image(systemName: "checkmark")
+                                    .accessibilityHidden(true) // r258-07.4
                             }
                         }
                     }
@@ -2602,11 +3216,11 @@ private struct EditorInterruptor: View {
                             : .isButton)
                     if let nota {
                         Text(nota)
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                     }
                     if let rango = rangoInterruptor {
-                        Text("Valor entre \(rango.minimo) y \(rango.maximo)\(rango.unidad.isEmpty ? "" : " \(rango.unidad)").")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text("Valor entre \(decimalEnEspanol(rango.minimo)) y \(decimalEnEspanol(rango.maximo))\(rango.unidad.isEmpty ? "" : " \(rango.unidad)").")
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                     }
                     ForEach(opciones) { opcion in
                         // Elegida una vez
@@ -2625,6 +3239,7 @@ private struct EditorInterruptor: View {
                                 Spacer()
                                 if elegida {
                                     Image(systemName: "checkmark")
+                                        .accessibilityHidden(true) // r258-07.4
                                 }
                             }
                         }
@@ -2634,7 +3249,19 @@ private struct EditorInterruptor: View {
                                     [.isButton, .isSelected])
                                 : .isButton)
                     }
-                    HStack {
+                    // En columna en tamaños
+                    // accesibles (r254-07.3):
+                    // campo y «Guardar» en fila
+                    // dejaban el valor en una
+                    // franja; en el resto, la
+                    // fila de siempre.
+                    let disposicionValor =
+                        tamanoTexto.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 8))
+                        : AnyLayout(HStackLayout())
+                    disposicionValor {
                         TextField("Valor propio", text: $texto)
                             .focused($editandoValor)
                             .autocorrectionDisabled()
@@ -2673,7 +3300,15 @@ private struct EditorInterruptor: View {
                             // pero guardada tal cual el motor
                             // leía «1,5» como 1: se guarda con
                             // punto, que es lo que lee.
-                            if (interruptor.tipo == "number"
+                            if interruptor.tipo == "number",
+                               let agrupado =
+                                numeroAgrupadoEnEspanol(v) {
+                                // Lo enseñado agrupado
+                                // (r266-07.1) se guarda
+                                // plano, como lo lee
+                                // el motor.
+                                v = agrupado
+                            } else if (interruptor.tipo == "number"
                                 || interruptor.nombre
                                     == "DM_MOTION_SENS"),
                                v.utf8.contains(44) {
@@ -2784,9 +3419,10 @@ private struct EditorInterruptor: View {
             // «0x» y la «p». En ASCII los bytes
             // dicen lo mismo; fuera de ASCII,
             // el lowercased de siempre.
-            var crudo = v.utf8.contains(44)
+            var crudo = numeroAgrupadoEnEspanol(v)
+                ?? (v.utf8.contains(44)
                 ? v.replacingOccurrences(
-                    of: ",", with: ".") : v
+                    of: ",", with: ".") : v)
             // Sufijo y signo por bytes en
             // ASCII (r197-07.10): last,
             // count y hasPrefix por
@@ -2840,7 +3476,7 @@ private struct EditorInterruptor: View {
                let numerico = rangoNumerico,
                n < numerico.minimo
                    || n > numerico.maximo {
-                return "Fuera del rango del original (\(rango.minimo)–\(rango.maximo))."
+                return "Fuera del rango del original (\(decimalEnEspanol(rango.minimo))–\(decimalEnEspanol(rango.maximo)))."
             }
             return nil
         case "choice":
@@ -2887,7 +3523,9 @@ private struct EditorInterruptor: View {
             lista[$0].valor == ejemplo
         }) {
             lista.append(InterruptorAvanzado.Opcion(
-                etiqueta: unidad.isEmpty ? ejemplo : "\(ejemplo) \(unidad)",
+                etiqueta: unidad.isEmpty
+                    ? decimalEnEspanol(ejemplo)
+                    : "\(decimalEnEspanol(ejemplo)) \(unidad)",
                 valor: ejemplo))
         }
         return lista

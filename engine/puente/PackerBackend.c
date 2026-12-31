@@ -2047,7 +2047,16 @@ static int preparar_sin_cerrojo(const pn_constructor_peticion_t *peticion,
          * reescribe la marca de fuera y no se re-desempaqueta. */
         if (strcmp(version_bundle, version_puesta)) {
             snprintf(ruta, sizeof ruta, "%s/version.txt", prep->base);
-            escribir_archivo(ruta, version_bundle);
+            /* r273 (08-2): el retorno se ignoraba y se
+             * devolvia exito con la marca sin reescribir;
+             * la siguiente sesion repetia el desempaquetado
+             * o daba por puesta una version que no consta.
+             * Como en el swap de abajo, fallo = error. */
+            if (escribir_archivo(ruta, version_bundle) != 0) {
+                poner_error(error, capacidad,
+                            "No se pudo guardar la marca de versión del packer.");
+                return -1;
+            }
         }
         /* Residual de una muerte desempaquetando: con las
          * herramientas al día, tools.nuevo/anterior (cientos
@@ -2799,8 +2808,12 @@ static pn_constructor_resultado_t etapa_importar_sin_cerrojo(
         if (!peticion->ruta_firmware) {
             /* Sin firmware en esta construcción, las fuentes
              * de un firmware anterior no se quedan como si
-             * fueran de este build. */
-            borrar_directorio(fuentes);
+             * fueran de este build. r273 (08-3): el borrado
+             * se ignoraba; si fallaba, las fuentes viejas
+             * entraban en el build sin decirlo. */
+            if (borrar_directorio(fuentes) != 0 && existe(fuentes))
+                pn_constructor_progreso(ctx, 0, 0,
+                    "no se pudieron retirar las fuentes del firmware anterior (se sigue; pueden faltar o sobrar glifos)");
             borrar_directorio(parcial);
             borrar_directorio(anterior);
         } else if (!&nximport_firmware_fonts) {

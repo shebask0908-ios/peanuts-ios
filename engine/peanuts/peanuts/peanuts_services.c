@@ -39,7 +39,14 @@ static _Atomic int g_bat_pct = -2, g_bat_chg;   // -2: never pushed
 static _Atomic uint64_t g_bat_t;
 static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 
-void pn_host_battery_set(int percent, int charging) {
+/* r254 (01-1): ArranqueHost.h la declara PN_PUENTE_API
+ * (visibility default) y Swift la llama por la cabecera puente,
+ * pero esta TU no incluye esa cabecera y el target motor compila
+ * -fvisibility=hidden: la definicion quedaba private-extern,
+ * contra el contrato declarado (y sin raiz -exported_symbol en
+ * el generador, un dlsym no la encontraba). Misma visibilidad
+ * que promete la declaracion; la firma no cambia. */
+__attribute__((visibility("default"))) void pn_host_battery_set(int percent, int charging) {
     atomic_store(&g_bat_pct, percent < 0 ? -1 : percent > 100 ? 100 : percent); atomic_store(&g_bat_chg, charging != 0); atomic_store(&g_bat_t, mono_ns());
 }
 #if defined(__ANDROID__)

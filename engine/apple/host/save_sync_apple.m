@@ -34,6 +34,11 @@
 // and the 4 GiB contents cap between them. The fetch copies no more than this.
 #define SS_MAX_BUNDLE_BYTES (144ull + 8 + 100000ull * (24 + (PATH_MAX - 1) + 1024) + (4ull << 30))
 #define MATERIALIZE_S 60   // the longest a fetch waits for a listed iCloud item to download; the host stops waiting sooner at the mount (FETCH_MS in save_sync.c)
+/* r249 (01-1): el plazo de materializacion y el tiempo del log
+ * iban con NSDate (pared): un salto de hora hacia atras dejaba
+ * el fetch sondeando mucho mas de MATERIALIZE_S y uno hacia
+ * delante lo rendia al instante como no descargado. Monotonico. */
+static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 
 // r120 (06-3): cloud paths and error descriptions went to
 // stderr whole -- a folder name with a newline spoofed log
@@ -287,11 +292,11 @@ int front_save_sync_fetch(const char *cloud, const char *local) {
             placeholder_seen = 1;   // r111 (06-2): the cloud lists a save here
             // Listed but not on this device: asked for, and waited for until the file is here or iCloud says the download failed (offline, say), so a fetch with no
             // network ends at once instead of at the caller's time limit.
-            NSDate *start = [NSDate date];
+            double start = mono_s();   /* r249 (01-1) */
             NSError *ask = nil;
             BOOL asked = [fm startDownloadingUbiquitousItemAtURL:src error:&ask];   // refused: no wait here, the coordinated read is left to download it, as before
             if (!asked) { char b[176]; fprintf(stderr, "[dm] save sync: iCloud did not take the download request (%s); reading the cloud's save as it is\n", log_safe((ask.localizedDescription.UTF8String ? ask.localizedDescription.UTF8String : "no reason given") /* r127 (06-9): no GNU ?: */, b, sizeof b)); }
-            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:MATERIALIZE_S];
+            double deadline = mono_s() + MATERIALIZE_S;   /* r249 (01-1) */
             while (asked && lstat(cloud, &st) != 0) {
                 if (errno != ENOENT) return -1;
                 /* r129 (06-8): up to MATERIALIZE_S of polls, each
@@ -304,8 +309,8 @@ int front_save_sync_fetch(const char *cloud, const char *local) {
                     [src removeAllCachedResourceValues];
                     [src getResourceValue:&failed_value forKey:NSURLUbiquitousItemDownloadingErrorKey error:nil];
                     NSError *failed = failed_value;
-                    if (failed || [deadline timeIntervalSinceNow] <= 0) {
-                        { char b[176]; fprintf(stderr, "[dm] save sync: the cloud's save did not download in %.0f s%s%s\n", -[start timeIntervalSinceNow],
+                    if (failed || mono_s() >= deadline) {   /* r249 (01-1) */
+                        { char b[176]; fprintf(stderr, "[dm] save sync: the cloud's save did not download in %.0f s%s%s\n", mono_s() - start,
                                 failed ? ": " : "", failed ? log_safe((failed.localizedDescription.UTF8String ? failed.localizedDescription.UTF8String : "no reason given") /* r127 (06-9): no GNU ?: */, b, sizeof b) : ""); }
                         poll_failed = 1;
                     }
@@ -313,7 +318,7 @@ int front_save_sync_fetch(const char *cloud, const char *local) {
                 if (poll_failed) return -1;
                 usleep(150 * 1000);
             }
-            if (asked) fprintf(stderr, "[dm] save sync: the cloud's save downloaded in %.1f s\n", -[start timeIntervalSinceNow]);
+            if (asked) fprintf(stderr, "[dm] save sync: the cloud's save downloaded in %.1f s\n", mono_s() - start);   /* r249 (01-1) */
         }
         __block int r = -1;
         __block int saved_errno = 0;

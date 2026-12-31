@@ -2432,6 +2432,25 @@ def main():
             pass
         os.close(fd_cerrojo)
     atexit.register(_soltar_cerrojo)
+    # r251 (09-2): un empaquetado muerto (kill/corte)
+    # dejaba su tools.zip.parcial-<pid> de cientos de MB
+    # en la carpeta que viaja: el pid nuevo no lo
+    # reutiliza ni lo limpiaba nadie, y el parcial
+    # huerfano entraba en la IPA (pack/ cerrado lo
+    # caza en verificar, tarde y con la IPA hinchada).
+    # Con el cerrojo retenido ningun parcial vivo es de
+    # otro empaquetador: fuera los de este patron.
+    for _huerfano in salida.iterdir():
+        if _huerfano.name.startswith(
+                ("tools.zip.parcial-",
+                 "version.txt.parcial-")):
+            if _huerfano.is_dir() \
+                    and not _huerfano.is_symlink():
+                print(f"ERROR: parcial huerfano "
+                      f"{_huerfano} es una carpeta; "
+                      "no se toca", file=sys.stderr)
+                return 1
+            _huerfano.unlink(missing_ok=True)
     _comprobar_constantes()
     archivos, perfiles = reunir(upstream)
     if perfiles < 100:

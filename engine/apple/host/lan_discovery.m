@@ -588,8 +588,20 @@ static int answer_ok(NSData *body, const lan_svc *k) {
     id obj = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
     if (![obj isKindOfClass:NSDictionary.class]) return 0;
     NSDictionary *d = obj;
-    id proto = d[@"proto"], version = d[@"version"], instance = d[@"instance"], title = d[@"title"];
-    return [proto isKindOfClass:NSString.class] && [proto isEqualToString:@DM_LAN_PROTO]
+    id proto = d[@"proto"], version = d[@"version"], instance = d[@"instance"], title = d[@"title"], caps = d[@"capabilities"];
+    /* r271 (04-1): restaurada r257 (04-2), perdida con la
+     * copia vieja que el cierre r270 reconcilio en los
+     * contadores en vez de restaurar: sin exigir la
+     * capability que el propio cuerpo anuncia
+     * (capabilities_body), un par con el mismo TXT y sin
+     * udp-roster/1 se aceptaba igual. Array de strings
+     * con udp-roster/1, como verifico r260 (04-4). */
+    int caps_ok = [caps isKindOfClass:NSArray.class]
+        && [caps containsObject:@"udp-roster/1"];
+    if (caps_ok) for (id c in caps)
+        if (![c isKindOfClass:NSString.class]) { caps_ok = 0; break; }
+    return caps_ok
+        && [proto isKindOfClass:NSString.class] && [proto isEqualToString:@DM_LAN_PROTO]
         && [version isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)version) != CFBooleanGetTypeID()
         && [version isEqualToNumber:@(DM_LAN_VERSION)]
         && [instance isKindOfClass:NSString.class] && [instance isEqualToString:@(k->id)]

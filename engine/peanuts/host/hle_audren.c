@@ -142,7 +142,7 @@ static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots' hand
  * dinamico de identidades, sin contador: solo cierra quien esta.
  * Sin memoria para registrar, el Close de ese renderer se
  * rechaza como desconocido (fuga acotada a OOM, sin tocar ajenos). */
-static void **g_ar_open; static int g_ar_open_n, g_ar_open_cap;   // g_ar_mu
+static void **g_ar_open; static int g_ar_open_n, g_ar_open_cap, g_ar_open_pending;   // g_ar_mu; pending: r265 (04-3) reservas de Open en curso
 static __thread ar_t *t_ar;                  // the renderer this render thread drives
 static int ar_index(const ar_t *a) { return (int)(a - g_ar); }
 // The effect count of a renderer's AudioRendererParameter: +0x18, after the sample rate, samples per frame, mix buffers, submixes, voices and sinks (the counts ar_service_work_size
@@ -342,6 +342,20 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     if (!orig) orig = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm");
     if (t_in_open) return orig(handle, param, work, sz);
     if (dm_audren_served()) return ev ? orig_ev(handle, ev, param, work, sz) : orig(handle, param, work, sz);   // the SDK's own open, through the host's service (hle_audren_svc.c)
+    /* r262 (04-4): cada renderer abierto queda registrado (y con su
+     * work buffer host si lo hay) hasta su Close, tambien los que
+     * pasan de AR_MAX y no se renderizan: abrir sin cerrar sumaba
+     * objetos SDK y buffers sin cuota agregada. Tope holgado frente
+     * a AR_MAX=4 renderizados; pasado, el Open falla como un fallo
+     * del SDK y nada queda registrado a medias. */
+    /* r265 (04-3): la cuota de r262 se miraba antes de abrir y se
+     * registraba despues del Open del SDK: N hilos a la vez pasaban
+     * todos el chequeo con 63 y registraban sin cota. Reserva bajo
+     * el mismo mutex; se suelta en cada salida sin registrar y al
+     * registrar (si el registro falla por OOM, la reserva sigue
+     * contando ese renderer abierto). */
+    { pthread_mutex_lock(&g_ar_mu); int full = g_ar_open_n + g_ar_open_pending >= 64; if (!full) g_ar_open_pending++; pthread_mutex_unlock(&g_ar_mu);
+      if (full) { LOG("[RED] audren: more than 64 renderers open at once: refused"); return RES_FAIL; } }
     uint8_t p[P_SIZE]; cpu_manual(p, param);
     LOG("audren: OpenAudioRenderer%s rate %d samples per frame %d mix buffers %d submixes %d voices %d sinks %d effects %d splitters %d (original device %d mode %d → CPU / manual) work buffer %p+%#zx",
         ev ? "" : " (no event)", *(int32_t *)param, *(int32_t *)(param + 4), *(int32_t *)(param + 8), *(int32_t *)(param + 0xc), *(int32_t *)(param + 0x10), *(int32_t *)(param + 0x14),
@@ -353,9 +367,9 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
         size_t (*size)(const uint8_t *) = gsym("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE");
         size_t need = size(p);
         size_t service = ar_service_work_size(p), guest_need = service ? service : need;
-        if (sz < guest_need) { LOG("[RED] audren: work buffer %#zx is smaller than the service requirement %#zx", sz, guest_need); return RES_FAIL; }
+        if (sz < guest_need) { LOG("[RED] audren: work buffer %#zx is smaller than the service requirement %#zx", sz, guest_need); pthread_mutex_lock(&g_ar_mu); g_ar_open_pending--; pthread_mutex_unlock(&g_ar_mu); return RES_FAIL; }   /* r265 (04-3): soltar la reserva */
         if (need > sz) {
-            if (posix_memalign(&owned, WORK_PAGE, need)) { LOG("[RED] audren: cannot allocate local renderer work buffer %#zx", need); return RES_FAIL; }
+            if (posix_memalign(&owned, WORK_PAGE, need)) { LOG("[RED] audren: cannot allocate local renderer work buffer %#zx", need); pthread_mutex_lock(&g_ar_mu); g_ar_open_pending--; pthread_mutex_unlock(&g_ar_mu); return RES_FAIL; }   /* r265 (04-3) */
             memset(owned, 0, need); work = owned; sz = need;
             LOG("audren: host backs local renderer work buffer %p+%#zx", work, sz);
         }
@@ -364,13 +378,13 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     void *sev = ev && *(int32_t *)(param + P_DEVICE) == 0 ? rev_take() : NULL;
     if (ev && *(int32_t *)(param + P_DEVICE) == 0 && !sev) LOG("[RED] audren: all renderer events in use: the SDK keeps the game's event, which must then outlive the renderer");
     t_in_open = 1; Result r = ev ? orig_ev(handle, sev ? sev : ev, p, work, sz) : orig(handle, p, work, sz); t_in_open = 0;
-    if (r) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: SDK OpenAudioRenderer failed %#x", r); return r; }
+    if (r) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: SDK OpenAudioRenderer failed %#x", r); pthread_mutex_lock(&g_ar_mu); g_ar_open_pending--; pthread_mutex_unlock(&g_ar_mu); return r; }   /* r265 (04-3) */
     void *hw[2] = {NULL, NULL};   /* r119 (04-1): handle guest leido en sitio */
-    if (plat_mem_read((uint64_t)(uintptr_t)handle, hw, sizeof hw) || !hw[0]) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: OpenAudioRenderer handle is not readable"); return RES_FAIL; }
+    if (plat_mem_read((uint64_t)(uintptr_t)handle, hw, sizeof hw) || !hw[0]) { free(owned); rev_set(sev, NULL); LOG("[RED] audren: OpenAudioRenderer handle is not readable"); pthread_mutex_lock(&g_ar_mu); g_ar_open_pending--; pthread_mutex_unlock(&g_ar_mu); return RES_FAIL; }   /* r265 (04-3) */
     if (owned) objmap_put(hw[0], owned);   // Close releases it only after the render thread and the SDK have finished with it
     { pthread_mutex_lock(&g_ar_mu);   /* r218 (04-7); r223 (04-1): identidad siempre, crece sin tope fijo */
       if (g_ar_open_n == g_ar_open_cap) { int nc = g_ar_open_cap ? g_ar_open_cap * 2 : 64; void **nd = realloc(g_ar_open, (size_t)nc * sizeof *nd); if (nd) { g_ar_open = nd; g_ar_open_cap = nc; } }
-      if (g_ar_open_n < g_ar_open_cap) g_ar_open[g_ar_open_n++] = hw[0];
+      if (g_ar_open_n < g_ar_open_cap) { g_ar_open[g_ar_open_n++] = hw[0]; g_ar_open_pending--; }   /* r265 (04-3): la reserva pasa a registrado */
       else LOG("[RED] audren: no host memory to register the renderer: its Close will be refused");
       pthread_mutex_unlock(&g_ar_mu); }
     // The renderer event as the service gives it. With the DSP service (device 0, what the game asked for) OpenAudioRenderer attaches the service's kernel event (auto-clear,
@@ -392,8 +406,8 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
             if (hle_bind_system_event(sev, 1)) {
                 attach(ev, hle_dup_readable_handle(getr(sev)), 1, 1);   // managed (the game's DestroySystemEvent closes its copy), EventClearMode_AutoClear
                 rev_set(sev, hw[0]);
-            }
-        } else { destroy(ev); hle_bind_system_event(ev, 1); }   // no free renderer event: the earlier behaviour, which needs the game's object to live
+            } else rev_set(sev, NULL);   /* r265 (04-3): sin vinculo el slot rev quedaba ocupado (obj=1) para siempre; a los 4 fallos ningun renderer tenia evento propio */
+        } else { destroy(ev); if (!hle_bind_system_event(ev, 1)) LOG("[RED] audren: the renderer event could not be bound; the game waits on an event nothing signals"); }   /* r264 (04-4): el bind fallido se ignoraba tras destruir el evento local del SDK y el Open salia con exito */   // no free renderer event: the earlier behaviour, which needs the game's object to live
     }
     // a free slot for this renderer, and a render thread of its own (it used to log "[RED] audren: a second renderer (the host drives only one)" and render the first only)
     module_t *m = module_of(ra);
@@ -621,8 +635,14 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
             static int32_t st[FRAME_MAX * 2];   // the stereo downmix before clamping (capture runs under g_render_mu)
             for (uint32_t s = 0; s < samples; s++) {
                 int32_t l, r;
+                /* r247 (04-1): la suma Q15 llega a ~2,67x el fondo de
+                 * escala; con muestras mix extremas el int64 >> 15
+                 * envolvia al convertir a int32 y cambiaba el signo
+                 * antes del clamp a int16. Saturar a int32 primero. */
                 if (k >= 6) { int64_t c = (int64_t)ch[2][s] * CC + (int64_t)ch[3][s] * CL;
-                              l = (int32_t)(((int64_t)ch[0][s] * CF + c + (int64_t)ch[4][s] * CB) >> 15); r = (int32_t)(((int64_t)ch[1][s] * CF + c + (int64_t)ch[5][s] * CB) >> 15); }
+                              int64_t ll = ((int64_t)ch[0][s] * CF + c + (int64_t)ch[4][s] * CB) >> 15, rr = ((int64_t)ch[1][s] * CF + c + (int64_t)ch[5][s] * CB) >> 15;
+                              l = ll > INT32_MAX ? INT32_MAX : ll < INT32_MIN ? INT32_MIN : (int32_t)ll;
+                              r = rr > INT32_MAX ? INT32_MAX : rr < INT32_MIN ? INT32_MIN : (int32_t)rr; }
                 else { l = ch[0][s]; r = k > 1 ? ch[1][s] : l; }
                 st[2 * s] = l; st[2 * s + 1] = r;
             }

@@ -450,7 +450,7 @@ struct opus_mgr { pthread_mutex_t lock; void *event; int io_total, io_used, ndec
  * managers creados por MgrInit (tombstones, nunca se liberan): la
  * palabra guest solo vale si es uno de ellos. */
 static pthread_mutex_t g_mgr_reg_mu = PTHREAD_MUTEX_INITIALIZER;
-static opus_mgr *g_mgr_reg;
+static opus_mgr *g_mgr_reg; static int g_mgr_reg_n;   /* r262 (04-1): registro de tumbas con cuota */
 static opus_mgr *opus_mgr_read(const void *gm) {
     opus_mgr *m = NULL;
     if (!gm || plat_mem_read((uint64_t)(uintptr_t)gm, &m, sizeof m) || !m) return NULL;
@@ -492,9 +492,16 @@ HLE_FORCE("_ZN2nn5codec36InitializeHardwareOpusDecoderManagerEPNS0_30HardwareOpu
      * antes de registrar el manager: registrado y liberado seria un
      * puntero colgando en la lista de validacion. */
     opus_mgr *m = calloc(1, sizeof *m); if (!m) return 8;
-    pthread_mutex_init(&m->lock, NULL); m->event = event; m->io_total = io > 0 ? io : 0; m->cap = decoders > 0 && decoders <= 4096 ? decoders : 1;
+    /* r262 (04-1): io era la cuota de peticiones encoladas y no tenia
+     * tope (io=INT_MAX: paquetes de ~11 KiB sin fin por manager); los
+     * decoders crecian luego hasta mas de un millon pese al tope
+     * inicial de 4096, y cada manager es una tumba nunca liberada.
+     * Cuotas del host, holgadas frente a un juego real. */
+    pthread_mutex_init(&m->lock, NULL); m->event = event; m->io_total = io > 4096 ? 4096 : io > 0 ? io : 0; m->cap = decoders > 0 && decoders <= 4096 ? decoders : 1;
     if (!(m->dec = calloc((size_t)m->cap, sizeof *m->dec))) { pthread_mutex_destroy(&m->lock); free(m); return 8; }
-    pthread_mutex_lock(&g_mgr_reg_mu); m->next_reg = g_mgr_reg; g_mgr_reg = m; pthread_mutex_unlock(&g_mgr_reg_mu);   /* r128 (04-2): registrado antes de publicar la palabra guest */
+    pthread_mutex_lock(&g_mgr_reg_mu);
+    if (g_mgr_reg_n >= 1024) { pthread_mutex_unlock(&g_mgr_reg_mu); pthread_mutex_destroy(&m->lock); free(m->dec); free(m); return 8; }   /* r262 (04-1) */
+    m->next_reg = g_mgr_reg; g_mgr_reg = m; g_mgr_reg_n++; pthread_mutex_unlock(&g_mgr_reg_mu);   /* r128 (04-2): registrado antes de publicar la palabra guest */
     /* r244 (04-1): sin vinculo el manager nacia con exito y su
      * evento no se senalaba nunca; error 8 como el resto de
      * rechazos, manager muerto y el anterior intacto. */
@@ -547,7 +554,7 @@ HLE_FORCE("_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecode
     d->m = m; d->ch = ch; d->gd = gd;
     pthread_mutex_lock(&m->lock);
     if (m->dead) { pthread_mutex_unlock(&m->lock); free(d->work); free(d->soft); free(d); pthread_mutex_unlock(&g_mdec_init_lock); return 8; }   /* r112: decoder en un manager finalizado */
-    if (m->ndec == m->cap) { if (m->cap > 1 << 20) { pthread_mutex_unlock(&m->lock); free(d->work); free(d->soft); free(d); pthread_mutex_unlock(&g_mdec_init_lock); return 8; }   /* r144 (04-5) */
+    if (m->ndec == m->cap) { if (m->cap >= 4096) { pthread_mutex_unlock(&m->lock); free(d->work); free(d->soft); free(d); pthread_mutex_unlock(&g_mdec_init_lock); return 8; }   /* r144 (04-5); r262 (04-1): el crecimiento no pasa la cuota inicial */
         opus_dec **nd = realloc(m->dec, (size_t)m->cap * 2 * sizeof *nd); if (!nd) { pthread_mutex_unlock(&m->lock); free(d->work); free(d->soft); free(d); pthread_mutex_unlock(&g_mdec_init_lock); return 8; } m->cap *= 2; m->dec = nd; }
     m->dec[m->ndec++] = d;
     pthread_mutex_unlock(&m->lock);

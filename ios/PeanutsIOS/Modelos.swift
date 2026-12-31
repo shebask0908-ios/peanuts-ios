@@ -49,6 +49,17 @@ extension KeyedDecodingContainer {
     }
 }
 
+/// JSON propio restaurado o editado en Windows puede
+/// traer BOM UTF-8 delante (r249-07.4): JSONDecoder
+/// lo rechaza entero y el estado caía al .bak viejo
+/// (o a cero) aunque el JSON fuera el bueno, como ya
+/// se quita en el .pnc (FormatoPncV2). Sin BOM, los
+/// mismos bytes sin copiar.
+func datosSinBOM(_ datos: Data) -> Data {
+    datos.starts(with: [0xEF, 0xBB, 0xBF])
+        ? datos.dropFirst(3) : datos
+}
+
 struct ValorTolerante<T: Decodable>: Decodable {
     var valor: T?
     init(from decoder: Decoder) throws {
@@ -423,8 +434,13 @@ func rangoMarcadorASCII(_ marcador: String,
 
 /// Bookmark guardado con tope: uno real ocupa KiB; uno de
 /// MiB no resuelve y viajaba entero en cada guardado.
+/// r265 (06-1): vacio es ausente, como el saneado de
+/// r262 (05-2) para mod/copia/amiibo: un Data de cero
+/// bytes contaba como companion/claves/firmware/carpeta
+/// importados (con su nombre) sin resolver nunca.
 func bookmarkAcotado(_ datos: Data?) -> Data? {
-    guard let datos, datos.count <= 1 << 20 else { return nil }
+    guard let datos, !datos.isEmpty,
+          datos.count <= 1 << 20 else { return nil }
     return datos
 }
 
@@ -837,7 +853,7 @@ func formatoJava(_ valor: Double, _ decimales: Int,
 /// dividir por 1000; 1500 B, «1 KB») (r58).
 func textoTamanoArchivo(_ bytes: Int64) -> String {
     if bytes >= 10_737_418_240 {
-        return "\(Int((Double(bytes) / 1_073_741_824).rounded())) GB"
+        return "\(numeroEspanol(Int((Double(bytes) / 1_073_741_824).rounded()))) GB"
     }
     // Desde donde el MB con un decimal redondearía a
     // «1.024,0 MB» (r109-07.8), ya es GB.
@@ -849,7 +865,11 @@ func textoTamanoArchivo(_ bytes: Int64) -> String {
         return formatoJava(Double(bytes) / 1_048_576, 1)
             + " MB"
     }
-    if bytes >= 1024 { return "\(bytes >> 10) KB" }
+    if bytes >= 1024 {
+        // Con miles (r263-07.4): el KB de
+        // cuatro cifras salía crudo.
+        return "\(numeroEspanol(Int(bytes >> 10))) KB"
+    }
     return plural(Int(bytes), "byte", "bytes")
 }
 
@@ -874,9 +894,59 @@ func textoEspacioInsuficiente(libre: Int64,
 
 /// Número con su sustantivo en singular o plural
 /// (r104: «1 segundos/1 usuarios» no salen).
+/// Entero con separador de miles en español
+/// (r257-07.3): «10.000» como ya dicen los
+/// textos de topes, no «10000» en conteos,
+/// bytes exactos ni horas jugadas.
+func numeroEspanol(_ n: Int) -> String {
+    let digitos = String(n.magnitude) // r281 (07-1): abs(Int.min) atrapaba
+    var salida = n < 0 ? "-" : ""
+    for (indice, caracter) in digitos.enumerated() {
+        if indice > 0,
+           (digitos.count - indice) % 3 == 0 {
+            salida += "."
+        }
+        salida.append(caracter)
+    }
+    return salida
+}
+
 func plural(_ n: Int, _ singular: String,
             _ plural: String) -> String {
-    "\(n) \(n == 1 ? singular : plural)"
+    "\(numeroEspanol(n)) \(n == 1 ? singular : plural)"
+}
+
+/// Sin el blanco que recortan los lectores C
+/// (espacio/tab/CR/LF) en los bordes
+/// (r259-07.2): una elección guardada con
+/// « auto » se perdía aunque el lector la
+/// acepta recortada. Solo textos cortos: lo
+/// de más de 64 bytes no es una opción y
+/// vuelve tal cual, sin escanearlo entero.
+func recorteBlancoC(_ texto: String) -> String {
+    guard texto.utf8.prefix(65).count <= 64
+    else { return texto }
+    var inicio = texto.utf8.startIndex
+    while inicio < texto.utf8.endIndex,
+          texto.utf8[inicio] == 32
+              || texto.utf8[inicio] == 9
+              || texto.utf8[inicio] == 13
+              || texto.utf8[inicio] == 10 {
+        inicio = texto.utf8.index(after: inicio)
+    }
+    var fin = texto.utf8.endIndex
+    while fin > inicio {
+        let anterior = texto.utf8.index(before: fin)
+        guard texto.utf8[anterior] == 32
+                || texto.utf8[anterior] == 9
+                || texto.utf8[anterior] == 13
+                || texto.utf8[anterior] == 10
+        else { break }
+        fin = anterior
+    }
+    return inicio == texto.utf8.startIndex
+        && fin == texto.utf8.endIndex
+        ? texto : String(texto[inicio..<fin])
 }
 
 func opcionValida(_ guardada: String, en opciones: [String],
@@ -897,7 +967,12 @@ func opcionValida(_ guardada: String, en opciones: [String],
     // pasa de 64 bytes.
     guard guardada.utf8.prefix(65).count <= 64
     else { return defecto }
-    let plegada = minusculasASCII(guardada)
+    // Y sin el blanco de los bordes
+    // (r259-07.2), como recortan los
+    // lectores C: « auto » es la misma
+    // elección que «auto».
+    let plegada = minusculasASCII(
+        recorteBlancoC(guardada))
     return opciones.first {
         minusculasASCII($0) == plegada
     } ?? defecto
@@ -942,7 +1017,10 @@ where T.ID: Hashable {
 /// «1 archivo» / «3 archivos», sin «truco(s)».
 func textoCantidad(_ n: Int, _ singular: String,
                    _ plural: String) -> String {
-    "\(n) \(n == 1 ? singular : plural)"
+    // Con miles en español (r260-07.5),
+    // como plural en r257-07.3: «10000
+    // listos/importados» salía crudo.
+    "\(numeroEspanol(n)) \(n == 1 ? singular : plural)"
 }
 
 func sinDuplicados(_ lista: [String]) -> [String] {
@@ -966,8 +1044,16 @@ func sinDuplicados(_ lista: [String]) -> [String] {
 /// ListaTolerante para quedarse con 16/32/64 (regex de
 /// aspectos incluido) y colgaba el arranque. El
 /// resultado es el mismo: solo viajan `maximo`.
-func primerosUnicos(_ lista: [String], maximo: Int,
-                    transformar: (String) -> String?)
+func primerosUnicos(
+    _ lista: [String], maximo: Int,
+    // Clave de unicidad distinta del
+    // valor (r253-08.1): los kits
+    // importados se deduplican por su
+    // plegado APFS sin cambiar el nombre
+    // que se enseña; el resto, como
+    // siempre, por el propio valor.
+    claveUnicidad: (String) -> String = { $0 },
+    transformar: (String) -> String?)
     -> [String] {
     var vistos: Set<String> = []
     var salida: [String] = []
@@ -980,7 +1066,9 @@ func primerosUnicos(_ lista: [String], maximo: Int,
     for indice in lista.indices {
         if salida.count >= maximo { break }
         guard let valor = transformar(lista[indice]),
-              vistos.insert(valor).inserted else { continue }
+              vistos.insert(
+                  claveUnicidad(valor)).inserted
+        else { continue }
         salida.append(valor)
     }
     return salida
@@ -1814,9 +1902,23 @@ struct JuegoCatalogo: Codable, Identifiable, Hashable {
         // (getCurrentWindowMetrics), no la pantalla
         // entera: en LiveContainer/ventana partida la
         // forma real es la de la ventana (r63).
-        let escena = UIApplication.shared.connectedScenes
+        // La de la ventana clave o la activa
+        // (r261-07.3): la primera del
+        // conjunto sin orden podía ser otra
+        // ventana del teléfono (ventana
+        // partida) y la forma aplicada era
+        // la suya, no la de la ventana que
+        // se ve. r131: no la externa (TV).
+        let escenas = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first { $0.session.role == .windowApplication }  // r131 (01-1): no la escena externa de la TV (connectedScenes no tiene orden)
+            .filter {
+                $0.session.role == .windowApplication
+            }
+        let escena = escenas.first {
+                $0.windows.contains(where: \.isKeyWindow)
+            } ?? escenas.first {
+                $0.activationState == .foregroundActive
+            } ?? escenas.first
         let ventana = escena?.windows.first {
             $0.isKeyWindow
         } ?? escena?.windows.first
@@ -3661,6 +3763,13 @@ enum HoraConsola {
               let dia = numero(8, 2), let hora = numero(11, 2),
               let minuto = numero(14, 2),
               let segundo = c.count == 19 ? numero(17, 2) : 0,
+              // El lector de DM_TIME exige
+              // 1900–9999 (r259-07.3): un año
+              // anterior guardado se enseñaba
+              // como hora concreta y al
+              // arrancar corría el reloj del
+              // teléfono, sin decirlo.
+              ano >= 1900,
               (1...12).contains(mes), hora <= 23,
               minuto <= 59, segundo <= 59 else { return nil }
         let bisiesto = ano % 4 == 0
@@ -3747,6 +3856,35 @@ enum HoraConsola {
     }()
 
     static func texto(de fecha: Date) -> String {
+        // El DatePicker no acota el año
+        // (r259-07.3): bajar de 1900 (o
+        // pasar de 9999) guardaba una hora
+        // que componentes ya no lee y la
+        // fila volvía sola al reloj del
+        // teléfono. Se acota al año que
+        // DM_TIME sí lee, mismo mes/día.
+        var calendario = calendarioGregoriano
+        calendario.timeZone = TimeZone.current
+        var partes = calendario.dateComponents(
+            [.year, .month, .day, .hour, .minute],
+            from: fecha)
+        if let ano = partes.year,
+           ano < 1900 || ano > 9999 {
+            partes.year = min(9999, max(1900, ano))
+            // 29 de febrero al acotar a un
+            // año no bisiesto: el 28, que
+            // existe en los dos extremos.
+            if partes.month == 2, partes.day == 29 {
+                partes.day = 28
+            }
+            if let acotada = calendario.date(
+                from: partes) {
+                cerrojoFormato.lock()
+                defer { cerrojoFormato.unlock() }
+                return formatoTexto.string(
+                    from: acotada)
+            }
+        }
         cerrojoFormato.lock()
         defer { cerrojoFormato.unlock() }
         return formatoTexto.string(from: fecha)
@@ -3864,7 +4002,13 @@ enum IdiomasConsola {
         // antes. Mismo nombre.
         guard codigo.utf8.prefix(8).count <= 7
         else { return codigo }
-        return nombrePorCodigo[codigo] ?? codigo
+        // Forma de Locale (r263-07.2): con
+        // guión bajo es el mismo código que
+        // con guión, como ya lee el teléfono.
+        let conGuion = codigo.utf8.contains(95)
+            ? codigo.replacingOccurrences(
+                of: "_", with: "-") : codigo
+        return nombrePorCodigo[conGuion] ?? codigo
     }
     /// Nombre guardado por la versión anterior -> código.
     static func codigo(deGuardado guardado: String?) -> String? {
@@ -3872,13 +4016,44 @@ enum IdiomasConsola {
         // (r191-07.10), como nombre: la
         // clave válida más larga mide
         // 24 bytes. Mismo código.
-        guard let guardado,
-              guardado.utf8.prefix(33).count <= 32
+        guard let crudo = guardado,
+              crudo.utf8.prefix(65).count <= 64
         else { return nil }
+        // Con blanco en los bordes igual
+        // (r260-07.1), como el idioma global
+        // en r259-07.2: « es »/« español »
+        // por juego caía a nil y mandaba el
+        // global.
+        let recortado = recorteBlancoC(crudo)
+        // Con guión bajo igual (r263-07.2),
+        // la forma de Locale: sin espacios
+        // no es un nombre guardado.
+        let guardado = recortado.utf8.contains(95)
+            && !recortado.utf8.contains(32)
+            ? recortado.replacingOccurrences(
+                of: "_", with: "-") : recortado
         if nombrePorCodigo[guardado] != nil {
             return guardado
         }
-        return codigoPorNombreGuardado[guardado]
+        if let codigo = codigoPorNombreGuardado[guardado] {
+            return codigo
+        }
+        // Otra caja o el nombre actual (r257-07.1):
+        // por juego «ES», «español» o «Español
+        // (España)» caía a nil y mandaba el global,
+        // mientras el global sí canonizaba su caja
+        // (r226-07.6). Solo caja ASCII, como allí.
+        let bajo = minusculasASCII(guardado)
+        for (codigo, nombre) in lista
+        where minusculasASCII(codigo) == bajo
+            || minusculasASCII(nombre) == bajo {
+            return codigo
+        }
+        for (nombre, codigo) in codigoPorNombreGuardado
+        where minusculasASCII(nombre) == bajo {
+            return codigo
+        }
+        return nil
     }
 }
 
@@ -3971,10 +4146,13 @@ enum AsignacionBotones {
     static var destinos: [(String, String)] {
         Array(fuentes.prefix(16))
     }
-    // Conjunto una vez (r200-07.10): valida montaba
-    // destinos y el Set de sus claves en cada llamada.
-    private static let destinosValidos: Set<String> =
-        Set(fuentes.prefix(16).map { $0.0 })
+    // Lista para canonizar el destino
+    // (r259-07.1), una vez, como el
+    // conjunto de r200-07.10: montarla
+    // por fuente y llamada eran 18
+    // listas por valida.
+    private static let destinosCanon: [String] =
+        fuentes.prefix(16).map { $0.0 } + ["none"]
     /// Solo pares que el lector acepta enteros: origen y
     /// destino conocidos (o «none») y sin identidad (A=A es
     /// el predeterminado y no se guarda ni se emite).
@@ -3988,15 +4166,82 @@ enum AsignacionBotones {
         // diccionario: origen conocido, destino
         // válido o «none», sin identidad.
         var limpio: [String: String] = [:]
+        // Fuente con blanco en los bordes
+        // (r260-07.3): el destino « B » ya
+        // canonizaba (r259-07.1) y la clave
+        // « A »/« a » se perdía. Sin recorrer
+        // un diccionario artesanal enorme
+        // (r149-07.7): solo si es corto, y
+        // entre gemelas manda la clave
+        // menor, siempre igual.
+        var conBlanco: [String: (String, String)] = [:]
+        if dict.count <= 128 {
+            for (clave, valor) in dict {
+                let recortada = recorteBlancoC(clave)
+                guard recortada != clave else { continue }
+                let canonica = minusculasASCII(recortada)
+                if let previa = conBlanco[canonica],
+                   !antesUTF16(clave, previa.0) {
+                    continue
+                }
+                conBlanco[canonica] = (clave, valor)
+            }
+        }
         // Por índices (r200-07.10): el for copiaba
         // cada tupla fuente/destino por llamada.
         for indice in fuentes.indices {
-            guard let destino = dict[fuentes[indice].0],
-                  destino == "none"
-                      || destinosValidos.contains(destino),
-                  destino != fuentes[indice].0
+            // En otra caja ASCII es el mismo par
+            // (r259-07.1): im_name/im_pad_source
+            // casan con strncasecmp y «a»: «b» o
+            // «gl»: «plus» guardados se perdían
+            // aquí aunque DM_PAD_MAP los aplica.
+            // Sin recorrer el diccionario: la
+            // exacta manda y luego se prueban
+            // las variantes de caja ASCII de
+            // la fuente («Ls», «pLuS» también
+            // casan en el lector); son como
+            // mucho 32 por fuente.
+            let fuente = fuentes[indice].0
+            var destinoCrudo = dict[fuente]
+            if destinoCrudo == nil {
+                let letras = Array(fuente.utf8)
+                for mascara in 0..<(1 << letras.count) {
+                    var variante = letras
+                    for posicion in letras.indices
+                    where mascara
+                        & (1 << posicion) != 0 {
+                        variante[posicion] =
+                            letras[posicion] >= 65
+                                && letras[posicion] <= 90
+                            ? letras[posicion] + 32
+                            : letras[posicion] - 32
+                    }
+                    if let valor = dict[
+                        String(decoding: variante,
+                               as: UTF8.self)] {
+                        destinoCrudo = valor
+                        break
+                    }
+                }
+            }
+            if destinoCrudo == nil {
+                destinoCrudo = conBlanco[
+                    minusculasASCII(fuente)]?.1
+            }
+            guard let destinoCrudo else { continue }
+            // Destino igual: otra caja y el
+            // blanco que im_parse recorta
+            // (« NONE », « B ») canonizan a la
+            // forma de la lista; GL/GR siguen
+            // sin ser destino.
+            let destino = opcionValida(
+                destinoCrudo,
+                en: destinosCanon,
+                defecto: "")
+            guard !destino.isEmpty,
+                  destino != fuente
             else { continue }
-            limpio[fuentes[indice].0] = destino
+            limpio[fuente] = destino
         }
         return limpio
     }
@@ -4274,6 +4519,7 @@ struct AjustesJuego: Codable, Equatable {
     // omite la elección nil y al reabrir resucita el valor viejo.
     private enum ClavesAnteriores: String, CodingKey {
         case nitidez, amiiboActivado, nucleosRapidos, temporizacionGPU
+        case generacionFotogramas
     }
 
     // Decodificación tolerante: un estado guardado por una versión anterior
@@ -4307,12 +4553,18 @@ struct AjustesJuego: Codable, Equatable {
         let aspectoGuardado = c.decodeTolerante(
             String.self, forKey: .relacionAspecto)
         relacionAspecto = aspectoGuardado.flatMap {
+            // Sin el blanco de los bordes
+            // (r259-07.5), como las opciones de
+            // opcionValida: « screen »/« 16:9 »
+            // restaurados se perdían y volvía
+            // «la del juego».
+            let texto = recorteBlancoC($0)
             // «Screen»/«SCREEN» restaurado es la misma
             // elección (r226-07.2): el switch exacto la
             // perdía y volvía a «la del juego», como las
             // opciones globales ya canonizaban (r224).
-            if $0.utf8.prefix(7).count == 6,
-               minusculasASCII($0) == "screen" {
+            if texto.utf8.prefix(7).count == 6,
+               minusculasASCII(texto) == "screen" {
                 return "screen"
             }
             // «screen» es la Forma de la pantalla (r62).
@@ -4320,8 +4572,8 @@ struct AjustesJuego: Codable, Equatable {
             // lo válido más largo es «999:999» (7)
             // y una cadena guardada de megas no
             // entra a ningún motor en el decode.
-            return JuegoCatalogo.esAspecto($0)
-                ? $0 : nil
+            return JuegoCatalogo.esAspecto(texto)
+                ? texto : nil
         }
         // Solo los pasos del original; otro valor guardado pasa
         // a «Predeterminado» en vez de llegar crudo a DM_FPS_LIMIT.
@@ -4340,13 +4592,19 @@ struct AjustesJuego: Codable, Equatable {
         // pasa a la paleta del juego, no a una carpeta.
         escenaResolucion = c.decodeTolerante(
             String.self, forKey: .escenaResolucion).flatMap {
-            !$0.isEmpty && $0.utf8.prefix(65).count <= 64
-                && $0.utf8.allSatisfy({
+            // Recortado como la relación de
+            // arriba (r259-07.5): « preset »
+            // restaurado no casaba con el
+            // alfabeto y caía a la paleta.
+            let texto = recorteBlancoC($0)
+            return !texto.isEmpty
+                && texto.utf8.prefix(65).count <= 64
+                && texto.utf8.allSatisfy({
                 (65...90).contains($0)
                     || (97...122).contains($0)
                     || (48...57).contains($0)
                     || $0 == 95 || $0 == 45
-            }) ? $0 : nil
+            }) ? texto : nil
         }
         mantener60 = c.decodeTolerante(Bool.self, forKey: .mantener60) ?? false
         velocidadCompleta = c.decodeTolerante(Bool.self, forKey: .velocidadCompleta) ?? true
@@ -4362,7 +4620,23 @@ struct AjustesJuego: Codable, Equatable {
             Int.self, forKey: .filtroCRTModo)
             .flatMap { FiltroCRT.modos.indices
                 .contains($0) ? $0 : nil }
-        generacionFotogramasEleccion = c.decodeTolerante(Bool.self, forKey: .generacionFotogramasEleccion)
+        // Migración del Bool viejo (r249-07.1): un true
+        // guardado era la desviación expresa de este
+        // juego y se perdía al no leer la clave vieja;
+        // false era el defecto y pasa a seguir a la
+        // global, como nucleosRapidos. La clave nueva
+        // manda si está, aunque valga null.
+        if c.contains(.generacionFotogramasEleccion) {
+            generacionFotogramasEleccion = c.decodeTolerante(
+                Bool.self,
+                forKey: .generacionFotogramasEleccion)
+        } else {
+            generacionFotogramasEleccion =
+                anteriores.decodeTolerante(
+                    Bool.self,
+                    forKey: .generacionFotogramas) == true
+                ? true : nil
+        }
         panelCompanion = c.decodeTolerante(Bool.self, forKey: .panelCompanion) ?? true
         companionMuestra = textoAcotado(
             c.decodeTolerante(String.self, forKey: .companionMuestra)
@@ -4370,10 +4644,25 @@ struct AjustesJuego: Codable, Equatable {
         // Vacío es sin paquete (r227-07.2): un «»
         // guardado enseñaba «el registro decía «»» y
         // ofrecía quitar un companion que no hay.
+        // Solo espacios, igual (r259-07.4): el
+        // saneado los conserva y la fila decía
+        // «el registro decía «   »».
         companionPaquete = c.decodeTolerante(
             String.self, forKey: .companionPaquete)
             .map { textoSeguroAcotado($0, maximo: 512) }
-            .flatMap { $0.isEmpty ? nil : $0 }
+            .flatMap {
+                // r265 (05-3): U+2800/U+FFFC se
+                // pintan en blanco sin ser blanco
+                // (KitsPnk r120): solo eso tambien
+                // es sin paquete.
+                $0.unicodeScalars.allSatisfy({
+                    CharacterSet
+                        .whitespacesAndNewlines
+                        .contains($0)
+                        || $0.value == 0x2800
+                        || $0.value == 0xFFFC
+                }) ? nil : $0
+            }
         companionBookmark = bookmarkAcotado(
             c.decodeTolerante(Data.self, forKey: .companionBookmark))
         // NaN guardado al defecto, no al mínimo
@@ -4546,14 +4835,25 @@ struct AjustesJuego: Codable, Equatable {
             c.decodeListaTolerante(String.self, forKey: .mods),
             maximo: 1000) {
                 let valor = textoAcotado($0, maximo: 256)
-                return valor.isEmpty ? nil : valor
+                // Solo espacios es ninguno
+                // (r260-08.2), como el companion
+                // de r259-07.4: migraba una fila
+                // de mod en blanco.
+                return valor.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .isEmpty ? nil : valor
             }
         // Vacío es ninguno (r227-07.2), como el
-        // companion de arriba.
+        // companion de arriba; solo espacios
+        // también (r259-07.4).
         amiiboVirtual = textoAcotado(
             c.decodeTolerante(String.self, forKey: .amiiboVirtual),
             maximo: 256)
-            .flatMap { $0.isEmpty ? nil : $0 }
+            .flatMap {
+                $0.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .isEmpty ? nil : $0
+            }
         // Solo las opciones del picker: otro valor guardado
         // lo dejaba en blanco sin fila elegida (r28).
         informeFuncionamiento = c.decodeTolerante(
@@ -4604,7 +4904,7 @@ struct AjustesApp: Codable, Equatable {
     /// Resolución dinámica global por rango
     /// (ResolucionDinamica; defecto 40 % a 100 %). El Bool
     /// viejo queda como acceso compatible; una elección Bool
-    /// guardada no se migra (pasa al defecto del original).
+    /// guardada se migra al leer (r249-07.2).
     var resolucionDinamicaIndiceGlobal: Int =
         ResolucionDinamica.indicePorDefecto
     var resolucionDinamicaGlobal: Bool {
@@ -4644,10 +4944,43 @@ struct AjustesApp: Codable, Equatable {
         // kits/ y el aviso ya dado por bueno. La
         // importación manual ya lo movía al final
         // (removeAll + registrar); el feed no.
-        for indice in kitsImportados.indices
-        where kitsImportados[indice] == ruta {
-            kitsImportados.remove(at: indice)
-            break
+        // Gemela APFS también (r253-08.1):
+        // registrar «kit.pnk» del feed con
+        // un «Kit.pnk» manual ya en la lista
+        // dejaba dos filas del mismo archivo
+        // hasta el siguiente arranque.
+        // La misma referencia pelada y en
+        // kits/ (r256-08.3): el estado viejo
+        // guarda «Kit.pnk», el feed y la
+        // importación registran la ruta de
+        // kits/kit.pnk y el plegado entero
+        // no casaba: dos filas del mismo
+        // archivo y conteo doble hasta el
+        // siguiente arranque, que es cuando
+        // el decode las funde. Una ruta de
+        // fuera de kits/ sigue siendo otro
+        // archivo aunque se llame igual.
+        func claveRegistro(_ referencia: String)
+            -> String {
+            let componentes = referencia.split(
+                separator: "/",
+                omittingEmptySubsequences: true)
+                .filter { $0 != "." }
+            if !referencia.contains("/") {
+                return plegadoAPFS(referencia)
+            }
+            if componentes.count >= 2,
+               plegadoAPFS(String(
+                   componentes[componentes.count - 2]))
+                   == "kits" {
+                return plegadoAPFS(String(
+                    componentes[componentes.count - 1]))
+            }
+            return plegadoAPFS(referencia)
+        }
+        let plegada = claveRegistro(ruta)
+        kitsImportados.removeAll {
+            claveRegistro($0) == plegada
         }
         kitsImportados.append(ruta)
         if kitsImportados.count > 1000 {
@@ -4674,7 +5007,7 @@ struct AjustesApp: Codable, Equatable {
     /// apagado). El Bool viejo queda como acceso compatible
     /// para el menú en el juego: encendido = modo CRT (2) si
     /// estaba apagado, apagado = 0. Una elección Bool guardada
-    /// no se migra (pasa a apagado, el defecto del original).
+    /// encendida se migra al leer (r249-07.1).
     var filtroCRTModo: Int = 0
     var filtroCRT: Bool {
         get { filtroCRTModo != 0 }
@@ -4803,10 +5136,103 @@ struct AjustesApp: Codable, Equatable {
 
     init() {}
 
+    // Claves de solo lectura para migrar el estado
+    // anterior (r249-07.1/07.2), como en AjustesJuego:
+    // si se guardaran otra vez, la clave vieja
+    // resucitaría al borrar la elección nueva.
+    private enum ClavesAnteriores: String, CodingKey,
+        CaseIterable {
+        case modoConsolaGlobal, resolucionDinamicaGlobal
+        case filtroCRT
+    }
+
+    // r283 (06-1): las mismas claves que sintetizaba el
+    // compilador (solo almacenadas), enumerables para la
+    // guardia de abajo; codificar no cambia.
+    private enum CodingKeys: String, CodingKey,
+        CaseIterable {
+        case modoConsolaGlobalEleccion, escalaResolucionGlobal
+        case reescaladorGlobal, limiteFpsGlobal
+        case limiteFpsGlobalFijado
+        case resolucionDinamicaIndiceGlobal
+        case movimientoReducido, mostrarFps
+        case carpetaSavesPropia, tema, kitsImportados
+        case soloCargando, construirNocturno, ignorarPCs
+        case directoNSP, columnasBiblioteca, idiomaConsola
+        case horaDelDiaGlobal, nitidezGlobal, filtroCRTModo
+        case filtroCRTCompanion
+        case generacionFotogramasGlobal
+        case nucleosRapidosGlobal, aprenderShaders, overlay
+        case overlayGrafico, overlayBajo1, overlayTermico
+        case overlayBateria, overlayRAM, panelEnJuego
+        case botonMenuRapido, companionJuntoAlJuego
+        case igualarBrilloCompanion, rotacionPantalla
+        case pantallaEncendidaPreparando, juegoSinCompanion
+        case amiiboGlobal, vistaInicio
+        case temaFondoPersonalizado, temaAcentoPersonalizado
+        case temaInviernoDesbloqueado
+        case temaColorPersonalizado
+        case temaAtenuacionPersonalizado, vibracionApp
+        case sonidosMenu, avisosEmergentes, avisosEnJuegos
+        case tiempoAviso, tamanoAviso, avisosALaVez
+        case sonidoAviso, pestanaMods
+        case actualizacionesBeta, avisosInformes
+        case envioInformes, experienciaSuave, pantallaInicio
+        case suavePantallaInicio, suavePreparandoGraficos
+        case suaveDriverGraficos, sonidoOtrasApps
+        case ultimaPestanaEnJuego, vistaDesarrollador
+        case mostrarOpcionesDesarrollador
+        case interruptoresGlobales, formaPantalla
+        case tamanoPantalla, posicionPantalla, tamanoMenu
+        case textoMenu, menuAbreComo, empezarPausado
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        modoConsolaGlobalEleccion = enumValido(
-            c.decodeTolerante(String.self, forKey: .modoConsolaGlobalEleccion))
+        let anteriores = try decoder.container(
+            keyedBy: ClavesAnteriores.self)
+        // r283 (06-1): ajustes presente pero sin ninguna
+        // clave conocida ni anterior ({}, o de una
+        // versión que las renombró) no es un ajuste viejo
+        // —el viejo omite la clave entera o trae las
+        // anteriores—: decodificaba a defectos, el
+        // principal ganaba al .bak bueno y al guardar lo
+        // pisaba, como la superficie de r262 (06-4).
+        // Lanza, y EstadoGuardado lo manda al .bak.
+        guard CodingKeys.allCases.contains(where: {
+                  c.contains($0)
+                      && !((try? c.decodeNil(forKey: $0))
+                           ?? false)
+              }) || ClavesAnteriores.allCases.contains(
+                  where: {
+                      anteriores.contains($0)
+                          && !((try? anteriores.decodeNil(
+                              forKey: $0)) ?? false)
+                  }) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription:
+                        "ajustes sin claves"))
+        }
+        // Migración del modo global viejo (r249-07.1):
+        // «Portátil» era la desviación expresa y se
+        // perdía; «Sobremesa» era el defecto de todos
+        // y pasa a sin elección (manda cada juego),
+        // no a fijar sobremesa en todos.
+        if c.contains(.modoConsolaGlobalEleccion) {
+            modoConsolaGlobalEleccion = enumValido(
+                c.decodeTolerante(
+                    String.self,
+                    forKey: .modoConsolaGlobalEleccion))
+        } else {
+            let modoViejo: AjustesJuego.ModoConsola? =
+                enumValido(anteriores.decodeTolerante(
+                    String.self,
+                    forKey: .modoConsolaGlobal))
+            modoConsolaGlobalEleccion =
+                modoViejo == .portatil ? .portatil : nil
+        }
         escalaResolucionGlobal = EscalaResolucion.ajustada(c.decodeTolerante(Double.self, forKey: .escalaResolucionGlobal) ?? 1.0)
         reescaladorGlobal = enumValido(
             c.decodeTolerante(String.self, forKey: .reescaladorGlobal)) ?? .metalFX
@@ -4829,9 +5255,30 @@ struct AjustesApp: Codable, Equatable {
             default: return nil
             }
         }
-        resolucionDinamicaIndiceGlobal = ResolucionDinamica.valido(
-            c.decodeTolerante(Int.self, forKey: .resolucionDinamicaIndiceGlobal)
-                ?? ResolucionDinamica.indicePorDefecto)
+        // Migración del Bool global viejo
+        // (r249-07.2): apagado expreso volvía al
+        // defecto encendido (40 % a 100 %) al no
+        // leer la clave vieja. Encendido es ese
+        // mismo defecto y apagado es el índice 0,
+        // como el acceso compatible; la clave
+        // nueva manda si está.
+        if c.contains(.resolucionDinamicaIndiceGlobal) {
+            resolucionDinamicaIndiceGlobal =
+                ResolucionDinamica.valido(
+                    c.decodeTolerante(
+                        Int.self,
+                        forKey: .resolucionDinamicaIndiceGlobal)
+                        ?? ResolucionDinamica.indicePorDefecto)
+        } else if let dinamicaVieja = anteriores
+            .decodeTolerante(
+                Bool.self,
+                forKey: .resolucionDinamicaGlobal) {
+            resolucionDinamicaIndiceGlobal = dinamicaVieja
+                ? ResolucionDinamica.indicePorDefecto : 0
+        } else {
+            resolucionDinamicaIndiceGlobal =
+                ResolucionDinamica.indicePorDefecto
+        }
         movimientoReducido = c.decodeTolerante(Bool.self, forKey: .movimientoReducido) ?? false
         mostrarFps = c.decodeTolerante(Bool.self, forKey: .mostrarFps) ?? true
         carpetaSavesPropia = c.decodeTolerante(Bool.self, forKey: .carpetaSavesPropia) ?? false
@@ -4850,10 +5297,35 @@ struct AjustesApp: Codable, Equatable {
             en: TemaPeanuts.nombresEnOrden(
                 inviernoDesbloqueado: true),
             defecto: "Clásico")
-        kitsImportados = primerosUnicos(
-            c.decodeListaTolerante(
-                String.self, forKey: .kitsImportados),
-            maximo: 1000) { ruta in
+        // Los últimos 1 000, como al
+        // registrar (r261-08.2): el orden
+        // guardado es de registro (el
+        // reciente al final y al
+        // re-registrar se mueve ahí), pero
+        // el tope se quedaba con los
+        // primeros: una lista restaurada
+        // de más de 1 000 enseñaba y
+        // aplicaba los viejos y tiraba los
+        // kits recién importados, y un
+        // duplicado conservaba su forma y
+        // posición antiguas. Desde el
+        // final y al revés: misma lista
+        // que dejaría registrar en orden.
+        kitsImportados = Array(primerosUnicos(
+            Array(c.decodeListaTolerante(
+                String.self, forKey: .kitsImportados)
+                .reversed()),
+            maximo: 1000,
+            // Gemelas APFS (r253-08.1):
+            // «Kit.pnk» y «kit.pnk» (o café
+            // NFC/NFD) son el mismo archivo
+            // en kits/ y quedaban como dos
+            // filas del mismo kit, contra el
+            // quitar/importar, que ya las
+            // tratan como una sola referencia.
+            // La última forma y posición
+            // mandan, como al re-registrar.
+            claveUnicidad: plegadoAPFS) { ruta in
                 // El registro guardaba la ruta
                 // absoluta del contenedor
                 // (r220-08.1): al restaurar o
@@ -4910,12 +5382,22 @@ struct AjustesApp: Codable, Equatable {
                 // constructor pudiera elegir.
                 let ultimo = acotado.split(
                     separator: "/").last
-                return acotado.isEmpty
+                // Solo espacios tampoco es un
+                // kit (r260-08.2): «   » o
+                // «kits/   » quedaban como fila
+                // fantasma en blanco, contra
+                // r233-08.1.
+                return acotado.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                        .isEmpty
                     || ultimo == nil
                     || ultimo == "."
                     || ultimo == ".."
+                    || ultimo?.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                        .isEmpty == true
                     ? nil : acotado
-            }
+            }.reversed())
         soloCargando = c.decodeTolerante(Bool.self, forKey: .soloCargando) ?? false
         construirNocturno = c.decodeTolerante(Bool.self, forKey: .construirNocturno) ?? false
         ignorarPCs = c.decodeTolerante(Bool.self, forKey: .ignorarPCs) ?? false
@@ -4934,8 +5416,12 @@ struct AjustesApp: Codable, Equatable {
         // Nombre viejo en otra caja ASCII también
         // migra (r226-07.6), como el código de abajo
         // ya canonizaba: «español» caía al defecto.
+        // Y con blanco en los bordes (r259-07.2):
+        // « español » no migraba y opcionValida
+        // ya no lo reconoce como código.
         switch idiomaGuardado.utf8.prefix(65).count <= 64
-            ? minusculasASCII(idiomaGuardado)
+            ? minusculasASCII(
+                recorteBlancoC(idiomaGuardado))
             : idiomaGuardado {
         case "español": idiomaMigrado = "es"
         case "español (latinoamérica)":
@@ -4950,20 +5436,46 @@ struct AjustesApp: Codable, Equatable {
         }
         // Un código que el picker no ofrece lo dejaba en
         // blanco y viajaba crudo como DM_LANG.
+        // Con guión bajo es el mismo código
+        // (r263-07.2), como por juego.
+        let idiomaCanonico = idiomaMigrado.utf8
+            .contains(95)
+            && !idiomaMigrado.utf8.contains(32)
+            ? idiomaMigrado.replacingOccurrences(
+                of: "_", with: "-") : idiomaMigrado
         idiomaConsola = opcionValida(
-            idiomaMigrado,
+            idiomaCanonico,
             en: IdiomasConsola.codigosConTelefono,
             defecto: "Idioma del teléfono")
         // Presets de la versión anterior (Mañana, Noche…): el
         // original solo guarda una fecha concreta o el reloj
         // del teléfono; un preset pasa a «Hora real».
-        let horaGuardada = c.decodeTolerante(String.self, forKey: .horaDelDiaGlobal)
-            ?? HoraConsola.relojTelefono
+        // Con blanco en los bordes igual
+        // (r260-07.2): el lector C de
+        // DM_TIME recorta espacio/tab/CR/LF
+        // (time_env_view) y « 2026-… »
+        // guardada se perdía aquí y volvía
+        // el reloj del teléfono.
+        let horaGuardada = recorteBlancoC(
+            c.decodeTolerante(String.self, forKey: .horaDelDiaGlobal)
+                ?? HoraConsola.relojTelefono)
         horaDelDiaGlobal = HoraConsola.esConcreta(horaGuardada)
             ? horaGuardada : HoraConsola.relojTelefono
         nitidezGlobal = Nitidez.ajustada(c.decodeTolerante(Double.self, forKey: .nitidezGlobal) ?? 0.25)
-        filtroCRTModo = FiltroCRT.valido(
-            c.decodeTolerante(Int.self, forKey: .filtroCRTModo) ?? 0)
+        // Migración del Bool viejo (r249-07.1):
+        // encendido era la desviación expresa y
+        // volvía a apagado; encendido es el modo
+        // CRT (2), como el acceso compatible, y
+        // apagado el 0. La clave nueva manda.
+        if c.contains(.filtroCRTModo) {
+            filtroCRTModo = FiltroCRT.valido(
+                c.decodeTolerante(
+                    Int.self, forKey: .filtroCRTModo) ?? 0)
+        } else {
+            filtroCRTModo = anteriores.decodeTolerante(
+                Bool.self, forKey: .filtroCRT) == true
+                ? 2 : 0
+        }
         filtroCRTCompanion = c.decodeTolerante(Bool.self, forKey: .filtroCRTCompanion) ?? false
         generacionFotogramasGlobal = c.decodeTolerante(Bool.self, forKey: .generacionFotogramasGlobal) ?? false
         nucleosRapidosGlobal = c.decodeTolerante(Bool.self, forKey: .nucleosRapidosGlobal) ?? false
@@ -5005,8 +5517,13 @@ struct AjustesApp: Codable, Equatable {
         let rotacionGuardada = c.decodeTolerante(String.self, forKey: .rotacionPantalla)
             ?? "Horizontal"
         rotacionPantalla = opcionValida(
-            (rotacionGuardada.utf8.prefix(9).count == 8
-                && minusculasASCII(rotacionGuardada)
+            // « vertical » también es la
+            // vieja (r259-07.2); el tope por
+            // prefijo sigue sin copiar megas.
+            (rotacionGuardada.utf8.prefix(65)
+                    .count <= 64
+                && minusculasASCII(
+                    recorteBlancoC(rotacionGuardada))
                     == "vertical")
                 ? "Horizontal" : rotacionGuardada,
             en: ["Horizontal", "Horizontal fija",
@@ -5054,8 +5571,11 @@ struct AjustesApp: Codable, Equatable {
         // idioma: sin diccionario literal
         // ni hash del valor guardado.
         let lugarMigrado: String
+        // Con blanco en los bordes igual
+        // (r259-07.2), como el idioma.
         switch lugarGuardado.utf8.prefix(65).count <= 64
-            ? minusculasASCII(lugarGuardado)
+            ? minusculasASCII(
+                recorteBlancoC(lugarGuardado))
             : lugarGuardado {
         case "arriba": lugarMigrado = "Centro arriba"
         case "abajo": lugarMigrado = "Centro abajo"
@@ -5397,9 +5917,38 @@ struct ConfiguracionInicial: Codable, Equatable {
 
     init() {}
 
+    // r283 (01-1): las mismas claves que sintetizaba el
+    // compilador (solo almacenadas), enumerables para la
+    // guardia de abajo; codificar no cambia.
+    private enum CodingKeys: String, CodingKey,
+        CaseIterable {
+        case pasoActual, accesoConfirmado, bookmarkClaves
+        case nombreClaves, bookmarkFirmware, nombreFirmware
+        case bookmarkCarpetaJuegos, nombreCarpetaJuegos
+        case completada, reabiertaManual
+    }
+
     // Tolerante a campos nuevos, como el resto del estado guardado.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // r283 (01-1): configuración presente pero sin
+        // ninguna clave conocida ({}, o de una versión
+        // que las renombró) decodificaba a cero —asistente
+        // sin completar, sin bookmarks—, ganaba al .bak
+        // bueno y al primer guardado lo pisaba, porque
+        // «decodifica». Lanza, y la carga manda el .bak,
+        // como la superficie de r262 (06-4).
+        guard CodingKeys.allCases.contains(where: {
+            c.contains($0)
+                && !((try? c.decodeNil(forKey: $0))
+                     ?? false)
+        }) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription:
+                        "configuración sin claves"))
+        }
         pasoActual = min(5, max(1, c.decodeTolerante(Int.self, forKey: .pasoActual) ?? 1))
         accesoConfirmado = c.decodeTolerante(Bool.self, forKey: .accesoConfirmado) ?? false
         bookmarkClaves = bookmarkAcotado(
@@ -5505,7 +6054,11 @@ final class TiempoJugado {
     private var juegoID: String?
     private var temporizador: Timer?
     private var observadores: [NSObjectProtocol] = []
-    private var ultimoTick: Date?
+    /* r257 (01-2): monotono (systemUptime), no Date de
+     * pared: un ajuste de hora hacia delante sumaba el
+     * tope de 5 s fantasma y uno hacia atras perdia el
+     * paso, como ya se evito en PuenteMotor (r102). */
+    private var ultimoTick: TimeInterval?
     private var pendiente: Double = 0
     private var sesion: Double = 0
     private var activo: Bool = true
@@ -5539,7 +6092,7 @@ final class TiempoJugado {
         activo = UIApplication.shared.applicationState
             == .active
         pausaManual = false
-        ultimoTick = activo ? Date() : nil
+        ultimoTick = activo ? ProcessInfo.processInfo.systemUptime : nil
         let temporizador = Timer.scheduledTimer(
             withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -5547,6 +6100,20 @@ final class TiempoJugado {
         // Que siga contando con la ventana del juego encima y
         // durante el desplazamiento de menús.
         RunLoop.main.add(temporizador, forMode: .common)
+        // r262 (01-2): sin tolerancia despertaba main
+        // cada 0,5 s exactos toda la partida; el tick
+        // suma el tramo real (tope 5 s) y solo guarda
+        // cada 15 s, así que 0,25 s de margen coalesce
+        // sin perder tiempo jugado ni retrasar el
+        // guardado más que ese margen.
+        temporizador.tolerance = 0.25
+        // r298 (06-1): en pausa (manual o del sistema) el
+        // tick vuelve en el acto, pero el timer seguia
+        // despertando main 2 veces/s toda la pausa; se
+        // aparca con fireDate y reanudar lo rearma.
+        if !activo {
+            temporizador.fireDate = .distantFuture
+        }
         self.temporizador = temporizador
         let centro = NotificationCenter.default
         observadores = [
@@ -5602,6 +6169,7 @@ final class TiempoJugado {
     func pausar() {
         guard juegoID != nil, !pausaManual else { return }
         pausaManual = true
+        temporizador?.fireDate = .distantFuture
         guardar()
         ultimoTick = nil
     }
@@ -5609,7 +6177,11 @@ final class TiempoJugado {
     func reanudar() {
         guard juegoID != nil, pausaManual else { return }
         pausaManual = false
-        if activo { ultimoTick = Date() }
+        if activo {
+            ultimoTick = ProcessInfo.processInfo.systemUptime
+            temporizador?.fireDate =
+                Date(timeIntervalSinceNow: 0.5)
+        }
     }
 
     /// La app deja de estar activa: como la pausa manual,
@@ -5618,6 +6190,7 @@ final class TiempoJugado {
     private func pausarSistema() {
         guard juegoID != nil, activo else { return }
         activo = false
+        temporizador?.fireDate = .distantFuture
         guardar()
         ultimoTick = nil
     }
@@ -5625,16 +6198,20 @@ final class TiempoJugado {
     private func reanudarSistema() {
         guard juegoID != nil, !activo else { return }
         activo = true
-        if !pausaManual { ultimoTick = Date() }
+        if !pausaManual {
+            ultimoTick = ProcessInfo.processInfo.systemUptime
+            temporizador?.fireDate =
+                Date(timeIntervalSinceNow: 0.5)
+        }
     }
 
     private func tick() {
         guard activo, !pausaManual, juegoID != nil else { return }
-        let ahora = Date()
+        let ahora = ProcessInfo.processInfo.systemUptime
         if let ultimoTick {
             // PlayLedger.step: como mucho un paso de 5 s.
             let paso: Double = min(
-                max(ahora.timeIntervalSince(ultimoTick), 0), 5)
+                max(ahora - ultimoTick, 0), 5)
             pendiente += paso
             sesion += paso
         }
@@ -5679,7 +6256,8 @@ final class TiempoJugado {
         let horas: Int = minutos / 60
         let resto: Int = minutos % 60
         return horas >= 100 || resto == 0
-            ? "\(horas) h" : "\(horas) h \(resto) min"
+            ? "\(numeroEspanol(horas)) h"
+            : "\(numeroEspanol(horas)) h \(resto) min"
     }
 }
 

@@ -116,7 +116,13 @@ final class ConstructorJuego: ObservableObject {
                 limpio.unicodeScalars.append(escalar)
             }
         }
+        // Bordes en blanco fuera (r257-08.2):
+        // un detalle/nombre de solo espacios
+        // no es isEmpty y pintaba una línea
+        // en blanco en la tarjeta.
         return String(limpio.prefix(tope))
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
     }
 
 
@@ -353,7 +359,7 @@ final class ConstructorJuego: ObservableObject {
                 toByteOffset: 64, as: UnsafeRawPointer?.self)
             return encolar(peticion.baseAddress,
                            punteroError.baseAddress,
-                           punteroError.count)
+                           UInt(punteroError.count))
             }
             var n = 0
             while n < punteroError.count
@@ -460,7 +466,7 @@ final class ConstructorJuego: ObservableObject {
             }
             return
         }
-        let necesarios = funcion(nil, 0)
+        let necesarios = Int(clamping: funcion(nil, 0))
         // Un tamaño absurdo del puente no debe intentar
         // reservar gigabytes para un JSON de estado.
         guard necesarios > 0, necesarios <= 1 << 20 else {
@@ -475,7 +481,8 @@ final class ConstructorJuego: ObservableObject {
             let bufer = [CChar](
                 unsafeUninitializedCapacity: capacidad
             ) { puntero, inicializados in
-                escritos = funcion(puntero.baseAddress, capacidad)
+                escritos = Int(clamping: funcion(
+                    puntero.baseAddress, UInt(capacidad)))
                 inicializados = escritos > 0
                     ? min(escritos, capacidad - 1) + 1 : 0
             }
@@ -646,10 +653,21 @@ final class ConstructorJuego: ObservableObject {
                     ?? "").prefix(64))
                 guard !clave.isEmpty, claves.insert(clave).inserted
                 else { continue }
+                // Sin texto, el de la etapa
+                // original (r257-08.2): la fila
+                // salía en blanco con solo el
+                // icono y el estado.
+                let textoEtapa = Self.textoSeguro(
+                    fila["texto"] as? String ?? "",
+                    tope: 256)
                 etapasNuevas.append(Etapa(
                     clave: clave,
-                    texto: Self.textoSeguro(
-                        fila["texto"] as? String ?? "", tope: 256),
+                    texto: textoEtapa.isEmpty
+                        ? (Self.etapasOriginales.first {
+                               $0.clave == clave
+                           }?.texto
+                           ?? "Etapa de la construcción")
+                        : textoEtapa,
                     estado: String((fila["estado"] as? String
                         ?? "pendiente").prefix(64))))
             }
@@ -725,7 +743,25 @@ final class ConstructorJuego: ObservableObject {
         let generacion = generacionSondeo
         sondeo = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
+                // r266 (01-4): sin tolerancia despertaba
+                // cada 500 ms exactos todo el build; el
+                // progreso se lee al despertar y 100 ms
+                // de margen no lo deja viejo.
+                // r298 (08-1): esperando el permiso del kit
+                // (sin cola) nada avanza hasta que el
+                // jugador responde o cancela, y ambas
+                // acciones refrescan en el acto; sondear
+                // el JSON 2 veces/s mientras decide (o con
+                // la pantalla cerrada) era despertar por
+                // nada. A 5 s basta de red.
+                let esperando = self?.esperandoPermiso == true
+                    && self?.enMarcha != true
+                    && (self?.enCola ?? 0) == 0
+                try? await Task.sleep(
+                    for: esperando
+                        ? .seconds(5) : .milliseconds(500),
+                    tolerance: esperando
+                        ? .seconds(1) : .milliseconds(100))
                 guard let self, !Task.isCancelled else { return }
                 self.refrescar()
                 if !self.enMarcha && !self.esperandoPermiso
@@ -748,10 +784,11 @@ final class ConstructorJuego: ObservableObject {
     // en ObjC (CI #104) y el layout de pn_constructor_peticion_t
     // se escribe por offsets en construir(), no con un struct
     // Swift cuyo layout no está garantizado.
+    // r272 (08-3): size_t de la C ABI es UInt, no Int.
     private typealias FnEncolar = @convention(c) (
-        UnsafeRawPointer?, UnsafeMutablePointer<CChar>?, Int) -> Int32
+        UnsafeRawPointer?, UnsafeMutablePointer<CChar>?, UInt) -> Int32
     private typealias FnEstado = @convention(c) (
-        UnsafeMutablePointer<CChar>?, Int) -> Int
+        UnsafeMutablePointer<CChar>?, UInt) -> UInt
     private typealias FnResponder = @convention(c) (Int32, Int32) -> Int32
     private typealias FnCancelar = @convention(c) (Int32) -> Int32
 
@@ -810,25 +847,65 @@ final class ConstructorJuego: ObservableObject {
 /// en orden con su estado, porcentaje, detalle, permiso de kit y
 /// cancelar. Sin promesas: si el backend no está completo, lo dice.
 struct VistaConstructorJuego: View {
+    @EnvironmentObject var tienda: Tienda
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r254-08.2
     @ObservedObject var constructor: ConstructorJuego
     /// «Usar un archivo de kit…»: lo presenta quien monta la vista
     /// (selector de archivos de iOS); aquí solo se ofrece.
     var usarArchivoDeKit: (() -> Void)?
     @State private var confirmarCancelar = false
+    /// Foco VoiceOver de la tarjeta
+    /// (r251-08.4): responder el
+    /// permiso o cancelar borra los
+    /// botones que tenían el foco y
+    /// caía al principio de la
+    /// página; va al progreso, a
+    /// «Listo para jugar» o al
+    /// detalle/nombre, solo si seguía
+    /// en un botón que desaparece.
+    @AccessibilityFocusState
+    private var focoVozTarjeta: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Colores del tema (r248-08.3): etapa
+        // pendiente y detalle iban en .secondary
+        // (~3,4:1 sobre tarjeta clara) y la etapa
+        // en marcha en .primary del sistema, no
+        // en el texto del tema elegido.
+        let tema = TemaPeanuts.efectivo(tienda.ajustes)
+        return VStack(alignment: .leading, spacing: 12) {
             if !constructor.nombreJuego.isEmpty {
                 Text(constructor.nombreJuego)
                     .font(.headline)
+                    .accessibilityAddTraits(.isHeader) // r254-08.3
+                    .accessibilityFocused(
+                        $focoVozTarjeta,
+                        equals: "nombre-construccion")
             }
             ForEach(constructor.etapas) { etapa in
-                HStack(spacing: 8) {
+                // En columna en tamaños
+                // accesibles (r254-08.2):
+                // icono, etapa larga y % en
+                // fila partían el texto en
+                // sílabas; en el resto, la
+                // fila de siempre.
+                let disposicionEtapa =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 4))
+                    : AnyLayout(HStackLayout(
+                        spacing: 8))
+                disposicionEtapa {
                     Image(systemName: simbolo(etapa.estado))
                     Text(etapa.texto)
                         .foregroundStyle(etapa.estado == "pendiente"
-                                         ? .secondary : .primary)
-                    Spacer()
+                                         ? tema.texto2 : tema.texto)
+                    if !tamanoTexto
+                        .isAccessibilitySize {
+                        Spacer()
+                    }
                     if etapa.estado == "en_marcha" {
                         Text("\(constructor.porcentaje) %")
                             .monospacedDigit()
@@ -851,44 +928,90 @@ struct VistaConstructorJuego: View {
             if constructor.enMarcha {
                 ProgressView(value: Double(constructor.porcentaje),
                              total: 100)
-                    .accessibilityLabel("Construcción")
+                    .accessibilityFocused(
+                        $focoVozTarjeta,
+                        equals: "progreso-construccion")
+                    // Con el juego (r258-08.3),
+                    // como en Biblioteca.
+                    .accessibilityLabel(
+                        "Construcción"
+                        + (constructor.nombreJuego
+                            .isEmpty ? ""
+                         : " de "
+                            + constructor
+                                .nombreJuego))
                     .accessibilityValue(
                         "\(constructor.porcentaje) %")
             }
             if !constructor.detalle.isEmpty {
                 Text(constructor.detalle)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2)
+                    .accessibilityFocused(
+                        $focoVozTarjeta,
+                        equals: "detalle-construccion")
             }
             if !constructor.detalleEntradas.isEmpty {
                 Text(constructor.detalleEntradas)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2)
             }
             if constructor.enCola > 0 {
-                Text("En cola: \(constructor.enCola)")
+                Text("En cola: \(numeroEspanol(constructor.enCola))") // r260-08.5
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2)
             }
             if constructor.esperandoPermiso {
                 Button("Permitir descargar kits de construcción") {
                     constructor.responderPermisoKit(permitir: true)
                 }
+                .accessibilityLabel(
+                    "Permitir descargar kits "
+                    + "de construcción"
+                    + (constructor.nombreJuego
+                        .isEmpty ? ""
+                     : " de "
+                        + constructor
+                            .nombreJuego)) // r258-08.3
                 // Objetivo 44 pt (r91): la tarjeta es un
                 // VStack dentro de la sección, sin fila
                 // de Form que cubra estos botones.
                 .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
+                .accessibilityFocused(
+                    $focoVozTarjeta,
+                    equals: "permiso-kit")
                 if let usarArchivoDeKit {
                     Button("Usar un archivo de kit…") { usarArchivoDeKit() }
                         .frame(minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
+                        .accessibilityLabel(
+                            "Usar un archivo de kit"
+                            + (constructor
+                                .nombreJuego.isEmpty
+                               ? ""
+                               : " para "
+                                   + constructor
+                                       .nombreJuego))
+                        .accessibilityFocused(
+                            $focoVozTarjeta,
+                            equals: "usar-archivo-kit")
                 }
                 Button("No descargar nada", role: .cancel) {
                     constructor.responderPermisoKit(permitir: false)
                 }
                 .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
+                .accessibilityLabel(
+                    "No descargar nada"
+                    + (constructor.nombreJuego
+                        .isEmpty ? ""
+                     : " para "
+                        + constructor
+                            .nombreJuego)) // r258-08.3
+                .accessibilityFocused(
+                    $focoVozTarjeta,
+                    equals: "no-descargar")
             }
             if constructor.enMarcha || constructor.esperandoPermiso {
                 // Confirmación (r89): un toque perdía
@@ -900,6 +1023,16 @@ struct VistaConstructorJuego: View {
                 }
                 .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
+                .accessibilityLabel(
+                    "Cancelar la construcción"
+                    + (constructor.nombreJuego
+                        .isEmpty ? ""
+                     : " de "
+                        + constructor
+                            .nombreJuego)) // r258-08.3
+                .accessibilityFocused(
+                    $focoVozTarjeta,
+                    equals: "cancelar-construccion")
                 .confirmationDialog(
                     "¿Cancelar la construcción?",
                     isPresented: $confirmarCancelar,
@@ -921,6 +1054,19 @@ struct VistaConstructorJuego: View {
             }
             if constructor.estado == .listo {
                 Label("Listo para jugar", systemImage: "checkmark.circle.fill")
+                    // Con el juego (r262-08.3),
+                    // como el resto de la tarjeta
+                    // en r258-08.3.
+                    .accessibilityLabel(
+                        "Listo para jugar"
+                        + (constructor.nombreJuego
+                            .isEmpty ? ""
+                         : ": "
+                            + constructor
+                                .nombreJuego))
+                    .accessibilityFocused(
+                        $focoVozTarjeta,
+                        equals: "listo-construccion")
             }
         }
         .onAppear { constructor.refrescar() }
@@ -931,17 +1077,54 @@ struct VistaConstructorJuego: View {
         // (r88). El porcentaje no se anuncia: sería
         // un anuncio por sondeo.
         .onChange(of: constructor.estado) { _, nuevo in
+            // Traspaso de foco (r251-08.4):
+            // solo si seguía en un botón
+            // que este estado borra; si
+            // espera otro permiso, los
+            // botones siguen y no se toca.
+            if focoVozTarjeta == "permiso-kit"
+                || focoVozTarjeta == "usar-archivo-kit"
+                || focoVozTarjeta == "no-descargar"
+                || focoVozTarjeta
+                    == "cancelar-construccion" {
+                switch nuevo {
+                case .enMarcha, .enCola:
+                    focoVozTarjeta =
+                        "progreso-construccion"
+                case .listo:
+                    focoVozTarjeta =
+                        "listo-construccion"
+                case .esperandoPermisoKit:
+                    break
+                default:
+                    focoVozTarjeta =
+                        constructor.detalle.isEmpty
+                        ? "nombre-construccion"
+                        : "detalle-construccion"
+                }
+            }
+            // Con el juego (r262-08.3): el
+            // anuncio puede llegar en otra
+            // pestaña y no decía de qué juego
+            // era la construcción.
+            let deJuego = constructor.nombreJuego
+                .isEmpty ? ""
+                : " de " + constructor.nombreJuego
             let texto: String? = switch nuevo {
             case .listo:
-                "Construcción lista para jugar."
+                "Construcción\(deJuego) lista "
+                    + "para jugar."
             case .error:
-                "La construcción ha fallado. "
+                "La construcción\(deJuego) ha "
+                    + "fallado. "
                     + constructor.detalle
             case .esperandoPermisoKit:
-                "La construcción espera tu permiso "
-                    + "para descargar el kit."
+                "La construcción\(deJuego) espera "
+                    + "tu permiso para descargar "
+                    + "el kit."
             case .cancelado:
-                "Construcción cancelada."
+                "Construcción\(deJuego) "
+                    + "cancelada."
             default:
                 nil
             }
@@ -1051,9 +1234,38 @@ extension ConstructorJuego {
         }
         let trabajo = raiz.appendingPathComponent(
             "trabajo/\(titleID)", isDirectory: true)
+        // r293 (01-1): crear con try? y seguir sin mirar
+        // encolaba con packs/<id> archivo (el packer
+        // moría ya en cola) o enlace (crear hacía nacer
+        // su destino y el pack se escribía en la
+        // carpeta apuntada, que al jugar se rechaza
+        // por enlace). Enlace antes de crear, y
+        // carpeta de verdad después, como amiibo/Mii.
+        guard RutasJuego.packSinEnlaces(pack),
+              !PartidasJuegoView.esEnlace(raiz),
+              !PartidasJuegoView.esEnlace(
+                  trabajo.deletingLastPathComponent()),
+              !PartidasJuegoView.esEnlace(trabajo)
+        else {
+            return "La carpeta del pack o la de trabajo "
+                + "es un enlace simbólico: no se ha "
+                + "encolado nada. Quita el enlace y deja "
+                + "una carpeta de verdad en Archivos."
+        }
         for carpetaDestino in [pack, trabajo] {
             try? FileManager.default.createDirectory(
                 at: carpetaDestino, withIntermediateDirectories: true)
+        }
+        guard RutasJuego.packSinEnlaces(pack),
+              (try? pack.resourceValues(
+                  forKeys: [.isDirectoryKey]))?.isDirectory == true,
+              !PartidasJuegoView.esEnlace(trabajo),
+              (try? trabajo.resourceValues(
+                  forKeys: [.isDirectoryKey]))?.isDirectory == true
+        else {
+            return "No se pudo crear la carpeta del pack "
+                + "o la de trabajo para construir: revisa "
+                + "Archivos y el espacio libre y reintenta."
         }
         // Espacio como el original (MIN_PACK_FREE 512 MiB): sin él
         // no se empieza, en vez de morir a mitad dejando el pack y
@@ -1089,11 +1301,35 @@ extension ConstructorJuego {
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage,
            libre < minimoMB * 1024 * 1024 {
-            let mb = max(0, libre) / (1024 * 1024)
             // «Al menos», no «más de» (r228-08.3):
             // con exactamente el mínimo se construye.
+            // Lo que queda con el formato de tamaños
+            // de la app (r252-08.1): en MB enteros
+            // truncados, 512 KB libres salían
+            // «quedan 0 MB» y 511,9 MB, «511 MB»,
+            // sin la coma decimal del resto.
+            // Sin igualar por redondeo
+            // (r255-08.2), como
+            // textoEspacioInsuficiente
+            // (r228-08.1): con 511,97 MB
+            // libres r252-08.1 enseñaba
+            // «quedan 512,0 MB y hacen falta
+            // al menos 512 MB», como si
+            // cupiera. Si el texto redondeado
+            // coincide con el mínimo, van
+            // los bytes exactos que quedan.
+            let quedan = textoTamanoArchivo(
+                max(0, libre))
+            let minimoTexto = textoTamanoArchivo(
+                minimoMB * 1024 * 1024)
             return "No hay espacio libre suficiente para construir: "
-                + "quedan \(mb) MB y hacen falta al menos \(minimoMB) MB. "
+                + "quedan "
+                + (quedan == minimoTexto
+                   ? plural(Int(max(0, libre)),
+                            "byte", "bytes")
+                   : quedan)
+                + " y hacen falta al menos "
+                + "\(minimoMB) MB. "
                 + "Libera espacio y vuelve a intentarlo."
         }
         // Accesos de ESTE trabajo, sin pisar los de otros
@@ -1380,8 +1616,22 @@ extension ConstructorJuego {
             if let entradasPrevias {
                 try? entradasPrevias.write(to: rutaEntradas,
                                            options: .atomic)
+                // r273 (08-1): la vuelta atras no se
+                // verificaba: si fallaba, el
+                // entradas.tsv de este intento rechazado
+                // quedaba para el trabajo que ya estaba
+                // en cola y el packer construia con la
+                // actualizacion/DLC de otro intento.
+                // Sin reposicion verificada, fuera el
+                // archivo (solo base, no entradas
+                // ajenas fingidas).
+                if rutaEntradas.datosSiNoPasaDe(
+                        entradasPrevias.count)
+                    != entradasPrevias {
+                    _ = borrarSoloArchivo(rutaEntradas)
+                }
             } else {
-                try? FileManager.default.removeItem(at: rutaEntradas)
+                _ = borrarSoloArchivo(rutaEntradas)
             }
             detalleEntradasPorTrabajo[titleID] = detallePrevio
             detalleEntradas = detalleEntradasPorTrabajo[titleIDActual] ?? ""
@@ -1546,10 +1796,23 @@ extension ConstructorJuego {
                 // 10.0.0, dejando el kit viejo como mejor.
                 var texto = v
                 if let primera = texto.first,
-                   primera == "v" || primera == "V",
-                   let segunda = texto.dropFirst().first,
-                   segunda.isASCII, segunda.isNumber {
-                    texto = String(texto.dropFirst())
+                   primera == "v" || primera == "V" {
+                    // «v 1.2» se enseña «1.2»
+                    // (versionVisibleKit, r257)
+                    // pero aquí era no-versión
+                    // (r259-08.1) y el kit viejo
+                    // ganaba la selección; el
+                    // blanco tras la v se salta
+                    // como al enseñarla.
+                    let resto = texto.dropFirst()
+                        .drop(while: {
+                            $0 == " " || $0 == "\t"
+                        })
+                    if let segunda = resto.first,
+                       segunda.isASCII,
+                       segunda.isNumber {
+                        texto = String(resto)
+                    }
                 }
                 func ascii(_ s: String, _ extra: String) -> Bool {
                     let permitidos = Set(extra.unicodeScalars

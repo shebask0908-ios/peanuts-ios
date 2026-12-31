@@ -222,7 +222,10 @@ size_t plat_page_size(void) {
     /* r122-17: getpagesize() <= 0 se casteaba a un size_t
      * enorme y todo redondeo a pagina del JIT salia roto. */
     int ps = getpagesize();
-    return ps > 0 ? (size_t)ps : 16384;
+    /* r258 (10-3): una pagina no potencia de dos pasaba y
+     * toda mascara pg-1 del JIT/memoria salia torcida, como
+     * ya guardaba nvn_dirty (r129). */
+    return ps > 0 && !(ps & (ps - 1)) ? (size_t)ps : 16384;
 }
 void *plat_mem_reserve(size_t size) {
     if (!size) return NULL;   /* r122-17 */
@@ -343,6 +346,11 @@ void plat_zone_free(plat_zone_t *z, void *p) {
     else if (z && z->z) malloc_zone_free(z->z, p);
     else free(p);
 }
+/* r260 (04-1): plat_pressure_relief alivia la zona por defecto
+ * (la nula); el heap de Unreal vive en su zona propia y el Trim de
+ * r256 no la tocaba. Alivio de la zona dada (sin zona propia,
+ * la por defecto, que es donde cayo el heap). */
+void plat_zone_pressure_relief(plat_zone_t *z) { malloc_zone_pressure_relief(z ? z->z : NULL, 0); }
 size_t plat_malloc_size(const void *p) { return malloc_size(p); }
 size_t plat_malloc_good_size(size_t n) { return malloc_good_size(n); }
 

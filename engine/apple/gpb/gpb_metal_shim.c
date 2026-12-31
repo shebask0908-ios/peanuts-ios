@@ -203,8 +203,107 @@ static void esp_dormir(void *ctx, uint64_t ns) {
     nanosleep(&ts, NULL);
 }
 static void esp_log(void *ctx, const char *msg) { (void)ctx; fprintf(stderr, "%s\n", msg); }
-static void esp_lock(void *ctx) { (void)ctx; pthread_mutex_lock(&g_sub_mu); }
-static void esp_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&g_sub_mu); }
+/* r248 (02-1): comprobar g_poll_pausa y reproducir no era
+ * atomico frente a la suspension: el poll (o una senal CPU,
+ * un QueueFinish o un forget) podia pasar la comprobacion,
+ * dm_gfx_suspend cerrar la puerta y drenar, y la reproduccion
+ * commitear despues, ya en fondo. Contador de reproductores
+ * fuera de la puerta grafica: se entra con g_sub_mu ya tomado
+ * (asi el contado nunca espera ese cerrojo) y se re-comprueba
+ * la pausa ya contado; gpb_drain pone la pausa y espera a que
+ * el contador llegue a cero antes de drenar. Quien entra tras
+ * la pausa ve el nivel y no reproduce. */
+static pthread_mutex_t g_replay_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_replay_cv = PTHREAD_COND_INITIALIZER;
+static int g_replay_n;
+static int replay_entra(void) {   /* g_sub_mu tomado */
+    pthread_mutex_lock(&g_replay_mu); g_replay_n++;
+    int activo = !atomic_load(&g_poll_pausa);
+    pthread_mutex_unlock(&g_replay_mu);
+    return activo;
+}
+static void replay_sale(void) {
+    pthread_mutex_lock(&g_replay_mu);
+    if (--g_replay_n == 0) pthread_cond_broadcast(&g_replay_cv);
+    pthread_mutex_unlock(&g_replay_mu);
+}
+static void replay_espera(void) {
+    pthread_mutex_lock(&g_replay_mu);
+    while (g_replay_n) pthread_cond_wait(&g_replay_cv, &g_replay_mu);
+    pthread_mutex_unlock(&g_replay_mu);
+}
+/* r251 (02-1): el hilo poll despertaba cada 1 ms para siempre
+ * (1000 despertares/s en menus, en pausa y suspendido, sin
+ * aparcadas que liberar: la CPU nunca entraba en reposo).
+ * Condvar de aviso: sin aparcadas o suspendido duerme hasta
+ * que algo pueda cambiar eso (un commit/espera de cola que
+ * aparca, la reanudacion, un present/sub_begin que quita la
+ * pausa, el drenaje); con aparcadas sigue sondeando a 1 ms
+ * como antes, porque una escritura directa de la CPU y el
+ * tope de aparcado no avisan. La generacion se toma antes de
+ * mirar: un aviso entre la mirada y la espera no se pierde.
+ * Nunca se tiene g_poll_mu al tomar g_sub_mu (los avisos lo
+ * toman con g_sub_mu puesto, el poll solo lo suelta). */
+static pthread_mutex_t g_poll_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_poll_cv;
+static unsigned g_poll_gen;
+static void poll_cv_init(void) {
+    pthread_condattr_t at; pthread_condattr_init(&at);
+    pthread_condattr_setclock(&at, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_poll_cv, &at);
+    pthread_condattr_destroy(&at);
+}
+/* Un solo once compartido: con uno por funcion, la segunda
+ * via reinicializaba la condvar sobre la que la primera ya
+ * esperaba y el aviso se perdia (cazado en la prueba local
+ * de esta ronda). */
+static pthread_once_t g_poll_once = PTHREAD_ONCE_INIT;
+static void poll_despierta(void) {
+    pthread_once(&g_poll_once, poll_cv_init);
+    pthread_mutex_lock(&g_poll_mu);
+    g_poll_gen++;
+    pthread_cond_broadcast(&g_poll_cv);
+    pthread_mutex_unlock(&g_poll_mu);
+}
+static unsigned poll_gen(void) {
+    pthread_once(&g_poll_once, poll_cv_init);
+    pthread_mutex_lock(&g_poll_mu);
+    unsigned gen = g_poll_gen;
+    pthread_mutex_unlock(&g_poll_mu);
+    return gen;
+}
+/* Duerme hasta que la generacion cambie o pase max_ns
+ * (UINT64_MAX = sin tope). El plazo lo juzga el llamante con
+ * su reloj monotono; esto solo es el mecanismo de espera. */
+static void poll_espera(unsigned gen, uint64_t max_ns) {
+    pthread_once(&g_poll_once, poll_cv_init);
+    pthread_mutex_lock(&g_poll_mu);
+    if (max_ns == UINT64_MAX) {
+        while (g_poll_gen == gen)
+            pthread_cond_wait(&g_poll_cv, &g_poll_mu);
+    } else {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t ns = (uint64_t)ts.tv_nsec + max_ns;
+        ts.tv_sec += (time_t)(ns / 1000000000ull);
+        ts.tv_nsec = (long)(ns % 1000000000ull);
+        while (g_poll_gen == gen
+               && pthread_cond_timedwait(&g_poll_cv, &g_poll_mu, &ts) == 0) {}
+    }
+    pthread_mutex_unlock(&g_poll_mu);
+}
+/* r248 (02-1): esp_lock es la puerta de esp_esperar_logico
+ * (SyncWait fuera de la puerta grafica, que fuerza aparcadas
+ * bajo este cerrojo): contar tambien ahi, ya con g_sub_mu
+ * tomado; la espera fisica va fuera.
+ * r250 (02-2): el resultado se descartaba y esp_esperar_logico
+ * forzaba aunque la pausa ya estuviera puesta: gpb_wait la
+ * mira antes de entrar, asi que una SyncWait que pasaba esa
+ * mirada y llegaba a esp_lock despues de que gpb_drain hubiera
+ * esperado al contador (aun a cero) y drenado, forzaba lo
+ * aparcado ya en fondo. Devolver activo y que el forzado lo
+ * respete, como el resto de entradas r248. */
+static int esp_lock(void *ctx) { (void)ctx; pthread_mutex_lock(&g_sub_mu); return replay_entra(); }
+static void esp_unlock(void *ctx) { (void)ctx; replay_sale(); pthread_mutex_unlock(&g_sub_mu); }
 
 /* Hilo poll: libera aparcadas por señal CPU/almacén directo y por tope
  * aunque no llegue otra sumisión (qsched sondea cada 1 ms). Pausado en
@@ -212,8 +311,9 @@ static void esp_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&g_sub_mu); 
  * r246 (02-1/02-2): g_poll_pausa es el nivel de suspensión
  * gráfica, no un aviso: lo pone dm_gfx_suspend antes de cerrar
  * la puerta (gpb_gfx_suspendido(1)) y solo lo quita la
- * reanudación a cero dueños (gpb_gfx_resumed) o una sumisión/
- * present ya dentro de la puerta. Antes lo quitaba cualquier
+ * reanudación a cero dueños (gpb_gfx_resumed); r252 (02-3):
+ * ni sub_begin ni present lo quitan ya, una sumision en vuelo
+ * de antes de suspender lo quitaba en fondo. Antes lo quitaba cualquier
  * espera/señal CPU, que corre fuera de la puerta: con piezas
  * aparcadas vivas (el drenaje ya no puede forzarlas siempre,
  * ver gpb_drain) una SyncWait en fondo las reproducía y
@@ -221,28 +321,69 @@ static void esp_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&g_sub_mu); 
 static void *esp_poll_main(void *arg) {
     (void)arg;
     for (;;) {
-        usleep(1000);
-        if (atomic_load(&g_poll_pausa)) continue;
+        unsigned gen = poll_gen();   /* r251 (02-1) */
+        if (atomic_load(&g_poll_pausa)) {
+            poll_espera(gen, UINT64_MAX);   /* suspendido: la reanudacion avisa */
+            continue;
+        }
         /* esp_hay_aparcadas leía las colas sin cerrojo mientras
          * esp_enviar las mutaba bajo g_sub_mu (carrera de datos).
          * trylock: si una sumisión lo tiene, este milisegundo se
          * salta en vez de encolar detrás de ella. */
-        if (pthread_mutex_trylock(&g_sub_mu)) continue;
-        if (!atomic_load(&g_poll_pausa) && esp_hay_aparcadas()) esp_poll();
+        if (pthread_mutex_trylock(&g_sub_mu)) {
+            /* r251 (02-1): cerrojo ocupado (una preparacion
+             * larga lo tiene minutos): reintentar a 1 ms eran
+             * 1000 despertares/s sin poder drenar; el commit
+             * que aparca avisa y despierta en el acto, y sin
+             * aviso basta mirar cada 10 ms. */
+            poll_espera(gen, 10000000ull);
+            continue;
+        }
+        int hay = replay_entra() && esp_hay_aparcadas();
+        if (hay) esp_poll();   /* r248 (02-1) */
+        replay_sale();
         pthread_mutex_unlock(&g_sub_mu);
+        if (hay) usleep(1000);   /* con aparcadas, el sondeo de siempre */
+        else poll_espera(gen, UINT64_MAX);   /* r251 (02-1): sin aparcadas, a dormir */
     }
     return NULL;
 }
 static void esperas_init(void) {
     {
         const char *e = getenv("DM_GPB_ESPERAS");
-        g_esperas_on = !(e && !strcmp(e, "0"));
+        /* r277 (02-5): cualquier basura («false», «no»)
+         * encendia las esperas y «10junk» valia 10 ms:
+         * solo 0/1 exactos (recorte env.txt) y milisegundos
+         * enteros exactos, como el resto de lectores env;
+         * lo demas, el defecto y [RED]. */
+        g_esperas_on = 1;
+        if (e) {
+            while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+            size_t en = strlen(e);
+            while (en && (e[en - 1] == ' ' || e[en - 1] == '\t' || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+            if (en == 1 && e[0] == '0') g_esperas_on = 0;
+            else if (en && !(en == 1 && e[0] == '1'))
+                fprintf(stderr, "[RED] DM_GPB_ESPERAS no es 0/1; las esperas GPU quedan encendidas\n");
+        }
         if (g_esperas_on) {
             uint64_t park_ms = 200;
             const char *m = getenv("DM_GPB_ESPERA_MS");
-            /* atol desborda con un valor enorme y park_ms*1e6
-             * envolvía a un tope diminuto: strtol con cap a 60 s. */
-            if (m) { long v = strtol(m, NULL, 10); if (v > 0) park_ms = v > 60000 ? 60000 : (uint64_t)v; }
+            if (m) {
+                while (*m == ' ' || *m == '\t' || *m == '\r' || *m == '\n') m++;
+                if (*m == '+') m++;
+                uint64_t v = 0; int digitos = 0, ok = 1;
+                for (const char *q = m; *q; q++) {
+                    if (*q >= '0' && *q <= '9') { digitos++; if (v < 60000) v = v * 10 + (uint64_t)(*q - '0'); if (v > 60000) v = 60000; }
+                    else if (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') {
+                        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+                        if (*q) ok = 0;
+                        break;
+                    } else { ok = 0; break; }
+                }
+                if (ok && digitos && v > 0) park_ms = v;
+                else if (digitos || *m)
+                    fprintf(stderr, "[RED] DM_GPB_ESPERA_MS no es un entero positivo; tope de 200 ms\n");
+            }
             static const esp_backend backend = {
                 NULL, esp_reproducir, esp_completado, esp_ultimo_fisico,
                 esp_esperar_fisico, esp_esperar_gl, esp_ahora, esp_dormir,
@@ -250,10 +391,22 @@ static void esperas_init(void) {
             };
             esp_init(&backend, park_ms * 1000000ull);
             pthread_t th;
-            if (!pthread_create(&th, NULL, esp_poll_main, NULL)) pthread_detach(th);
-            else { g_esperas_on = 0; hueco("esperas: sin hilo poll, desactivadas"); }   /* aparcadas sin poll solo se liberaban en envíos/present */
-            fprintf(stderr, "[peanuts-ios] esperas GPU: aparcar/reordenar (tope %llu ms; DM_GPB_ESPERAS=0: descartar como antes)\n",
-                    (unsigned long long)park_ms);
+            /* r291 (03-1): sin hilo poll las esperas se
+             * desactivan, pero el anuncio de abajo decia
+             * que aparcar/reordenar seguia activo (y el
+             * aviso salia como «sin backend Metal»); con
+             * presion de hilos el log mentia sobre la
+             * degradacion. Anunciar solo lo que corre y
+             * comprobar el detach, como r200. */
+            if (!pthread_create(&th, NULL, esp_poll_main, NULL)) {
+                if (pthread_detach(th))
+                    fprintf(stderr, "[RED] esperas GPU: el hilo poll no se pudo desacoplar; corre, su estado de salida queda guardado\n");
+                fprintf(stderr, "[peanuts-ios] esperas GPU: aparcar/reordenar (tope %llu ms; DM_GPB_ESPERAS=0: descartar como antes)\n",
+                        (unsigned long long)park_ms);
+            } else {   /* aparcadas sin poll solo se liberaban en envíos/present */
+                g_esperas_on = 0;
+                fprintf(stderr, "[RED] esperas GPU: sin hilo poll, desactivadas\n");
+            }
         }
     }
 }
@@ -287,7 +440,15 @@ int gpb_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
 void gpb_prepare(void) { if (mtl_prepare) mtl_prepare(); else hueco("prepare"); }
 void gpb_sub_begin(void) {
     g_trad_saltos = 0; g_trad_bytes = 0;
-    atomic_store(&g_poll_pausa, 0);
+    /* r252 (02-3): la pausa ya no se quita aqui. Una sumision
+     * en vuelo de antes de suspender llegaba a sub_begin con
+     * la suspension esperando inflight y quitaba la pausa:
+     * el poll y las esperas reproducian aparcadas en fondo
+     * hasta que el drenaje la reponia. La pausa solo la mueve
+     * dm_gfx_suspend con su contador (gpb_gfx_suspendido/
+     * resumed); esto solo despierta al poll por si hay
+     * aparcadas que liberar ya reanudado. */
+    poll_despierta();   /* r251 (02-1) */
     free(g_index); g_index = NULL; g_nindex = g_index_pos = g_index_active = 0;
     /* Piezas de una sumisión que nunca llegó a commit (begin tras
      * begin): poner el contador a cero las fugaba y, peor, sus
@@ -314,27 +475,59 @@ void gpb_queue_forget(uint64_t serial) {   /* g_sub_mu tomado (nvn_sync.c) */
     /* r246 (02-2): finalizar una queue en fondo forzaba sus
      * aparcadas y emitía GPU suspendido; quedan aparcadas y
      * se reproducen al reanudar, en su orden. */
-    if (esperas_on() && !atomic_load(&g_poll_pausa)) esp_forzar_cola(serial, ESP_FORZAR_FORGET);
+    if (esperas_on()) { if (replay_entra()) esp_forzar_cola(serial, ESP_FORZAR_FORGET); replay_sale(); }   /* r248 (02-1): g_sub_mu ya tomado por el llamante */
     if (mtl_queue_forget) mtl_queue_forget(serial); else hueco("queue_forget");
 }
+static int gpb_wait_suspendido(uint64_t fence, uint64_t timeout_ns, int acq);   /* r265 (02-3): definido abajo, junto a gpb_wait */
 void gpb_queue_wait_fence(uint64_t serial, uint64_t fence) {   /* g_sub_mu tomado */
-    if (esperas_on()) { esp_espera_cola(serial, fence); return; }
-    if (mtl_wait) mtl_wait(fence, UINT64_MAX); else hueco("queue_wait_fence");
+    if (esperas_on()) {   /* r248 (02-1): g_sub_mu ya tomado; sin sitio de colas la barrera fuerza lo aparcado */
+        esp_espera_cola(serial, fence, replay_entra());   /* aparcar siempre; forzar solo activo */
+        replay_sale();
+        poll_despierta();   /* r251 (02-1): la barrera puede quedar aparcada */
+        return;
+    }
+    /* r265 (02-3): gemelo de r263 (02-3): sin esperas, esta
+     * espera no miraba la pausa: suspendida devolvia el falso
+     * de mtl_wait y la cola seguia sin la ordenacion pedida,
+     * o esperaba sin plazo contra un fence que no avanza en
+     * fondo. Seguir suspendida como gpb_wait, sin plazo. */
+    if (atomic_load(&g_poll_pausa)) { (void)gpb_wait_suspendido(fence, UINT64_MAX, 0); return; }
+    if (!mtl_wait) { hueco("queue_wait_fence"); return; }
+    if (!mtl_wait(fence, UINT64_MAX) && atomic_load(&g_poll_pausa))
+        (void)gpb_wait_suspendido(fence, UINT64_MAX, 0);
 }
 /* r246 (02-1/02-2): nivel de suspensión para el shim, ver el
  * comentario del hilo poll. dm_gfx_suspend lo pone antes de
  * cerrar la puerta y lo quita al reanudar a cero dueños, así
  * una espera/señal que llega entre el cierre y el drenaje ya
  * no fuerza aparcadas. */
-void gpb_gfx_suspendido(int on) { if (on) atomic_store(&g_poll_pausa, 1); }
-void gpb_gfx_resumed(void) { atomic_store(&g_poll_pausa, 0); }
+/* r265 (02-2): reclamo del drenaje en el shim, junto a la
+ * pausa: el de r263 (02-2) en nvn_present.c se reclamaba al
+ * salir de dm_gfx_suspend, y un drenaje de un episodio que
+ * llegaba a forzar ya en el siguiente (reanudar y suspender
+ * en el hueco) no consumia el de ese episodio: su suspend
+ * drenaba otra vez en fondo. Se arma en la transicion a
+ * pausa y lo reclama quien llega a forzar. */
+static _Atomic int g_drain_armado;
+void gpb_gfx_suspendido(int on) { if (on) { if (!atomic_exchange(&g_poll_pausa, 1)) atomic_store(&g_drain_armado, 1); poll_despierta(); } }   /* r251 (02-1): el poll pasa a dormir suspendido; r265 (02-2) */
+void gpb_gfx_resumed(void) { atomic_store(&g_drain_armado, 0); atomic_store(&g_poll_pausa, 0); poll_despierta(); }   /* r251 (02-1/02-2); r265 (02-2) */
 void gpb_event_cpu_signal(void) {
     /* r83: al volver, una señal CPU libera la aparcada cuyo
      * productor aterrizó sin enviar ni presentar. r246
      * (02-2): suspendido no, la señal ya quedó escrita en
      * memoria y el poll la libera al reanudar; drenar aquí
      * reproducía la aparcada y emitía GPU en fondo. */
-    if (!atomic_load(&g_poll_pausa) && esperas_on()) esp_senal_cpu();
+    if (!atomic_load(&g_poll_pausa) && esperas_on()) {
+        /* r248 (02-1): esp_senal_cpu tomaba g_sub_mu dentro, tras
+         * la comprobacion de pausa; tomarlo aqui y contar ya con
+         * el cerrojo, re-comprobando el nivel (esp_poll es el
+         * mismo esp_drenar). En fondo se sigue saliendo antes,
+         * sin encolar detras de una sumision en preparacion. */
+        pthread_mutex_lock(&g_sub_mu);
+        if (replay_entra()) esp_poll();
+        replay_sale();
+        pthread_mutex_unlock(&g_sub_mu);
+    }
 }
 static int gpb_wait_suspendido(uint64_t fence, uint64_t timeout_ns, int acq) {
     /* Suspendido, esp_esperar_logico con timeout forzaba lo
@@ -345,14 +538,25 @@ static int gpb_wait_suspendido(uint64_t fence, uint64_t timeout_ns, int acq) {
      * siempre con el plazo que quede. */
     uint64_t t0 = esp_ahora(NULL);
     while (atomic_load(&g_poll_pausa)) {
+        unsigned gen = poll_gen();   /* r251 (02-2) */
         if (esperas_on() ? esp_esperar_logico(fence, 0, acq)
                          : (acq ? mtl_wait_acq && mtl_wait_acq(fence, 0)
                                 : mtl_wait && mtl_wait(fence, 0))) return 1;
+        /* r251 (02-2): sondear cada 1 ms suspendido eran 1000
+         * despertares/s en fondo (con audio de fondo el proceso
+         * no se suspende y la bateria lo paga). La reanudacion
+         * avisa por la condvar del poll y despierta en el acto;
+         * el re-sondeo a 25 ms solo cubre el fence que completa
+         * durante el drenaje, ya con la pausa puesta. El plazo
+         * se sigue juzgando con el reloj monotono y la espera
+         * no pasa de lo que queda (r249 (02-1)). */
+        uint64_t dormir = 25000000ull;
         if (timeout_ns != UINT64_MAX) {
             uint64_t pasado = esp_ahora(NULL) - t0;
             if (pasado >= timeout_ns) return 0;
+            if (timeout_ns - pasado < dormir) dormir = timeout_ns - pasado;
         }
-        usleep(1000);
+        poll_espera(gen, dormir);
     }
     if (timeout_ns != UINT64_MAX) {
         uint64_t pasado = esp_ahora(NULL) - t0;
@@ -364,27 +568,95 @@ static int gpb_wait_suspendido(uint64_t fence, uint64_t timeout_ns, int acq) {
 }
 int gpb_wait(uint64_t fence, uint64_t timeout_ns) {
     if (atomic_load(&g_poll_pausa)) return gpb_wait_suspendido(fence, timeout_ns, 0);   /* r246 (02-2) */
-    if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, 0);
-    if (mtl_wait) return mtl_wait(fence, timeout_ns);
-    hueco("wait"); return 0;
+    if (esperas_on()) {   /* r250 (02-2): si la suspension entro a mitad, la espera sigue suspendida con el resto del plazo, no vuelve falsa al instante */
+        uint64_t t0 = esp_ahora(NULL);
+        int r = esp_esperar_logico(fence, timeout_ns, 0);
+        if (!r && atomic_load(&g_poll_pausa)) {
+            uint64_t pasado = esp_ahora(NULL) - t0;
+            return gpb_wait_suspendido(fence, timeout_ns == UINT64_MAX ? UINT64_MAX : (pasado >= timeout_ns ? 0 : timeout_ns - pasado), 0);
+        }
+        return r;
+    }
+    /* r263 (02-3): la via sin esperas no seguia suspendida
+     * si la suspension entraba a mitad, como r250 (02-2) en
+     * la de esperas: volvia falsa en fondo o esperaba el
+     * plazo entero contra un fence que no avanza. */
+    if (!mtl_wait) { hueco("wait"); return 0; }
+    { uint64_t t0 = esp_ahora(NULL);
+      int r = mtl_wait(fence, timeout_ns);
+      if (!r && atomic_load(&g_poll_pausa)) {
+          uint64_t pasado = esp_ahora(NULL) - t0;
+          return gpb_wait_suspendido(fence, timeout_ns == UINT64_MAX ? UINT64_MAX : (pasado >= timeout_ns ? 0 : timeout_ns - pasado), 0);
+      }
+      return r; }
 }
 int gpb_wait_acq(uint64_t fence, uint64_t timeout_ns) {
     if (atomic_load(&g_poll_pausa)) return gpb_wait_suspendido(fence, timeout_ns, 1);   /* r246 (02-2) */
-    if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, 1);
-    if (mtl_wait_acq) return mtl_wait_acq(fence, timeout_ns);
-    hueco("wait_acq"); return 0;
+    if (esperas_on()) {   /* r250 (02-2): idem gpb_wait */
+        uint64_t t0 = esp_ahora(NULL);
+        int r = esp_esperar_logico(fence, timeout_ns, 1);
+        if (!r && atomic_load(&g_poll_pausa)) {
+            uint64_t pasado = esp_ahora(NULL) - t0;
+            return gpb_wait_suspendido(fence, timeout_ns == UINT64_MAX ? UINT64_MAX : (pasado >= timeout_ns ? 0 : timeout_ns - pasado), 1);
+        }
+        return r;
+    }
+    if (!mtl_wait_acq) { hueco("wait_acq"); return 0; }   /* r263 (02-3): idem gpb_wait */
+    { uint64_t t0 = esp_ahora(NULL);
+      int r = mtl_wait_acq(fence, timeout_ns);
+      if (!r && atomic_load(&g_poll_pausa)) {
+          uint64_t pasado = esp_ahora(NULL) - t0;
+          return gpb_wait_suspendido(fence, timeout_ns == UINT64_MAX ? UINT64_MAX : (pasado >= timeout_ns ? 0 : timeout_ns - pasado), 1);
+      }
+      return r; }
 }
 void gpb_finish(void) {
-    /* r246 (02-2): QueueFinish en fondo forzaba lo aparcado;
-     * lo ya enviado se drenó al suspender y lo aparcado se
-     * reproduce al reanudar, en orden con lo que sigue. */
-    if (esperas_on() && !atomic_load(&g_poll_pausa)) {
-        pthread_mutex_lock(&g_sub_mu); esp_forzar(ESP_FORZAR_FINISH); pthread_mutex_unlock(&g_sub_mu);
+    /* r263 (02-1): suspendido se volvia tras mtl_finish con
+     * lo aparcado aun sin reproducir: QueueFinish daba la
+     * cola por acabada y el pool desmapeaba paginas que la
+     * reproduccion al reanudar iba a leer. Como submit/
+     * present en la puerta y SyncWait suspendida, esperar
+     * a la reanudacion y acabar de verdad; la reanudacion
+     * avisa por la condvar del poll. */
+    for (;;) {
+        while (atomic_load(&g_poll_pausa)) {
+            unsigned gen = poll_gen();
+            if (!atomic_load(&g_poll_pausa)) break;
+            poll_espera(gen, UINT64_MAX);
+        }
+        if (!esperas_on()) break;
+        pthread_mutex_lock(&g_sub_mu);
+        int activo = replay_entra();   /* r248 (02-1) */
+        if (activo) esp_forzar(ESP_FORZAR_FINISH);
+        replay_sale();
+        pthread_mutex_unlock(&g_sub_mu);
+        if (activo) break;   /* si la suspension reentro, otra vuelta */
     }
     if (mtl_finish) mtl_finish(); else hueco("finish");
 }
 void gpb_drain(void) {
-    atomic_store(&g_poll_pausa, 1);   /* suspensión: el poll no emite GPU */
+    /* r252 (02-3): la pausa la puso gpb_gfx_suspendido bajo
+     * g_susp_mu antes de llamarnos; reponerla aqui la dejaba
+     * puesta si un resume ya la habia quitado entre el
+     * desbloqueo de dm_gfx_suspend y este drenaje. */
+    /* r253 (02-5): dm_gfx_suspend suelta g_susp_mu antes de
+     * drenar; si la reanudacion ya quito la pausa en ese
+     * hueco, forzar lo aparcado y drenar la GPU entera era
+     * trabajo de fondo hecho ya en primer plano (paron del
+     * hilo que suspendia). Sin pausa no hay drenaje que
+     * hacer: lo aparcado lo libera el poll reanudado. La
+     * ventana tras esta mirada queda declarada: una nueva
+     * suspension en ella hace este drenaje suyo tambien. */
+    if (!atomic_load(&g_poll_pausa)) return;
+    poll_despierta();   /* r251 (02-1): el poll pasa a dormir suspendido */
+    replay_espera();   /* r248 (02-1): quien ya reproducia fuera de la puerta termina antes del drenaje; nadie nuevo pasa la pausa */
+    /* r255 (02-2): la mirada de r253 (02-5) era solo al entrar;
+     * una reanudacion durante replay_espera dejaba este
+     * drenaje forzando lo aparcado y drenando la GPU ya en
+     * primer plano. Re-mirar antes de forzar; la ventana tras
+     * esta segunda mirada queda declarada como la de r253. */
+    if (!atomic_load(&g_poll_pausa)) return;
+    if (!atomic_exchange(&g_drain_armado, 0)) return;   /* r265 (02-2): este episodio ya dreno */
     if (esperas_on()) {
         /* r246 (02-1): tomar g_sub_mu aquí interbloqueaba el
          * fondo. Una sumisión en gpb_prepare lo tiene fuera de
@@ -410,14 +682,26 @@ void gpb_present_wait(uint64_t ticket) { if (mtl_present_wait) mtl_present_wait(
 uint64_t gpb_present(const tex_t *t, double period_s, const int crop[4]) {
     if (!t) { hueco("present sin textura"); return 0; }
     if (!mtl_present) { hueco("present"); return 0; }
-    atomic_store(&g_poll_pausa, 0);
+    poll_despierta();   /* r251 (02-1); r252 (02-3): sin quitar la pausa, como sub_begin */
     if (esperas_on()) {
         /* esp_hay_aparcadas leía las colas sin cerrojo (la misma
          * carrera que la ronda 1 tapó en el hilo poll): present no
-         * corre bajo g_sub_mu. Chequeo dentro. */
-        pthread_mutex_lock(&g_sub_mu);
-        if (esp_hay_aparcadas()) esp_forzar(ESP_FORZAR_PRESENT);
-        pthread_mutex_unlock(&g_sub_mu);
+         * corre bajo g_sub_mu. Chequeo dentro.
+         * r253 (02-1): present corre dentro de la puerta
+         * grafica (gfx_enter) y tomar g_sub_mu ahi interbloqueaba
+         * con una sumision en gpb_prepare (tiene g_sub_mu fuera
+         * de la puerta y al terminar espera la puerta) si la
+         * suspension entraba entre medias: dm_gfx_suspend
+         * esperaba al present en vuelo, el present esperaba
+         * g_sub_mu y la sumision esperaba la puerta que solo
+         * la reanudacion en main abre. trylock como el drenaje
+         * de r246 (02-1): con el cerrojo ocupado no se fuerza
+         * aqui (lo aparcado lo libera el poll/commit que
+         * sigue) y el present sale de la puerta. */
+        if (!pthread_mutex_trylock(&g_sub_mu)) {
+            if (esp_hay_aparcadas()) esp_forzar(ESP_FORZAR_PRESENT);
+            pthread_mutex_unlock(&g_sub_mu);
+        }
     }
     uint64_t copy = 0;
     unsigned flags = atomic_load(&g_present_origin_ll) ? 2u /* PRESENT_ORIGIN_LL */ : 0u;
@@ -998,5 +1282,7 @@ uint64_t gpb_sub_commit(void) {
     memcpy(piezas, g_piezas, g_npiezas * sizeof *piezas);
     unsigned n = g_npiezas;
     g_npiezas = 0;
-    return esp_enviar(g_sub_serial, g_sub_origin_ll, piezas, n);
+    uint64_t fence = esp_enviar(g_sub_serial, g_sub_origin_ll, piezas, n);
+    poll_despierta();   /* r251 (02-1): puede haber aparcado piezas */
+    return fence;
 }

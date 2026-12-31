@@ -111,7 +111,7 @@ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int
 typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; } win_builder_t;
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], pfence[4]; int32_t origin_ll; } win_t;   // ticket[i]: ticket of the most recent present of image i; pfence[i]: the last fence reserved when it was presented
+typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4], pfence[4]; int32_t origin_ll; uint32_t encarnacion; } win_t;   // ticket[i]: ticket of the most recent present of image i; pfence[i]: the last fence reserved when it was presented; encarnacion (r259 02-1): en el relleno tras origin_ll, sube en cada WindowInitialize para que un acquire en espera no entregue la textura de la encarnacion siguiente
 FITS(win_t, NVNwindow);   // origin_ll, the device origin when the window was initialized (nvn_present.c nvnWindowInitialize)
 
 // Command buffer: commands are written into the command memory given by the game (AddCommandMemory), handle = segment start address; when it runs out, the game is called back for more memory
@@ -274,6 +274,9 @@ typedef struct { int32_t what, pad; uint64_t ctl; } p_tf_state;          // what
 typedef struct { int32_t on; } p_rast_discard;
 
 // Entry point of the replay layer (vka_worker.c): replays a set of command handles into the current submission
+#ifdef __cplusplus
+extern "C" {   /* r272 (02-3): nvn_capture.h (extern "C" r271) lo incluye antes de su guarda; estas declaraciones C se manglaban en un includer Cxx */
+#endif
 void gpb_exec(const uint8_t *handle);
 void gpb_exec_rest(const uint64_t *handles, int n);   // Tells which handles in this submission still follow the current handle (used by the pass lookahead across handles)
 // Present: draw the game's window texture to the Android window's swapchain (vka_present.c; only counts when there is no window)
@@ -311,6 +314,8 @@ void gpb_tex_cpu_written(const tex_t *t);
 int gpb_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img);   // WriteTexels sub-region staging, tried BEFORE the guest storage is written: 1 = staged for a GPU blit (guest storage updated by the staging itself), 0 = caller writes guest storage and marks cpu_written
 // nvn_texture.c: a texture tex_flush_upload / tex_dirty_upload registered and has not resolved yet; GPU copies written into the destination texture's storage as well (see there)
 int nvn_ft_tracked(uint64_t serial);
+int nvn_ft_written(const tex_t *t);   /* r264 (02-1): definido en nvn_texture.c y llamado por el backend; sin declaracion en cabecera */
+void nvn_ft_poll(void);               /* r264 (02-1): idem, llamado en cada submit desde nvn_queue.inc */
 // Texture follow (Android vka_texfollow.h, DM_VK_TEX_FOLLOW; vka_tex.c): its mode (0 off, 1 on with profile keys in force, 2 on and
 // keys ignored); a flush over a registered texture when tex_flush_upload is not in force; flush registry counts; the rule's cumulative decisions (NVN_TF_N, VKA_TF_*)
 enum { NVN_TF_N = 9 };
@@ -334,3 +339,6 @@ void gpb_prog_prefetch(const prog_t *p);   // makes a new program's shader parts
 uint64_t nvn_new_serial(void);
 // Serials handed out from now on are above s (engine/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
 void nvn_serial_floor(uint64_t s);
+#ifdef __cplusplus
+}   /* r272 (02-3) */
+#endif

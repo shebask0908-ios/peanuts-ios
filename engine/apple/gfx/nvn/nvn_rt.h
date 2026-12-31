@@ -11,6 +11,9 @@
 
 // hle_nvn.c: a host thread that carries a frame's CPU work registers itself, on the thread (NULL when the table is full), then calls nvn_rt_tick before each piece of its
 // work: one sample a presented frame, and the frame's deadline declared with the thread's own computation (DM_RT=0 / DM_RT_FRAME=0 leave it on its QoS)
+#ifdef __cplusplus
+extern "C" {   /* r265 (02-4): gemelo de r264 (02-2/02-3): definiciones C, un includer Cxx manglaba estos simbolos */
+#endif
 void *nvn_rt_join(const char *name);
 void nvn_rt_tick(void *h);
 
@@ -63,3 +66,6 @@ static inline double nvn_rt_sample(nvn_rt *r, uint64_t frame, uint64_t cpu_ns, d
     double c = nvn_rt_need(r->win, RT_WIN, period_ms);
     return !comp || c > comp * 1.15 || c < comp * 0.85 ? c : 0;
 }
+#ifdef __cplusplus
+}   /* r265 (02-4) */
+#endif

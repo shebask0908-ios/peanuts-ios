@@ -19,6 +19,7 @@
 #include "../host/hle.h"   // dm_fps_elapsed_step
 #include "../host/plat/plat.h"
 #include <inttypes.h>
+#include <math.h>   /* r256 (10-1): lrintf del stick companion */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -258,7 +259,7 @@ static void *scan_thread(void *arg) {
     if (!strcmp(w1, "new") && w3[0]) { snprintf(g_scan_type, sizeof g_scan_type, "%s", w2); scan_new(w2, parse_val(w2, w3), 0, 0, 0); }
     else if (!strcmp(w1, "next") && w3[0]) scan_filter(w2, parse_val(g_scan_type, w3), 0);
     else if (!strcmp(w1, "changed") || !strcmp(w1, "unchanged") || !strcmp(w1, "inc") || !strcmp(w1, "dec")) scan_filter(w1, 0, 1);
-    else if (!strcmp(w1, "ptr") && w2[0]) { uint64_t hi = strtoull(w2, NULL, 16), range = w3[0] ? strtoull(w3, NULL, 0) : 0x400; strcpy(g_scan_type, "u64"); scan_new("u64", 0, hi - range, hi, 1); }
+    else if (!strcmp(w1, "ptr") && w2[0]) { uint64_t hi = strtoull(w2, NULL, 16), range = w3[0] ? strtoull(w3, NULL, 0) : 0x400; strcpy(g_scan_type, "u64"); scan_new("u64", 0, range > hi ? 0 : hi - range, hi, 1);   /* r281 (05-1): hi < range envolvia lo y el escaneo no encontraba nada */ }
     else if (!strcmp(w1, "clear")) { g_ncand = 0; strcpy(g_scan_state, "idle"); }
     else snprintf(g_scan_state, sizeof g_scan_state, "unknown command: %s", cmd);
     scan_report();
@@ -678,7 +679,11 @@ static void rt_pad_stick(void *u, size_t player, int stick, float x, float y) {
     { uint32_t bx, by; memcpy(&bx, &x, 4); memcpy(&by, &y, 4);
       x = (bx & 0x7fffffff) > 0x7f800000 ? 0 : x < -1 ? -1 : x > 1 ? 1 : x;
       y = (by & 0x7fffffff) > 0x7f800000 ? 0 : y < -1 ? -1 : y > 1 ? 1 : y; }
-    g_vpad[stick * 2] = (int32_t)(x * DM_STICK_MAX); g_vpad[stick * 2 + 1] = (int32_t)(y * DM_STICK_MAX);
+    /* r256 (10-1): truncar hacia cero sesgaba el eje
+     * al centro hasta 1 LSB (0,99999 daba 32766 y un
+     * eje de 0,9 LSB daba 0); el resto de vias cuantiza
+     * al mas cercano (ejeC, front, deadzone, DM_KEYS). */
+    g_vpad[stick * 2] = (int32_t)lrintf(x * DM_STICK_MAX); g_vpad[stick * 2 + 1] = (int32_t)lrintf(y * DM_STICK_MAX);
     dm_companion_pad_set(g_vpad_btn, g_vpad[0], g_vpad[1], g_vpad[2], g_vpad[3]);
     pthread_mutex_unlock(&g_vpad_mu);
 }
@@ -1036,7 +1041,10 @@ static void rt_start(void) {
                   DIR *d = opendir(legacy);
                   int moved = 0, kept = 0, failed = 0;
                   struct dirent *e;
-                  while (d && (e = readdir(d))) {
+                  for (;;) {   /* r295 (06-3): un error de readdir se leia como fin, failed quedaba 0 y la carpeta legada se retiraba como fusionada sin fusionar el resto */
+                      if (!d) { failed++; LOG("[peanuts] companion: persisted flags in %s could not be listed (%s); merging again next start", legacy, strerror(errno)); break; }
+                      errno = 0; e = readdir(d);
+                      if (!e) { if (errno) { failed++; LOG("[peanuts] companion: persisted flags in %s could not be listed whole (%s); merging again next start", legacy, strerror(errno)); } break; }
                       if (e->d_name[0] == '.') continue;
                       char from[1100], to[1100];
                       if (snprintf(from, sizeof from, "%s/%s", legacy, e->d_name) >= (int)sizeof from ||

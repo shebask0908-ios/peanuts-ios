@@ -3,6 +3,10 @@
 #pragma once
 #include <stddef.h>
 
+#ifdef __cplusplus
+extern "C" {   /* r272 (05-3): definiciones C; un includer Cxx manglaba los nxhost_* que Swift busca por dlsym */
+#endif
+
 // The room as "key=value" lines, each ended by '\n', into out (always NUL-terminated); returns the length. "" when this run has no co-op node (DM_COOP unset).
 // v=1, role=host|station, phase=none|open|joined|left, reason=<the module's disconnect reason> (only with phase=left), looking=1 (while an auto node's game
 // looks for rooms, between its scans too), port=<the control port this device
@@ -19,6 +23,9 @@ __attribute__((visibility("default"))) int nxhost_peanuts_local_kick(int node);
 // lines: the co-op node's station dials them while the game looks for rooms (coop_disc_set). Each call replaces the last set; "" forgets them. Returns how many
 // were kept, -1 without a co-op node yet (the game has not used local wireless or sockets): the app sends them again
 __attribute__((visibility("default"))) int nxhost_peanuts_local_hosts(const char *spec);
+#ifdef __cplusplus
+}   /* r272 (05-3) */
+#endif
 
 // The length of a network address to take out of a co-op log line at p (line: the line's start), else 0. Run logs are shared on issues (DESIGN 4.4 of
 // Peanuts Local), and the module logs the devices' own addresses ("mp: joining a.b.c.d:47600"). A dotted IPv4 of four parts 0..255, not after a letter,

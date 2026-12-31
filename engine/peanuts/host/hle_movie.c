@@ -646,7 +646,7 @@ static void md_pump(mdec_t *d) {
         // `depth` pictures, a black flash before the movie's last frames. No picture carries the flag: CRI Sofdec2 (Catherine: Full Body) drops a picture flagged end-of-stream and then
         // waits for it for good, so every picture leaves as a frame of the movie and an output without one ends it, as for VP9 and Baseline streams whose end-of-stream packet has no data
         if ((pk.size > 0 && (MD_VPX(d) || MD_AUDIO(d) || avc)) || (avc && eos)) {
-            d->jp = d->in[pk.in] + pk.off; d->jn = pk.size; d->jslot = slot; d->jpts = pk.pts; d->jflush = avc && eos; md_job(d, MDJ_DECODE); got = d->jgot; }
+            d->jp = d->in[pk.in] ? d->in[pk.in] + pk.off : (uint8_t *)"";   /* r256 (04-3) */ d->jn = pk.size; d->jslot = slot; d->jpts = pk.pts; d->jflush = avc && eos; md_job(d, MDJ_DECODE); got = d->jgot; }
         int more = avc && eos && got;   // a picture in this output: the queued ones follow it, then the end-of-stream output (the drain)
         dm_host_mutex_lock(&d->mu);
         d->infree[d->ninfree++] = pk.in;
@@ -709,8 +709,12 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     // audio behind the next video packet, whose clock the player follows, ran dry: 86 pictures in 25 s, a black screen with a loading icon. With 16 (or 32) all 1,960 play at 30 fps.
     // A video slot is allocated when first used, so the 8 more cost a greedy player 24 MB of NV12 at 1080p (64 MB as RGBA)
     d->nout = !audio ? MD_NOUT_VIDEO : type == MD_TYPE_AAC ? MD_NOUT_AAC : MD_NOUT;
+    /* r256 (04-3): buffers de entrada perezosos (gemelo Apple):
+     * eran 4 MiB x 4 por decoder al construir, MD_MAX 32 vivos
+     * = 512 MiB agregados aunque no se pida ninguno. Se asignan
+     * en GetInputBuffer, como los slots de salida. */
     int in_ok = 1;
-    for (int i = 0; i < MD_NIN; i++) { d->in[i] = malloc(MD_INCAP); d->infree[i] = i; if (!d->in[i]) in_ok = 0; }
+    for (int i = 0; i < MD_NIN; i++) d->infree[i] = i;
     d->ninfree = MD_NIN;
     /*75c1a8cf*/ pthread_mutex_init(&d->pkm, NULL); pthread_cond_init(&d->pkc, NULL);
     int th_ok = in_ok;
@@ -978,7 +982,12 @@ HLE_FORCE("_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_", "movie decoder: ac
 HLE_FORCE("_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE", "movie decoder: hand out an input buffer", int, h_movie_GetIn, void **self, int i, void *buf) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (!buf || i < 0 || i >= MD_NIN) return 0x100b;
-    G.set_data(buf, d->in[i], MD_INCAP); G.set_range(buf, 0, (int)MD_INCAP);
+    dm_host_mutex_lock(&d->mu);   /* r256 (04-3): asignacion perezosa, una sola vez por indice */
+    if (!d->in[i]) d->in[i] = malloc(MD_INCAP);
+    uint8_t *in = d->in[i];
+    pthread_mutex_unlock(&d->mu);
+    if (!in) { LOG("[RED] movie: input buffer allocation failed"); return 0x100b; }
+    G.set_data(buf, in, MD_INCAP); G.set_range(buf, 0, (int)MD_INCAP);
     return 0;
 }
 HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: send a packet for decoding (VP8 / VP9 with libvpx, AVC with VideoToolbox)", int, h_movie_SendIn,
@@ -999,6 +1008,7 @@ HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: s
         MD_TRACE(d, 7, "SendInputBufferForDecode index %d after end of stream: returned without decoding", i);
         return 0;
     }
+    if (size > 0 && !d->in[i]) { pthread_mutex_unlock(&d->mu); if (!d->red_dec++) LOG("[RED] movie: packet sent on an input buffer never handed out, dropped (first case)"); return 0x100b; }   /* r256 (04-3) */
     if (d->npend == MD_NIN) { pthread_mutex_unlock(&d->mu); if (!d->red_dec++) LOG("[RED] movie: more packets pending than input buffers, one dropped (first case)"); return 0x100b; }
     // An index the client acquired before a Flush and sends after it (Big Brain Academy: Brain vs. Brain loops its activity previews this way): the flush put it back in the free list,
     // so it is claimed from there now. Before, it could be handed out a second time, two packets shared one buffer (VideoToolbox -12909 on the overwritten one) and the fifth pending
@@ -1148,7 +1158,9 @@ static int md_out_tex(mdec_t *d, int i, void *buf) {
             for (size_t k = 0; k < n; k += 4) { d->bgra[k] = src[k + 2]; d->bgra[k + 1] = src[k + 1]; d->bgra[k + 2] = src[k]; d->bgra[k + 3] = src[k + 3]; }
             src = d->bgra;
         }
-        nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL);
+        /* r264 (04-2): idem la copia apple: sin escritura no
+         * hay sync ni salida 0 con el fotograma anterior. */
+        if (nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL) < 0) { pthread_mutex_unlock(&d->dmu); LOG("[RED] movie: the client texture is gone, the frame was not written"); return 0x100b; }
     }
     pthread_mutex_unlock(&d->dmu);
     void *sy = G.nvn_sync ? G.nvn_sync(buf) : NULL; if (sy && nvn_host_signal_sync(sy) && !d->red_dec++) LOG("[RED] movie: the buffer's sync object %p is not an NVNsync", sy);

@@ -184,7 +184,7 @@ static void ftser_invalidate(void) {
 static void ftser_put(uint64_t serial, size_t pos) {   // g_ft_mu held
     if (!g_ftser_valid || !serial) return;
     if ((g_ftser_n + g_ftser_tomb + 1) * 10 >= g_ftser_cap * 7) {
-        size_t cap = g_ftser_cap ? g_ftser_cap * 2 : 1024;
+        size_t cap = !g_ftser_cap ? 1024 : (g_ftser_n + 1) * 20 < g_ftser_cap * 7 ? g_ftser_cap : g_ftser_cap * 2;   /* r266 (03-5): tumbas sin vivos no duplican la capacidad */
         uint64_t *key = calloc(cap, sizeof *key);
         uint32_t *pp = key ? malloc(cap * sizeof *pp) : NULL;
         if (!key || !pp) { free(key); free(pp); ftser_invalidate(); return; }
@@ -316,8 +316,10 @@ void ft_flush(const uint8_t *a, uint64_t n) {
     pthread_mutex_unlock(&g_ft_mu);
 }
 void nvn_ft_stats(uint64_t *registered, uint64_t *marks) {   // textures registered now, and flushes that marked one so far
-    pthread_mutex_lock(&g_ft_mu); *registered = g_nft; pthread_mutex_unlock(&g_ft_mu);
-    *marks = atomic_load_explicit(&g_ft_marks, memory_order_relaxed);
+    /* r265 (02-5): gemelo de r264 (02-1): desreferenciaba sin
+     * guarda, a diferencia de gpb_stats y vecinos. */
+    if (registered) { pthread_mutex_lock(&g_ft_mu); *registered = g_nft; pthread_mutex_unlock(&g_ft_mu); }
+    if (marks) *marks = atomic_load_explicit(&g_ft_marks, memory_order_relaxed);
 }
 // First-use dirty check (the Metal backend's tex_mtl_resolve / mtl_read_texels, tanda 32): a registered texture the CPU wrote since registration
 // without a flush is classified through mtl_tex_cpu_rewritten, so GPU-owned storage and unresolved all-zero writes stay GPU textures while real CPU
@@ -367,7 +369,7 @@ static int ft_written_at(uint64_t serial, size_t hint) {
     if (how == MTL_REWRITE_UPLOADED) atomic_fetch_add_explicit(&g_ft_marks, 1, memory_order_relaxed);
     return how == MTL_REWRITE_UPLOADED;
 }
-int nvn_ft_written(const tex_t *t) { return ft_written_at(t->serial, (size_t)-1); }
+int nvn_ft_written(const tex_t *t) { return t ? ft_written_at(t->serial, (size_t)-1) : 0; }   /* r264 (02-1): t se desreferenciaba sin guarda, a diferencia de los vecinos */
 __attribute__((weak)) int dm_codec_is_video_mem(const void *mem, uint64_t size, uint32_t *stride) { (void)mem; (void)size; (void)stride; return 0; }
 static NVNboolean tex_init_inner(NVNtexture *t, const NVNtextureBuilder *b) {   /* r153 (03-10): ver wrapper */
     if (!t || !b) return 0;   /* r119 (03-2) */
@@ -1231,11 +1233,29 @@ static int tex_mirror_b2t_inner(const tex_t *t, unsigned level, unsigned layer0,
     int nz = r->depth ? r->depth : 1;
     if ((uint64_t)layer0 + (uint64_t)r->zoffset + (uint64_t)nz > (t->L.layers ? t->L.layers : 1) ||
         (nz > 1 && img > SIZE_MAX / (size_t)(nz - 1))) return -1;
+    /* r252 (03-2): el buffer fuente puede vivir en el mismo pool y
+     * solapar el storage de la textura: write_region_bl lee filas
+     * mientras escribe el block-linear disperso y las filas aun sin
+     * leer salian ya pisadas. Con solape, foto host del extent
+     * fuente entero antes de escribir; sin memoria, -1 (la copia
+     * GPU queda sola, el contrato del mirror). */
+    uint64_t wb64 = ((uint64_t)r->width + (uint64_t)bw - 1) / (uint64_t)bw * (uint64_t)bpb;
+    uint64_t hb64 = ((uint64_t)r->height + (uint64_t)bh - 1) / (uint64_t)bh;
+    __uint128_t ext128 = wb64 && hb64 ? (__uint128_t)(nz - 1) * img + (__uint128_t)(hb64 - 1) * row + wb64 : 0;
+    if (ext128 > SIZE_MAX) return -1;
+    size_t ext = (size_t)ext128;
+    const uint8_t *from = src; uint8_t *stage = NULL;
+    if (ext && (uintptr_t)src < (uintptr_t)t->mem + t->L.size && (uintptr_t)t->mem < (uintptr_t)src + ext) {
+        stage = malloc(ext); if (!stage) return -1;
+        memcpy(stage, src, ext); from = stage;
+    }
+    int rc = 0;
     for (int z = 0; z < nz; z++) {
         unsigned layer = layer0 + (unsigned)(r->zoffset + z);
-        if (write_region_bl(t, level, layer, r, src + (size_t)z * img, row, bw, bh, bpb)) return -1;   // bounded WriteTexels dirty prep, #403 (0.1.8)
+        if (write_region_bl(t, level, layer, r, from + (size_t)z * img, row, bw, bh, bpb)) { rc = -1; break; }   // bounded WriteTexels dirty prep, #403 (0.1.8)
     }
-    return 0;
+    free(stage);
+    return rc;
 }
 /* r153 (03-1): los mirror escribian/leian s->mem/d->mem de la foto
  * guest sin exigir pool vivo ni correspondencia con el registro
@@ -1270,9 +1290,24 @@ static int tex_mirror_t2t_inner(const tex_t *s, unsigned sl, unsigned ss, const 
     uint64_t hb64 = ((uint64_t)sr->height + (uint64_t)bh - 1) / (uint64_t)bh;
     if (x064 + wb64 > lp64 || y064 + hb64 > lr64 || (lr64 && lp64 > SIZE_MAX / lr64)) return -1;
     size_t lp = (size_t)lp64, lr = (size_t)lr64, x0 = (size_t)x064, y0 = (size_t)y064;
-    uint8_t *lin = malloc(lp * lr ? lp * lr : 1); if (!lin) return -1;   /* r145 (03-3): sin espejo, la copia GPU queda sola (el contrato de -1), no die() */
+    /* r252 (03-1): misma textura (o storages solapados) con varias
+     * capas desplazadas: deswizzle+escritura capa a capa releia una
+     * capa fuente ya pisada por la escritura anterior. Con solape
+     * de storages se deswizzlean todas las capas a la foto antes de
+     * escribir ninguna; sin memoria para la foto entera, -1. */
+    int alias = (uintptr_t)s->mem < (uintptr_t)d->mem + d->L.size && (uintptr_t)d->mem < (uintptr_t)s->mem + s->L.size;
+    size_t one = lp * lr, nlayers = alias ? (size_t)nz : 1;
+    if (one && nlayers > SIZE_MAX / one) return -1;
+    uint8_t *lin = malloc(one * nlayers ? one * nlayers : 1); if (!lin) return -1;   /* r145 (03-3): sin espejo, la copia GPU queda sola (el contrato de -1), no die() */
     int ok = 1;
-    for (int z = 0; z < nz && ok; z++) {
+    if (alias) {
+        for (int z = 0; z < nz && ok; z++)
+            ok = !nvn_deswizzle(&s->d, sl, ss + (unsigned)(sr->zoffset + z), s->mem, lin + (size_t)z * one, lp);
+        for (int z = 0; z < nz && ok; z++) {
+            unsigned layer = ds + (unsigned)(dr->zoffset + z);
+            ok = !write_region_bl(d, dl, layer, dr, lin + (size_t)z * one + y0 * lp + x0, lp, bw, bh, bpb);
+        }
+    } else for (int z = 0; z < nz && ok; z++) {
         unsigned layer = ds + (unsigned)(dr->zoffset + z);
         ok = !nvn_deswizzle(&s->d, sl, ss + (unsigned)(sr->zoffset + z), s->mem, lin, lp) && !write_region_bl(d, dl, layer, dr, lin + y0 * lp + x0, lp, bw, bh, bpb);
     }

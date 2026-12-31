@@ -55,15 +55,30 @@ static inline int fpw_hex(const char *s, uint64_t *v) {
 /* r191 (04-1): los kinds 18/19 documentan (fps + a) y su chequeo
  * a <= -15 solo tiene sentido con a negativo, pero fpw_factors
  * rechazaba todo a < 0: un offset -5 era imposible de escribir. */
+/* r270 (04-3): reaplicada r267 (04-5), ausente en el arbol vivo:
+ * strtof acepta espacios de cabeza y float hex (0x1p-1), otra
+ * notacion que la decimal que escribe el generador. */
+static inline int fpw_float_hex(const char *s) {
+  if (*s == '-' || *s == '+') s++;
+  return s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+}
 static inline int fpw_factors(char *s, float *a, float *b, int neg_a) {
-  if (!s || !a || !b)
+  if (!s || !a || !b || *s == ' ' || *s == '\t' || fpw_float_hex(s))
     return 0;
   char *end;
   errno = 0;
   *a = strtof(s, &end);
+  /* r251 (04-2): ERANGE por underflow a subnormal float
+   * representable rechazaba el factor; el desbordamiento
+   * ya cae por !isfinite. */
+  if (errno == ERANGE && isfinite(*a)) errno = 0;
   if (errno || *end != ':' || !isfinite(*a) || (*a < 0 && !neg_a))
     return 0;
+  if (end[1] == ' ' || end[1] == '\t' || fpw_float_hex(end + 1))   /* r270 (04-3) */
+    return 0;
+  errno = 0;
   *b = strtof(end + 1, &end);
+  if (errno == ERANGE && isfinite(*b)) errno = 0;
   return !errno && !*end && isfinite(*b) && *b > 0;
 }
 static inline int fpw_parse(const char *spec, const char *build,

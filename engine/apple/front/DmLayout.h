@@ -202,6 +202,9 @@ static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
     return CGPointMake(fmin(fmax((p.x - gx) / w, 0), 0.999), fmin(fmax((p.y - gy) / h, 0), 0.999));   /* r170 (01-3): tras la cota w/h > 0, Min es el origen */
 }
 
+#ifdef __cplusplus
+extern "C" {   /* r265 (01-4): gemelo de r264 (01-1): definiciones ObjC, un includer Cxx manglaba estos simbolos */
+#endif
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_arrange(UIView *view, DmLayout layout);
 void dm_gamepad_reset(void);
@@ -223,4 +226,7 @@ bool dm_touch_ext_pad_connected(void);   // a physical controller is connected (
 void dm_touch_ext_tap(double x, double y);   // short tap on the overlay's floating stick, as fractions of it: a brief game touch
 void dm_pad_map_set(const char *_Nullable spec);   // the button assignment screen's DM_PAD_MAP string, applied live (empty/NULL = default; r207 (01-1): la definicion acepta NULL, la region nonnull lo negaba)
 
+#ifdef __cplusplus
+}   /* r265 (01-4) */
+#endif
 NS_ASSUME_NONNULL_END

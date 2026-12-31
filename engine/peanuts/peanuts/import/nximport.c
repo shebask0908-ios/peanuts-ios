@@ -878,26 +878,58 @@ static void font_try_avatar(FontJob *fj, NxNca *n) {
     if (ok && k) { fj->navatar = k; fj->got_avatar = 1; return; }
     for (int i = 0; i < k; i++) { free(fj->av_data[i]); fj->av_data[i] = NULL; }
 }
+// Empty a flat folder (a font set holds only files): 1 when nothing is left in it. A planted link is removed itself, never followed.
+static int font_clear_flat(const char *dir) {
+    DIR *d = opendir(dir); if (!d) return 0;
+    struct dirent *e; int left = 0;
+    for (;;) {   /* r295 (06-2): error de readdir = «vacia» y los ocultos se saltaban: un .tmp a medias se renombraba con el archivo viejo mezclado en el conjunto nuevo */
+        errno = 0; e = readdir(d);
+        if (!e) { if (errno) left = 1; break; }
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { char p[1300]; if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p || remove(p)) left = 1; }
+    }
+    closedir(d); return !left;
+}
 // A set of files into <fonts dir>/../<sub>, through <sub>.tmp: the old folder is replaced only by a complete one (sub may be two levels, "avatar/chara")
 static void font_write_set(const char *out_dir, const char *sub, int n, char (*names)[64], uint8_t **data, size_t *size) {
-    char parent[1100], dir[1200], tmp[1200]; snprintf(parent, sizeof parent, "%s", out_dir);
+    char parent[1100], dir[1200], tmp[1200], aside[1210]; snprintf(parent, sizeof parent, "%s", out_dir);
     char *sl = strrchr(parent, '/'); if (sl) *sl = 0; else snprintf(parent, sizeof parent, ".");
-    snprintf(dir, sizeof dir, "%s/%s", parent, sub); snprintf(tmp, sizeof tmp, "%s/%s.tmp", parent, sub);
+    snprintf(dir, sizeof dir, "%s/%s", parent, sub); snprintf(tmp, sizeof tmp, "%s/%s.tmp", parent, sub); snprintf(aside, sizeof aside, "%s.old", dir);
     { char up[1200]; snprintf(up, sizeof up, "%s", dir); char *u = strrchr(up, '/'); if (u && u > up + strlen(parent)) { *u = 0; if (nx_mkdir(up, 0755) && errno != EEXIST) return; } }
+    /* r282 (06-1): the old set was emptied and removed before the
+     * rename, so a rename that then failed (a subfolder left in
+     * the old set, say) lost both sets, and a stale .tmp from a
+     * cut run was renamed in with its extra files mixed into the
+     * new set. Now: a cut swap is repaired first (no dir, an
+     * .old beside it: the .old goes back), a stale .old next to
+     * a live dir is cleared, the .tmp starts empty, and the swap
+     * sets the old folder aside and puts it back if the new one
+     * cannot take its place. */
+    struct stat st;
+    if (lstat(dir, &st) && !lstat(aside, &st)) rename(aside, dir);
+    if (!lstat(dir, &st) && !lstat(aside, &st) && (!font_clear_flat(aside) || rmdir(aside))) {
+        /* A subfolder left in the stale .old must not block every
+         * later install: retire it under a free suffix instead. */
+        int retired = 0;
+        for (int k = 1; k < 100 && !retired; k++) { char alt[1220]; if (snprintf(alt, sizeof alt, "%s.%d", aside, k) >= (int)sizeof alt) break; struct stat ast; if (lstat(alt, &ast)) retired = !rename(aside, alt); }
+        if (!retired) { nx_err("cannot clear the previous %s.old; the installed set is kept", sub); return; }
+    }
     if (nx_mkdir(tmp, 0755) && errno != EEXIST) return;
+    if (!font_clear_flat(tmp)) { nx_err("cannot empty %s.tmp; the installed set is kept", sub); return; }
     int ok = 1;
     for (int i = 0; i < n && ok; i++) {
         char p[1300]; snprintf(p, sizeof p, "%s/%s", tmp, names[i]);
-        FILE *o = fopen(p, "wb"); if (!o) { ok = 0; break; }
+        int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        FILE *o = fd >= 0 ? fdopen(fd, "wb") : NULL;
+        if (!o) { if (fd >= 0) close(fd); ok = 0; break; }
         ok = fwrite(data[i], 1, size[i], o) == size[i]; if (fclose(o)) ok = 0;
     }
     if (ok) {
-        DIR *d = opendir(dir); struct dirent *e;
-        if (d) { while ((e = readdir(d))) if (e->d_name[0] != '.') { char p[1300]; snprintf(p, sizeof p, "%s/%s", dir, e->d_name); remove(p); } closedir(d); rmdir(dir); }
-        if (rename(tmp, dir)) ok = 0;
+        int had = !lstat(dir, &st), set_aside = 0;
+        if (had && rename(dir, aside)) ok = 0; else set_aside = had;
+        if (ok && rename(tmp, dir)) { ok = 0; if (set_aside) rename(aside, dir); }
+        if (ok && set_aside) { font_clear_flat(aside); rmdir(aside); }
     }
-    if (!ok) { DIR *d = opendir(tmp); struct dirent *e;
-        if (d) { while ((e = readdir(d))) if (e->d_name[0] != '.') { char p[1300]; snprintf(p, sizeof p, "%s/%s", tmp, e->d_name); remove(p); } closedir(d); rmdir(tmp); } }
+    if (!ok) { font_clear_flat(tmp); rmdir(tmp); }
 }
 static void font_write_mii(FontJob *fj, const char *out_dir) { if (fj->got_mii) font_write_set(out_dir, "miimodel", fj->nmii, fj->mii_name, fj->mii_data, fj->mii_size); }
 static void font_write_avatar(FontJob *fj, const char *out_dir) { if (fj->got_avatar) font_write_set(out_dir, "avatar/chara", fj->navatar, fj->av_name, fj->av_data, fj->av_size); }
@@ -978,7 +1010,13 @@ static int font_scan(FontJob *fj, const char *dir, int depth) {
 // above is the one that actually matters for speed, and is the zero-copy one.
 static int font_try_zip_deflate(FontJob *fj, int zip_fd, uint64_t data_off, uint64_t comp_size, uint64_t size, const char *out_dir) {   // r75: inflated bytes capped at the declared size (256 MiB at most): a deflate bomb filled the disk
     char tmp[1300]; snprintf(tmp, sizeof tmp, "%s/.fontscan.tmp", out_dir);
-    FILE *o = fopen(tmp, "wb"); if (!o) { nx_err("cannot create %s: %s", tmp, strerror(errno)); return -1; }
+    /* r282 (06-3): the predictable scratch name was fopen("wb"):
+     * a planted link there truncated its target (and a FIFO hung
+     * the scan). Unlink it and create it exclusively, unfollowed. */
+    unlink(tmp);
+    int tfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    FILE *o = tfd >= 0 ? fdopen(tfd, "wb") : NULL;
+    if (!o) { if (tfd >= 0) close(tfd); nx_err("cannot create %s: %s", tmp, strerror(errno)); return -1; }
     z_stream zs; memset(&zs, 0, sizeof zs);
     if (inflateInit2(&zs, -15) != Z_OK) { fclose(o); unlink(tmp); nx_err("zip: zlib init failed"); return -1; }   // -15: raw deflate (no zlib/gzip header), the zip member format
     uint8_t inbuf[1 << 16], outbuf[1 << 16];
@@ -1045,16 +1083,47 @@ int nximport_firmware_fonts(const char *firmware_dir, const char *out_dir) {
     // Each font is written beside its name first and takes the name only once all are written: a full disk or a stop half-way leaves the installed fonts as they were
     for (int i = 0; i < 6 && !rc; i++) if (fj.data[i]) {
         char path[1208]; snprintf(path, sizeof path, "%s/%s.tmp", out_dir, names[i]);
-        FILE *o = fopen(path, "wb");
-        if (!o) { nx_err("cannot write %s: %s", path, strerror(errno)); rc = -1; break; }
+        /* r282 (06-2): fopen("wb") on the predictable .tmp
+         * followed a planted link and truncated its target. */
+        unlink(path);
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        FILE *o = fd >= 0 ? fdopen(fd, "wb") : NULL;
+        if (!o) { if (fd >= 0) close(fd); nx_err("cannot write %s: %s", path, strerror(errno)); rc = -1; break; }
         int written = fwrite(fj.data[i], 1, fj.size[i], o) == fj.size[i];
         int closed = fclose(o);
         if (!written || closed) { nx_err("write failed: %s", path); rc = -1; }
     }
-    for (int i = 0; i < 6; i++) if (fj.data[i]) {
+    /* r282 (06-2): the renames committed one by one with no way
+     * back: a failure half-way left new and old fonts mixed and
+     * still reported failure. The installed fonts are set aside
+     * to <name>.old first (a cut swap is repaired before that:
+     * no font, an .old beside it, goes back; an .old next to a
+     * live font is the stale one), and any failure before the
+     * set is whole puts the old set back. */
+    int backed[6] = {0}, placed[6] = {0};
+    for (int i = 0; i < 6 && !rc; i++) if (fj.data[i]) {
+        char path[1200], old[1208]; snprintf(path, sizeof path, "%s/%s", out_dir, names[i]); snprintf(old, sizeof old, "%s.old", path);
+        struct stat fst;
+        if (lstat(path, &fst) && !lstat(old, &fst)) rename(old, path);
+        if (!lstat(old, &fst) && remove(old)) { nx_err("cannot clear %s; the installed fonts are kept", old); rc = -1; break; }
+        if (!lstat(path, &fst)) {
+            if (rename(path, old)) { nx_err("cannot set %s aside: %s", path, strerror(errno)); rc = -1; break; }
+            backed[i] = 1;
+        }
+    }
+    for (int i = 0; i < 6 && !rc; i++) if (fj.data[i]) {
         char tmp[1208], path[1200]; snprintf(tmp, sizeof tmp, "%s/%s.tmp", out_dir, names[i]); snprintf(path, sizeof path, "%s/%s", out_dir, names[i]);
-        if (rc) { remove(tmp); continue; }
-        if (rename(tmp, path)) { nx_err("cannot replace %s: %s", path, strerror(errno)); remove(tmp); rc = -1; }
+        if (rename(tmp, path)) { nx_err("cannot replace %s: %s", path, strerror(errno)); rc = -1; break; }
+        placed[i] = 1;
+    }
+    for (int i = 0; i < 6; i++) if (fj.data[i]) {
+        char tmp[1208], path[1200], old[1208];
+        snprintf(tmp, sizeof tmp, "%s/%s.tmp", out_dir, names[i]); snprintf(path, sizeof path, "%s/%s", out_dir, names[i]); snprintf(old, sizeof old, "%s.old", path);
+        if (rc) {
+            if (placed[i]) remove(path);
+            if (backed[i]) rename(old, path);
+            remove(tmp);
+        } else if (backed[i]) remove(old);
     }
     if (!rc) font_write_mii(&fj, out_dir);   // MiiModel beside the fonts, when the firmware has it
     if (!rc) font_write_avatar(&fj, out_dir);   // the profile pictures too
@@ -1142,15 +1211,23 @@ typedef struct Ext { const char *want; const char *out; int done, rc; const char
 static int ext_cb(void *u, const char *path, unsigned long long size, unsigned long long off, int codec) {
     Ext *x = u; if (strcmp(path, x->want)) return 0; x->done = 1;
     if (codec) { nx_err("%s is compressed (codec %d): not extracted", path, codec); x->rc = -1; return 1; }
-    int in = open(x->nup, O_RDONLY | O_CLOEXEC), out = open(x->out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); uint8_t *buf = malloc(NX_CHUNK);
+    /* r282 (06-4): the output was truncated in place before a
+     * byte was read, so a failed extraction destroyed whatever
+     * file already stood there (r217 then unlinked it), and a
+     * planted link at the output truncated its target. Extract
+     * to a mkstemp sibling and rename over the output only when
+     * the whole entry is written and closed. */
+    size_t olen = strlen(x->out);
+    char *tmp = malloc(olen + 16);
+    int in = open(x->nup, O_RDONLY | O_CLOEXEC), out = -1; uint8_t *buf = malloc(NX_CHUNK);
+    if (tmp) { memcpy(tmp, x->out, olen); memcpy(tmp + olen, ".tmp.XXXXXX", 12); out = mkstemp(tmp); }
     if (in < 0 || out < 0 || !buf) { nx_err("cannot open files for extraction"); x->rc = -1; }
     else { x->rc = 0; for (unsigned long long at = 0; at < size && !x->rc; ) { size_t k = size - at > NX_CHUNK ? NX_CHUNK : (size_t)(size - at); if (nx_pread_all(in, buf, k, off + at) || write_all(out, buf, k, at)) x->rc = -1; at += k; } }
     if (in >= 0) close(in);
-    // r217 (06-2): close judged, and a failed extraction does not leave
-    // its truncated output standing as the extracted file (only the
-    // file this call opened/truncated goes).
     if (out >= 0 && close(out) && !x->rc) { nx_err("cannot close %s: %s", x->out, strerror(errno)); x->rc = -1; }
-    if (out >= 0 && x->rc) unlink(x->out);
+    if (!x->rc && rename(tmp, x->out)) { nx_err("cannot replace %s: %s", x->out, strerror(errno)); x->rc = -1; }
+    if (x->rc && out >= 0) unlink(tmp);
+    free(tmp);
     free(buf); return 1;
 }
 int nximport_nup_extract(const char *nup, const char *path, const char *out_file) {

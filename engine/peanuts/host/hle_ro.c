@@ -29,7 +29,7 @@ static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
  * registros vivos que lo contienen (duplicados entre registros
  * cuentan varias veces; Unregister decrementa). */
 typedef struct { uint8_t sha[32]; uint32_t count; uint8_t used; } ro_hash_ent;
-static ro_hash_ent *g_ro_hash; static size_t g_ro_hash_cap, g_ro_hash_used; static uint64_t g_ro_hash_seed;   // g_reg_mu; used incluye tumbas (count 0)
+static ro_hash_ent *g_ro_hash; static size_t g_ro_hash_cap, g_ro_hash_used, g_ro_hash_entries; static uint64_t g_ro_hash_seed;   // g_reg_mu; used incluye tumbas (count 0); entries suma los hashes de registros vivos
 static size_t ro_hash_slot(const uint8_t sha[32]) {   // g_reg_mu held, cap > 0
     /* r149 (04-6): solo se mezclaban los primeros 8 bytes del hash
      * de registro, que son bytes guest de un NRR artesanal: muchos
@@ -47,8 +47,13 @@ static size_t ro_hash_slot(const uint8_t sha[32]) {   // g_reg_mu held, cap > 0
 }
 static int ro_hash_reserve(size_t extra) {   // g_reg_mu held: sitio para extra hashes nuevos sin rehashear a medias
     if (g_ro_hash_cap && (g_ro_hash_used + extra) * 10 < g_ro_hash_cap * 7) return 1;
-    size_t cap = g_ro_hash_cap ? g_ro_hash_cap : 1024;
-    while ((g_ro_hash_used + extra) * 10 >= cap * 7) cap *= 2;
+    /* r266 (04-2): la capacidad salia de ocupados con tumbas y
+     * duplicaba en ciclos de registro y baja con pocos vivos.
+     * Sale de los vivos mas el alta, y puede encoger. */
+    size_t vivos = 0;
+    for (size_t i = 0; i < g_ro_hash_cap; i++) vivos += g_ro_hash[i].used && g_ro_hash[i].count;
+    size_t cap = 1024;
+    while ((vivos + extra) * 10 >= cap * 7) cap *= 2;
     ro_hash_ent *nt = calloc(cap, sizeof *nt);
     if (!nt) return 0;
     ro_hash_ent *old = g_ro_hash; size_t ocap = g_ro_hash_cap;
@@ -79,7 +84,8 @@ static int ro_reg_store(void *info, uint8_t (*hashes)[32], uint32_t cnt) {   // 
     ro_reg_t *r = malloc(sizeof *r);
     if (!r) return 0;   /* r146 (04-4): sin memoria era die() en RegisterModuleInfo guest; 0 ya es "rechazado" */
     pthread_mutex_lock(&g_reg_mu);
-    if (g_ro_nregs >= 4096 || !ro_hash_reserve(cnt)) { pthread_mutex_unlock(&g_reg_mu); free(r); return 0; }
+    /* r266 (04-2): cuota agregada de hashes vivos entre registros */
+    if (g_ro_nregs >= 4096 || cnt > (1u << 20) || g_ro_hash_entries > (1u << 20) - cnt || !ro_hash_reserve(cnt)) { pthread_mutex_unlock(&g_reg_mu); free(r); return 0; }
     for (uint32_t i = 0; i < cnt; i++) {
         size_t j = ro_hash_slot(hashes[i]);
         if (!g_ro_hash[j].used || memcmp(g_ro_hash[j].sha, hashes[i], 32)) {
@@ -88,7 +94,7 @@ static int ro_reg_store(void *info, uint8_t (*hashes)[32], uint32_t cnt) {   // 
         }
         g_ro_hash[j].count++;
     }
-    *r = (ro_reg_t){info, hashes, cnt, g_ro_regs}; g_ro_regs = r; g_ro_nregs++;
+    *r = (ro_reg_t){info, hashes, cnt, g_ro_regs}; g_ro_regs = r; g_ro_nregs++; g_ro_hash_entries += cnt;   /* r266 (04-2) */
     pthread_mutex_unlock(&g_reg_mu);
     return 1;
 }
@@ -497,7 +503,7 @@ HLE_FORCE("_ZN2nn2ro20UnregisterModuleInfoEPNS0_16RegistrationInfoE", "unregiste
     while (*p && (*p)->info != info) p = &(*p)->next;
     ro_reg_t *dead = *p;
     if (dead) {
-        *p = dead->next; g_ro_nregs--;
+        *p = dead->next; g_ro_nregs--; g_ro_hash_entries -= dead->cnt;   /* r266 (04-2) */
         if (g_ro_hash_cap) for (uint32_t i = 0; i < dead->cnt; i++) {
             size_t j = ro_hash_slot(dead->hashes[i]);
             if (g_ro_hash[j].used && g_ro_hash[j].count && !memcmp(g_ro_hash[j].sha, dead->hashes[i], 32)) g_ro_hash[j].count--;

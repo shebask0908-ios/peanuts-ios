@@ -6,6 +6,8 @@
 // the Switch's common colour indices (hair 1, eyes 8, mouth 19, glasses 8), a create ID of UUID version 4 (fixed for each default Mii, fresh for a random one) and the nickname "no name";
 // every field is within CharInfoRaw::Verify's ranges (SDK 4.4.0 sdk+0x1b68c8), so CharInfoAccessor::IsValid accepts it.
 #include "hle.h"
+#include <ctype.h>   /* r278 (06-2): barrido de temporales */
+#include <dirent.h>   /* r278 (06-2) */
 #include <sys/stat.h>
 #include <stdatomic.h>
 #include <stdlib.h>   /* r125 (04-6): mkstemp */
@@ -265,8 +267,65 @@ HLE_FORCE("_ZNK2nn3mii8Database12BuildDefaultEPNS0_8CharInfoEi", "mii:u service;
     mii_charinfo c; mii_default(&c, index >= 3, index < 0 || index >= MII_DEFAULTS ? 0 : index);   /* r118 (04-1) */
     return mii_put(out, &c, sizeof c) ? RES_OK : RES_FAIL;
 }
+/* r278 (06-2): morir a mitad de Format dejaba su
+ * <base>.XXXXXX para siempre junto a la base de Miis:
+ * el siguiente Format creaba otro temporal y nadie
+ * barria el patron (gemelo de save_sync r246). Antes
+ * de crear el siguiente se barren los huerfanos de
+ * ese nombre exacto: base + punto + 6 alfanumericos,
+ * archivo regular, sin seguir enlaces. Format va en
+ * serie bajo g_mii_format_mu: dos llamadas guest a la
+ * vez no se barren el temporal en curso ni se pisan
+ * el rename. */
+static pthread_mutex_t g_mii_format_mu = PTHREAD_MUTEX_INITIALIZER;
+static void sweep_stale_mii_temps(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    char dir[1024], prefix[512];
+    if (slash && slash != path) {
+        if ((size_t)(slash - path) >= sizeof dir) return;
+        memcpy(dir, path, (size_t)(slash - path));
+        dir[slash - path] = 0;
+    } else if (snprintf(dir, sizeof dir, "%s", slash ? "/" : ".") >= (int)sizeof dir) return;
+    if (snprintf(prefix, sizeof prefix, "%s.", base) >= (int)sizeof prefix) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t plen = strlen(prefix);
+    char **stale = NULL;
+    size_t count = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *child = e->d_name;
+        if (strlen(child) != plen + 6 || memcmp(child, prefix, plen)) continue;
+        int pattern = 1;
+        for (size_t i = 0; i < 6; i++)
+            if (!isalnum((unsigned char)child[plen + i])) { pattern = 0; break; }
+        if (!pattern) continue;
+        if (count == cap) {
+            size_t next = cap ? cap * 2 : 16;
+            char **grown = realloc(stale, next * sizeof *grown);
+            if (!grown) break;
+            stale = grown;
+            cap = next;
+        }
+        stale[count] = strdup(child);
+        if (!stale[count]) break;
+        count++;
+    }
+    closedir(d);
+    for (size_t i = 0; i < count; i++) {
+        char full[1536];
+        struct stat st;
+        if (snprintf(full, sizeof full, "%s/%s", dir, stale[i]) < (int)sizeof full
+            && !lstat(full, &st) && S_ISREG(st.st_mode) && unlink(full))
+            LOG("[RED] mii: cannot remove the stale Format temp (errno=%d)", errno);
+        free(stale[i]);
+    }
+    free(stale);
+}
 HLE_FORCE_BIG("_ZN2nn3mii8Database6FormatEv", "mii:u service; empties the player's database", Result, h_mii_Format, void *self) {
     (void)self; mii_db();
+    pthread_mutex_lock(&g_mii_format_mu);   /* r278 (06-2) */
     /* r112: se vaciaba en memoria (y subia la generacion) antes de
      * escribir el archivo: si la escritura fallaba, la sesion quedaba
      * sin Miis pero el archivo viejo resucitaba al siguiente arranque,
@@ -278,8 +337,9 @@ HLE_FORCE_BIG("_ZN2nn3mii8Database6FormatEv", "mii:u service; empties the player
          * fopen lo seguia si era un symlink plantado, truncando su
          * destino. mkstemp junto al destino, como save_sync. */
         size_t plen = strlen(path);
-        char *tmp = malloc(plen + 8); if (!tmp) { free(path); return RES_FAIL; }   /* r157 (04-7) */
+        char *tmp = malloc(plen + 8); if (!tmp) { free(path); pthread_mutex_unlock(&g_mii_format_mu); return RES_FAIL; }   /* r157 (04-7); r278 (06-2) */
         memcpy(tmp, path, plen); memcpy(tmp + plen, ".XXXXXX", 8);
+        sweep_stale_mii_temps(path);   /* r278 (06-2) */
         int fd = mkstemp(tmp);
         FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
         int ok = f != NULL;
@@ -300,10 +360,11 @@ HLE_FORCE_BIG("_ZN2nn3mii8Database6FormatEv", "mii:u service; empties the player
         }
         if (!ok && !renamed) remove(tmp);
         free(tmp);
-        if (!ok) { free(path); return RES_FAIL; }
+        if (!ok) { free(path); pthread_mutex_unlock(&g_mii_format_mu); return RES_FAIL; }   /* r278 (06-2) */
     }
     free(path);   /* r157 (04-7) */
     atomic_store_explicit(&g_mii_db_n, 0, memory_order_release);   /* r110 */ atomic_fetch_add(&g_mii_gen, 1);   // r103: Format no borraba
+    pthread_mutex_unlock(&g_mii_format_mu);   /* r278 (06-2) */
     return RES_OK;
 }
 HLE_FORCE_BIG("_ZN2nn3mii8Database6ImportEPKvm", "mii:u service; importing needs the system's test mode", Result, h_mii_Import, void *self, const void *p, size_t n) {   // big stack (LOG, fopen)

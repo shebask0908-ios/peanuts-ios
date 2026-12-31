@@ -4,6 +4,10 @@
 #pragma once
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {   /* r264 (02-3): el simbolo compartido es C; en C++ se manglaba */
+#endif
+
 /* r111: esta copia viva no tenia el modo NVN2 de la copia Apple y
  * nadie ponia nvn_timestamp_ns: en NVN2 el timestamp crudo (ns) se
  * escalaba por 625/384 en GetTimestampInNanoseconds y el escritor
@@ -21,3 +25,6 @@ extern int nvn_timestamp_ns;   // 1: the raw unit is the nanosecond (NVN2)
  * Apple sigue pelada, otro frente). Atomico relajado en esta copia. */
 static inline uint64_t nvn_timestamp_from_ns(uint64_t ns) { if (__atomic_load_n(&nvn_timestamp_ns, __ATOMIC_RELAXED)) return ns;   /* r111 */ __uint128_t v = (__uint128_t)ns * 384 / 625; return v > UINT64_MAX ? UINT64_MAX : (uint64_t)v; }
 static inline uint64_t nvn_timestamp_to_ns(uint64_t ticks) { if (__atomic_load_n(&nvn_timestamp_ns, __ATOMIC_RELAXED)) return ticks;   /* r111 */ __uint128_t v = (__uint128_t)ticks * 625 / 384; return v > UINT64_MAX ? UINT64_MAX : (uint64_t)v; }
+#ifdef __cplusplus
+}
+#endif

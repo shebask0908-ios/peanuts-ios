@@ -571,7 +571,7 @@ typedef struct { uint64_t ib; uint32_t itype, first, count; int32_t base_vertex;
 static struct { int on, miss; uint32_t prims; __unsafe_unretained id<MTLFunction> fn; __unsafe_unretained NvShader *lean; __unsafe_unretained id<MTLRenderPipelineState> ps; geo_mesh_args a; } g_geo_mesh;
 // Triangles a threadgroup of this mesh entry takes: GEO_MESH_PRIMS, or the count its name gives (dm_mesh_p16: dmsh_mesh.py prims_for, when the vertices of 32 exceed the mesh output limit)
 static uint32_t geo_mesh_prims(id<MTLFunction> f) {
-    static __unsafe_unretained id<MTLFunction> last; static uint32_t prims;
+    static id<MTLFunction> last; static uint32_t prims;   /* r270 (03-5): reaplicada r267 (03-5), ausente en el arbol vivo: sin retener, otra funcion en la misma direccion heredaba los prims */
     if (f != last) {
         /* r122 (03-7): intValue aceptaba "_p16junk" como 16 y un
          * numero enorme pasaba por int antes de acotar. Sufijo decimal

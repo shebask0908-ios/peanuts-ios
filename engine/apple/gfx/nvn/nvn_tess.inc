@@ -450,10 +450,19 @@ static int tess_run_passes(uint32_t op, const void *a) {
 /* r153 (02-8): el filtro DM_NVN_TESS_ONLY asignaba dos NSString
  * por draw teselado solo para el prefijo de 16 de la clave;
  * copia C acotada, mismo prefijo y mismo strstr. */
+static int tess_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 static int tess_only_match(const char *only, const char *key) {
     char pref[17]; size_t n = strlen(key); if (n > 16) n = 16;
     memcpy(pref, key, n); pref[n] = 0;
-    return strstr(only, pref) != NULL;
+    /* r270 (03-4): reaplicada r267 (03-1), ausente en el arbol vivo:
+     * strstr casaba la clave dentro de un token hex mas largo y una
+     * en mayusculas no casaba nunca. Token entero, sin caso. */
+    for (const char *p = only; *p; p++) {
+        size_t i = 0;
+        while (i < n && (p[i] == pref[i] || (p[i] >= 'A' && p[i] <= 'F' && p[i] + 32 == pref[i]))) i++;
+        if (i == n && (p == only || !tess_hex(p[-1])) && !tess_hex(p[n])) return 1;
+    }
+    return 0;
 }
 // Validate and allocate scratch for one direct, storage-write-free tessellation draw inside a hoisted run.
 // Returns 1 on success (job populated), 0 if this draw must stop the run / use the single-draw path.

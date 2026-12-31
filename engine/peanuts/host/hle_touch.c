@@ -173,10 +173,15 @@ static void gesture_read(gesture_props *g) {   // the fingers down now (or press
         if ((g_gf[id].down || g_gf[id].pend) && g->n < 4) { g->pt[g->n][0] = clampi(g_gf[id].x, 1279); g->pt[g->n][1] = clampi(g_gf[id].y, 719); g->n++; g_gf[id].pend = 0; }
     }
     /* r133 (04-1): dividir cada punto truncaba el punto medio
-     * (tres dedos en x=1 daban mx=0); sumar y dividir una vez. */
+     * (tres dedos en x=1 daban mx=0); sumar y dividir una vez.
+     * r262 (10-1): esa division truncaba hacia abajo (sesgo de
+     * hasta 1 px en mx/my, con el umbral pinch en 0,5 px) y
+     * dist dividia cada termino; redondeo al entero cercano
+     * (puntos >= 0) y una sola division de dist al final. */
     for (int i = 0; i < g->n; i++) { g->mx += g->pt[i][0]; g->my += g->pt[i][1]; }
-    if (g->n) { g->mx /= g->n; g->my /= g->n; }
-    for (int i = 0; i < g->n; i++) g->dist += hypotf((float)(g->mx - g->pt[i][0]), (float)(g->my - g->pt[i][1])) / (float)g->n;
+    if (g->n) { g->mx = (g->mx + g->n / 2) / g->n; g->my = (g->my + g->n / 2) / g->n; }
+    for (int i = 0; i < g->n; i++) g->dist += hypotf((float)(g->mx - g->pt[i][0]), (float)(g->my - g->pt[i][1]));
+    if (g->n) g->dist /= (float)g->n;
     if (g->n) g->angle = atan2f((float)(g->my - g->pt[0][1]), (float)(g->mx - g->pt[0][0]));
 }
 static void gesture_sample(uint64_t now) {

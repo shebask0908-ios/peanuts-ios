@@ -827,8 +827,11 @@ static void core_lock_take(thr_t *t) {
         thr_t *o = g_core_lk[c].owner;
         // a higher priority preempts the holder at once; the core's threads otherwise stay exclusive (a time slice for any waiter gave Xenoblade 7 hitches in 5 min instead of 3)
         if (o && o != t && t->prio < o->prio) { atomic_store(&o->preempt_req, 1); pthread_kill(o->pt, SIGURG); }
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        pthread_cond_timedwait(&g_core_lk[c].c, &g_core_lk[c].m, &ts);   // (1 ms: the holder may have been in host code at the signal)
+        /* r280 (10-1): plazo monotono como las esperas guest
+         * (WAIT_CLOCK): con reloj de pared, un salto atras
+         * estiraba el sondeo de 1 ms y la re-senal al holder. */
+        struct timespec ts; clock_gettime(WAIT_CLOCK, &ts); ts.tv_nsec += 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        plat_cond_timedwait_mono(&g_core_lk[c].c, &g_core_lk[c].m, &ts);   // (1 ms: the holder may have been in host code at the signal)
     }
     g_core_lk[c].owner = t;
     pthread_mutex_unlock(&g_core_lk[c].m); t->clk = c;
@@ -934,6 +937,7 @@ static void on_preempt_sig(int sig, siginfo_t *si, void *uc_) {
     int e = errno; core_lock_give(t); core_lock_take(t); errno = e;
 }
 static void preempt_install(void) {
+    for (int i = 0; i < 4; i++) wait_cv_init(&g_core_lk[i].c);   /* r280 (10-1): cond del core lock en monotono, antes de su primera espera */
     struct sigaction sa = {.sa_sigaction = on_preempt_sig, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
     sigemptyset(&sa.sa_mask); sigaction(SIGURG, &sa, NULL);
 }
@@ -1207,7 +1211,7 @@ uint32_t svc_thread_main_init(void) {
     hitch_init();
     thr_t *t = calloc(1, sizeof *t);
     if (!t) die("main guest thread allocation failed");   /* r37 */
-    wait_cv_init(&t->cv); pthread_cond_init(&t->pcv, NULL);   // wait_cv_init (WAIT_CLOCK)
+    wait_cv_init(&t->cv); wait_cv_init(&t->pcv);   // r280 (10-1): pcv tambien en WAIT_CLOCK
     // Its affinity is its ideal core alone, as Horizon creates every thread (Mesosphere KThread::Initialize); it was 7, which a same-core handoff now takes for a thread that can run elsewhere (dm_yield_to_core_peers)
     t->started = t->entered = 1; t->prio = 44; t->core = 0; t->mask = 1; t->pt = pthread_self(); t->mport = plat_thread_of(t->pt); t->host_work = &dm_host_work;
     // The iOS boot pthread inherits default QoS. Apply the guest policy before
@@ -1842,7 +1846,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (!t) { regs[0] = R_OUT_OF_RES; return 1; }   /* r37: el guest puede pedir hilos hasta agotar memoria; NULL se desreferenciaba */
         t->tls_own = guest_tls_alloc();   /* r148 (04-1): OOM aqui es R_OUT_OF_RES, no die() dentro de thread_main */
         if (!t->tls_own) { free(t); regs[0] = R_OUT_OF_RES; return 1; }
-        wait_cv_init(&t->cv); pthread_cond_init(&t->pcv, NULL);   // wait_cv_init (WAIT_CLOCK)
+        wait_cv_init(&t->cv); wait_cv_init(&t->pcv);   // r280 (10-1): pcv tambien en WAIT_CLOCK
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
         // Core -2 (IdealCoreUseProcessValue) = the process's default ideal core (0 for this game), with an affinity mask of just that core - as in the Horizon kernel. It used to be recorded as -2 and GetCurrentProcessorNumber answered -2;
         //   SMBW's font engine picks its per-core engine slot by the current core number and crashed indexing with -2 (main +0x107dbc0, SequenceBackgroundWorker thread)
@@ -1955,8 +1959,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             t->pins++;
             while (!t->paused && !t->exited) {
                 pthread_kill(t->pt, SIGUSR2);   // holding G: a thread not yet exited under G is still there to signal (as dm_guest_stop_all)
-                struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-                pthread_cond_timedwait(&t->pcv, &G, &dl);
+                struct timespec dl; clock_gettime(WAIT_CLOCK, &dl); dl.tv_nsec += 100000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }   /* r280 (10-1): idem, el sondeo de pausa no va con la pared */
+                plat_cond_timedwait_mono(&t->pcv, &G, &dl);
                 if (!warned && now_ns() - t0 > 1000000000ull) { warned = 1; LOG("[RED] thread %#x still not suspended after more than 1 second (stuck in host code?)", t->handle); }
             }
             if (!--t->pins && t->closed && t->exited) thr_free(t);

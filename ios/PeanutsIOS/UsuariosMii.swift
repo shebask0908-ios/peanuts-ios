@@ -12,10 +12,18 @@ import UniformTypeIdentifiers
 /// sin fingir el render de consola.
 struct UsuariosView: View {
     @EnvironmentObject var tienda: Tienda
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r264-07.4
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @State private var nombreNuevo = ""
     @State private var aviso: String?
     @State private var confirmarBorrar: Usuario?
+    /// Foco VoiceOver al borrar (r268-07.1): la fila
+    /// borrada desaparece tras el diálogo y el foco
+    /// caía al principio; va a «Crear usuario», que
+    /// queda siempre en la pantalla.
+    @AccessibilityFocusState
+    private var focoVozUsuarios: String?
 
     /// Tope de la consola (USERS_MAX del motor): 8 usuarios.
     private static let maxUsuarios = 8
@@ -67,12 +75,13 @@ struct UsuariosView: View {
                                 Text(subtitulo(
                                     usuario,
                                     nombresMii: nombresMii))
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                             }
                             Spacer()
                             if activoID == usuario.id {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(hojaTema)
+                                    .accessibilityHidden(true) // r264-07.2: «Usuario activo» va en el valor
                             }
                         }
                     }
@@ -119,7 +128,7 @@ struct UsuariosView: View {
                 }
                 Text("Hasta \(Self.maxUsuarios) usuarios, como en la "
                      + "consola. El primero no se puede borrar.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
             }
             Section("Añadir usuario") {
                 // CAP_WORDS del nameDialog original: cada
@@ -136,19 +145,34 @@ struct UsuariosView: View {
                             nombreNuevo = textoAcotado(nuevo, maximo: 128)
                         }
                     }
-                HStack {
+                // En columna en tamaños
+                // accesibles (r264-07.4): la
+                // nota y el contador se
+                // aplastaban en la fila.
+                let disposicionContador =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 4))
+                    : AnyLayout(HStackLayout())
+                disposicionContador {
                     Text("Los juegos enseñan hasta 10 caracteres; "
                          + "más largo se guarda igual (32 bytes como "
                          + "mucho) y un juego puede cortarlo.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
+                    if !tamanoTexto.isAccessibilitySize {
+                        Spacer()
+                    }
                     Text(Usuario.contadorNombre(nombreNuevo))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(
                             Usuario.nombreLargoParaJuegos(nombreNuevo)
-                                ? TemaPeanuts.aviso : .secondary)
+                                ? TemaPeanuts.aviso : tema.texto2) // r264-07.1
                 }
                 Button("Crear usuario") { crearUsuario() }
+                .accessibilityFocused(
+                    $focoVozUsuarios,
+                    equals: "crear-usuario") // r268-07.1
                 .disabled(tienda.superficie.usuarios.count
                           >= Self.maxUsuarios
                           || tienda.operacionPartidasEnCurso)
@@ -163,27 +187,38 @@ struct UsuariosView: View {
                             + "operación con las "
                             + "partidas en marcha; "
                             + "espera a que termine"
+                        // El tope también en
+                        // la etiqueta
+                        // (r265-07.5): solo
+                        // iba en el texto de
+                        // debajo y el botón
+                        // apagado no lo decía.
+                        : tienda.superficie.usuarios.count
+                            >= Self.maxUsuarios
+                        ? "Crear usuario: tope "
+                            + "alcanzado, máximo "
+                            + "\(Self.maxUsuarios)"
                         : "Crear usuario")
                 if tienda.operacionPartidasEnCurso {
                     Text("Hay una operación con las partidas en marcha; espera a que termine para crear o borrar usuarios.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 }
                 if tienda.superficie.usuarios.count >= Self.maxUsuarios {
                     Text("Tope alcanzado: "
                          + textoCantidad(tienda.superficie.usuarios.count,
                                         "usuario", "usuarios") + ", "
                          + "máximo \(Self.maxUsuarios).")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 }
             }
             Section {
-                NavigationLink("Miis (\(tienda.superficie.miis.count))") {
+                NavigationLink("Miis (\(numeroEspanol(tienda.superficie.miis.count)))") {
                     MiisView()
                 }
                 Text("Las partidas se guardan por usuario, como en el original. "
                      + "El usuario activo global se puede cambiar por juego en "
                      + "su página, en Partidas.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
             }
         }.temaFormulario()
         // Desplazar pliega el teclado (r91): este Form
@@ -201,7 +236,22 @@ struct UsuariosView: View {
                             titleVisibility: .visible) {
             Button("Seguir sin borrar", role: .cancel) {}
             Button("Borrar usuario", role: .destructive) {
-                if let usuario = confirmarBorrar { borrar(usuario) }
+                if let usuario = confirmarBorrar {
+                    borrar(usuario)
+                    // Foco y anuncio (r268-07.1): crear
+                    // ya anunciaba (r264-07.5) y borrar
+                    // dejaba el foco sin fila. Si la
+                    // foto no se pudo borrar, manda el
+                    // aviso de borrar().
+                    focoVozUsuarios = "crear-usuario"
+                    if aviso == nil {
+                        AccessibilityNotification
+                            .Announcement(
+                                "Usuario \(usuario.nombre) "
+                                    + "borrado.")
+                            .post()
+                    }
+                }
                 confirmarBorrar = nil
             }
         } message: {
@@ -243,6 +293,12 @@ struct UsuariosView: View {
         }
         tienda.superficie.usuarios.append(Usuario(nombre: nombre))
         nombreNuevo = ""
+        // Éxito anunciado (r264-07.5): la fila
+        // nueva nacía arriba en silencio y con
+        // VoiceOver no se sabía si entró.
+        AccessibilityNotification
+            .Announcement("Usuario \(nombre) creado.")
+            .post()
     }
 
     private func subtitulo(
@@ -281,14 +337,6 @@ struct UsuariosView: View {
         }
         let quedaOtro = tienda.superficie.usuarios
             .contains { $0.id == usuario.id }
-        // La foto se promete borrada en el diálogo: si no
-        // se pudo, se dice en vez de dejarla en disco en
-        // silencio tras quitar al usuario.
-        var fotoQueda = false
-        if !quedaOtro,
-           PartidasJuegoView.componenteSeguro(usuario.id) {
-            fotoQueda = !tienda.borrarFotoUsuario(id: usuario.id)
-        }
         if !quedaOtro,
            tienda.superficie.usuarioActivoID == usuario.id {
             tienda.superficie.usuarioActivoID =
@@ -306,6 +354,22 @@ struct UsuariosView: View {
         }
         if tienda.superficie.usuarios.isEmpty {
             tienda.superficie.usuarios = [Usuario(nombre: "Jugador 1")]
+        }
+        // r252 (06-4): el borrado se vuelca antes de
+        // retirar la foto, como el de mods antes de
+        // limpiar su staging (r206): la foto se borraba
+        // con el estado aún en la pausa de 400 ms y
+        // morir ahí resucitaba al usuario ya sin foto.
+        // Al revés, un corte deja como mucho la foto
+        // huérfana de un usuario que ya no existe.
+        tienda.guardarEstadoAhora()
+        // La foto se promete borrada en el diálogo: si no
+        // se pudo, se dice en vez de dejarla en disco en
+        // silencio tras quitar al usuario.
+        var fotoQueda = false
+        if !quedaOtro,
+           PartidasJuegoView.componenteSeguro(usuario.id) {
+            fotoQueda = !tienda.borrarFotoUsuario(id: usuario.id)
         }
         if fotoQueda {
             aviso = "Se borró el usuario, pero su foto no se "
@@ -391,6 +455,11 @@ struct AvatarUsuario: View {
         .frame(width: tamano, height: tamano)
         .background(color)
         .clipShape(Circle())
+        // Decorativo (r264-07.2): la inicial se
+        // leía suelta antes del nombre en la
+        // fila y en «¿Quién juega?», como la
+        // carátula oculta en r258-07.4.
+        .accessibilityHidden(true)
     }
 
     /// El fondo elegido (los 8 del original, con su tono
@@ -414,11 +483,19 @@ struct UsuarioEditorView: View {
     @EnvironmentObject var tienda: Tienda
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @Environment(\.scenePhase) private var faseEscena
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r264-07.4
     let usuarioID: String
     @State private var eligiendoFoto = false
     @State private var eligiendoFotoFirmware = false
     @State private var destinoFoto: String? // (r67)
     @State private var aviso: String?
+    /// Foco al quitar la foto (r270-07.3):
+    /// «Quitar foto» desaparece al tocarlo y
+    /// el foco quedaba sin destino, gemelo
+    /// de borrar usuario/Mii (r268-07.1).
+    @AccessibilityFocusState
+    private var focoVozEditor: String?
     /// Borrador del nombre: se confirma al salir o con
     /// Intro, limpio y sin vacío ni duplicado; si no vale,
     /// se queda el nombre de antes y se dice por qué.
@@ -445,18 +522,29 @@ struct UsuarioEditorView: View {
                                 }
                             }
                     }
-                    HStack {
+                    // En columna en tamaños
+                    // accesibles (r264-07.4),
+                    // como el de Añadir usuario.
+                    let disposicionContador =
+                        tamanoTexto.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 4))
+                        : AnyLayout(HStackLayout())
+                    disposicionContador {
                         Text("Los juegos enseñan hasta 10 caracteres; "
                              + "más largo se guarda igual (32 bytes "
                              + "como mucho) y un juego puede cortarlo.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
+                            .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
+                        if !tamanoTexto.isAccessibilitySize {
+                            Spacer()
+                        }
                         Text(Usuario.contadorNombre(nombreBorrador))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(
                                 Usuario.nombreLargoParaJuegos(
                                     nombreBorrador)
-                                    ? TemaPeanuts.aviso : .secondary)
+                                    ? TemaPeanuts.aviso : tema.texto2) // r264-07.1
                     }
                     // Ya activo no es un botón muerto
                     // (r240-07.3): salía encendido y
@@ -482,6 +570,9 @@ struct UsuarioEditorView: View {
                 }
                 Section("Imagen") {
                     Button("Elegir foto") { destinoFoto = usuarioID; eligiendoFoto = true }
+                        .accessibilityFocused(
+                            $focoVozEditor,
+                            equals: "elegir-foto")
                     Button("Foto de mi firmware (.szs de chara/)") {
                         destinoFoto = usuarioID
                         eligiendoFotoFirmware = true
@@ -499,7 +590,20 @@ struct UsuarioEditorView: View {
                                     }) {
                                     tienda.superficie.usuarios[i]
                                         .tieneFoto = false
+                                    // r255 (06-2): la foto ya
+                                    // se borró de disco; sin
+                                    // volcar, morir en la
+                                    // pausa de 400 ms
+                                    // resucitaba tieneFoto
+                                    // sin foto (r252 06-4).
+                                    tienda
+                                        .guardarEstadoAhora()
                                 }
+                                focoVozEditor = "elegir-foto"
+                                AccessibilityNotification
+                                    .Announcement(
+                                        "Foto quitada.")
+                                    .post()
                             } else {
                                 aviso = "La foto no se pudo borrar "
                                     + "del iPhone y sigue puesta: "
@@ -552,10 +656,10 @@ struct UsuarioEditorView: View {
                     NavigationLink("Editar Miis") { MiisView() }
                     Text("La foto del Mii puede ser la imagen del usuario, como "
                          + "en el original.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 }
             } else {
-                Text("Este usuario ya no existe.").foregroundStyle(.secondary)
+                Text("Este usuario ya no existe.").foregroundStyle(tema.texto2) // r264-07.1
             }
         }.temaFormulario()
         // Desplazar pliega el teclado (r91): este Form
@@ -735,6 +839,12 @@ struct UsuarioEditorView: View {
             return false
         }
         tienda.superficie.usuarios[indice].tieneFoto = true
+        // r263 (06-3): la foto ya entró en disco;
+        // sin volcar, morir en la pausa de 400 ms
+        // dejaba tieneFoto en falso con la foto
+        // puesta en el avatar y sin «Quitar foto»
+        // en el editor (gemelo de r255 al borrar).
+        tienda.guardarEstadoAhora()
         return true
     }
 }
@@ -743,11 +853,16 @@ struct UsuarioEditorView: View {
 
 struct MiisView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r264-07.1
     @State private var nombreNuevo = ""
     @State private var importando = false
     @State private var comprobandoPiezas = false
     @State private var aviso: String?
     @State private var confirmarBorrar: Mii?
+    /// Foco VoiceOver al borrar (r268-07.1), gemelo
+    /// de Usuarios: va a «Crear Mii».
+    @AccessibilityFocusState
+    private var focoVozMiis: String?
 
     /// La base del motor se reescribe y, si no se pudo, se
     /// dice: antes el fallo se tragaba y el juego seguía
@@ -777,9 +892,21 @@ struct MiisView: View {
         tienda.superficie.miis.append(nuevoMii)
         _ = guardarBaseYAvisar()
         nombreNuevo = ""
+        AccessibilityNotification // r264-07.5
+            .Announcement("Mii \(nombre) creado.")
+            .post()
     }
 
     private func guardarBaseYAvisar() -> Bool {
+        // r252 (06-5): la lista se vuelca antes de
+        // reescribir la base del motor, como los mods
+        // antes de escenificar (r206): la base entraba
+        // ya y el estado quedaba en la pausa de 400 ms,
+        // así que morir ahí resucitaba el Mii borrado
+        // (o perdía el creado/importado) con la base
+        // diciendo lo contrario hasta la próxima
+        // sincronización.
+        tienda.guardarEstadoAhora()
         if MiiCharInfo.guardarBase(tienda.superficie.miis) == nil {
             aviso = "La lista se ha guardado en la app, pero la "
                 + "base que lee el motor no se pudo escribir: "
@@ -814,6 +941,13 @@ struct MiisView: View {
         copia.createID = createID
         tienda.superficie.miis.append(copia)
         _ = guardarBaseYAvisar()
+        // Duplicado anunciado (r264-07.5): la
+        // copia entraba al final de la lista
+        // sin decirlo, también desde el rotor.
+        AccessibilityNotification
+            .Announcement(
+                "Mii duplicado: \(copia.nombre).")
+            .post()
     }
 
     var body: some View {
@@ -821,14 +955,14 @@ struct MiisView: View {
             Section("Tus Miis") {
                 if tienda.superficie.miis.isEmpty {
                     Text("Ningún Mii todavía. Crea uno o importa uno tuyo.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-07.1
                 } else {
                     // Duplicar solo salía en el menú
                     // contextual, sin pista (r92).
                     Text("Mantén pulsado un Mii para "
                          + "duplicarlo.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r264-07.1
                 }
                 // Identidad por posición, como usuarios.
                 // Por índices (r93): Array(enumerated())
@@ -845,7 +979,7 @@ struct MiisView: View {
                             VStack(alignment: .leading) {
                                 Text(mii.nombre)
                                 Text(mii.origen).font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tema.texto2) // r264-07.1
                             }
                         }
                     }
@@ -854,6 +988,15 @@ struct MiisView: View {
                         Button("Duplicar \(mii.nombre)") {
                             duplicar(mii)
                         }
+                    }
+                    // También en el rotor
+                    // (r262-07.2), como r262-07.1:
+                    // duplicar solo vivía en el
+                    // menú contextual.
+                    .accessibilityAction(
+                        named: Text(
+                            "Duplicar \(mii.nombre)")) {
+                        duplicar(mii)
                     }
                 }
                 .onDelete { indices in
@@ -876,13 +1019,16 @@ struct MiisView: View {
                         }
                     }
                 Button("Crear Mii") { crearMii() }
+                    .accessibilityFocused(
+                        $focoVozMiis,
+                        equals: "crear-mii") // r268-07.1
                 Button("Importar Miis (MiiDatabase.dat, zip, StoreData o CharInfo)") {
                     importando = true
                 }
                 Text("Como el original: la base de otro emulador, un zip "
                      + "que la traiga o un Mii suelto. Los que ya tienes "
                      + "(mismo ID de creación) se saltan, no se reemplazan.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
             }
             Section("Firmware") {
                 Button("Comprobar piezas Mii de mi firmware (carpeta miimodel)") {
@@ -894,7 +1040,7 @@ struct MiisView: View {
                      + "extracción aún no está, así que aquí se comprueba "
                      + "la carpeta ya extraída y la vista previa se "
                      + "declara dibujada por la app, no por la consola.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
             }
         }.temaFormulario()
         // Desplazar pliega el teclado (r91): este Form
@@ -1000,7 +1146,19 @@ struct MiisView: View {
                             titleVisibility: .visible) {
             Button("Seguir sin borrar", role: .cancel) {}
             Button("Borrar Mii", role: .destructive) {
-                if let mii = confirmarBorrar { borrar(mii) }
+                if let mii = confirmarBorrar {
+                    borrar(mii)
+                    // Foco y anuncio (r268-07.1): si la
+                    // base no se pudo escribir, manda
+                    // el aviso de borrar().
+                    focoVozMiis = "crear-mii"
+                    if aviso == nil {
+                        AccessibilityNotification
+                            .Announcement(
+                                "Mii \(mii.nombre) borrado.")
+                            .post()
+                    }
+                }
                 confirmarBorrar = nil
             }
         } message: {
@@ -1023,13 +1181,19 @@ struct MiisView: View {
             .firstIndex(where: { $0.id == mii.id }) {
             tienda.superficie.miis.remove(at: indice)
         }
-        _ = guardarBaseYAvisar()
-        guard !tienda.superficie.miis
-            .contains(where: { $0.id == mii.id }) else { return }
-        for i in tienda.superficie.usuarios.indices
-        where tienda.superficie.usuarios[i].miiID == mii.id {
-            tienda.superficie.usuarios[i].miiID = nil
+        // r252 (06-5): los usuarios quedan sin Mii en
+        // el mismo volcado que el borrado (guardarBase
+        // YAvisar vuelca antes de la base); después,
+        // morir entre la base y la pausa resucitaba
+        // el enlace a un Mii que ya no está.
+        if !tienda.superficie.miis
+            .contains(where: { $0.id == mii.id }) {
+            for i in tienda.superficie.usuarios.indices
+            where tienda.superficie.usuarios[i].miiID == mii.id {
+                tienda.superficie.usuarios[i].miiID = nil
+            }
         }
+        _ = guardarBaseYAvisar()
     }
 }
 
@@ -1125,7 +1289,13 @@ struct MiiEditorView: View {
         guardadoBasePendiente = true
         tareaGuardadoBase?.cancel()
         tareaGuardadoBase = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(400))
+            // r270 cierre: gemelo de la tolerancia de
+            // PeanutsIOSApp (01-2); al salir se vuelca
+            // ya (guardarBaseYAvisar cancela la pausa),
+            // asi que 100 ms no retrasa ningun guardado.
+            try? await Task.sleep(
+                for: .milliseconds(400),
+                tolerance: .milliseconds(100))
             guard !Task.isCancelled else { return }
             guardarBaseYAvisar()
         }
@@ -1294,7 +1464,7 @@ struct MiiEditorView: View {
                     Text("Vista previa dibujada por la app. El dibujo exacto "
                          + "sale de las piezas MiiModel de tu firmware, "
                          + "que en iOS aún no se extraen ni se dibujan.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 }
                 Section {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1311,7 +1481,7 @@ struct MiiEditorView: View {
                                         in: Capsule())
                                     .foregroundStyle(
                                         pestana == nombre
-                                            ? tema.acento : .primary)
+                                            ? tema.acento : tema.texto) // r265-07.3
                                     // Objetivo 44 pt (r89):
                                     // la píldora medía ~32.
                                     .frame(minHeight: 44)
@@ -1341,6 +1511,15 @@ struct MiiEditorView: View {
                     Button("Aleatorio") { aleatorio() }
                     Button("Deshacer") { deshacer() }
                         .disabled(pilaDeshacer.isEmpty)
+                        // Apagado con su
+                        // motivo (r265-07.5),
+                        // como el del editor
+                        // táctil.
+                        .accessibilityLabel(
+                            pilaDeshacer.isEmpty
+                            ? "Deshacer: no hay "
+                                + "nada que deshacer"
+                            : "Deshacer")
                     // Bajo demanda (r94): ShareLink
                     // construía la exportación JSON en
                     // cada render del editor, también
@@ -1356,10 +1535,10 @@ struct MiiEditorView: View {
                          + "vista previa de estilo de pelo, ojos, boca, "
                          + "cejas y nariz solo dibujan: su campo de "
                          + "verdad es el paso a paso de esta pestaña.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r264-07.1
                 }
             } else {
-                Text("Este Mii ya no existe.").foregroundStyle(.secondary)
+                Text("Este Mii ya no existe.").foregroundStyle(tema.texto2) // r264-07.1
             }
         }.temaFormulario()
         // Desplazar pliega el teclado (r91): este Form
@@ -1566,6 +1745,7 @@ struct MiiEditorView: View {
                          MiiCharInfo.coloresFavoritos)
                 HStack {
                     Text("Altura")
+                        .accessibilityHidden(true) // r262-07.5
                     // SeekBar 0…127 de 1 en 1 (r61).
                     Slider(value: campoMiiDoble(
                                \.altura,
@@ -1577,6 +1757,7 @@ struct MiiEditorView: View {
                 }
                 HStack {
                     Text("Complexión")
+                        .accessibilityHidden(true) // r262-07.5
                     Slider(value: campoMiiDoble(
                                \.complexion,
                                actual: miiActual?.complexion),
@@ -1703,7 +1884,13 @@ struct MiiEditorView: View {
             }
         }
         copia.campos = camposConocidos
-        guard let datos = try? JSONEncoder().encode(copia),
+        // r286 (01-2): claves ordenadas, como el
+        // estado: campos es diccionario y el JSON
+        // compartido del mismo Mii salia en orden de
+        // hash, distinto en cada arranque.
+        let codificador = JSONEncoder()
+        codificador.outputFormatting = [.sortedKeys]
+        guard let datos = try? codificador.encode(copia),
               let texto = String(data: datos, encoding: .utf8) else { return "{}" }
         return texto
     }
@@ -1777,6 +1964,10 @@ struct MiiVista: View {
             }
         }
         .aspectRatio(1, contentMode: .fit)
+        // Decorativo (r264-07.2): el dibujo va
+        // junto al nombre del Mii; sus rasgos
+        // se dicen en los campos del editor.
+        .accessibilityHidden(true)
     }
 
     @ViewBuilder private var ojo: some View {
@@ -1836,11 +2027,12 @@ struct QuienJuegaView: View {
                 } label: {
                     HStack(spacing: 12) {
                         AvatarUsuario(usuario: usuario, tamano: 52)
-                        Text(usuario.nombre).foregroundStyle(.primary)
+                        Text(usuario.nombre).foregroundStyle(tema.texto) // r264-07.1
                         Spacer()
                         if activoID == usuario.id {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(tema.hoja)
+                                .accessibilityHidden(true) // r264-07.2: activo va en el rasgo
                         }
                     }
                 }

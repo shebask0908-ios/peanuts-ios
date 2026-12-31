@@ -32,7 +32,15 @@ static inline uint64_t vp_host_page(void) {
 #endif
 }
 // Metal backend (nvn_mtl.m), weak: without it nothing is registered and no fence ever completes, which only keeps pages longer.
+/* r247 (02-1): en Mach-O weak a secas en una declaracion externa
+ * no es referencia debil (el shim gpb ya lo documenta y usa
+ * weak_import): sin backend, el enlace caia en vez de valer
+ * NULL en las macros de abajo. En ELF, weak como antes. */
+#if defined(__APPLE__)
+#define VP_WEAK __attribute__((weak_import))
+#else
 #define VP_WEAK __attribute__((weak))
+#endif
 VP_WEAK void mtl_pool_del(const void *);
 VP_WEAK void mtl_pool_replace(const void *const *, int, const void *const *, const uint64_t *, int);
 VP_WEAK void mtl_pool_unaddress(const void *, uint64_t);
@@ -185,7 +193,8 @@ static size_t vpool_known_slot(const struct vpool *v) { uint64_t x=(uint64_t)(ui
 static void vpool_known_add(struct vpool *v) {   // caller holds g_vp_mu
     if (g_vp_known_off) return;
     if (!g_vp_known_cap || (g_vp_known_used+1)*10 >= g_vp_known_cap*7) {
-        size_t ncap = g_vp_known_cap ? g_vp_known_cap*2 : 128;
+        size_t vivos=0; for (size_t k=0;k<g_vp_known_cap;k++) vivos+=g_vp_known[k] && g_vp_known[k]!=(struct vpool *)1;   /* r266 (03-5) */
+        size_t ncap = !g_vp_known_cap ? 128 : (vivos+1)*20<g_vp_known_cap*7 ? g_vp_known_cap : g_vp_known_cap*2;
         struct vpool **nt = calloc(ncap, sizeof *nt);
         if (!nt) { g_vp_known_off = 1; LOG8("[RED] virtual pool table: no memory to grow; validation scans the live pools"); return; }   /* r188 (03-6): apagado mudo */
         if (!g_vp_known_seed) arc4random_buf(&g_vp_known_seed, sizeof g_vp_known_seed);

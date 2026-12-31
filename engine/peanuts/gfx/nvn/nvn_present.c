@@ -10,8 +10,11 @@ static _Atomic uint64_t g_nvn_ns;   // Host time spent in submit / present this 
 // ---------- Lifecycle: dm_gfx_suspend (called before iOS goes to the background; equivalent to Switch suspend) ----------
 // on=1: subsequent submits / presents block until on=0; before returning, wait for in-progress submit / present calls to exit and for all in-flight GPU work to complete (iOS requires no GPU work in the background).
 static pthread_mutex_t g_susp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_acq_mu = PTHREAD_MUTEX_INITIALIZER;   /* r253 (02-3): definidos aqui para WindowFinalize; uso en acquire (r252 (02-5)) */
+static pthread_mutex_t g_pres_mu = PTHREAD_MUTEX_INITIALIZER;   /* r253 (02-3): idem present (r150 (03-7)) */
 static pthread_cond_t g_susp_cv = PTHREAD_COND_INITIALIZER;
 static int g_susp, g_inflight_api;
+static int g_drain_pendiente;   /* r263 (02-2): drenaje de este episodio de suspension, bajo g_susp_mu */
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); dm_host_work++; }
 static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
@@ -25,14 +28,41 @@ void dm_gfx_suspend(int on) {
     /* r81: contador, no booleano: hay varios dueños (front iOS background, oe foco/
        ExecuteProgram, lifecycle) y el resume de uno abría la puerta con otro aún
        suspendido -> command buffers en background */
-    if (on) gpb_gfx_suspendido(1);   /* r246 (02-2): antes de cerrar la puerta, que ninguna espera fuerce aparcadas entre el cierre y el drenaje */
+    /* r252 (02-3): el nivel de pausa del shim se mueve bajo
+     * g_susp_mu, con el contador. Fuera, dos secuencias lo
+     * dejaban al reves: resume soltaba el cerrojo y otro
+     * suspend ponia la pausa antes de que el resume la
+     * quitara (poll y esperas reproducian en fondo con la
+     * puerta cerrada), y un suspend esperando inflight
+     * drenaba y reponia la pausa aunque un resume ya hubiera
+     * abierto la puerta entretanto. Dentro, pausa y contador
+     * cambian en el mismo orden en que se toman, y el
+     * drenaje solo corre si al despertar sigue suspendido. */
     pthread_mutex_lock(&g_susp_mu);
-    if (on) { g_susp++; while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu); }
-    else if (g_susp > 0 && --g_susp == 0) pthread_cond_broadcast(&g_susp_cv);
+    if (on) {
+        if (!g_susp) g_drain_pendiente = 1;   /* r263 (02-2) */
+        g_susp++;
+        gpb_gfx_suspendido(1);   /* r246 (02-2): antes de que la puerta cierre del todo, que ninguna espera fuerce aparcadas entre el cierre y el drenaje */
+        while (g_inflight_api) pthread_cond_wait(&g_susp_cv, &g_susp_mu);
+    } else if (g_susp > 0 && --g_susp == 0) {
+        gpb_gfx_resumed();   /* r252 (02-3): antes de despertar a quien espera la puerta */
+        pthread_cond_broadcast(&g_susp_cv);
+    }
     int held = g_susp;
+    /* r263 (02-2): cada dueno que suspendia drenaba otra
+     * vez, y el drenaje fuerza lo aparcado: un segundo
+     * dueno ya en fondo (salida, applet) podia reproducir
+     * y commitear GPU en segundo plano si el primer
+     * drenaje no pudo forzar por el cerrojo de sumision.
+     * Un drenaje por episodio, reclamado por el primer
+     * suspend que despierta con la puerta aun cerrada;
+     * lo aparcado que quede espera a la reanudacion, como
+     * ya declara el drenaje sin cerrojo. */
+    int drenar = on && held && g_drain_pendiente;
+    if (drenar) g_drain_pendiente = 0;
     pthread_mutex_unlock(&g_susp_mu);
-    if (on) { gpb_drain(); LOG8("[nvn] graphics suspended: in-flight GPU work drained"); }   /* r163 (03-5): log por llamada sin acotar */
-    else if (!held) { gpb_gfx_resumed(); dm_fstep_settle(); LOG8("[nvn] graphics resumed"); }   /* r163 (03-5); r246 (02-2/02-3) */
+    if (drenar) { gpb_drain(); LOG8("[nvn] graphics suspended: in-flight GPU work drained"); }   /* r163 (03-5): log por llamada sin acotar */
+    else if (!on && !held) { dm_fstep_settle(); LOG8("[nvn] graphics resumed"); }   /* r163 (03-5); r246 (02-2/02-3) */
 }
 // One submission at a time: the replay keeps one command buffer for the submission in progress (vka_exec.c g_cb). Fire Emblem: Three Houses initializes two queues and
 // submits on both from two threads; the second submission arrived while the first was replaying and the host stopped with "submit re-entered" at the ninth frame. NVN orders work on different queues only
@@ -163,7 +193,21 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     if (!dev_ok) LOG8("[RED] WindowInitialize without a live device: window published anyway with lower-left origin");
     o->origin_ll = !dev_ok || dh.origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
     tex_t th; int tex0 = o->ntex && win_tex_snap(o->tex[0], &th);
-    if (plat_mem_write((uint64_t)(uintptr_t)w, o, sizeof *o)) { LOG8("[RED] WindowInitialize: the window object is not writable: not initialized"); return 0; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */
+    /* r259 (02-1): la escritura entera iba sin los cerrojos de
+     * present/acquire/finalize: un present en curso escribia
+     * despues sus ticket/avail/presents sobre la ventana nueva
+     * y un acquire en espera (fuera de cerrojo) entregaba su
+     * indice reservado sobre la encarnacion siguiente, sin
+     * reservar su next. Publicar bajo pres->acq, como
+     * WindowFinalize, con encarnacion nueva que el acquire
+     * comprueba al entregar. */
+    static _Atomic uint32_t g_win_gen;
+    o->encarnacion = atomic_fetch_add_explicit(&g_win_gen, 1, memory_order_relaxed) + 1;
+    if (!o->encarnacion) o->encarnacion = atomic_fetch_add_explicit(&g_win_gen, 1, memory_order_relaxed) + 1;
+    pthread_mutex_lock(&g_pres_mu); pthread_mutex_lock(&g_acq_mu);
+    int landed = !plat_mem_write((uint64_t)(uintptr_t)w, o, sizeof *o);
+    pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu);
+    if (!landed) { LOG8("[RED] WindowInitialize: the window object is not writable: not initialized"); return 0; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */
     LOG8("[nvn] WindowInitialize swap chain %d textures, interval %d, first %dx%d format %#x", o->ntex, o->interval,   /* r161 (03-10): log por Initialize sin acotar */
         tex0 ? (int)th.d.width : 0, tex0 ? (int)th.d.height : 0, tex0 ? th.d.format : 0);
     return 1;
@@ -172,22 +216,38 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
  * WIND no se comprobaba en ningun sitio: una ventana finalizada (o
  * nunca inicializada) seguia adquiriendo/presentando con su
  * swapchain rancia. Finalize limpia el magic y cada entrada lo exige. */
-NVN(nvnWindowFinalize, void, NVNwindow *w) { win_t h; if (!win_snap(w, &h)) LOG8("[RED] WindowFinalize on a window that is not live: nothing finalized"); else { uint32_t z = 0; if (plat_mem_write((uint64_t)(uintptr_t)w, &z, sizeof z)) LOG8("[RED] nvnWindowFinalize: the magic clear is not writable: the window stays live"); } }   /* r161 (03-2) */   /* r130 (03-4) */
-static int win_ok(const NVNwindow *w) { win_t h; return win_snap(w, &h); }   /* r130 (03-4) */
-NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { win_t h; if (!win_snap(w, &h)) { LOG8("[RED] WindowGetPresentInterval on a window that is not live: answering 1 anyway"); return 1; } return fpslocker_window_interval() ? 1 : h.interval; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */
+/* r253 (02-3): finalizar no tomaba ningun cerrojo de los que
+ * serializan present (g_pres_mu) y la reserva de acquire
+ * (g_acq_mu): un present/acquire concurrente ya habia pasado
+ * su foto con magic y seguia presentando/entregando la
+ * swapchain de una ventana finalizada, con writebacks sobre
+ * el objeto muerto. Finalizar bajo los dos (present y
+ * acquire nunca toman el otro, no hay inversion) y el
+ * acquire re-comprueba tras su espera fuera de cerrojo. */
+NVN(nvnWindowFinalize, void, NVNwindow *w) { pthread_mutex_lock(&g_pres_mu); pthread_mutex_lock(&g_acq_mu); win_t h; if (!win_snap(w, &h)) LOG8("[RED] WindowFinalize on a window that is not live: nothing finalized"); else { uint32_t z = 0; if (plat_mem_write((uint64_t)(uintptr_t)w, &z, sizeof z)) LOG8("[RED] nvnWindowFinalize: the magic clear is not writable: the window stays live"); } pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu); }   /* r161 (03-2) */   /* r130 (03-4) */
+/* r261 (02-1): win_ok estatico sin llamante (cada entrada hace su win_snap bajo cerrojo): fuera. */
+NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { win_t h; pthread_mutex_lock(&g_pres_mu); pthread_mutex_lock(&g_acq_mu); int live = win_snap(w, &h); pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu); if (!live) { LOG8("[RED] WindowGetPresentInterval on a window that is not live: answering 1 anyway"); return 1; } return fpslocker_window_interval() ? 1 : h.interval; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187; r259 (02-1): foto bajo pres->acq, como el setter */
 NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
-    win_t h; if (!win_snap(w, &h)) { LOG8("[RED] WindowSetPresentInterval on a window that is not live: interval not set"); return; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-4) */
     if (v < 0) LOG8("[RED] WindowSetPresentInterval %d: a negative interval is stored as set", v);   /* r185 (03-10) */
     if (fpslocker_window_interval()) v=1;
+    /* r259 (02-1): foto+escritura sin cerrojo contra finalize/
+     * initialize/present: el intervalo de la encarnacion vieja
+     * aterrizaba en la nueva. Bajo pres->acq, como finalize. */
+    pthread_mutex_lock(&g_pres_mu); pthread_mutex_lock(&g_acq_mu);
+    win_t h; int live = win_snap(w, &h);
     /* r159 (03-10): si la escritura no aterrizaba se callaba y el log
      * de cambio se repetia en cada llamada (el intervalo guardado
      * nunca cambiaba). Escribir primero; log solo si aterriza. */
-    if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, interval), &v, sizeof v)) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (03-4): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] nvnWindowSetPresentInterval: the window is not writable: interval not set"); return; }
+    int landed = live && !plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, interval), &v, sizeof v);
+    pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu);
+    if (!live) { LOG8("[RED] WindowSetPresentInterval on a window that is not live: interval not set"); return; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-4) */
+    if (!landed) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (03-4): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] nvnWindowSetPresentInterval: the window is not writable: interval not set"); return; }
     if (h.interval != v) { module_t *m = module_of(__builtin_return_address(0));
         LOG8("[nvn] the game sets present interval %d → %d (from %s+%#llx)", h.interval, v, m ? m->name : "?", m ? (unsigned long long)((uint64_t)__builtin_return_address(0) - (uint64_t)m->base) : 0ULL); }   /* r162 (03-6): solo-al-cambiar se inunda alternando valores */
 }
 NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
-    win_t h; if (!win_snap(w, &h)) { LOG8("[RED] WindowSetCrop on a window that is not live: crop not set"); return; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-4) */
+    /* r259 (02-1): idem intervalo; el crop son 4 enteros y la
+     * foto de present/getter podia mezclar dos crops. */
     /* r185 (03-9): un rectangulo invalido (origen negativo o tamano
      * no positivo sin ser el todo-cero) se guardaba en silencio:
      * GetCrop lo enmascaraba como textura entera y present_crop lo
@@ -195,26 +255,41 @@ NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
      * como antes. */
     if ((x < 0 || y < 0 || ww < 0 || hh < 0 || ((ww == 0) != (hh == 0))) && (x || y || ww || hh)) LOG8("[RED] WindowSetCrop %d,%d %dx%d: not a valid crop rectangle, stored as set", x, y, ww, hh);
     int v[4] = {x, y, ww, hh};
+    pthread_mutex_lock(&g_pres_mu); pthread_mutex_lock(&g_acq_mu);   /* r259 (02-1) */
+    win_t h; int live = win_snap(w, &h);
     /* r159 (03-10): idem intervalo: escritura muda + log repetido. */
-    if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, crop), v, sizeof v)) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (03-4): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] nvnWindowSetCrop: the window is not writable: crop not set"); return; }
+    int landed = live && !plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, crop), v, sizeof v);
+    pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu);
+    if (!live) { LOG8("[RED] WindowSetCrop on a window that is not live: crop not set"); return; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-4) */
+    if (!landed) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (03-4): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] nvnWindowSetCrop: the window is not writable: crop not set"); return; }
     if (memcmp(h.crop, v, sizeof v)) LOG8("[nvn] WindowCrop %d,%d %dx%d", x, y, ww, hh);   /* r162 (03-6) */
 }
-NVN(nvnWindowGetCrop, void, const NVNwindow *w, NVNrectangle *r) { win_t hs; if (!win_snap(w, &hs) || !r) { LOG8("[RED] WindowGetCrop refused (%s): the out rectangle is left untouched", r ? "window not live" : "no out rectangle"); return; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-4) */
+NVN(nvnWindowGetCrop, void, const NVNwindow *w, NVNrectangle *r) { win_t hs; pthread_mutex_lock(&g_pres_mu); pthread_mutex_lock(&g_acq_mu); int live = win_snap(w, &hs); if (!live || !r) { pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu); LOG8("[RED] WindowGetCrop refused (%s): the out rectangle is left untouched", r ? "window not live" : "no out rectangle"); return; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r130 (03-4); r259 (02-1): foto+out bajo pres->acq */
     const win_t *o = &hs;
     NVNrectangle out = {0};   /* r118 (03-5): out guest compuesto en host y copiado acotado */
     if (o->crop[2] > 0 && o->crop[3] > 0) { out.x = o->crop[0]; out.y = o->crop[1]; out.width = o->crop[2]; out.height = o->crop[3]; }
     else { tex_t th; int ok = o->ntex && win_tex_snap(o->tex[0], &th); out.width = ok ? (int)th.d.width : 0; out.height = ok ? (int)th.d.height : 0; }   /* r130 (03-4) */
-    if (plat_mem_write((uint64_t)(uintptr_t)r, &out, sizeof out)) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (03-4): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] nvnWindowGetCrop: the out rectangle is not writable"); }   /* r159 (03-10) */
+    int landed = !plat_mem_write((uint64_t)(uintptr_t)r, &out, sizeof out);
+    pthread_mutex_unlock(&g_acq_mu); pthread_mutex_unlock(&g_pres_mu);   /* r259 (02-1) */
+    if (!landed) { static _Atomic unsigned said; if (atomic_load_explicit(&said, memory_order_relaxed) < 8 && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 8 /* r164 (03-4): contador de log sin carga previa, envolvia y reabría el log */) LOG("[RED] nvnWindowGetCrop: the out rectangle is not writable"); }   /* r159 (03-10) */
 }
 static void trow(uint64_t f, const char *name, double v);
 static void set_time_constraint(uint64_t period_ns);
 static void sleep_until_ns(uint64_t dl);
-__attribute__((weak)) void dm_thread_native_wait(int entering);   // hle_thread.c; absent in the graphics unit tests, which have no game threads
+/* r247 (02-2): weak_import en Apple, como el shim gpb: weak a
+ * secas no es referencia debil en Mach-O y un simbolo ausente
+ * tumbaba el enlace en vez de valer NULL en el if de abajo. */
+#if defined(__APPLE__)
+#define PN_DEBIL_DECL __attribute__((weak_import))
+#else
+#define PN_DEBIL_DECL __attribute__((weak))
+#endif
+PN_DEBIL_DECL void dm_thread_native_wait(int entering);   // hle_thread.c; absent in the graphics unit tests, which have no game threads
 static uint64_t present_period(const win_t *o);
 static uint64_t rt_period_ns(const win_t *o, uint64_t period);
 static int present_itv(const win_t *o);
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return PLAT_QOS_UNSPECIFIED; }
-__attribute__((weak)) void dm_yield_top(char *out, size_t n) { if (n) snprintf(out, n, "-"); }   // hle_thread.c: the threads that yielded most since the last call; none in graphics unit tests
+__attribute__((weak)) void dm_yield_top(char *out, size_t n) { if (out && n) snprintf(out, n, "-"); }   /* r261 (02-3): n>0 con out NULL desreferenciaba en el debil, como gpb_frame_extra ya guardaba */   // hle_thread.c: the threads that yielded most since the last call; none in graphics unit tests
 /* r154 (03-5): g_frame/g_acq_wait_ns/g_pq_wait_ns/g_fs_* planos entre
  * acquire (suma/lee), present (lee/resetea/incrementa en dump_frame)
  * y dm_nvn_frame_count (vi/queue/RT): carrera de datos y el reseteo
@@ -222,11 +297,19 @@ __attribute__((weak)) void dm_yield_top(char *out, size_t n) { if (n) snprintf(o
 static _Atomic uint64_t g_frame;
 static _Atomic uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
 static _Atomic uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
+static pthread_mutex_t g_fs_mu = PTHREAD_MUTEX_INITIALIZER;   /* r252 (02-4): start y wait se publican/consumen como pareja */
 uint64_t dm_nvn_frame_count(void) { return atomic_load_explicit(&g_frame, memory_order_relaxed); }
 extern uint64_t g_t0_ns;   // Host process start point (main.c; same base as the UIMSG timestamps)
+/* r252 (02-5): la reserva de textura (foto de next y su
+ * writeback) no estaba serializada: dos acquires
+ * concurrentes leian el mismo next y entregaban la misma
+ * textura a dos hilos, como los presents concurrentes de
+ * r150 (03-7) antes de g_pres_mu. Solo la reserva va bajo
+ * cerrojo; la espera de pacing sigue fuera, en paralelo. */
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
     win_t hs;
-    if (!win_snap(w, &hs) || !idx) { LOG8("[RED] WindowAcquireTexture refused (%s): native error", idx ? "window not live" : "no index out"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r98; r118 (03-5): magic WIND; r132 (03-3): foto, no objeto guest en sitio */
+    pthread_mutex_lock(&g_acq_mu);   /* r252 (02-5) */
+    if (!win_snap(w, &hs) || !idx) { pthread_mutex_unlock(&g_acq_mu); LOG8("[RED] WindowAcquireTexture refused (%s): native error", idx ? "window not live" : "no index out"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; } /* r187 (03-5): rechazo/respuesta muda, ver ronda-187 */   /* r98; r118 (03-5): magic WIND; r132 (03-3): foto, no objeto guest en sitio */
     win_t *o = &hs;
     int ntex = o->ntex < 0 ? 0 : o->ntex > 4 ? 4 : o->ntex;
     /* r126 (03-10): sin texturas se devolvia SUCCESS con indice 0
@@ -234,12 +317,14 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
      * habia consumido la textura y publicado el fence. Sin swapchain
      * no hay acquire; el indice se escribe antes de esperar/publicar
      * nada, y solo se consume si aterriza. */
-    if (!ntex) { LOG8("[RED] WindowAcquireTexture: the window has no swapchain textures: native error"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; }   /* r190 (03-9): rechazo mudo */
+    if (!ntex) { pthread_mutex_unlock(&g_acq_mu); LOG8("[RED] WindowAcquireTexture: the window has no swapchain textures: native error"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; }   /* r190 (03-9): rechazo mudo */
     { int probe = o->next < 0 || o->next >= 0x3fffffff ? 0 : o->next % ntex;
-      if (plat_mem_write((uint64_t)(uintptr_t)idx, &probe, sizeof probe)) { LOG8("[RED] WindowAcquireTexture: the index out is not writable: native error"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; } }   /* r190 (03-9) */
+      if (plat_mem_write((uint64_t)(uintptr_t)idx, &probe, sizeof probe)) { pthread_mutex_unlock(&g_acq_mu); LOG8("[RED] WindowAcquireTexture: the index out is not writable: native error"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; } }   /* r190 (03-9) */
     if (o->next < 0 || o->next >= 0x3fffffff) o->next = 0;   /* r118 (03-5): next++ envolvia int tras 2^31 acquires */
     int got = ntex ? o->next++ % ntex : 0;   /* r118 (03-5): got guest se escribe acotado al final, no en sitio */
     if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, next), &o->next, sizeof o->next)) LOG8("[RED] nvnWindowAcquireTexture: the next writeback is not writable: the same texture is acquired again");   /* r161 (03-3) */   /* r132 (03-3): consumo de next acotado */
+    uint32_t enc = o->encarnacion;   /* r259 (02-1): la espera va fuera de cerrojo; la entrega exige esta encarnacion */
+    pthread_mutex_unlock(&g_acq_mu);   /* r252 (02-5): reserva hecha, la espera va fuera */
     // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
     uint64_t at = got < 4 ? o->avail[got] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0;
     if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
@@ -261,23 +346,77 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
         static _Atomic int pace = -1; static _Atomic uint64_t step, last;   /* r174 (03-10): pace/step/last planos entre acquires concurrentes */
         if (atomic_load_explicit(&pace, memory_order_acquire) < 0) { const char *e = getenv("DM_DETCLOCK_PACE"); uint64_t st = dm_detclock_step(); int pc = nvn_env_es(e, "1") && st; atomic_store_explicit(&step, st, memory_order_relaxed); int exp = -1; atomic_compare_exchange_strong_explicit(&pace, &exp, pc, memory_order_acq_rel, memory_order_acquire); }   /* r142 (03-10) */   /* r118 (04-6): paso validado de hle_os, no un strtoull laxo propio; PACE solo "1" */
-        if (atomic_load_explicit(&pace, memory_order_acquire) > 0) { uint64_t st = atomic_load_explicit(&step, memory_order_relaxed), la = atomic_load_explicit(&last, memory_order_relaxed); if (la && now_ns() < la + st) sleep_until_ns(la + st); atomic_store_explicit(&last, now_ns(), memory_order_relaxed); }
+        if (atomic_load_explicit(&pace, memory_order_acquire) > 0) { uint64_t st = atomic_load_explicit(&step, memory_order_relaxed), la = atomic_load_explicit(&last, memory_order_relaxed);
+            /* r259 (02-4): dos acquires concurrentes leian el
+             * mismo last, dormian hasta el mismo plazo y el
+             * paso determinista se contaba una vez para dos
+             * fotogramas. Reclamar el hueco por CAS: cada
+             * acquire se queda su slot y duerme hasta el. */
+            for (;;) { uint64_t now = now_ns(), slot = la && la + st > now ? la + st : now;
+                if (atomic_compare_exchange_weak_explicit(&last, &la, slot, memory_order_relaxed, memory_order_relaxed)) { if (slot > now) sleep_until_ns(slot); break; } } }
     }
     if (dm_thread_native_wait) dm_thread_native_wait(1);   // the wait below (the present queue's return of this texture) is a native wait too, see sleep_until_ns
-    atomic_fetch_add_explicit(&g_acq_wait_ns, wait, memory_order_relaxed); trow(atomic_load_explicit(&g_frame, memory_order_relaxed), "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
+    /* r267 (02-4): en detclock wait/at van en reloj guest y no se durmio: sumarlo y restarle now_ns (host) envolvia @late_ms. Solo stats del camino real. */
+    if (!dm_detclock_enabled()) { atomic_fetch_add_explicit(&g_acq_wait_ns, wait, memory_order_relaxed); trow(atomic_load_explicit(&g_frame, memory_order_relaxed), "@late_ms", wait ? (now_ns() - at) / 1e6 : 0); }
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     /* r132 (03-3): ticket/pfence se releen acotados tras la espera
      * (un present concurrente pudo actualizarlos; la foto inicial
      * seria rancia) y el sync se publica acotado, no con atomicos
-     * directos sobre el guest tras el magic (TOCTOU). */
-    win_t hs2; if (win_snap(w, &hs2)) { o->ticket[got] = hs2.ticket[got]; o->pfence[got] = hs2.pfence[got]; }
-    uint64_t tk = got < 4 ? o->ticket[got] : 0;
-    if (tk) { uint64_t w0 = now_ns(); gpb_present_wait(tk); atomic_fetch_add_explicit(&g_pq_wait_ns, now_ns() - w0, memory_order_relaxed); }
+     * directos sobre el guest tras el magic (TOCTOU).
+     * r257 (02-1): avail tambien se relee y se espera su plazo.
+     * r258 (02-1): pero ticket/pfence no se releian tras esa
+     * segunda espera: un present de esta textura intercalado
+     * ponia ticket/pfence/avail nuevos y se publicaba el pfence
+     * viejo, ya completado, con el present nuevo aun sin volver.
+     * Esperar y comprobar como una triple: foto, espera de
+     * ticket y de avail, y bajo g_acq_mu la misma triple o se
+     * repite con la vigente (cada repeticion es un present real
+     * de esta textura; sin present nuevo no hay otra vuelta).
+     * r255 (02-4): finalizar toma g_acq_mu, asi que comprobar y
+     * publicar bajo el mismo cerrojo lo serializa (la espera de
+     * pacing sigue fuera, como r252 (02-5)). Present publica su
+     * triple bajo el mismo cerrojo (r258 (02-4)). */
+    for (;;) {
+        win_t hs2; int viva = win_snap(w, &hs2) && hs2.encarnacion == enc;   /* r253 (02-3): finalizada durante la espera de pacing, no se entrega su textura; r259 (02-1): ni reinicializada, su next/triple son de otra encarnacion */
+        if (!viva) break;
+        uint64_t tk = hs2.ticket[got], pf = hs2.pfence[got], av = hs2.avail[got];
+        if (tk) { uint64_t w0 = now_ns(); gpb_present_wait(tk); uint64_t pq = now_ns() - w0; atomic_fetch_add_explicit(&g_pq_wait_ns, pq, memory_order_relaxed);
+            /* r257 (02-2): esta espera es pacing (la textura no
+             * vuelve), no coste del fotograma: sin sumarla a
+             * pace_ns, fstep_tick la contaba como CPU y subia
+             * el hold por esperar al host. */
+            if (!dm_detclock_enabled()) pace_ns += pq; }
+        if (!dm_detclock_enabled() && av > now_ns()) { uint64_t p0 = now_ns(); sleep_until_ns(av); uint64_t segunda = now_ns() - p0; pace_ns += segunda; atomic_fetch_add_explicit(&g_acq_wait_ns, segunda, memory_order_relaxed); }
+        pthread_mutex_lock(&g_acq_mu);
+        win_t hs3; viva = win_snap(w, &hs3) && hs3.encarnacion == enc;   /* r259 (02-1) */
+        if (!viva) { pthread_mutex_unlock(&g_acq_mu); break; }
+        if (hs3.ticket[got] != tk || hs3.pfence[got] != pf || hs3.avail[got] != av) { pthread_mutex_unlock(&g_acq_mu); continue; }
+        /* r258 (02-2): el sync y el frame step se publicaban
+         * antes de escribir el indice final; si la escritura
+         * fallaba tras la espera (la sonda inicial no la
+         * garantiza), se devolvia error con el fence ya
+         * publicado y el fotograma ya arrancado, contra r126
+         * (03-10). Indice primero; solo si aterriza, publicar. */
+        if (plat_mem_write((uint64_t)(uintptr_t)idx, &got, sizeof got)) { pthread_mutex_unlock(&g_acq_mu); if (dm_thread_native_wait) dm_thread_native_wait(0); LOG8("[RED] WindowAcquireTexture: the index out is not writable: native error"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; }   /* r118 (03-5); r190 (03-9); r255 (02-4) */
+        if (nvn_magic_ok(s, MAGIC('S', 'Y', 'N', 'C'))) nvn_sync_publish_guest((sync_t *)s, 2, gpb_acquire_fence(pf));   // The swapchain texture becomes available once the graphics layer says (gpb_acquire_fence) (fenced 2: an acquire sync, for the wait ledger); r118 (03-5): sync finalizado no recibe fence
+        /* r252 (02-4): start se publicaba antes que wait; un
+         * present concurrente consumia el start nuevo con el
+         * wait del fotograma anterior y el coste salia de dos
+         * fotogramas mezclados. Pareja bajo cerrojo, como se
+         * consume en fstep_tick. */
+        { pthread_mutex_lock(&g_fs_mu);
+          if (!atomic_load_explicit(&g_fs_start, memory_order_relaxed)) {
+              atomic_store_explicit(&g_fs_wait, pace_ns, memory_order_relaxed);
+              atomic_store_explicit(&g_fs_start, now_ns(), memory_order_relaxed);
+          }
+          pthread_mutex_unlock(&g_fs_mu); }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
+        pthread_mutex_unlock(&g_acq_mu);   /* r255 (02-4) */
+        if (dm_thread_native_wait) dm_thread_native_wait(0);
+        return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+    }
     if (dm_thread_native_wait) dm_thread_native_wait(0);
-    if (nvn_magic_ok(s, MAGIC('S', 'Y', 'N', 'C'))) nvn_sync_publish_guest((sync_t *)s, 2, gpb_acquire_fence(got < 4 ? o->pfence[got] : 0));   // The swapchain texture becomes available once the graphics layer says (gpb_acquire_fence) (fenced 2: an acquire sync, for the wait ledger); r118 (03-5): sync finalizado no recibe fence
-    { uint64_t exp = 0; if (atomic_compare_exchange_strong_explicit(&g_fs_start, &exp, now_ns(), memory_order_relaxed, memory_order_relaxed)) atomic_store_explicit(&g_fs_wait, pace_ns, memory_order_relaxed); }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
-    if (plat_mem_write((uint64_t)(uintptr_t)idx, &got, sizeof got)) { LOG8("[RED] WindowAcquireTexture: the index out is not writable: native error"); return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR; }   /* r118 (03-5); r190 (03-9) */
-    return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+    LOG8("[RED] WindowAcquireTexture: the window was finalized or reinitialized while acquiring: native error");   /* r259 (02-1) */
+    return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;   /* r253 (02-3) */
 }
 // The older API (NVN 53, Super Mario 3D World + Bowser's Fury): the queue waits for the texture on the GPU and no sync object is handed out. The host replays in submission order, so later commands already come after earlier presents; the same as WindowAcquireTexture without a sync object
 NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow *w, int *idx) {
@@ -285,8 +424,24 @@ NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow
      * r224 (03-1): solo el magic dejaba adquirir a una copia/forjada
      * con el serial de otra queue; el registro de r221 tambien aqui,
      * como submit/wait/finalize. */
-    queue_t qh; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) || qh.magic != MAGIC('Q', 'U', 'E', 'U') || !nvn_queue_serial_ok(q, qh.serial)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueueAcquireTexture   /* r131 (03-2) */ on a queue that is not live"); return (NVNqueueAcquireTextureResult)1; }
-    return h_nvnWindowAcquireTexture(w, NULL, idx) == NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS ? (NVNqueueAcquireTextureResult)0 : (NVNqueueAcquireTextureResult)1;
+    /* r260 (02-2): gemelo de r258 (02-3)/r259 (02-5): la
+     * queue se validaba una vez y el acquire espera fuera de
+     * cerrojo; finalizarla (o reinicializarla) durante la
+     * espera entregaba la textura a una queue muerta/ajena.
+     * Validar bajo g_sub_mu antes y revalidar el mismo
+     * serial al entregar, como present revalida tras la
+     * puerta; el indice ya escrito no se entrega. */
+    pthread_mutex_lock(&g_sub_mu);
+    queue_t qh; int queue_live = q && !plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) && qh.magic == MAGIC('Q', 'U', 'E', 'U') && nvn_queue_serial_ok(q, qh.serial);
+    uint64_t serial = queue_live ? qh.serial : 0;
+    pthread_mutex_unlock(&g_sub_mu);
+    if (!queue_live) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueueAcquireTexture   /* r131 (03-2) */ on a queue that is not live"); return (NVNqueueAcquireTextureResult)1; }
+    if (h_nvnWindowAcquireTexture(w, NULL, idx) != NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS) return (NVNqueueAcquireTextureResult)1;
+    pthread_mutex_lock(&g_sub_mu);
+    queue_live = !plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) && qh.magic == MAGIC('Q', 'U', 'E', 'U') && qh.serial == serial && nvn_queue_serial_ok(q, serial);
+    pthread_mutex_unlock(&g_sub_mu);
+    if (!queue_live) { LOG8("[RED] [nvn] QueueAcquireTexture: the queue was finalized while acquiring: no texture"); return (NVNqueueAcquireTextureResult)1; }   /* r260 (02-2) */
+    return (NVNqueueAcquireTextureResult)0;
 }
 
 // Frame boundary: on each present, print / write to disk the call count of each NVN function for this frame
@@ -298,7 +453,8 @@ static pthread_mutex_t g_tsv_mu = PTHREAD_MUTEX_INITIALIZER;   /* r154 (03-6) */
  * presentando como si el diagnostico estuviera completo. Al primer
  * fallo: log una vez, cerrar y no seguir escribiendo. Bajo g_tsv_mu
  * (trow tambien se llama desde acquire). */
-static void tsv_fail_locked(void) { if (!g_tsv) return; fclose(g_tsv); g_tsv = NULL; LOG("[RED] DM_NVN_TSV: write failed (errno %d); TSV truncated and closed", errno); }
+static _Atomic int g_tsv_on;   /* r256 (02-2): trow sin cerrojo cuando no hay TSV ni slow */
+static void tsv_fail_locked(void) { atomic_store_explicit(&g_tsv_on, 0, memory_order_relaxed); if (!g_tsv) return; fclose(g_tsv); g_tsv = NULL; LOG("[RED] DM_NVN_TSV: write failed (errno %d); TSV truncated and closed", errno); }
 /* r120 (03-4): atoi/atol de estos env era UB con un valor enorme y
  * un negativo envolvia al comparar con g_frame (log de cada frame) o
  * rearmaba el watchdog. Digitos exactos con cota; basura = defecto. */
@@ -350,7 +506,7 @@ static void dump_frame(void) {
             else if (tn) LOG("[RED] DM_NVN_TSV: path too long; no TSV"); }
         if (tp) { int fd = open(tp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);   /* r173 (03-2): un FIFO como DM_NVN_TSV colgaba el primer present sin lector */
             if (fd < 0 || !(g_tsv = fdopen(fd, "w"))) { if (fd >= 0) close(fd); LOG("[RED] DM_NVN_TSV: cannot open it for writing (errno %d); no TSV", errno); } }
-        pthread_mutex_lock(&g_tsv_mu); if (g_tsv && fprintf(g_tsv, "# kind: nvn-per-frame  value = call count when name is an NVN function name; names starting with @ are timing probes (ms / count)\nframe\tname\tvalue\n") < 0) tsv_fail_locked(); pthread_mutex_unlock(&g_tsv_mu);
+        pthread_mutex_lock(&g_tsv_mu); if (g_tsv && fprintf(g_tsv, "# kind: nvn-per-frame  value = call count when name is an NVN function name; names starting with @ are timing probes (ms / count)\nframe\tname\tvalue\n") < 0) tsv_fail_locked(); else if (g_tsv) atomic_store_explicit(&g_tsv_on, 1, memory_order_release); pthread_mutex_unlock(&g_tsv_mu);   /* r256 (02-2) */
     }
     uint64_t gf = atomic_load_explicit(&g_frame, memory_order_relaxed);   /* r154 (03-5): foto coherente del frame */
     uint64_t total = 0; unsigned nfn = 0;
@@ -404,15 +560,15 @@ typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned
 // the GPU's at print time
 void gpb_frame_extra(uint64_t f, char *out, size_t n);
 void gpb_gpu_extra(uint64_t f, char *out, size_t n);
-__attribute__((weak)) int dm_guest_wait_take(uint64_t *total_ns, uint64_t *max_ns, uint64_t *sleep_ns, uint64_t *native_ns, char *what, size_t n) { (void)total_ns; (void)max_ns; (void)sleep_ns; (void)native_ns; if (n) what[0] = 0; return 0; }   // (the host's hle_thread.c: this thread's guest waits)
+__attribute__((weak)) int dm_guest_wait_take(uint64_t *total_ns, uint64_t *max_ns, uint64_t *sleep_ns, uint64_t *native_ns, char *what, size_t n) { (void)total_ns; (void)max_ns; (void)sleep_ns; (void)native_ns; if (what && n) what[0] = 0; return 0; }   /* r261 (02-3): idem what NULL con n>0 */   // (the host's hle_thread.c: this thread's guest waits)
 __attribute__((weak)) void dm_fs_time(uint64_t *open_ns, uint64_t *read_ns, uint64_t *read_bytes) { if (open_ns) *open_ns = 0; if (read_ns) *read_ns = 0; if (read_bytes) *read_bytes = 0; }   // (the host's hle_fs.c; graphics unit tests link without it)
 static lf_rec g_lf[LFN];
-__attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
+__attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what ? what : "?"); }   /* r261 (02-3): %s con NULL es UB en Darwin */   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void gpb_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern void gpb_hybrid_stats(uint64_t *draws, uint64_t *made, uint64_t *none); extern uint64_t gpb_upload_bytes(void); extern void gpb_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
 static const char *const g_tname[6] = {"frame time", "frame work", "NVN submit+present", "GPU", "translation layer recording", "translation layer submit"};
 static void tpush(int k, double v) { g_tw[k][g_tn[k]++ % TWIN] = v; }
 static int dcmp(const void *a, const void *b) { uint64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); x ^= x >> 63 ? ~0ULL : 1ULL << 63; y ^= y >> 63 ? ~0ULL : 1ULL << 63; return (x > y) - (x < y); }   /* r83: orden total por bits (NaN); ver flt_cmp */
-int nxhost_fps_limit_get(void) __attribute__((weak));   // the host's frame limit (hle_fpslock.c), 0 without one
+PN_DEBIL_DECL int nxhost_fps_limit_get(void);   /* r247 (02-2) */   // the host's frame limit (hle_fpslock.c), 0 without one
 // the Android layer's panel-locked pacing (vka_present.c, vka_panel.h): a pacing period in whole refreshes of the panel as
 // measured, and its line after the on-screen line. g_pace_nominal / g_pace_tick: the acquire pacer's period on the host's clock and the one it used at the last present
 uint64_t vka_panel_tick(uint64_t period_ns);
@@ -468,12 +624,25 @@ static int slow_on(void) {
     if (atomic_compare_exchange_strong_explicit(&g_slow, &exp, on, memory_order_acq_rel, memory_order_acquire)) return on;
     return exp > 0;
 }
-static int frame_rec(void) { pthread_mutex_lock(&g_tsv_mu); int on = g_tsv != NULL; pthread_mutex_unlock(&g_tsv_mu); return on || slow_on(); }   /* r154 (03-6) */
+static int frame_rec(void) { return atomic_load_explicit(&g_tsv_on, memory_order_acquire) || slow_on(); }   /* r154 (03-6); r256 (02-2): sin cerrojo por fotograma */
+/* r253 (02-2): trow llega del acquire (@late_ms) y del
+ * present (el resto) a la vez y el anillo slow iba sin
+ * cerrojo: dos escritores sobre el mismo hueco se pisaban
+ * f/n y el indice re-leido tras la guarda podia pasar de
+ * 63 y escribir fuera de k/v; slow_emit leia el hueco
+ * mientras el acquire lo reescribia. Un mutex hoja para
+ * el anillo y sus contadores; el TSV ya tenia el suyo. */
+static pthread_mutex_t g_sr_mu = PTHREAD_MUTEX_INITIALIZER;
 static void trow(uint64_t f, const char *name, double v) {
+    /* r256 (02-2): unas 20 filas por present tomaban
+     * g_tsv_mu aunque no hubiera TSV ni slowframe (el caso
+     * normal): cerrojo y rebote de cache en el hilo de
+     * present por fotograma, para no escribir nada. */
+    if (!atomic_load_explicit(&g_tsv_on, memory_order_acquire) && !slow_on()) return;
     pthread_mutex_lock(&g_tsv_mu); if (g_tsv && fprintf(g_tsv, "%llu\t%s\t%.3f\n", (unsigned long long)f, name, v) < 0) tsv_fail_locked(); pthread_mutex_unlock(&g_tsv_mu);   /* r154 (03-6) */
-    if (slow_on()) { __typeof__(g_sr[0]) *r = &g_sr[f % SRN]; if (r->f != f) { r->f = f; r->n = 0; } if (r->n < 64) { r->k[r->n] = name; r->v[r->n++] = v; } }
+    if (slow_on()) { pthread_mutex_lock(&g_sr_mu); __typeof__(g_sr[0]) *r = &g_sr[f % SRN]; if (r->f != f) { r->f = f; r->n = 0; } if (r->n < 64) { r->k[r->n] = name; r->v[r->n++] = v; } pthread_mutex_unlock(&g_sr_mu); }
 }
-static double srow(uint64_t f, const char *name, double dflt) {
+static double srow_locked(uint64_t f, const char *name, double dflt) {   /* r253 (02-2): g_sr_mu tomado */
     __typeof__(g_sr[0]) *r = &g_sr[f % SRN];
     if (r->f == f) for (int i = 0; i < r->n; i++) if (!strcmp(r->k[i], name)) return r->v[i];
     return dflt;
@@ -481,7 +650,8 @@ static double srow(uint64_t f, const char *name, double dflt) {
 // Dropped-frame definition: on-screen present interval > the frame's hold (pres_expect_ms: 16.7 ms at 60 fps, 33.3 ms at 30 or with the frame step at 2 vsyncs) ×1.5 or −1; without a window (no on-screen present time) fall back to the present call interval
 static void slow_emit(uint64_t f) {
     static uint64_t judged, slow;
-    double pm = srow(f, "@presented_ms", 0), fr = srow(f, "@frame_ms", 0), lim = (g_pres_exp_last > 0 ? g_pres_exp_last : 1000.0 / gpb_fps_target()) * 1.5;   // called right after that frame's interval was recorded
+    pthread_mutex_lock(&g_sr_mu);   /* r253 (02-2): foto y contadores contra el trow del acquire */
+    double pm = srow_locked(f, "@presented_ms", 0), fr = srow_locked(f, "@frame_ms", 0), lim = (g_pres_exp_last > 0 ? g_pres_exp_last : 1000.0 / gpb_fps_target()) * 1.5;   // called right after that frame's interval was recorded
     int has = gpb_has_window(), bad = has ? (pm > lim || pm < 0) : fr > lim;
     if (has ? pm != 0 : fr != 0) judged++;
     if (bad) {
@@ -489,11 +659,12 @@ static void slow_emit(uint64_t f) {
         char b[4096]; size_t o = snprintf(b, sizeof b, "[slowframe]\t%llu", f);
         __typeof__(g_sr[0]) *r = &g_sr[f % SRN];
         for (int i = 0; i < r->n && o < sizeof b - 64; i++) { int w = snprintf(b + o, sizeof b - o, "\t%s=%.3f", r->k[i], r->v[i]); if (w > 0) o += (size_t)w < sizeof b - o ? (size_t)w : sizeof b - o - 1; }   /* r165 (03-6): %.3f enorme saltaba o fuera de b y el snprintf final restaba en size_t */
-        double m = 0; for (uint64_t p = f >= 3 ? f - 3 : 0; p < f; p++) { double x = srow(p, "@frame_ms", 0); if (x > m) m = x; }
+        double m = 0; for (uint64_t p = f >= 3 ? f - 3 : 0; p < f; p++) { double x = srow_locked(p, "@frame_ms", 0); if (x > m) m = x; }
         snprintf(b + o, sizeof b - o, "\t@prev3_max_frame_ms=%.3f", m);
         fprintf(stderr, "%s\n", b);
     }
     if (f % 300 == 0) fprintf(stderr, "[slowframe]\t#\tup to frame %llu\tjudged=%llu\tslow=%llu\tcriterion=%s\n", f, judged, slow, has ? "on-screen interval" : "present call interval (no window)");
+    pthread_mutex_unlock(&g_sr_mu);   /* r253 (02-2) */
 }
 // Declaration for the time-constraint (real-time) thread: period = present period (Android: the period of the ADPF session the thread joins).
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
@@ -532,7 +703,11 @@ static void sleep_until_ns(uint64_t dl) {   // absolute time on the monotonic cl
      * misma semantica, sin envolver ni inventar una cota. */
     while (dl > now) {
         uint64_t chunk = dl - now > 1000000000ull ? 1000000000ull : dl - now;
-        plat_wait_until(plat_abs_time() + chunk * tb.denom / tb.numer);
+        /* r257 (02-5): truncar dejaba el destino antes del
+         * plazo y el ultimo trozo (< numer/denom ns) convertia
+         * a 0: vuelta de re-espera/spin hasta dl. Techo: el
+         * destino nunca queda antes del plazo pedido. */
+        plat_wait_until(plat_abs_time() + (chunk * tb.denom + tb.numer - 1) / tb.numer);
         now = now_ns();
     }
     if (dm_thread_native_wait) dm_thread_native_wait(0);
@@ -555,6 +730,7 @@ void nvn_present_config(int hz, int display_mode) {
     pthread_mutex_unlock(&g_cfg_mu);
 }
 static _Atomic uint64_t g_itv2_since;   // start of the game's current run of intervals >= 2 (now_ns; 0 = it is 1 now)
+static pthread_mutex_t g_itv_mu = PTHREAD_MUTEX_INITIALIZER;   /* r257 (02-3): pareja itv/since, ver present_period */
 // The frame rate the game itself asks for: 30 in game mode when the present interval has been >= 2 for a full second (the display link follows at 30 Hz, gpb_fps_target), otherwise 60; back to 60 at once when the interval returns to 1. Intervals of 3 or more (20 fps or less) have no matching display-link mode and run at 30.
 // The one-second hold: Mario 1.2.1 picks the interval from the previous frame's time (main+0xcfd24), setting 2 for the frame after a slow one and then 1 again (123 times in two minutes on an iPhone). Following that frame by frame would flap the display-link mode;
 //   a single interval-2 frame is instead kept on screen for its own period by the display-link callback, and the next acquire waited as many ticks (the Mac host's gpb_link_wait_tick, gone with it), without changing the mode
@@ -571,12 +747,24 @@ __attribute__((weak)) int dm_movie_playing(void) { return 0; }   // hle_movie.c:
 // then took 17-26 ms a frame and dropped a frame in most windows; a steady 30 instead also lets the device cool
 // on Android it is opt-in (DM_THERMAL_CAP=1, which the launcher sets for a profile with thermal_cap 1) and holds a frame limit above 30 as well (hle_fpslock.c limit_raw)
 #define THERMAL_CALM_NS 30000000000ull
+__attribute__((weak)) uint64_t dm_thermal_since_ns(void) { return 0; }   /* r256 (02-3): front_ios.m; sin el, la calma cuenta desde la primera muestra */
 static int thermal_capped(void) {
     // Acquire, present and the display-link configuration can ask on different
     // threads. Serialize the sample and its recovery timer as one transition;
     // take the clock inside the lock so samples cannot arrive out of order.
+    /* r256 (02-1): la pregunta llega unas 6 veces por acquire
+     * y 9 por present (present_itv/fstep_on/rt_period se
+     * llaman entre si) y cada una tomaba el mutex y el reloj,
+     * con acquire/present/link rebotando la misma linea de
+     * cache por fotograma. Con la muestra de hace menos de
+     * 1 s vigente, la respuesta es la cacheada sin cerrojo;
+     * el muestreo y la transicion siguen serializados. */
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static int on = -1, capped; static uint64_t last, calm_since;
+    static _Atomic int on = -1, capped; static _Atomic uint64_t last; static uint64_t calm_since;
+    { int o = atomic_load_explicit(&on, memory_order_acquire);
+      if (o == 0) return 0;
+      if (o == 1) { uint64_t l = atomic_load_explicit(&last, memory_order_relaxed);
+          if (l && plat_clock_ns(CLOCK_MONOTONIC) - l < 1000000000ull) return atomic_load_explicit(&capped, memory_order_relaxed); } }   /* r267 (02-1): continuo como el since del front; al volver de suspension se remuestrea y la calma ya corrio */
     pthread_mutex_lock(&mu);
     /* r243 (02-1): el defecto era 0 en todas partes y nadie en
      * iOS fija DM_THERMAL_CAP (Swift no fusiona ningun thermal
@@ -586,20 +774,43 @@ static int thermal_capped(void) {
      * encendido por defecto, como dice la cabecera; en Android
      * sigue opt-in del perfil. DM_THERMAL_CAP=0 lo apaga. */
 #if defined(__APPLE__)
-    if (on < 0) on = present_env_bool("DM_THERMAL_CAP", 1);
+    if (atomic_load_explicit(&on, memory_order_relaxed) < 0) atomic_store_explicit(&on, present_env_bool("DM_THERMAL_CAP", 1), memory_order_release);   /* r256 (02-1) */
 #else
-    if (on < 0) on = present_env_bool("DM_THERMAL_CAP", 0);   /* r122 (03-4): bool exacto */   // opt-in on Android (a profile's thermal_cap 1 sets DM_THERMAL_CAP=1; vka_perf.c dm_thermal_now)
+    if (atomic_load_explicit(&on, memory_order_relaxed) < 0) atomic_store_explicit(&on, present_env_bool("DM_THERMAL_CAP", 0), memory_order_release);   /* r256 (02-1) */   /* r122 (03-4): bool exacto */   // opt-in on Android (a profile's thermal_cap 1 sets DM_THERMAL_CAP=1; vka_perf.c dm_thermal_now)
 #endif
-    if (on) {
-        uint64_t now = now_ns();
-        if (now - last >= 1000000000ull) {   // the thermal state is read once a second
-            last = now;
+    if (atomic_load_explicit(&on, memory_order_relaxed)) {
+        uint64_t now = plat_clock_ns(CLOCK_MONOTONIC);   /* r267 (02-1) */
+        if (now - atomic_load_explicit(&last, memory_order_relaxed) >= 1000000000ull) {   // the thermal state is read once a second
+            atomic_store_explicit(&last, now, memory_order_relaxed);   /* r256 (02-1) */
             int th = dm_thermal_now();
-            if (th >= 2) { calm_since = 0; if (!capped) { capped = 1; LOG("[nvn] thermal state %d: frame rates above 30 (the frame step, a frame limit) hold 30 fps until the device is fair again for %llu s (DM_THERMAL_CAP=0 turns this off)", th, THERMAL_CALM_NS / 1000000000ull); } }   // not only the frame step (hle_fpslock.c limit_raw)
-            else if (capped) { if (!calm_since) calm_since = now; else if (now - calm_since >= THERMAL_CALM_NS) { capped = 0; LOG("[nvn] thermal state %d for %llu s: back to the frame rate cap", th, THERMAL_CALM_NS / 1000000000ull); } }
+            if (th >= 2) { calm_since = 0; if (!atomic_load_explicit(&capped, memory_order_relaxed)) { atomic_store_explicit(&capped, 1, memory_order_relaxed); LOG("[nvn] thermal state %d: frame rates above 30 (the frame step, a frame limit) hold 30 fps until the device is fair again for %llu s (DM_THERMAL_CAP=0 turns this off)", th, THERMAL_CALM_NS / 1000000000ull); } }   // not only the frame step (hle_fpslock.c limit_raw)
+            else if (atomic_load_explicit(&capped, memory_order_relaxed)) {
+                /* r256 (02-3): la calma contaba desde la
+                 * primera muestra tras volver a presentar:
+                 * enfriado durante una pausa sin presents,
+                 * el cap aguantaba otros 30 s a 30 fps ya
+                 * frio. El front anota desde cuando vale el
+                 * estado; la calma es ese tiempo (fair ->
+                 * nominal no la reinicia: se queda el inicio
+                 * mas viejo). Sin anotacion, como antes. */
+                uint64_t since = dm_thermal_since_ns();
+                /* r260 (01-4): th y since son dos lecturas con
+                 * cerrojo propio (r259 (01-1) cerro la pareja
+                 * dentro del front, no entre llamadas): un
+                 * calentamiento entre ambas dejaba th=fair con
+                 * el since del estado serious, y con el hilo
+                 * parado ahi la calma podia levantar el cap ya
+                 * caliente. Releer th tras since: si ya no es
+                 * fair, no hay calma que contar. */
+                if (dm_thermal_now() >= 2) { calm_since = 0; }
+                else {
+                since = dm_thermal_since_ns();   /* r260 (01-4): since ya con th fair confirmado tras el; un enfriamiento entre medias trae su since nuevo, no el del serious */
+                uint64_t calm_start = since && since < now ? since : now;
+                if (!calm_since || calm_start < calm_since) calm_since = calm_start;
+                if (now - calm_since >= THERMAL_CALM_NS) { atomic_store_explicit(&capped, 0, memory_order_relaxed); calm_since = 0; LOG("[nvn] thermal state %d for %llu s: back to the frame rate cap", th, THERMAL_CALM_NS / 1000000000ull); } } }
         }
     }
-    int result = capped;
+    int result = atomic_load_explicit(&capped, memory_order_relaxed);   /* r256 (02-1) */
     pthread_mutex_unlock(&mu);
     return result;
 }
@@ -635,9 +846,21 @@ __attribute__((weak)) int dm_fps_lock_floor(void) { return 0; }
  * pareja cap/gen incoherente o loguear dos veces. r115 hizo atomicos
  * hz/modo por esto mismo; el cap quedo fuera. Bajo mutex propio. */
 static int g_present_cap = -1, g_present_gen;
+/* r262 (02-1): sin frame step, cada present_itv/nvn_game_fps
+ * (varias veces por acquire y present) tomaba este mutex
+ * para comprobar que la generacion no habia cambiado,
+ * rebotando la linea entre hilos por fotograma, como
+ * thermal_capped antes de r256 (02-1). Pareja cap/gen
+ * empaquetada atomica: si la generacion vigente casa, el
+ * cap cacheado vale sin cerrojo; el recalculo y su log
+ * siguen serializados bajo el mutex y publican la pareja
+ * de una vez. */
+static _Atomic uint64_t g_present_cap_gen;   // (gen << 8) | (cap + 1); 0 = sin publicar
 static pthread_mutex_t g_present_cap_mu = PTHREAD_MUTEX_INITIALIZER;
 static int fps_present_cap(void) {
     if (dm_fps_state) return fps_step_cap();
+    { uint64_t pg = atomic_load_explicit(&g_present_cap_gen, memory_order_acquire);
+      if (pg && (int)(pg >> 8) == dm_fps_target_gen()) return (int)(pg & 0xff) - 1; }
     pthread_mutex_lock(&g_present_cap_mu);
     int gen = dm_fps_target_gen();
     if (g_present_cap < 0 || gen != g_present_gen) {
@@ -650,6 +873,7 @@ static int fps_present_cap(void) {
         } else if (!first) LOG("[nvn] present cap now %d%s", g_present_cap, g_present_cap ? " fps" : " (the game's own interval)");
     }
     int cap = g_present_cap;
+    atomic_store_explicit(&g_present_cap_gen, ((uint64_t)(uint32_t)g_present_gen << 8) | (uint64_t)(cap + 1), memory_order_release);   /* r262 (02-1) */
     pthread_mutex_unlock(&g_present_cap_mu);
     return cap;
 }
@@ -673,7 +897,7 @@ int nvn_game_fps(void) {
     // A high present tick (DM_PRESENT_HZ=90/120, the launcher's 90/120 fps caps) is the rate the display link must follow: reporting 60 here kept the link at 60 Hz (nvn_mtl.m mtl_fps_target/link_sync) while presents paced at 90 and the vi vsync event fired at 90, so the screen showed 60 of the 90 frames (r22). The link runs at 120 and takes the newest frame each tick; 90 on a 120 Hz panel is inherently 1/2-tick holds
     int hz = atomic_load_explicit(&g_hz, memory_order_acquire);   /* r115 (03-9) */
     if (hz > 60) return hz > 120 ? 120 : hz;
-    int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == 1 && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return hz > 0 && !atomic_load_explicit(&g_display_mode, memory_order_relaxed) && s && now_ns() - s >= 1000000000ull ? 30 : 60;
+    int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == 1 && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return hz > 0 && !atomic_load_explicit(&g_display_mode, memory_order_relaxed) && atomic_load(&g_game_itv) >= 2 && s && now_ns() - s >= 1000000000ull ? 30 : 60;   /* r257 (02-3): since sin itv>=2 no es una racha */
 }
 static void present_cfg(const win_t *o) {
     if (atomic_load_explicit(&g_hz, memory_order_acquire) >= 0) return;   /* r115 (03-9) */
@@ -713,14 +937,25 @@ static void present_cfg(const win_t *o) {
 static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : 60 / c) : atomic_load_explicit(&g_display_mode, memory_order_relaxed) ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows (r115 03-9: modo atomico)
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
+    /* r257 (02-3): acquire y present llaman aqui a la vez;
+     * sin serializar, un want>=2 y un want<2 concurrentes
+     * podian dejar since puesto con itv=1 (link a 30 para
+     * siempre) o reiniciar la racha de 1 s en cada cruce.
+     * La pareja cambia bajo cerrojo, como start/wait. */
+    pthread_mutex_lock(&g_itv_mu);
     int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
     if (want != was) {
         atomic_store(&g_game_itv, want);
         if (want < 2) atomic_store(&g_itv2_since, 0);
         else if (was < 2) atomic_store(&g_itv2_since, now_ns() | 1);   // | 1: the start is never 0
     }
+    pthread_mutex_unlock(&g_itv_mu);
     int itv = present_itv(o), hz = atomic_load_explicit(&g_hz, memory_order_acquire);   /* r115 (03-9) */
-    return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
+    /* r257 (02-4): truncar acortaba cada periodo (60 Hz:
+     * 16.666.666 ns, -0,67 ns/fotograma) y la fase del
+     * pacer adelantaba al vsync sin cota; al mas cercano
+     * el error por fotograma queda en medio ns. */
+    return hz > 0 ? ((uint64_t)itv * 1000000000ull + (uint64_t)hz / 2) / (uint64_t)hz : 0;
 }
 // The period the acquire thread declares to the scheduler (set_time_constraint): the present period, except that a hold the frame step raised for late frames keeps the cap's deadline.
 // Declaring the longer hold let the performance controller move the game to the efficiency cores at half the clock (TOTK on an iPhone: 3.4 → 1.5 GHz and 65% → 5% on performance
@@ -730,12 +965,12 @@ static uint64_t rt_period_ns(const win_t *o, uint64_t period) {
     if (!period || !c || !fstep_on() || __atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED)) return period;
     int kmin = 60 / c;
     int hz = atomic_load_explicit(&g_hz, memory_order_acquire);   /* r115 (03-9) */
-    return hz > 0 && present_itv(o) > kmin ? (uint64_t)kmin * 1000000000ull / (uint64_t)hz : period;
+    return hz > 0 && present_itv(o) > kmin ? ((uint64_t)kmin * 1000000000ull + (uint64_t)hz / 2) / (uint64_t)hz : period;   /* r257 (02-4): mismo redondeo que present_period */
 }
 // Whether late frames may raise the hold above the cap's vsyncs (profile fps_hold, DM_FPS_HOLD=on / off). Off for a game whose updates do not wait for the presents and step
 // by the cap whatever the hold (Age of Calamity): holding frames there only paces the screen, and an iPhone lowers the GPU clock to the longer hold, so frames got slower and
 // the hold never came back (battle GPU 10 → 41 ms at the same draws, 20 fps at thermal state 0); off, each frame is shown as soon as it is ready
-__attribute__((weak)) int dm_fps_hold60(void);   // hle_fpslock.c (weak: the gfx tests link no host): the Android launcher's Hold 60 fps (DM_FPS_HOLD60, live from the in-game panel)
+PN_DEBIL_DECL int dm_fps_hold60(void);   /* r247 (02-2) */   // hle_fpslock.c (weak: the gfx tests link no host): the Android launcher's Hold 60 fps (DM_FPS_HOLD60, live from the in-game panel)
 static int fstep_hold(void) {
     /* r122 (03-4): DM_FPS_HOLD documentado on/off pero cualquier valor
      * distinto de "off" encendia ("0", "false", basura); caches planas. */
@@ -759,7 +994,10 @@ static int fstep_hold(void) {
 static void fstep_tick(const win_t *o, int c) {
     static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_MAX + 1]; static int nlog;
     const double v = 1e9 / 60;
-    uint64_t fs0 = atomic_exchange_explicit(&g_fs_start, 0, memory_order_relaxed), st = fs0 ? fs0 : now_ns(), pw = atomic_exchange_explicit(&g_fs_wait, 0, memory_order_relaxed);   /* r154 (03-5) */
+    pthread_mutex_lock(&g_fs_mu);   /* r252 (02-4) */
+    uint64_t fs0 = atomic_exchange_explicit(&g_fs_start, 0, memory_order_relaxed), pw = atomic_exchange_explicit(&g_fs_wait, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_fs_mu);
+    uint64_t st = fs0 ? fs0 : now_ns();   /* r154 (03-5) */
     double shown = prev ? (st - prev) / v : 0, gpu = 0; prev = st;
     { uint64_t gf = atomic_load_explicit(&g_frame, memory_order_relaxed); for (uint64_t f = gf; f-- > 0 && gf - f <= 8;) { double g = gpb_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; break; } } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
@@ -818,13 +1056,24 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
  * estadisticas y dump (prev_*, g_pres_*, tpush/tsummary,
  * dump_frame, fstep) con carreras y conteos mezclados. Un present
  * cada vez, con el mutex consciente del scheduler como submit. */
-static pthread_mutex_t g_pres_mu = PTHREAD_MUTEX_INITIALIZER;
 static void present_locked(NVNqueue *q, NVNwindow *w, int idx) {
     /* r122 (03-2): la queue se ignoraba; una finalizada/ajena presentaba igual.
      * r224 (03-1): registro de queue de r221 tambien al presentar. */
     queue_t qh; if (!q || plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) || qh.magic != MAGIC('Q', 'U', 'E', 'U') || !nvn_queue_serial_ok(q, qh.serial)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueuePresentTexture   /* r131 (03-2) */ on a queue that is not live: no present"); return; }
     win_t hs;
     if (!win_snap(w, &hs)) return;   /* r98; r118 (03-5): ventana finalizada no presenta; r132 (03-4): foto entera, writeback por campos */
+    /* r258 (02-3): el preludio (presents++, ticks, fstep,
+     * config, lag) corria antes de la puerta grafica: un
+     * present ya suspendido contaba y consumia el frame step
+     * antes de bloquearse, y la queue podia finalizarse
+     * esperando la puerta (present no toma g_sub_mu) para
+     * presentar al reanudar sobre una queue olvidada, con la
+     * foto de ventana de antes de la pausa. Puerta primero y
+     * revalidar queue y ventana tras ella; la ventana no
+     * puede finalizar mientras tanto (g_pres_mu), la queue si.
+     * La reanudacion no necesita g_pres_mu: no hay ciclo. */
+    gfx_enter();
+    if (plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) || qh.magic != MAGIC('Q', 'U', 'E', 'U') || !nvn_queue_serial_ok(q, qh.serial) || !win_snap(w, &hs)) { gfx_leave(); LOG8("[RED] QueuePresentTexture: the queue or window was finalized while waiting for the graphics gate: no present"); return; }
     win_t *o = &hs; o->presents++;
     if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, presents), &o->presents, sizeof o->presents)) LOG8("[RED] QueuePresentTexture: the presents writeback is not writable");   /* r161 (03-1) */
     if (o->presents == 1 || o->presents == 60 || o->presents == 300) pc_log(o->presents);
@@ -874,28 +1123,62 @@ static void present_locked(NVNqueue *q, NVNwindow *w, int idx) {
         int lag = 0; for (int i = 0; i < lag_k; i++) if (o->presents % (uint64_t)lag_n[i] < (uint64_t)lag_run[i]) lag += lag_ms[i];
         if (lag) usleep((useconds_t)lag * 1000);
     }
-    gfx_enter();
     uint64_t t0 = now_ns();
     nvn_pool_use(1);   /* r153 (03-3): validacion y present bajo el read lock; parcial: el backend corre bajo el */
+    int encolado = 0;
     if (idx >= 0 && idx < o->ntex && idx < 4 && win_tex_ok(o->tex[idx])) {   // enqueue only, return immediately; r115 (03-8): hueco nulo/sin magic = saltar ese present
         /* r131 (03-6): la textura de la ventana se leia en sitio
          * (d.width/height) y se pasaba guest a capture/backend, que
          * la desreferencian: foto host entera (win_tex_snap) y el
          * backend trabaja sobre la foto, mismos campos. */
-        tex_t th; if (!win_tex_snap(o->tex[idx], &th) || !nvn_tex_storage_ok(&th)) { g_pres_tk[o->presents % 16] = 0; nvn_pool_use(0); gfx_leave(); goto present_stats; }   /* r153 (03-3) */
-        const tex_t *t = &th; int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
-        nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)
-        gpb_set_present_origin_lower_left(o->origin_ll);   // the window's own origin (nvnWindowInitialize)
-        o->ticket[idx] = gpb_present(t, present_period(o) / 1e9, crop);
-        o->pfence[idx] = gpb_last_fence();
-        if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, ticket) + idx * sizeof o->ticket[0], &o->ticket[idx], sizeof o->ticket[idx]) | plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, pfence) + idx * sizeof o->pfence[0], &o->pfence[idx], sizeof o->pfence[idx])) LOG8("[RED] QueuePresentTexture: the ticket/pfence writeback is not writable");   /* r132 (03-4); r161 (03-4) */
-        g_pres_tk[o->presents % 16] = o->ticket[idx];   // this present's ticket, for the on-screen statistics (below)
+        tex_t th;
+        if (win_tex_snap(o->tex[idx], &th) && nvn_tex_storage_ok(&th)) {   /* r153 (03-3) */
+            const tex_t *t = &th; int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
+            nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)
+            gpb_set_present_origin_lower_left(o->origin_ll);   // the window's own origin (nvnWindowInitialize)
+            o->ticket[idx] = gpb_present(t, present_period(o) / 1e9, crop);
+            o->pfence[idx] = gpb_last_fence();
+            g_pres_tk[o->presents % 16] = o->ticket[idx];   // this present's ticket, for the on-screen statistics (below)
+            encolado = 1;
+        } else g_pres_tk[o->presents % 16] = 0;
     } else g_pres_tk[o->presents % 16] = 0;
+    /* r257 (02-1): el slot/avail se calculaba y publicaba
+     * tras las estadisticas, dump_frame (fflush TSV) y
+     * tsummary: la fase salia del reloj de despues de la
+     * cola y un acquire concurrente leia el avail viejo
+     * de la ronda anterior. Publicar el plazo al encolar,
+     * antes de la contabilidad; esta no cambia.
+     * r258 (02-4): ticket/pfence se publicaban al encolar y
+     * avail despues de las estadisticas, sin cerrojo comun:
+     * un acquire entre ambas veia el ticket nuevo con el
+     * avail viejo y entregaba la textura antes de su plazo
+     * (la triple de r258 (02-1) nunca se veia entera).
+     * Calcular el plazo aqui y publicar ticket/pfence/pace/
+     * avail juntos bajo g_acq_mu, el cerrojo con el que
+     * acquire comprueba la triple y WindowFinalize ordena
+     * pres->acq: sin inversion nueva. */
+    // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
+    uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
+    int itv_fotograma = present_itv(o);   /* r262 (02-2): la fila @itv de abajo volvia a pedirlo */
+    g_hold_ring[o->presents % 16] = (uint8_t)itv_fotograma;
+    // DM_VK_PACE_PANEL: the slots are whole refreshes of the panel as measured, not sixtieths of a second on the host's clock (an AYN Thor's panel runs at
+    // 59.83 Hz: the game outran it and waited about 24 ms in an acquire every few seconds). Only when the game may go on changes: the period it is told stays
+    g_pace_nominal = period; if (!dm_detclock_enabled()) period = vka_panel_tick(period); g_pace_tick = period;
+    nvn_pacer pc = {o->pace};
+    uint64_t wait = nvn_pace(&pc, now, period);
+    uint64_t slot = wait > UINT64_MAX - now ? UINT64_MAX : now + wait;   /* r116 (03-8): saturar, no envolver a un slot en el pasado */
+    o->pace = pc.target;
+    if (idx >= 0 && idx < 4) o->avail[idx] = period ? (period > UINT64_MAX - slot ? UINT64_MAX : slot + period) : 0;   /* r116 (03-8) */
+    pthread_mutex_lock(&g_acq_mu);   /* r258 (02-4) */
+    if (encolado && (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, ticket) + idx * sizeof o->ticket[0], &o->ticket[idx], sizeof o->ticket[idx]) | plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, pfence) + idx * sizeof o->pfence[0], &o->pfence[idx], sizeof o->pfence[idx]))) LOG8("[RED] QueuePresentTexture: the ticket/pfence writeback is not writable");   /* r132 (03-4); r161 (03-4) */
+    if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, pace), &o->pace, sizeof o->pace)) LOG8("[RED] QueuePresentTexture: the pace writeback is not writable");   /* r132 (03-4); r161 (03-5) */
+    if (idx >= 0 && idx < 4 && plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, avail) + idx * sizeof o->avail[0], &o->avail[idx], sizeof o->avail[idx])) LOG8("[RED] QueuePresentTexture: the avail writeback is not writable");   /* r161 (03-5) */
+    pthread_mutex_unlock(&g_acq_mu);
     nvn_pool_use(0);   /* r153 (03-3) */
     gfx_leave();
-  present_stats:;
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = atomic_load_explicit(&g_frame, memory_order_relaxed), ps, dr; gpb_stats(&ps, &dr);   /* r154 (03-5) */
+    static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     uint64_t acq_ns = atomic_exchange_explicit(&g_acq_wait_ns, 0, memory_order_relaxed), pq_ns = atomic_exchange_explicit(&g_pq_wait_ns, 0, memory_order_relaxed);
     {   // DM_MARK_DRAWS=<n> (test timing): logs once the first frame with n draws or more, in seconds from process start and on the wall clock, so the time from launch to a scene
         // (a level's first 3D frame: Donkey Kong Bananza's title has 63 draws, its loading screen 6-9, the first level 5,500 and more) reads off the log. The count is the replay's,
@@ -933,7 +1216,7 @@ static void present_locked(NVNqueue *q, NVNwindow *w, int idx) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv);
         double sync_ms = atomic_exchange(&g_sync_ns, 0) / 1e6;
-        trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", sync_ms); trow(f, "@itv", (double)present_itv(o));
+        trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", sync_ms); trow(f, "@itv", (double)itv_fotograma);   /* r262 (02-2): el argumento se evaluaba aunque trow saliera sin grabar (sin TSV ni slow, el caso normal): otra cadena fps_present_cap/fstep/thermal por present para tirar el valor; el del hold es el mismo fotograma */
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", acq_ns / 1e6); trow(f, "@pq_wait_ms", pq_ns / 1e6);
         if (frame_rec()) {
@@ -1004,20 +1287,6 @@ static void present_locked(NVNqueue *q, NVNwindow *w, int idx) {
     { uint64_t gf = atomic_load_explicit(&g_frame, memory_order_relaxed); void dm_vi_frame_queued(uint64_t); dm_vi_frame_queued(gf);   // the layer's frame history (hle_vi.c), numbered as GetLatestFrameNumber
     if (gf % TWIN == 0) tsummary(gf);
     gpb_set_frame(gf); }   /* r154 (03-5) */
-    // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
-    uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
-    g_hold_ring[o->presents % 16] = (uint8_t)present_itv(o);
-    // DM_VK_PACE_PANEL: the slots are whole refreshes of the panel as measured, not sixtieths of a second on the host's clock (an AYN Thor's panel runs at
-    // 59.83 Hz: the game outran it and waited about 24 ms in an acquire every few seconds). Only when the game may go on changes: the period it is told stays
-    g_pace_nominal = period; if (!dm_detclock_enabled()) period = vka_panel_tick(period); g_pace_tick = period;
-    nvn_pacer pc = {o->pace};
-    uint64_t wait = nvn_pace(&pc, now, period);
-    uint64_t slot = wait > UINT64_MAX - now ? UINT64_MAX : now + wait;   /* r116 (03-8): saturar, no envolver a un slot en el pasado */
-    o->pace = pc.target;
-    if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, pace), &o->pace, sizeof o->pace)) LOG8("[RED] QueuePresentTexture: the pace writeback is not writable");   /* r132 (03-4); r161 (03-5) */
-    if (idx >= 0 && idx < 4) { o->avail[idx] = period ? (period > UINT64_MAX - slot ? UINT64_MAX : slot + period) : 0;   /* r116 (03-8) */
-        if (plat_mem_write((uint64_t)(uintptr_t)w + offsetof(win_t, avail) + idx * sizeof o->avail[0], &o->avail[idx], sizeof o->avail[idx])) LOG8("[RED] QueuePresentTexture: the avail writeback is not writable"); }   /* r161 (03-5) */
-    static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
     // the two times are asked for by the presents' tickets (g_pres_tk), not by the window's count of presents. The graphics layer keeps a present's time under
     // its ticket, which counts for the whole run, and the count starts again at 1 when the game makes its window again (Final Fantasy Resonance when the operation

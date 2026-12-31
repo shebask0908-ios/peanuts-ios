@@ -69,7 +69,14 @@ static void (*g_exit_done)(void);   // the front end's finish, called on the gue
 // hle_oe.c, which exposes no push for it: a weak hook that file can implement
 // (mq_push(4)); until then the wait itself protects the save in progress and
 // the front end's timeout is the net for a section held for the whole game
+/* r294: weak a secas no es referencia débil en Mach-O y nadie
+ * define el hook aún: weak_import + -Wl,-U en el generador, como
+ * peanuts_graph.c; sin eso el enlace final caía. */
+#if defined(__APPLE__)
+__attribute__((weak_import)) void dm_oe_push_exit_request(void);
+#else
 __attribute__((weak)) void dm_oe_push_exit_request(void);
+#endif
 int dm_oe_request_exit(void (*done)(void)) {
     pthread_mutex_lock(&g_exit_mu);
     int depth = g_exit_depth, inside = depth > 0 || g_exit_excess > 0;
@@ -517,7 +524,30 @@ HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine22GetPointerToWorkBufferEv", "the ga
     for (int i = 0; i < FONT_ENGINES && !game; i++) if (font_work[i].self == self) game = font_work[i].game;
     for (int i = 0; i < FONT_ENGINES && !game; i++) if (font_tomb[i].self == self) game = font_tomb[i].game;   // after Finalize (r104)
     pthread_mutex_unlock(&font_mu);
-    return game ? game : get ? get(self) : NULL;   /* r148 (04-8) */
+    if (game) return game;
+    if (!get) return NULL;   /* r148 (04-8) */
+    void *sdk = get(self);
+    /* r256 (04-2): la tumba es un anillo de 16: un motor
+     * finalizado con buffer host cuya tumba ya salio del anillo
+     * (17+ finalizaciones antes de preguntar) caia aqui, y el
+     * SDK devuelve el buffer HOST que el motor uso. El juego lo
+     * libera creyendo que es suyo y el slot lo sigue cacheando
+     * para el siguiente motor: uso tras liberar. Una asignacion
+     * host retenida no puede ser a la vez el buffer vivo del
+     * juego, asi que si coincide con un host cacheado no se
+     * entrega: NULL (el buffer del juego se pierde, que es lo
+     * menor) y RED una vez. */
+    if (sdk) {
+        pthread_mutex_lock(&font_mu);
+        for (int i = 0; i < FONT_ENGINES; i++) if (font_work[i].host == sdk) {
+            pthread_mutex_unlock(&font_mu);
+            static _Atomic int said; if (!atomic_exchange_explicit(&said, 1, memory_order_relaxed))
+                LOG("[RED] font engine work buffer: tombstone evicted, the SDK would hand back host memory; NULL instead");
+            return NULL;
+        }
+        pthread_mutex_unlock(&font_mu);
+    }
+    return sdk;
 }
 // The address points straight at the TTF (past the 8-byte header) and the size excludes the header, except for a game on SDK 11 or later whose main imports ScalableFontEngineHelper::Decode
 //   (dm_sdk_major, dm_game_imports). Super Mario 3D World + Bowser's Fury (SDK 10) records shared fonts as type 0 (main+0x975658), calls no Decode and hands the address
@@ -717,7 +747,21 @@ static double vsync_hz(int *set) {
     while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
     if (!*e) return 60.0;
     if (set) *set = 1;
-    char *fin = NULL; double v = strtod(e, &fin);
+    /* r301 (02-1): sin coma decimal (r21): «59,94» caia a 60 en
+     * rojo, cuando el resto de lectores float la aceptan si no
+     * hay punto. Copia acotada y una pasada, como DM_MIC_GAIN. */
+    char buf[257];
+    int bn = 0; while (bn <= 256 && e[bn]) bn++;
+    if (bn > 256) { e = "largo"; bn = 5; }
+    { int cm = -1, punto = 0;
+      for (int i = 0; i < bn; i++) { buf[i] = e[i]; if (buf[i] == '.') punto = 1; else if (buf[i] == ',' && cm < 0) cm = i; }
+      buf[bn] = 0;
+      if (!punto && cm >= 0) buf[cm] = '.'; }
+    e = buf;
+    /* r270 (04-3): gemelo de r267 (04-5): «0x3c» era 60 Hz en hex. */
+    const char *hx = e; if (*hx == '-' || *hx == '+') hx++;
+    char *fin = NULL; double v = hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X') ? 0 : strtod(e, &fin);
+    if (hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X')) fin = (char *)e;
     while (fin && (*fin == ' ' || *fin == '\t' || *fin == '\r' || *fin == '\n')) fin++;
     if (fin && fin != e && !*fin && v >= 15 && v <= 240) return v;
     static _Atomic int said;

@@ -44,7 +44,7 @@ static int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
 // NULL for an incomplete or invalid image (errno EINVAL), an I/O error, or allocation failure. The caller owns the descriptor and index on success.
 static romfs_img *romfs_image_open(const char *path) {
     if (!path) { errno = EINVAL; return NULL; }
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); struct stat st;   /* r114: el fd se heredaba a procesos hijos; r173 (04-1): un FIFO plantado colgaba el open antes del fstat que lo rechaza */ uint8_t h[32]; romfs_img *m = NULL; uint64_t ioff, isz, n;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); struct stat st;   /* r114: el fd se heredaba a procesos hijos; r173 (04-1): un FIFO plantado colgaba el open antes del fstat que lo rechaza */ uint8_t h[32]; romfs_img *m = NULL; uint64_t ioff, isz, n, pool = 0, next_child = 1;   /* r272 (02-2): declaradas arriba: el goto bad cruzaba su inicializacion en C++ */
     if (fd < 0) return NULL;
     if (fstat(fd, &st)) goto bad;
     /* r141 (04-6): un directorio (o fifo/dispositivo) salia con el
@@ -61,11 +61,11 @@ static romfs_img *romfs_image_open(const char *path) {
      * LiveContainer before validation could refuse it. 256 MiB is
      * ~10M entries with names, past any real RomFS. */
     if (!n || n > UINT32_MAX || ioff < sizeof h || ioff > (uint64_t)st.st_size || isz != (uint64_t)st.st_size - ioff || isz > (256ull << 20) || n > isz / sizeof(img_ent)) goto bad;
-    if (!(m = calloc(1, sizeof *m))) goto bad;
+    if (!(m = (romfs_img *)calloc(1, sizeof *m))) goto bad;   /* r272 (02-2): msl_image.h/peanuts_nsp.h (extern "C") lo incluyen; sin cast no compilaba en C++ */
     m->fd = fd;
-    if (!(m->e = malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
+    if (!(m->e = (img_ent *)malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)ioff)) goto bad;
     m->n = n; m->names = (const char *)m->e + n * sizeof(img_ent);
-    uint64_t pool = isz - n * sizeof(img_ent), next_child = 1;
+    pool = isz - n * sizeof(img_ent);
     errno = EINVAL;
     if (m->e[0].type || m->e[0].nlen || m->e[0].name) goto bad;
     for (uint64_t k = 0; k < n; k++) {

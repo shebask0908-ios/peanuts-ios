@@ -71,8 +71,19 @@ static float input_user_gain(void) {
     if (text && strnlen(text, 257) > 256) text = "largo";
     if (text) { while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') text++; }
     if (!text || !*text) return 1.0f;
+    /* r301 (04-1): sin coma decimal (r21): «1,5» caia a 1.0 en
+     * rojo, cuando rumble/shake/motion aceptan la coma si no
+     * hay punto. Copia acotada (<=256 arriba) y una pasada. */
+    char buf[257]; int bn = 0; while (text[bn]) bn++;
+    { int cm = -1, punto = 0;
+      for (int i = 0; i < bn; i++) { buf[i] = text[i]; if (buf[i] == '.') punto = 1; else if (buf[i] == ',' && cm < 0) cm = i; }
+      buf[bn] = 0;
+      if (!punto && cm >= 0) buf[cm] = '.'; }
+    text = buf;
     char *end = NULL;
-    float gain = strtof(text, &end);
+    const char *hx = text; if (*hx == '-' || *hx == '+') hx++;   /* r270 (04-3): gemelo de r267 (04-5): «0x1p1» era ganancia 2 en hex */
+    float gain = hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X') ? 0 : strtof(text, &end);
+    if (hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X')) end = (char *)text;
     while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
     if (end != text && !*end && isfinite(gain) && gain >= 1.0f && gain <= 8.0f) return gain;
     /* r124 (04-8): basura o fuera de 1..8 caia a 1.0 en silencio en

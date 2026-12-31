@@ -1019,7 +1019,7 @@ enum FeedKits {
                     entradas: [],
                     error: "La caché del feed "
                         + "(\(nombre)) no se pudo "
-                        + "leer o pasa de 16 MiB: "
+                        + "leer o pasa de 16 MB: "
                         + "quita ese archivo y busca "
                         + "kits de nuevo.")
             }
@@ -1849,11 +1849,53 @@ enum FeedKits {
                             + "revocaciones viejas en la "
                             + "próxima sesión.")
                     }
+                    // r268 (05-1): el suelo de serial y
+                    // fecha va antes de la cache, como
+                    // las revocaciones antes que las
+                    // delegaciones: morir tras guardar
+                    // el trio y antes de las preferencias
+                    // dejaba la instantanea nueva con el
+                    // suelo viejo, y la siguiente
+                    // busqueda aceptaba un feed anterior
+                    // a ella (rollback). Si la cache
+                    // falla sin corte, el suelo anterior
+                    // vuelve y la instantanea anterior
+                    // sigue usable, como dice el aviso;
+                    // con corte, el suelo nuevo rechaza
+                    // lo anterior y buscar el mismo
+                    // feed (serial igual) lo repone.
+                    let serialAnterior = preferencias
+                        .object(forKey: Clave.ultimoSerial)
+                    let fechaAnterior = preferencias
+                        .object(forKey: Clave.ultimaFecha)
+                    if let guardado = serialGuardado() {
+                        preferencias.set(
+                            max(guardado, serial),
+                            forKey: Clave.ultimoSerial)
+                    }
+                    preferencias.set(generadoEl,
+                                     forKey: Clave.ultimaFecha)
                     do {
                         try guardarCache(feed: feed,
                                          firmaHex: firmaHex,
                                          evaluacion: evaluacion)
                     } catch {
+                        if let serialAnterior {
+                            preferencias.set(
+                                serialAnterior,
+                                forKey: Clave.ultimoSerial)
+                        } else {
+                            preferencias.removeObject(
+                                forKey: Clave.ultimoSerial)
+                        }
+                        if let fechaAnterior {
+                            preferencias.set(
+                                fechaAnterior,
+                                forKey: Clave.ultimaFecha)
+                        } else {
+                            preferencias.removeObject(
+                                forKey: Clave.ultimaFecha)
+                        }
                         // Con qué falló (r111-08.18): el
                         // error Cocoa crudo salía como
                         // «iOS lo rechazó» sin decir que
@@ -1866,13 +1908,6 @@ enum FeedKits {
                             + ". Se queda la instantánea "
                             + "anterior.")
                     }
-                    if let guardado = serialGuardado() {
-                        preferencias.set(
-                            max(guardado, serial),
-                            forKey: Clave.ultimoSerial)
-                    }
-                    preferencias.set(generadoEl,
-                                     forKey: Clave.ultimaFecha)
                     preferencias.set(
                         Date().timeIntervalSince1970 * 1000,
                         forKey: Clave.ultimaBusqueda)
@@ -2066,6 +2101,13 @@ enum FeedKits {
         // a las 24 h de la última/ancla, como decía.
         peticion.earliestBeginDate =
             desde.addingTimeInterval(24 * 3600)
+        // r276 (08-1): sin exigir red, iOS podia despertar
+        // la app a diario sin conexion (o con red cara) solo
+        // para que puedeDescargarSinPedir dijera que no y se
+        // reprogramara ya vencida. La comprobacion baja el
+        // feed: que el sistema la guarde para cuando haya
+        // red, como el JobScheduler con Wi-Fi del original.
+        peticion.requiresNetworkConnectivity = true
         try? BGTaskScheduler.shared.submit(peticion)
     }
 
@@ -2155,7 +2197,7 @@ enum FeedKits {
         // bajar 64 MiB para morir por tamaño que no casa.
         guard entrada.tamano <= Int64(maxKit) else {
             throw ErrorFeed.mensaje(
-                "Este kit pesa más de 64 MiB, el máximo "
+                "Este kit pesa más de 64 MB, el máximo "
                 + "de un kit: no se descarga.")
         }
         let url = try urlHTTPS(entrada.urlDescarga)
@@ -2355,10 +2397,16 @@ enum FeedKits {
                 }
                 ultimoError = error
                 if intento < 2 {
+                    // r276 (08-2): sin tolerancia el
+                    // reintento despertaba exacto; es una
+                    // espera minima (Retry-After incluido),
+                    // 250 ms de margen coalesce sin
+                    // adelantarlo nunca.
                     try await Task.sleep(
                         for: .seconds(
                             esperaReintento(error,
-                                            intento: intento)))
+                                            intento: intento)),
+                        tolerance: .milliseconds(250))
                 }
             }
         }
@@ -2554,7 +2602,7 @@ enum FeedKits {
             // la alerta, unos 16.000 caracteres.
             throw rechazar("Este kit pide algo que esta app no tiene: "
                 + textoAcotado(
-                    ficha.faltan.joined(separator: ", "),
+                    KitsPnk.textoFaltan(ficha.faltan), // r247-08.1
                     maximo: 512)
                 + ". Espera a una app más nueva.")
         }
@@ -2671,7 +2719,7 @@ enum FeedKits {
             throw ErrorFeed.mensaje(
                 "Este kit pide algo que esta app no tiene: "
                 + textoAcotado(
-                    ficha.faltan.joined(separator: ", "),
+                    KitsPnk.textoFaltan(ficha.faltan), // r247-08.1
                     maximo: 512)
                 + ". Espera a una app más nueva.")
         }
@@ -2682,8 +2730,14 @@ enum FeedKits {
             throw ErrorFeed.mensaje(
                 "Este kit no está firmado: hace falta tu sí para instalarlo.")
         }
+        // Solo espacios no es versión (r257-08.5):
+        // tapaba la del preparado y el aviso salía
+        // «versión    (oficial)».
         let versionMeta = (objeto["version"] as? String)
-            .map { textoAcotado($0, maximo: 128) } ?? ""
+            .map {
+                textoAcotado($0, maximo: 128)
+                    .trimmingCharacters(in: blancosFeed)
+            } ?? ""
         let versionFicha = ficha.version
             .trimmingCharacters(in: blancosFeed)
         return (archivo: archivoFinal,
@@ -3050,8 +3104,8 @@ enum FeedKits {
             throw ErrorFeed.mensaje(
                 "Este kit pide algo que esta app no tiene: "
                 + textoAcotado(
-                    fichaInstalado.faltan
-                        .joined(separator: ", "),
+                    KitsPnk.textoFaltan(
+                        fichaInstalado.faltan), // r247-08.1
                     maximo: 512)
                 + ". Espera a una app más nueva.")
         }
@@ -4158,7 +4212,13 @@ enum FeedKits {
                 profundidad += 1
                 if profundidad > 128 { return false }
             } else if byte == 0x5D || byte == 0x7D {
-                profundidad -= 1
+                // r277 (08-1): cierres falsos antes
+                // bajaban el contador bajo cero y
+                // luego un «[[[[» profundo pasaba
+                // la guarda y recursaba en
+                // JSONSerialization; suelo en
+                // cero, como el .pnc (r68).
+                profundidad = max(0, profundidad - 1)
             }
         }
         return true
@@ -5411,7 +5471,7 @@ enum FeedKits {
                         + "(\(nombre)): quítala y busca "
                         + "kits de nuevo."
                     : "La confianza guardada del feed (\(nombre)) "
-                        + "no se pudo leer o pasa de 4 MiB: no se "
+                        + "no se pudo leer o pasa de 4 MB: no se "
                         + "verifica ningún kit sin ella. Quita ese "
                         + "archivo (\(nombre)) y busca kits "
                         + "de nuevo para reponerla.")
@@ -5479,15 +5539,30 @@ enum FeedKits {
             // revocaciones nuevas con delegaciones viejas:
             // puede rechazar un kit nuevo, nunca aceptar
             // uno revocado.
+            // r267 (05-4): buscar otra vez con los
+            // mismos documentos reescribia ambos
+            // identicos en cada sincronizacion; el
+            // que ya dice lo mismo no se rehace (el
+            // orden revocaciones-primero manda en el
+            // que si cambia).
+            func escribirSiCambia(_ datos: Data,
+                                  _ nombre: String) throws {
+                let destino = archivoCache(nombre)
+                if !PartidasJuegoView.esEnlace(destino),
+                   destino.datosSiNoPasaDe(datos.count)
+                       == datos {
+                    return
+                }
+                try datos.write(to: destino,
+                                options: .atomic)
+            }
             if let revocaciones {
-                try revocaciones.write(
-                    to: archivoCache("revocations.toml"),
-                    options: .atomic)
+                try escribirSiCambia(
+                    revocaciones, "revocations.toml")
             }
             if let delegaciones {
-                try delegaciones.write(
-                    to: archivoCache("delegations.toml"),
-                    options: .atomic)
+                try escribirSiCambia(
+                    delegaciones, "delegations.toml")
             }
         } catch let error as ErrorFeed {
             // El motivo concreto de arriba (enlace,
@@ -6048,10 +6123,16 @@ enum FeedKits {
                     || !esReintentable(error) { throw error }
                 ultimoError = error
                 if intento < 2 {
+                    // r276 (08-2): sin tolerancia el
+                    // reintento despertaba exacto; es una
+                    // espera minima (Retry-After incluido),
+                    // 250 ms de margen coalesce sin
+                    // adelantarlo nunca.
                     try await Task.sleep(
                         for: .seconds(
                             esperaReintento(error,
-                                            intento: intento)))
+                                            intento: intento)),
+                        tolerance: .milliseconds(250))
                 }
             }
         }
@@ -6423,9 +6504,16 @@ enum FeedKits {
                            atPath: archivoFinal.path),
                        fm.fileExists(
                            atPath: copiaRespaldo.path) {
-                        try? fm.moveItem(
+                        // r265 (05-5): si el .pnk
+                        // viejo no vuelve, no esta
+                        // resuelto: borrar el
+                        // marcador dejaba la
+                        // expansion anterior sin su
+                        // .pnk y el respaldo a la
+                        // poda de 24 h.
+                        resuelto = (try? fm.moveItem(
                             at: copiaRespaldo,
-                            to: archivoFinal)
+                            to: archivoFinal)) != nil
                     }
                 } else {
                     // Expansión nueva sin .pnk ni respaldo:
@@ -6439,15 +6527,73 @@ enum FeedKits {
             } else {
                 // La primera mitad no entró: como mucho el
                 // destino quedó apartado en el respaldo.
-                if !fm.fileExists(atPath: destino.path),
-                   fm.fileExists(atPath: respaldo.path) {
+                // r263 (05-3): destino y respaldo a la
+                // vez con la meta ya sin casar no es
+                // eso: al instalar, el respaldo se
+                // retira con destino presente y solo
+                // conviven tras entrar la expansión
+                // nueva, así que es la reversión de
+                // arriba cortada a mitad de retirar
+                // esa expansión (su .installed.json
+                // ya se fue). Darlo por resuelto
+                // borraba el marcador y dejaba la
+                // expansión parcial con el .pnk
+                // viejo y el respaldo a la poda.
+                if fm.fileExists(atPath: destino.path),
+                   fm.fileExists(atPath: respaldo.path),
+                   !PartidasJuegoView.esEnlace(destino),
+                   !PartidasJuegoView.esEnlace(respaldo) {
+                    try? fm.removeItem(at: destino)
+                    resuelto = !fm.fileExists(
+                            atPath: destino.path)
+                        && (try? fm.moveItem(
+                            at: respaldo,
+                            to: destino)) != nil
+                    // El .pnk nuevo, si ya había
+                    // entrado, no se queda con la
+                    // expansión anterior repuesta:
+                    // vuelve su respaldo si lo hay y
+                    // si no se retira (el viejo de
+                    // otra huella tiene otro nombre
+                    // y sigue en su sitio).
+                    if resuelto,
+                       archivoFinal
+                           .datosSiNoPasaDe(maxKit).map({
+                               sha256Hex($0) == huella
+                           }) == true {
+                        _ = borrarSoloArchivo(archivoFinal)
+                        if fm.fileExists(
+                               atPath: copiaRespaldo.path) {
+                            resuelto = (try? fm.moveItem(
+                                at: copiaRespaldo,
+                                to: archivoFinal)) != nil
+                        } else {
+                            resuelto = !fm.fileExists(
+                                atPath: archivoFinal.path)
+                        }
+                    }
+                } else if fm.fileExists(
+                              atPath: destino.path),
+                          fm.fileExists(
+                              atPath: respaldo.path) {
+                    // Enlace en alguna de las dos:
+                    // no se revierte a ciegas ni se
+                    // da por resuelto.
+                    resuelto = false
+                } else if !fm.fileExists(
+                              atPath: destino.path),
+                          fm.fileExists(
+                              atPath: respaldo.path) {
                     resuelto = (try? fm.moveItem(
                         at: respaldo, to: destino)) != nil
                 }
-                if !fm.fileExists(atPath: archivoFinal.path),
+                if resuelto,
+                   !fm.fileExists(atPath: archivoFinal.path),
                    fm.fileExists(atPath: copiaRespaldo.path) {
-                    try? fm.moveItem(
-                        at: copiaRespaldo, to: archivoFinal)
+                    // r265 (05-5): idem arriba.
+                    resuelto = (try? fm.moveItem(
+                        at: copiaRespaldo,
+                        to: archivoFinal)) != nil
                 }
             }
             if resuelto {
@@ -6695,6 +6841,21 @@ enum FeedKits {
                     ? archivo.datosSiNoPasaDe(tope) : nil
                 return (nombre, datos, existia)
             }
+        // r267 (05-4): el trio identico ya en disco no
+        // se reescribe en cada busqueda (hasta
+        // 32 MiB de escrituras atomicas sin cambio);
+        // la marca fuera de copia si se repite, como
+        // al escribir.
+        if anteriores[0].datos == feed,
+           anteriores[1].datos == Data(firmaHex.utf8),
+           anteriores[2].datos == evaluacion {
+            for nombre in ["feed.json", "feed.json.sig",
+                           "feed.eval.json"] {
+                RutasJuego.excluirDeCopia(
+                    archivoCache(nombre))
+            }
+            return
+        }
         do {
             try feed.write(to: archivoCache("feed.json"),
                            options: .atomic)
@@ -6721,6 +6882,36 @@ enum FeedKits {
                     // nuevo: queda como antes, sin trío
                     // usable, y buscar de nuevo lo repone.
                     _ = borrarSoloArchivo(archivo)
+                }
+            }
+            // r268 (05-2): la vuelta atras se verifica,
+            // como la del kit instalado (r242) y la de
+            // trucos (r217): si reponer un anterior
+            // tambien fallo (disco lleno, la causa
+            // probable del fallo original), el trio
+            // mezclado se ensenaba como instantanea
+            // sin verificar con sus entradas. Sin
+            // mezcla: fuera el trio y buscar de nuevo
+            // lo repone; lo anterior ya se perdio al
+            // fallar su reposicion.
+            let repuesto = anteriores.allSatisfy {
+                anterior in
+                let archivo = archivoCache(anterior.nombre)
+                if let datos = anterior.datos {
+                    return !PartidasJuegoView
+                            .esEnlace(archivo)
+                        && archivo.datosSiNoPasaDe(
+                            datos.count) == datos
+                }
+                return !FileManager.default
+                        .fileExists(atPath: archivo.path)
+                    && !PartidasJuegoView
+                        .esEnlace(archivo)
+            }
+            if !repuesto {
+                for anterior in anteriores {
+                    _ = borrarSoloArchivo(
+                        archivoCache(anterior.nombre))
                 }
             }
             throw error

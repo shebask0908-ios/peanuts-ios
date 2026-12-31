@@ -22,7 +22,7 @@
  * de shaders ausente horas) y uno hacia delante podaba
  * devices vivos y expiraba fallos al instante. Reloj
  * monotónico, como el de la compilacion de abajo. */
-static double ahora_mono(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
+static double ahora_mono(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }   /* r267 (02-3): continuo; con uptime el fallo/poda/anillo no caducaban en suspension y al volver seguian vigentes su plazo despierto entero */
 static void registrar_fallo(NSMutableDictionary<NSString *, NSNumber *> *fallos, NSString *key) {   /* r219 (02-4): la hora es la de publicar el fallo, no la de empezar la llamada: una compilacion fallida de mas de 60 s nacia caducada y la siguiente llamada recompilaba al instante */
     double ahora = ahora_mono();   /* r236 (02-1) */
     if (fallos.count >= 256 && !fallos[key]) {
@@ -34,10 +34,14 @@ static void registrar_fallo(NSMutableDictionary<NSString *, NSNumber *> *fallos,
         /* r163 (02-2): fallos[k] rebuscaba en el diccionario por
          * entrada y timeIntervalSinceNow creaba la hora otra vez
          * teniendo ahora; claves y valores en una pasada. */
-        __block NSString *victim = nil;
+        /* r266 (03-3): sin caducado salia la primera clave enumerada,
+         * que podia ser el fallo mas reciente y volver a compilar en
+         * la siguiente llamada. Sale el fallo mas viejo. */
+        __block NSString *victim = nil; __block double victim_hora = 0;
         [fallos enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSNumber *v, BOOL *stop) { /* r236 (02-1) */
-            if (!victim) victim = k;
-            if (ahora - v.doubleValue > 60) /* r236 (02-1) */ { victim = k; *stop = YES; }
+            double hora = v.doubleValue;
+            if (!victim || hora < victim_hora) { victim = k; victim_hora = hora; }
+            if (ahora - hora > 60) /* r236 (02-1) */ { victim = k; *stop = YES; }
         }];
         if (victim) [fallos removeObjectForKey:victim];
     }

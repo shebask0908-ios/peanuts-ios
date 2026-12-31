@@ -267,7 +267,17 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
     if (a->nq <= 0 || a->nq > QMAX || (!flush && a->nq <= a->depth && a->q[0].sequence == a->sequence)) return 0;
     CVPixelBufferRef pb = a->q[0].pb; if (pts_us) *pts_us = a->q[0].pts;
     memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    /* r293 (04-2): el retorno del lock se ignoraba (el gemelo
+     * AV1 se cerro en r123): con el lock fallido se leian los
+     * planos sin bloquear y el unlock de abajo quedaba sin
+     * pareja. Cuadro negro como el de planos nulos, sin unlock. */
+    CVReturn lk = CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (lk != kCVReturnSuccess) {
+        if (!a->red++) LOG("[RED] movie: AVC picture cannot be locked (%d, first case)", (int)lk);
+        if (a->rgba) { for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u; }
+        else { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }
+        CVPixelBufferRelease(pb); return 1;
+    }
     if (a->rgba) { take_rgba(pb, dst, w, h); CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(pb); return 1; }
     int pw = (int)CVPixelBufferGetWidthOfPlane(pb, 0), ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
     const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);

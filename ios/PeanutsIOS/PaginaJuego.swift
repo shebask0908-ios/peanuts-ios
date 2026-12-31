@@ -52,6 +52,12 @@ struct JuegoView: View {
     @State private var aviso: String?
     @State private var confirmarConstruirIgualmente = false
     @State private var confirmarQuitar = false
+    /// Foco tras quitar (r254-07.4): la
+    /// página entera se cambia por el
+    /// texto de «ya no está» y el foco
+    /// caía al principio.
+    @AccessibilityFocusState
+    private var focoVozPagina: String?
     @State private var jugando = false
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
@@ -124,6 +130,9 @@ struct JuegoView: View {
             } else {
                 Text("Este juego ya no está en la biblioteca.")
                     .foregroundStyle(tema.texto2)
+                    .accessibilityFocused(
+                        $focoVozPagina,
+                        equals: "ya-no-esta")
                     .padding()
                     .background(tema.fondo)
             }
@@ -157,6 +166,7 @@ struct JuegoView: View {
             Button("Cancelar", role: .cancel) {}
             Button("Quitar", role: .destructive) {
                 tienda.quitarDeBiblioteca(id: juegoID)
+                focoVozPagina = "ya-no-esta" // r254-07.4
             }
         } message: {
             Text("«\(juegoActual?.catalogo.nombre ?? "")» ya no se "
@@ -194,17 +204,36 @@ struct JuegoView: View {
                                      spacing: 16))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
         return disposicion {
+            // Suelta era paradas de
+            // iniciales/icono/marca
+            // (r258-07.4), como en Fila;
+            // «Nuevo» va en la etiqueta
+            // del estado.
             CaratulaJuego(juego: juego)
                 .frame(width: 120, height: 120)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text(juego.catalogo.nombre)
                     .font(.title3.bold())
                     .foregroundStyle(tema.texto)
+                    // Encabezado del rotor
+                    // (r255-07.3), como los
+                    // estantes de r254-07.1.
+                    .accessibilityAddTraits(.isHeader)
                 HStack(spacing: 6) {
                     Image(systemName: juego.estaListo
                           ? "checkmark.circle.fill" : "hammer.circle")
                         .foregroundStyle(juego.estaListo ? tema.hoja : tema.peligro)
+                        // Decorativo (r258-07.4),
+                        // como en la tarjeta: el
+                        // estado va en palabras.
+                        .accessibilityHidden(true)
                     Text(juego.textoEstado)
+                        .accessibilityLabel(
+                            (CaratulaJuego
+                                .esNuevo(juego)
+                             ? "Nuevo, " : "")
+                            + juego.textoEstado)
                         .font(.subheadline.bold())
                         .foregroundStyle(juego.estaListo ? tema.hoja : tema.texto)
                 }
@@ -557,6 +586,10 @@ struct JuegoView: View {
                              tema: TemaPeanuts) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: area.icono)
+                // Decorativo (r258-07.4):
+                // la tarjeta ya se oye por
+                // su título y subtítulo.
+                .accessibilityHidden(true)
                 .font(.title3)
                 .foregroundStyle(tema.acento)
             Text(area.titulo)
@@ -836,10 +869,14 @@ struct SelectorPredeterminado<T: Hashable>: View {
                       accion: @escaping () -> Void) -> some View {
         Button(action: accion) {
             HStack {
-                Text(texto).foregroundStyle(.primary)
+                Text(texto).foregroundStyle(tema.texto) // r265-07.1
                 Spacer()
                 Image(systemName: elegida ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(elegida ? tema.acento : .secondary)
+                    .foregroundStyle(elegida ? tema.acento : tema.texto2) // r265-07.1
+                    // Decorativo (r258-07.4):
+                    // la elegida ya lleva el
+                    // rasgo de seleccionada.
+                    .accessibilityHidden(true)
             }
         }
         // La elegida iba solo por el círculo relleno:
@@ -880,6 +917,7 @@ struct AreaBase<Contenido: View>: View {
 
 struct AreaGraficos: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
     /// Claves manuales de los env.txt del jugador,
     /// leídas al aparecer (no en cada render: son hasta
@@ -1028,17 +1066,19 @@ struct AreaGraficos: View {
                 // anterior, o vacío) se descarta al emitir
                 // el env: anunciarlo como manual que manda
                 // era falso y la página dejaba de prometer
-                // su propio límite sin motivo.
+                // su propio límite sin motivo. El mismo
+                // juicio para la forma (r261-07.4):
+                // un valor de catálogo/motor fuera
+                // de formato o con NUL tampoco
+                // sale (r253-07.1) y la nota decía
+                // que una línea manual pisaba la
+                // forma de esta página.
                 func fijado(_ valores: [String: String]) -> Bool {
                     guard let valor = valores[clave]
                     else { return false }
-                    if CatalogoInterruptores
-                        .clavesNoBooleanas.contains(clave) {
-                        return CatalogoInterruptores
-                            .valorDelMotor(clave: clave,
-                                           valor: valor) != nil
-                    }
-                    return true
+                    return CatalogoInterruptores
+                        .valorQueSale(clave: clave,
+                                      valor: valor) != nil
                 }
                 if fijado(ajustes.wrappedValue.interruptores) {
                     return true
@@ -1112,7 +1152,7 @@ struct AreaGraficos: View {
                 LabeledContent("Controlador gráfico", value: "Metal")
                 Text("En Android se elige un driver Turnip; en iPhone los gráficos "
                      + "van directos a Metal, sin driver que elegir.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             if juego.catalogo.modoConsolaFijo {
                 // ScreenMode.fixed: fila sin elección.
@@ -1135,7 +1175,7 @@ struct AreaGraficos: View {
                 Section {
                     Text(juego.catalogo.modoConsolaNota)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-07.1
                 }
             }
             // Filas de Picture del original ausentes en
@@ -1153,7 +1193,7 @@ struct AreaGraficos: View {
                 LabeledContent("Claridad de movimiento",
                                value: "Aún no en iOS")
                 Text("Estas filas del original todavía no están en iOS; no se fingen valores. La nitidez de abajo es la del reescalador FSR 1 del original, sin efecto en el present Metal todavía.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Imagen") {
                 // Pasos exactos del original, sin la posición
@@ -1182,7 +1222,7 @@ struct AreaGraficos: View {
                 Text("Bajar de 1x manda en el arranque (DM_RENDER_SCALE); "
                      + "subir de 1x no tiene lector en iOS y se guarda "
                      + "sin efecto en iOS, como en Ajustes › Gráficos.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             // Nitidez tri-estado (GameUpscaler.sharp): sin
             // elección manda la global; la fila enseñaba
@@ -1200,7 +1240,7 @@ struct AreaGraficos: View {
                      + "nitidez solo sale con FSR 1 y es de su "
                      + "reescalador Vulkan; el present Metal aún "
                      + "no la lee.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             // Los 6 modos del original (CrtFilter.MODES), con
             // «Predeterminado» primero: sin elección manda el
@@ -1216,7 +1256,7 @@ struct AreaGraficos: View {
                 Text("Sin efecto en iOS todavía: el modo es como "
                      + "en Android, pero la imagen Metal aún no lo "
                      + "lee y no cambia la imagen.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             SelectorPredeterminado(
                 titulo: "Reescalador",
@@ -1231,7 +1271,7 @@ struct AreaGraficos: View {
                      + "reescalado interno no tiene lector en iOS, sin "
                      + "efecto en iOS. La calidad por defecto es la "
                      + "original, sin recortes.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             // Display por juego, como el original: forma,
             // tamaño y posición de este juego, o el
@@ -1259,6 +1299,7 @@ struct AreaGraficos: View {
                     "\(Int(TamanoImagen.normalizado(ajustes.wrappedValue.tamanoPantallaEleccion ?? tienda.ajustes.tamanoPantalla) * 100)) %"
                 HStack {
                     Text("Tamaño")
+                        .accessibilityHidden(true) // r262-07.5
                     Slider(value: Binding<Double>(
                         get: { TamanoImagen.normalizado(
                             ajustes.wrappedValue
@@ -1273,6 +1314,7 @@ struct AreaGraficos: View {
                         .accessibilityValue(porcentajeTamano)
                     Text(porcentajeTamano)
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.5
                 }
                 if ajustes.wrappedValue.tamanoPantallaEleccion != nil {
                     Button("Predeterminado (\(Int(TamanoImagen.normalizado(tienda.ajustes.tamanoPantalla) * 100)) %)") {
@@ -1288,7 +1330,7 @@ struct AreaGraficos: View {
                      + "rellenar de verdad es «Forma de la "
                      + "pantalla» en Relación de aspecto, en "
                      + "juegos con plan o cámara.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             SelectorPredeterminado(
                 titulo: "Posición de la imagen",
@@ -1314,7 +1356,7 @@ struct AreaGraficos: View {
                            ? "cámara o variante de aspecto."
                            : "plan de aspecto y viaja como "
                                 + "DM_ASPECT_PLAN al arrancar."))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 if manualAspecto {
                     Text("Tienes una línea manual de aspecto "
                          + "o de plan (DM_VK_PICTURE_ASPECT/"
@@ -1323,7 +1365,7 @@ struct AreaGraficos: View {
                          + "manda ella al "
                          + "arrancar, por encima de esta forma.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-07.1
                 }
             }
             if !overlaysPack.escenas.isEmpty
@@ -1400,7 +1442,7 @@ struct AreaGraficos: View {
                             + "tras los mods y antes de la UI. "
                             + "Una línea DM_ROMFS_OVERLAY "
                             + "manual gana entera.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 }
             }
             if !overlaysPack.variantes.isEmpty
@@ -1460,7 +1502,7 @@ struct AreaGraficos: View {
                                     + "usarla."
                                 : ""))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     } else if !overlaysPack.variantes.isEmpty {
                         Text("Este pack trae la variante "
                              // Unido en el sitio
@@ -1489,7 +1531,7 @@ struct AreaGraficos: View {
                              + "en el original; con otro valor, "
                              + "el juego tal cual.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                     if overlaysPack.uiForma != nil {
                         Text("El pack trae la UI reanclada a "
@@ -1498,7 +1540,7 @@ struct AreaGraficos: View {
                              + "en el overlay de RomFS al "
                              + "arrancar.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     } else if juego.catalogo.uiOtraForma {
                         Text("El perfil de este juego trae la "
                              + "UI reanclada a otra forma, pero "
@@ -1507,7 +1549,7 @@ struct AreaGraficos: View {
                              + "con una relación de aspecto "
                              + "distinta de 16:9.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                 }
             }
@@ -1562,7 +1604,7 @@ struct AreaGraficos: View {
                              + "variante de fps sigue a ese "
                              + "valor manual.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                     if juego.catalogo.esLimitadoPerfil
                         || juego.catalogo.fpsObjetivoPerfil > 0 {
@@ -1578,7 +1620,7 @@ struct AreaGraficos: View {
                                 + "de \(juego.catalogo.fpsObjetivoPerfil) fps "
                                 + "de su perfil (profile.bin).")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                 }
             }
@@ -1632,7 +1674,7 @@ struct AreaGraficos: View {
                      + "con filas de su perfil, como en el original, "
                      + "donde esas filas solo salen en esos juegos; "
                      + "en el resto se guardan sin cambiar nada.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
         .onAppear {
@@ -1661,6 +1703,7 @@ struct AreaPartidas: View {
 
 struct AreaOpciones: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
 
     var body: some View {
@@ -1685,7 +1728,7 @@ struct AreaOpciones: View {
                 Toggle("Mostrar en el juego",
                        isOn: ajustes.mostrarTrucosModsEnJuego)
                 Text("Las pestañas Trucos y Mods del menú rápido, para este juego. Apagado las esconde; los trucos que encendiste siguen corriendo. El interruptor global está en Ajustes › App › Panel en el juego.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 // Link Play solo sale en los juegos
                 // compatibles, como en el original: la
                 // misma puerta que Peanuts Local
@@ -1719,7 +1762,7 @@ struct AreaOpciones: View {
                 Text("Se elige en Ajustes › Consola › Reloj: una fecha "
                      + "y hora concretas o el reloj del teléfono, para "
                      + "todos los juegos, como en el original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section {
                 Text("Los interruptores propios del perfil de este juego "
@@ -1738,7 +1781,7 @@ struct AreaOpciones: View {
                      + "día es la global de Ajustes › Consola; una hora "
                      + "propia por juego para los de ciclo día/noche "
                      + "todavía no está.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
     }
@@ -1746,6 +1789,7 @@ struct AreaOpciones: View {
 
 struct AreaControles: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
 
     var body: some View {
@@ -1768,6 +1812,7 @@ struct AreaControles: View {
                         "\(Int(((ajustes.wrappedValue.opacidadControles ?? deDisposicion) * 100).rounded())) %"
                     HStack {
                         Text("Opacidad")
+                            .accessibilityHidden(true) // r262-07.5
                         Slider(value: Binding<Double>(
                             get: { ajustes.wrappedValue
                                 .opacidadControles
@@ -1785,6 +1830,7 @@ struct AreaControles: View {
                                 porcentajeOpacidad)
                         Text(porcentajeOpacidad)
                             .monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.5
                     }
                     if ajustes.wrappedValue
                         .opacidadControles != nil {
@@ -1815,7 +1861,7 @@ struct AreaControles: View {
                      + "disposición guardada se dibuja y se toca sobre el "
                      + "juego real; vibración y movimiento van en vivo y "
                      + "la opacidad de este juego sustituye a la de la disposición.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Disposición del mando en pantalla") {
                 // Controller layout del original
@@ -1827,7 +1873,7 @@ struct AreaControles: View {
                 LabeledContent("Disposición",
                                value: "La tuya")
                 Text("En el original se elige entre Estándar, La tuya y la del kit. En iOS todavía no está ese selector: manda la disposición que editas en «Editar disposición táctil» (la de este juego o la global heredada).")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Asignación de botones") {
                 // Button mapping del original, botón a
@@ -1881,7 +1927,7 @@ struct AreaControles: View {
                     }
                 }
                 Text("Reasigna los botones del mando físico para este juego, incluidos los traseros GL y GR de Switch 2. Se aplica al momento y queda guardada para el próximo arranque; una línea tuya en Avanzado o en tu env.txt gana sobre esta asignación.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
     }
@@ -1889,6 +1935,7 @@ struct AreaControles: View {
 
 struct AreaAmiibo: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
 
     var body: some View {
@@ -1917,7 +1964,7 @@ struct AreaAmiibo: View {
                      + "de consola que fingir, igual que el modelo del original. "
                      + "Cuando el juego lo busca, la tarjeta del menú rápido "
                      + "lo coloca.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
     }
@@ -1925,6 +1972,9 @@ struct AreaAmiibo: View {
 
 struct AreaCompanion: View {
     let juegoID: String
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r258-08.4/08.5
     @EnvironmentObject private var tienda: Tienda
     @Environment(\.scenePhase) private var faseEscena
     @State private var instalando = false
@@ -1936,6 +1986,17 @@ struct AreaCompanion: View {
     @State private var confirmarQuitarCompanion = false
     @State private var pendienteDescarga:
         CompanionRuntime.EntradaCatalogo?
+    /// Foco VoiceOver del trabajo companion
+    /// (r268-08.2): buscar/instalar/descargar
+    /// apaga o sustituye el botón tocado y el
+    /// progreso nacía arriba sin foco; va al
+    /// progreso y vuelve al botón de origen (o a
+    /// «Volver a buscar» si «Buscar» ya no está).
+    /// Quitar companion borra su botón: va a
+    /// «Instalar companion desde archivo».
+    @AccessibilityFocusState
+    private var focoVozCompanion: String?
+    @State private var focoTrasTrabajo: String?
     /// Trabajo companion en curso por juego, fuera del
     /// estado de la vista: salir con el gesto atrás o
     /// cambiar de pestaña destruía `trabajando` (solo
@@ -1956,6 +2017,15 @@ struct AreaCompanion: View {
         }
         Self.enCurso.insert(juegoID)
         trabajando = true
+        // Foco al progreso (r268-08.2), solo si
+        // seguía en un botón de esta pantalla; el
+        // destino de vuelta se guarda ahora.
+        if let foco = focoVozCompanion {
+            focoTrasTrabajo = foco
+                == "buscar-companions"
+                ? "volver-buscar-companions" : foco
+            focoVozCompanion = "trabajando-companion"
+        }
         return true
     }
 
@@ -1975,7 +2045,17 @@ struct AreaCompanion: View {
                     // trabajando ni que había que esperar
                     // (r88; el resto de trabajos largos sí
                     // enseñan progreso o cambian su botón).
-                    HStack(spacing: 8) {
+                    // En columna en tamaños
+                    // accesibles (r258-08.4).
+                    let disposicionTrabajando =
+                        tamanoTexto
+                            .isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 8))
+                        : AnyLayout(HStackLayout(
+                            spacing: 8))
+                    disposicionTrabajando {
                         ProgressView()
                         Text("Trabajando con el companion… "
                              + "espera a que termine.")
@@ -1983,6 +2063,9 @@ struct AreaCompanion: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(
                         "Trabajando con el companion")
+                    .accessibilityFocused(
+                        $focoVozCompanion,
+                        equals: "trabajando-companion") // r268-08.2
                 }
                 // Desde el disco, no desde el registro guardado:
                 // si se borró a mano o se instaló fuera, manda
@@ -1994,12 +2077,26 @@ struct AreaCompanion: View {
                    let registro = ajustes.wrappedValue.companionPaquete {
                     Text("El registro guardado decía «\(registro)», "
                          + "pero en disco no está: no se cargará nada.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 }
                 Button("Instalar companion desde archivo (.dsmod.zip)") {
                     instalando = true
                 }
                 .disabled(trabajando)
+                // Apagado con su motivo
+                // (r258-08.1), como
+                // r254-08.5: trabajando solo
+                // se oía el título en gris.
+                .accessibilityLabel(
+                    "Instalar companion desde "
+                    + "archivo (.dsmod.zip)"
+                    + (trabajando
+                       ? ": espera a que termine "
+                           + "el trabajo con el "
+                           + "companion" : ""))
+                .accessibilityFocused(
+                    $focoVozCompanion,
+                    equals: "instalar-companion") // r268-08.2
                 if instalado != nil
                     || ajustes.wrappedValue.companionPaquete != nil {
                     // Borra el paquete de disco: un toque
@@ -2012,6 +2109,16 @@ struct AreaCompanion: View {
                         confirmarQuitarCompanion = true
                     }
                     .disabled(trabajando)
+                    .accessibilityLabel(
+                        "Quitar companion"
+                        + (trabajando
+                           ? ": espera a que "
+                               + "termine el trabajo "
+                               + "con el companion"
+                           : "")) // r258-08.1
+                    .accessibilityFocused(
+                        $focoVozCompanion,
+                        equals: "quitar-companion") // r268-08.2
                     .confirmationDialog(
                         "¿Quitar el companion?",
                         isPresented: $confirmarQuitarCompanion,
@@ -2034,19 +2141,19 @@ struct AreaCompanion: View {
                     }
                 if let estadoLinea {
                     Text(estadoLinea)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 }
                 Text("Qué muestra el panel lo decide el paquete del "
                      + "companion, como en el original; no hay un "
                      + "selector de mapa/equipo que la app pueda "
                      + "imponerle.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Catálogo de companions") {
                 if let catalogo {
                     if catalogo.isEmpty {
                         Text("No hay companion publicado para este juego.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                     // Rebuscar sin salir y volver: con
                     // el catálogo ya bajado (también
@@ -2056,7 +2163,24 @@ struct AreaCompanion: View {
                         buscarCatalogo()
                     }
                     .disabled(trabajando)
+                    .accessibilityLabel(
+                        "Volver a buscar "
+                        + "companions"
+                        + (trabajando
+                           ? ": espera a que "
+                               + "termine el trabajo "
+                               + "con el companion"
+                           : "")) // r258-08.1
+                    .accessibilityFocused(
+                        $focoVozCompanion,
+                        equals: "volver-buscar-companions") // r268-08.2
                     ForEach(catalogo) { entrada in
+                        // Detalle una vez
+                        // (r258-08.1): fila y
+                        // etiqueta VoiceOver lo
+                        // montaban dos veces.
+                        let detalleCompanion =
+                            textoFilaCompanion(entrada)
                         // Tocar la fila no descarga: primero el
                         // sí con tamaño y fuente, como el kit
                         // del feed. Antes un toque (o uno
@@ -2144,27 +2268,86 @@ struct AreaCompanion: View {
                                     + "desde archivo si lo tienes."
                             }
                         } label: {
-                            HStack {
+                            // En columna en
+                            // tamaños accesibles
+                            // (r258-08.5): paquete
+                            // y detalle se
+                            // repartían el ancho
+                            // con el icono, como
+                            // la fila del feed de
+                            // r248-08.1.
+                            let disposicionFila =
+                                tamanoTexto
+                                    .isAccessibilitySize
+                                ? AnyLayout(
+                                    VStackLayout(
+                                        alignment:
+                                            .leading,
+                                        spacing: 4))
+                                : AnyLayout(
+                                    HStackLayout())
+                            disposicionFila {
                                 VStack(alignment: .leading) {
                                     Text(entrada.paquete)
-                                    Text(textoFilaCompanion(entrada))
+                                    Text(detalleCompanion)
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(tema.texto2) // r265-07.1
                                 }
-                                Spacer()
+                                if !tamanoTexto
+                                    .isAccessibilitySize {
+                                    Spacer()
+                                }
                                 Image(systemName: "arrow.down.circle")
+                                    .accessibilityHidden(true)
                             }
                         }
                         .disabled(trabajando)
+                        // Con paquete y motivo
+                        // (r258-08.1): apagada
+                        // solo se oía en gris y
+                        // encendida no decía que
+                        // primero pide el sí.
+                        .accessibilityLabel(
+                            entrada.paquete + ". "
+                            + detalleCompanion
+                            + (trabajando
+                               ? ". Espera a que "
+                                   + "termine el "
+                                   + "trabajo con el "
+                                   + "companion"
+                               : ""))
+                        .accessibilityHint(
+                            trabajando
+                            ? "Espera a que termine "
+                                + "el trabajo con el "
+                                + "companion."
+                            : "Abre el diálogo de "
+                                + "permiso; todavía "
+                                + "no descarga nada.")
+                        .accessibilityFocused(
+                            $focoVozCompanion,
+                            equals: "entrada-companion-"
+                                + entrada.paquete) // r268-08.2
                     }
                 } else {
                     Button("Buscar companions para este juego") {
                         buscarCatalogo()
                     }
                     .disabled(trabajando)
+                    .accessibilityLabel(
+                        "Buscar companions para "
+                        + "este juego"
+                        + (trabajando
+                           ? ": espera a que "
+                               + "termine el trabajo "
+                               + "con el companion"
+                           : "")) // r258-08.1
+                    .accessibilityFocused(
+                        $focoVozCompanion,
+                        equals: "buscar-companions") // r268-08.2
                     Text("Solo se consulta el catálogo cuando lo pides; "
                          + "nada se descarga sin tocar una entrada.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 }
             }
             Section("En el juego") {
@@ -2182,7 +2365,7 @@ struct AreaCompanion: View {
                      + "runtime lo busca al arrancar. Un companion que "
                      + "necesita su módulo Android no carga en iOS y el "
                      + "panel lo dice tal cual.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
         .fileImporter(isPresented: $instalando, allowedContentTypes: [.item, .zip],
@@ -2213,6 +2396,12 @@ struct AreaCompanion: View {
             Button("Descargar e instalar") {
                 if let entrada = pendienteDescarga {
                     pendienteDescarga = nil
+                    // Origen del foco (r268-08.2):
+                    // con el diálogo abierto el foco
+                    // ya no está en la entrada.
+                    focoVozCompanion =
+                        "entrada-companion-"
+                        + entrada.paquete
                     descargar(entrada)
                 }
             }
@@ -2235,12 +2424,39 @@ struct AreaCompanion: View {
         .task(id: trabajando) {
             guard trabajando else { return }
             while Self.enCurso.contains(juegoID) {
+                // r266 (01-4): tolerancia como el sondeo
+                // del constructor; solo se mira si el
+                // trabajo sigue en el conjunto.
                 try? await Task.sleep(
-                    for: .milliseconds(500))
+                    for: .milliseconds(500),
+                    tolerance: .milliseconds(100))
                 if Task.isCancelled { return }
             }
             trabajando = false
             refrescar()
+        }
+        // Vuelta del foco al terminar
+        // (r268-08.2), también cuando el fin lo
+        // detecta el sondeo de arriba y no
+        // terminarTrabajo de esta instancia. El
+        // aviso de fin se enseña igual; al
+        // cerrarlo el foco queda en el destino.
+        // «Volver a buscar» solo existe con
+        // catálogo: si buscar falló sin catálogo,
+        // se vuelve a «Buscar».
+        .onChange(of: trabajando) { _, ahora in
+            if !ahora,
+               focoVozCompanion
+                   == "trabajando-companion" {
+                focoVozCompanion =
+                    focoTrasTrabajo
+                        == "volver-buscar-companions"
+                        && catalogo == nil
+                    ? "buscar-companions"
+                    : focoTrasTrabajo
+                        ?? "instalar-companion"
+                focoTrasTrabajo = nil
+            }
         }
         // Instalado en otra ventana/app con esta
         // página abierta: al volver a activa se
@@ -2265,6 +2481,10 @@ struct AreaCompanion: View {
     /// no queda companion (quitado ahora o ausente de antes); si
     /// la carpeta sigue ahí, se dice y el registro se queda.
     private func quitarCompanion(_ ajustes: Binding<AjustesJuego>) {
+        // Su botón desaparece al quitar
+        // (r268-08.2); si falla y sigue, el foco
+        // vuelve igual a «Instalar» tras el aviso.
+        focoVozCompanion = "instalar-companion"
         let resultado = CompanionRuntime.quitar(titleID: juegoID)
         let quitadas = resultado.quitadas
         instalado = CompanionRuntime.instaladoEnDisco(titleID: juegoID)
@@ -2276,6 +2496,10 @@ struct AreaCompanion: View {
         }
         ajustes.wrappedValue.companionPaquete = nil
         ajustes.wrappedValue.companionBookmark = nil
+        // r252 (05-2): el disco ya se quitó; sin volcar,
+        // morir en la pausa de guardado resucitaba el
+        // registro de un companion que ya no está.
+        tienda.guardarEstadoAhora()
         // Un activo enlace retirado se dice como tal
         // (r107, 05-4): no era una carpeta quitada.
         aviso = quitadas > 0
@@ -2324,6 +2548,12 @@ struct AreaCompanion: View {
             } catch let rechazo as CompanionRuntime.Rechazo {
                 await MainActor.run {
                     aviso = rechazo.texto
+                    // r252 (05-2): si la vuelta atrás del
+                    // intercambio también falló, el anterior
+                    // quedó en .old y la fila seguía
+                    // enseñándolo como activo; refrescar
+                    // repara el .old y dice lo que hay.
+                    refrescar()
                     terminarTrabajo()
                 }
             } catch {
@@ -2332,6 +2562,7 @@ struct AreaCompanion: View {
                         error, accion: "leer ese archivo",
                         consejo: "Comprueba que sigue donde estaba "
                             + "y vuelve a elegirlo.")
+                    refrescar() // r252 (05-2)
                     terminarTrabajo()
                 }
             }
@@ -2364,7 +2595,13 @@ struct AreaCompanion: View {
 
     private func buscarCatalogo() {
         guard empezarTrabajo() else { return }
-        Task {
+        // r247 (05-1): Task a secas reanudaba fuera del
+        // principal tras el await (gemelo de r205, 05-4) y
+        // terminarTrabajo mutaba enCurso/trabajando desde
+        // otro hilo, contra el «solo hilo principal» de
+        // enCurso: un doble tap podía competir con ese
+        // borrado y lanzar otro trabajo companion encima.
+        Task { @MainActor in
             do {
                 catalogo = try await CompanionRuntime.catalogo(
                     titleID: juegoID)
@@ -2380,7 +2617,9 @@ struct AreaCompanion: View {
 
     private func descargar(_ entrada: CompanionRuntime.EntradaCatalogo) {
         guard empezarTrabajo() else { return }
-        Task {
+        // r247 (05-1): idem buscarCatalogo; además
+        // registrar toca Tienda (@MainActor) tras el await.
+        Task { @MainActor in
             do {
                 let info = try await CompanionRuntime.descargar(entrada)
                 registrar(info, marca: nil)
@@ -2389,10 +2628,12 @@ struct AreaCompanion: View {
                     + "arrancar el juego."
             } catch let rechazo as CompanionRuntime.Rechazo {
                 aviso = rechazo.texto
+                refrescar() // r252 (05-2): como al instalar de archivo
             } catch {
                 aviso = "La descarga no llegó entera; no se ha "
                     + "instalado nada. Comprueba tu conexión y "
                     + "vuelve a tocar la entrada para reintentarlo."
+                refrescar() // r252 (05-2)
             }
             terminarTrabajo()
         }
@@ -2404,12 +2645,19 @@ struct AreaCompanion: View {
         ajustes.wrappedValue.companionPaquete =
             "\(info.paqueteArchivo ?? info.nombre) \(info.version)"
         ajustes.wrappedValue.companionBookmark = marca
+        // r252 (05-2): ya está activo en disco; sin
+        // volcar, morir en la pausa dejaba el registro
+        // del anterior sobre el companion nuevo.
+        tienda.guardarEstadoAhora()
         instalado = CompanionRuntime.instaladoEnDisco(titleID: juegoID)
     }
 }
 
 struct AreaConstruir: View {
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r258-08.4
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     @ObservedObject private var constructor = ConstructorJuego.compartido
     let juegoID: String
     @State private var aviso: String?
@@ -2510,11 +2758,22 @@ struct AreaConstruir: View {
                 Text("Se construye en el propio iPhone, sin subir nada: tus claves "
                      + "y tu juego nunca salen del dispositivo. En Android tarda "
                      + "de 5 a 40 minutos según el juego.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Construcción en este iPhone") {
                 if importandoKit {
-                    HStack(spacing: 8) {
+                    // En columna en tamaños
+                    // accesibles (r258-08.4),
+                    // como en Importar.
+                    let disposicionImportando =
+                        tamanoTexto
+                            .isAccessibilitySize
+                        ? AnyLayout(VStackLayout(
+                            alignment: .leading,
+                            spacing: 8))
+                        : AnyLayout(HStackLayout(
+                            spacing: 8))
+                    disposicionImportando {
                         ProgressView()
                         Text("Importando el kit… "
                              + "espera a que termine.")
@@ -2553,11 +2812,11 @@ struct AreaConstruir: View {
                          + "juego. Desde aquí no se toca ese "
                          + "trabajo.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-07.1
                     if constructor.enCola > 0 {
-                        Text("En cola: \(constructor.enCola)")
+                        Text("En cola: \(numeroEspanol(constructor.enCola))") // r279 (07-1): la cola llega a 1.000 y salia cruda, como en Constructor antes de r260
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                 }
             }
@@ -2573,7 +2832,8 @@ struct AreaConstruir: View {
             guard importandoKit else { return }
             while ImportarView.hayImportacionKitEnCurso {
                 try? await Task.sleep(
-                    for: .milliseconds(500))
+                    for: .milliseconds(500),
+                    tolerance: .milliseconds(100)) // r266 (01-4)
                 if Task.isCancelled { return }
             }
             importandoKit = false
@@ -2601,6 +2861,19 @@ struct AreaConstruir: View {
                     return
                 }
                 importandoKit = true
+                // Anuncio al empezar aquí
+                // (r254-08.4, corregido
+                // r255-08.4): iba en onChange
+                // y también sonaba al entrar
+                // en la página con una
+                // importación ya en curso
+                // (onAppear la sincroniza),
+                // como si acabara de empezar.
+                AccessibilityNotification
+                    .Announcement(
+                        "Importando el kit: espera "
+                        + "a que termine.")
+                    .post()
                 ImportarView.importarKitEnSegundoPlano(
                     url, tienda: tienda,
                     titleEsperado: juego.catalogo.titleID
@@ -2630,8 +2903,19 @@ struct AreaConstruir: View {
                 Text(titulo).font(.subheadline.bold())
                 Text(textoSeguroAcotado(archivo.nombre, maximo: 512)).font(.caption)
                 Text(archivo.rutaRelativa)
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(tema.texto2) // r265-07.1
             }
+            // Una parada (r262-08.4): título,
+            // nombre y ruta eran tres sueltas
+            // por archivo, contra el
+            // «No encontrado» de al lado, que
+            // ya es una (LabeledContent).
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(
+                titulo + ": "
+                + textoSeguroAcotado(
+                    archivo.nombre, maximo: 512)
+                + ". " + archivo.rutaRelativa)
         } else {
             LabeledContent(titulo, value: "No encontrado")
         }
@@ -2673,10 +2957,17 @@ struct AreaConstruir: View {
 
 struct AreaArchivos: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
     @State private var aviso: String?
     @State private var eligiendoCaratula = false
     @State private var confirmarQuitarCaratula = false
+    /// Foco al quitar la carátula
+    /// (r270-07.3): su botón desaparece y
+    /// el foco quedaba sin destino, gemelo
+    /// de «Quitar companion» (r268-08.2).
+    @AccessibilityFocusState
+    private var focoVozArchivos: String?
     /// nil = revisando; la revisión recorre el pack y no
     /// va en cada render.
     @State private var packExportable: Bool?
@@ -2685,15 +2976,29 @@ struct AreaArchivos: View {
         AreaBase(juegoID: juegoID, titulo: "Archivos") { juego, _ in
             Section("En tu carpeta de juegos") {
                 if juego.archivos.isEmpty {
-                    Text("Sin archivos encontrados.").foregroundStyle(.secondary)
+                    Text("Sin archivos encontrados.").foregroundStyle(tema.texto2) // r265-07.1
                 } else {
                     ForEach(juego.archivos) { archivo in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(textoSeguroAcotado(archivo.nombre, maximo: 512))
                             Text("\(archivo.tipo.rawValue) · \(archivo.formato) · "
                                  + archivo.rutaRelativa)
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                         }
+                        // Una parada (r262-08.4),
+                        // como la tarjeta de
+                        // Construir: nombre y
+                        // detalle eran dos sueltas
+                        // por archivo (hasta 4.096).
+                        .accessibilityElement(
+                            children: .ignore)
+                        .accessibilityLabel(
+                            textoSeguroAcotado(
+                                archivo.nombre,
+                                maximo: 512)
+                            + ". \(archivo.tipo.rawValue) "
+                            + "· \(archivo.formato) · "
+                            + archivo.rutaRelativa)
                     }
                 }
                 Button("Volver a escanear la carpeta") { tienda.escanear() }
@@ -2713,6 +3018,9 @@ struct AreaArchivos: View {
             }
             Section("Carátula") {
                 Button("Elegir carátula propia") { eligiendoCaratula = true }
+                    .accessibilityFocused(
+                        $focoVozArchivos,
+                        equals: "elegir-caratula")
                 if tienda.tieneCaratulaPropia(id: juegoID) {
                     Button("Quitar la carátula propia",
                            role: .destructive) {
@@ -2721,7 +3029,7 @@ struct AreaArchivos: View {
                 }
                 Text("Si tu carpeta trae una imagen (cover.jpg, icon.png o una con "
                      + "el nombre del juego), la biblioteca la usa sola.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Pack") {
                 LabeledContent("Dónde vive",
@@ -2737,7 +3045,7 @@ struct AreaArchivos: View {
                              + "exporta el pack cuando termine, "
                              + "para no compartirlo a medias.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     } else if packExportable == true {
                         ShareLink(item: pack) {
                             Label("Exportar pack (compartir su carpeta)",
@@ -2747,7 +3055,7 @@ struct AreaArchivos: View {
                              + "construido, que puede pesar mucho. No "
                              + "incluye tus partidas ni tus claves, que "
                              + "viven fuera del pack.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                     } else if packExportable == false {
                         // Un enlace dentro del pack podía
                         // llevar lo compartido a tus partidas
@@ -2759,16 +3067,16 @@ struct AreaArchivos: View {
                              + "Revísalo en Archivos › Peanuts › "
                              + "packs o construye de nuevo.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     } else {
                         Text("Revisando el pack…")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                 } else {
                     Text("Todavía no hay pack de este juego: se crea al "
                          + "construirlo y aparecerá en esa carpeta.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 }
                 Button("Importar pack…") {
                     aviso = "Trae la carpeta del pack a Archivos › Peanuts "
@@ -2825,6 +3133,11 @@ struct AreaArchivos: View {
                     // La de la carpeta vuelve al
                     // reescanear, sin salir de aquí.
                     tienda.escanear()
+                    focoVozArchivos = "elegir-caratula"
+                    AccessibilityNotification
+                        .Announcement(
+                            "Carátula propia quitada.")
+                        .post()
                 } else {
                     aviso = "La carátula propia no se pudo "
                         + "quitar del iPhone y sigue puesta."
@@ -2872,6 +3185,7 @@ struct AreaArchivos: View {
 
 struct AreaAyuda: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
     @State private var exportandoRegistro = false
     /// Texto del registro montado al tocar
@@ -2918,7 +3232,7 @@ struct AreaAyuda: View {
                              "No arranca"], id: \.self) { Text($0).tag($0) }
                 }
                 Text("Se guarda en tu iPhone. Nada se envía sin tu permiso.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Registros") {
                 // Bajo demanda, como en Ajustes: el registro
@@ -2942,7 +3256,7 @@ struct AreaAyuda: View {
                              + "iPhone y tu ID de jugador van ocultos; "
                              + "compártelo solo con quien quieras que "
                              + "lo vea.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                         }.temaFormulario()
                         .navigationTitle("Compartir registro")
                         .toolbar {
@@ -2982,15 +3296,34 @@ struct AreaAyuda: View {
         // Unido en el sitio por índices (r200-07.3):
         // map+joined copiaba cada ArchivoJuego (hasta
         // 4 096) y montaba una cadena por archivo.
-        // Mismo texto, mismo orden y separador.
+        // r264 (06-5): solo la extension de cada
+        // archivo, no su nombre: la hoja promete
+        // rutas e ID ocultos y el nombre que el
+        // jugador puso a su dump (con lo que lleve
+        // dentro) salia entero en la cabecera del
+        // registro compartido. La extension y la
+        // cuenta es lo que diagnostica el formato;
+        // la version ya va en su linea.
         var nombresArchivos = ""
         for indiceArchivo in juego.archivos.indices {
             if indiceArchivo > 0 {
                 nombresArchivos += ", "
             }
-            nombresArchivos += textoSeguroAcotado(
-                juego.archivos[indiceArchivo].nombre,
-                maximo: 512)
+            let extensionArchivo = (juego.archivos[
+                indiceArchivo].nombre as NSString)
+                .pathExtension.lowercased()
+            // Extension corta y alfanumerica o
+            // nada: tras el ultimo punto de un
+            // nombre libre puede ir texto del
+            // jugador, no un formato.
+            nombresArchivos += !extensionArchivo.isEmpty
+                && extensionArchivo.count <= 8
+                && extensionArchivo.unicodeScalars
+                    .allSatisfy({
+                        CharacterSet.alphanumerics
+                            .contains($0)
+                    })
+                ? "." + extensionArchivo : "archivo"
         }
         return """
         Peanuts Native iOS 0.2.3-1
@@ -3007,6 +3340,8 @@ struct AreaAyuda: View {
 }
 
 struct AreaOnline: View {
+    @EnvironmentObject var tienda: Tienda // r265-07.1
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
 
     var body: some View {
@@ -3034,17 +3369,17 @@ struct AreaOnline: View {
                              + "para crear o buscar una sala; tu "
                              + "nombre se ve en «\(palabras[2])».")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.1
                     }
                     Text("Juego local inalámbrico desde el propio juego, como el "
                          + "original, en tu misma Wi-Fi.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
                 }
             }
             Section("Peanuts Online") {
                 LabeledContent("Estado", value: "Apagado")
                 Text("Apagado también en Android: Nextendo cerró sus servidores y el proveedor viene desactivado desde 0.2.0; el código se queda. Esta tarjeta no promete juego en línea.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
     }
@@ -3052,6 +3387,7 @@ struct AreaOnline: View {
 
 struct AreaAvanzado: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.1
     let juegoID: String
 
     var body: some View {
@@ -3064,7 +3400,7 @@ struct AreaAvanzado: View {
                 Text("En el original usa menos memoria a cambio "
                      + "de cargar más a menudo; en iOS se guarda "
                      + "y aún no tiene efecto.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             // Núcleos tri-estado (Prefs.pinThreads): sin
             // elección manda la global; el interruptor
@@ -3124,7 +3460,7 @@ struct AreaAvanzado: View {
                      + "(DM_NVN_GPU_TS, por segmento o por envío; sin "
                      + "elección manda el perfil). Los DM_ del catálogo "
                      + "viajan en el env.txt del arranque.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
             Section("Entorno extra") {
                 TextField("DM_…=valor, uno por línea", text: ajustes.entornoExtra,
@@ -3144,7 +3480,7 @@ struct AreaAvanzado: View {
                      + "en el original. Una línea CLAVE=valor por línea: "
                      + "las líneas sin «=» y las claves que pone la app "
                      + "(rutas, claves, partida…) no se aplican.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.1
             }
         }
     }

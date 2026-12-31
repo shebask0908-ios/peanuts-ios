@@ -159,14 +159,25 @@ static _Atomic float rumble_min;   // r108-13/14
 static float rumble_float(const char *nombre, const char *e,
                           float defecto, float maximo) {
     if (!e || !*e) return defecto;
+    /* r301 (10-1): sin recorte de env.txt (r140): « 2»/«2\r\n»
+     * caian al defecto con [RED], cuando shake/deadzone/motion
+     * recortan los bordes y el interior sigue estricto. */
+    int en = 0;
+    while (en <= 256 && e[en]) en++;
+    if (en <= 256) {
+        while (en && (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n')) { e++; en--; }
+        while (en && (e[en - 1] == ' ' || e[en - 1] == '\t'
+                      || e[en - 1] == '\r' || e[en - 1] == '\n')) en--;
+    }
+    if (!en) return defecto;
     /* r109-16: un valor de 32+ caracteres se truncaba y la
      * basura tras el corte se aceptaba como numero limpio. */
-    if (strlen(e) >= 32) {
+    if (en >= 32) {
         fprintf(stderr, "[RED] haptics: %s demasiado largo; queda %g\n",
                 nombre, (double)defecto);
         return defecto;
     }
-    char buf[32]; snprintf(buf, sizeof buf, "%s", e);
+    char buf[32]; snprintf(buf, sizeof buf, "%.*s", (int)en, e);
     if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
     /* r122-14: strtof aceptaba hex ("0x1p4" = 16), espacio
      * inicial y underflow ("1e-999" -> 0, rumble apagado
@@ -278,10 +289,16 @@ static void report(NSError *e, NSString *target, const char *stage) {
     if (self.simple) {
         // Never cut a pulse: silence the playing ones and stop the engine once the last has ended
         NSArray *zero = @[[[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:0 relativeTime:0]];
-        [self.previous sendParameters:zero atTime:CHHapticTimeImmediate error:nil];
-        [self.pattern sendParameters:zero atTime:CHHapticTimeImmediate error:nil];
+        /* r261 (04-1): el cero con error:nil: si el envio fallaba,
+         * el pulso seguia vibrando hasta pulseEnd y el stop del
+         * engine se diferia igual, dado por parado. Si el cero no
+         * llega, no se difiere: el engine se para ya (abajo). */
+        NSError *zero_error = nil;
+        BOOL silenced = (!self.previous || [self.previous sendParameters:zero atTime:CHHapticTimeImmediate error:&zero_error]) &&
+                        (!self.pattern || [self.pattern sendParameters:zero atTime:CHHapticTimeImmediate error:&zero_error]);
+        if (!silenced) report(zero_error, self.target, "silence pulse");
         self.pattern = nil; self.previous = nil; self.level = (dm_haptic_level){0, 0};
-        NSTimeInterval left = self.engine ? self.pulseEnd - self.engine.currentTime : 0;
+        NSTimeInterval left = silenced && self.engine ? self.pulseEnd - self.engine.currentTime : 0;
         if (left > 0) {
             __weak DmRumbleChannel *weak = self; CHHapticEngine *engine = self.engine;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left + 0.05) * NSEC_PER_SEC)), queue, ^{
@@ -397,7 +414,12 @@ static void report(NSError *e, NSString *target, const char *stage) {
         [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:level.intensity relativeTime:0],
         [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:level.sharpness - 0.5f relativeTime:0]
     ];
-    [self.previous sendParameters:parameters atTime:CHHapticTimeImmediate error:nil];   // still playing until the scheduled pulse starts
+    /* r261 (04-1): el previous sigue sonando hasta que arranca el
+     * pulso programado; su error se tragaba y failures se ponia a
+     * 0 con el nivel viejo sonando. */
+    if (self.previous && ![self.previous sendParameters:parameters atTime:CHHapticTimeImmediate error:&error]) {
+        [self failed:error stage:"send parameters (previous)"]; return;
+    }
     if (![self.pattern sendParameters:parameters atTime:CHHapticTimeImmediate error:&error]) {
         [self failed:error stage:"send parameters"]; return;
     }
@@ -1131,7 +1153,7 @@ void dm_haptics_apple_shutdown(void) {
     suspend(DM_HAPTICS_INACTIVE, YES);
 #if !TARGET_OS_IPHONE
     // HID motors keep running until the next report: wait up to 1 s for queued stops to finish without hanging exit on a timed-out BLE device.
-    dispatch_group_wait(erm_hid_grp(), dispatch_walltime(NULL, NSEC_PER_SEC));
+    dispatch_group_wait(erm_hid_grp(), dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));   /* r249 (01-3): dispatch_walltime es pared: un salto hacia atrás alargaba la espera de salida y uno hacia delante la cortaba con paradas HID aún en cola */
 #endif
 }
 void dm_haptics_apple_init(void) {

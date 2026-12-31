@@ -10,6 +10,8 @@ import UniformTypeIdentifiers
 /// motor, que es el modelo del original.
 struct AmiiboColeccionView: View {
     @EnvironmentObject var tienda: Tienda
+    @Environment(\.dynamicTypeSize)
+    private var tamanoTexto // r264-07.4
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     /// Si viene de un juego, tocar un amiibo lo asigna a ese juego.
     var juegoID: String? = nil
@@ -21,6 +23,12 @@ struct AmiiboColeccionView: View {
     /// y el foco caía al principio de la lista.
     @AccessibilityFocusState
     private var focoBuscadorAmiibo: Bool
+    /// Foco VoiceOver al quitar (r268-07.1): la fila
+    /// quitada desaparece tras el diálogo y el foco
+    /// caía al principio; va a «Importar amiibo
+    /// virtual», que queda siempre.
+    @AccessibilityFocusState
+    private var focoVozAmiibo: String?
     @State private var selector: SelectorAmiibo?
     @State private var fotoPara: AmiiboVirtual?
     @State private var fotos = AmiiboBase.fotosPermitidas
@@ -99,6 +107,11 @@ struct AmiiboColeccionView: View {
                 maximo: 64),
             origen: "Por nombre"))
         nombreNuevo = ""; serieNueva = ""
+        AccessibilityNotification // r264-07.5
+            .Announcement(
+                "Amiibo \(textoAcotado(nombre, maximo: 64)) "
+                + "añadido a tu colección.")
+            .post()
     }
 
     var body: some View {
@@ -182,7 +195,7 @@ struct AmiiboColeccionView: View {
                         : " Con amiibo apagado en todas partes no se "
                           + "baja ninguna foto aunque el interruptor "
                           + "esté encendido, como en el original."))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(temaActual.texto2) // r264-07.1
                 Picker("Cuando un juego busca un amiibo",
                        selection: $tienda.superficie.amiiboCuando) {
                     Text("Sugerir uno de los míos").tag(0)
@@ -195,12 +208,12 @@ struct AmiiboColeccionView: View {
                      + "esta elección se guarda pero aún no tiene "
                      + "efecto: la tarjeta en el juego todavía no la "
                      + "lee (sin efecto en iOS).")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(temaActual.texto2) // r264-07.1
             }
             Section("Tu colección") {
                 if tienda.superficie.amiibos.isEmpty {
                     Text("Ningún amiibo todavía. Elige uno de la lista o importa el tuyo.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(temaActual.texto2) // r264-07.1
                 } else {
                     // Foto y soporte solo salían en el
                     // menú contextual, sin pista en
@@ -211,7 +224,7 @@ struct AmiiboColeccionView: View {
                          + "elegir su foto o colocarlo en "
                          + "el soporte.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(temaActual.texto2) // r264-07.1
                 }
                 // Identidad por posición: con id repetido
                 // SwiftUI reutilizaba la fila de otro amiibo.
@@ -241,7 +254,19 @@ struct AmiiboColeccionView: View {
             Section(usaEsteJuego
                     ? "Para este juego (sin conexión)"
                     : "Todos los amiibo (sin conexión)") {
-                HStack(spacing: 8) {
+                // En columna en tamaños
+                // accesibles (r264-07.4), como
+                // el buscador de Biblioteca de
+                // r254-07.2: campo y limpiar
+                // aplastaban el campo.
+                let disposicionBuscador =
+                    tamanoTexto.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(
+                        alignment: .leading,
+                        spacing: 8))
+                    : AnyLayout(HStackLayout(
+                        spacing: 8))
+                disposicionBuscador {
                 TextField("Buscar por nombre o serie", text: $busqueda)
                     .accessibilityFocused(
                         $focoBuscadorAmiibo)
@@ -269,7 +294,7 @@ struct AmiiboColeccionView: View {
                         focoBuscadorAmiibo = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(temaActual.texto2) // r264-07.1
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -277,8 +302,18 @@ struct AmiiboColeccionView: View {
                 }
                 }
                 if lista.isEmpty {
-                    Text("Ningún amiibo coincide con «\(consultaAcotada(busqueda))».")
-                        .foregroundStyle(.secondary)
+                    // r249 (06-2): sin búsqueda y con la
+                    // lista del juego vacía salía «coincide
+                    // con «»»; el vacío era de la lista, no
+                    // de la consulta.
+                    Text(ModKits.recortarJava(busqueda).isEmpty
+                         ? (usaEsteJuego
+                            ? "Ningún amiibo de la lista hace algo "
+                                + "en este juego."
+                            : "La lista de amiibo está vacía.")
+                         : "Ningún amiibo coincide con "
+                            + "«\(consultaAcotada(busqueda))».")
+                        .foregroundStyle(temaActual.texto2) // r264-07.1
                 }
                 ForEach(lista) { entrada in
                     filaLista(entrada,
@@ -287,23 +322,26 @@ struct AmiiboColeccionView: View {
                               temaActual: temaActual)
                 }
                 if totalLista > 120 {
-                    Text("Y \(totalLista - 120) más: busca para acotar. "
-                         + "La tabla completa (\(AmiiboBase.total) amiibo) va "
+                    Text("Y \(numeroEspanol(totalLista - 120)) más: busca para acotar. " // r267-07.2
+                         + "La tabla completa (\(numeroEspanol(AmiiboBase.total)) amiibo) va "
                          + "en la app, sin conexión.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(temaActual.texto2) // r264-07.1
                 }
                 Text("De AmiiboAPI (MIT), la misma tabla del original. "
                      + "Tocar uno lo hace tuyo con su propio UID y lo "
                      + "asigna a este juego si venías de uno.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(temaActual.texto2) // r264-07.1
             }
             Section("Importar") {
                 Button("Importar amiibo virtual (.bin)") { selector = .archivo }
+                    .accessibilityFocused(
+                        $focoVozAmiibo,
+                        equals: "importar-amiibo") // r268-07.1
                 Text("De tu archivo se lee su ID y su UID; si es un volcado "
                      + "descifrado, también los datos de juego que trae. "
                      + "Lo cifrado no se lee y ninguna clave se pide. Tu "
                      + "archivo no se toca.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(temaActual.texto2) // r264-07.1
             }
             Section("Añadir por nombre") {
                 TextField("Nombre (p. ej. Link)", text: $nombreNuevo)
@@ -332,7 +370,7 @@ struct AmiiboColeccionView: View {
                 Text("Sin ID de la lista ni de un archivo, un amiibo por "
                      + "nombre no se puede colocar en el soporte: el juego "
                      + "lee su ID.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(temaActual.texto2) // r264-07.1
             }
         }.temaFormulario()
         // Desplazar pliega el teclado (r91): este Form
@@ -467,7 +505,7 @@ struct AmiiboColeccionView: View {
                         + "leer: "
                         + rechazados.prefix(20).joined(separator: ", ")
                         + (rechazados.count > 20
-                           ? ", y \(rechazados.count - 20) más" : "")
+                           ? ", y \(numeroEspanol(rechazados.count - 20)) más" : "")
                         + ". Un .bin de amiibo tiene 532, 540 o "
                         + "572 bytes.")
                 }
@@ -480,7 +518,7 @@ struct AmiiboColeccionView: View {
                                         "archivos")
                         + " de la selección no se "
                         + (omitidas == 1 ? "ha" : "han")
-                        + " procesado (máximo 1000 por vez); "
+                        + " procesado (máximo 1.000 por vez); "
                         + "vuelve a elegirlos."
                 }
             }
@@ -553,7 +591,26 @@ struct AmiiboColeccionView: View {
                     }
                 }
                 if !elegidos.isEmpty {
+                    // Foco y anuncio (r268-07.1), como
+                    // usuario/Mii: la fila quitada ya
+                    // no está para devolver el foco.
+                    // De las filas elegidas de ahora,
+                    // no de confirmarBorrar, ya vaciado
+                    // arriba.
+                    let nombresQuitados = elegidos.map {
+                        tienda.superficie.amiibos[$0].nombre
+                    }
                     borrar(IndexSet(elegidos))
+                    focoVozAmiibo = "importar-amiibo"
+                    AccessibilityNotification
+                        .Announcement(
+                            nombresQuitados.count == 1
+                            ? "Amiibo \(nombresQuitados[0]) "
+                                + "quitado de tu colección."
+                            : "\(numeroEspanol(nombresQuitados.count)) "
+                                + "amiibo quitados de tu "
+                                + "colección.")
+                        .post()
                 }
             }
         } message: {
@@ -586,6 +643,9 @@ struct AmiiboColeccionView: View {
             return false
         }
         tienda.superficie.amiibos[indice].tieneFoto = true
+        // r263 (06-3): idem la foto de usuario:
+        // disco ya escrito, registro volcado ya.
+        tienda.guardarEstadoAhora()
         return true
     }
 
@@ -686,9 +746,9 @@ struct AmiiboColeccionView: View {
                            encendido: encendido && fotos,
                            acento: temaActual.acento)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(entrada.titulo).foregroundStyle(.primary)
+                    Text(entrada.titulo).foregroundStyle(temaActual.texto) // r264-07.1
                     Text(detalleLista(entrada)).font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(temaActual.texto2) // r264-07.1
                 }
                 Spacer()
                 if tuyo {
@@ -751,6 +811,7 @@ struct AmiiboColeccionView: View {
                         + amiibo.id) {
                     Image(uiImage: imagen).resizable().scaledToFill()
                         .frame(width: 36, height: 36).clipShape(Circle())
+                        .accessibilityHidden(true) // r264-07.2: foto junto al nombre
                 } else if let id = amiibo.amiiboID {
                     FotoAmiibo(amiiboID: id,
                                encendido: encendido && fotos,
@@ -758,12 +819,13 @@ struct AmiiboColeccionView: View {
                 } else {
                     Image(systemName: "figure.stand")
                         .foregroundStyle(temaActual.acento)
+                        .accessibilityHidden(true) // r264-07.2
                 }
                 VStack(alignment: .leading) {
-                    Text(amiibo.nombre).foregroundStyle(.primary)
+                    Text(amiibo.nombre).foregroundStyle(temaActual.texto) // r264-07.1
                     Text(detalle(amiibo, asignaciones: asignaciones))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(temaActual.texto2) // r264-07.1
                 }
                 Spacer()
                 if asignadoAqui {
@@ -803,6 +865,23 @@ struct AmiiboColeccionView: View {
             }
             if juegoID != nil, amiibo.amiiboID != nil {
                 Button("Colocar en el soporte") { colocar(amiibo) }
+            }
+        }
+        // Las del menú, también en el rotor
+        // (r262-07.1), como quitar el huérfano
+        // en r258-07.1: foto y soporte solo
+        // vivían en el menú contextual y
+        // VoiceOver no las tenía como acciones.
+        .accessibilityActions {
+            Button("Elegir foto de \(amiibo.nombre)") {
+                fotoPara = amiibo
+                selector = .foto
+            }
+            if juegoID != nil, amiibo.amiiboID != nil {
+                Button("Colocar \(amiibo.nombre) "
+                       + "en el soporte") {
+                    colocar(amiibo)
+                }
             }
         }
     }
@@ -884,6 +963,13 @@ struct AmiiboColeccionView: View {
         // en silencio contra la carpeta borrada (el juego
         // creía guardar en el amiibo y no se guardaba nada).
         // Si el motor no lo quita, no se borra nada.
+        // r258 (06-1): si luego el borrado no entra
+        // (foto o carpeta que no se dejan borrar), la
+        // fila se queda pero el soporte ya se quitó y
+        // no se repone: el aviso de abajo lo declara,
+        // en vez de dejar al juego sin el amiibo que
+        // tenía puesto sin decirlo.
+        var quitadoDelSoporte = false
         if let estado = AmiiboBase.estado() {
             let clavesBorradas = Set(indices.compactMap { indice in
                 let amiibo = tienda.superficie.amiibos[indice]
@@ -898,12 +984,14 @@ struct AmiiboColeccionView: View {
                clavesBorradas.contains(
                    estado.enSoporte.lowercased())
                 || clavesBorradas.contains(
-                    estado.listo.lowercased()),
-               !AmiiboBase.quitar() {
-                aviso = "No se ha quitado: está en el soporte "
-                    + "y el motor no aceptó quitarlo. Quítalo "
-                    + "del soporte y vuelve a intentarlo."
-                return
+                    estado.listo.lowercased()) {
+                guard AmiiboBase.quitar() else {
+                    aviso = "No se ha quitado: está en el soporte "
+                        + "y el motor no aceptó quitarlo. Quítalo "
+                        + "del soporte y vuelve a intentarlo."
+                    return
+                }
+                quitadoDelSoporte = true
             }
         }
         // Borrar veraz: foto, soporte y carpeta se miran.
@@ -1028,6 +1116,11 @@ struct AmiiboColeccionView: View {
                 tienda.superficie.amiibos[indice]
                     .tieneFoto = false
             }
+            // r255 (06-2): la foto ya se fue de disco;
+            // sin volcar, morir en la pausa de 400 ms
+            // resucitaba tieneFoto sin foto, como el
+            // borrado entero de abajo.
+            tienda.guardarEstadoAhora()
             let yaRetiradas = sinDuplicados(retiradas)
                 .filter { !quedan.contains($0) }
             aviso = "No se quitó de la colección: no se pudo "
@@ -1037,6 +1130,12 @@ struct AmiiboColeccionView: View {
                    : " Ya se borró "
                        + yaRetiradas.joined(separator: " y ")
                        + ".")
+                // r258 (06-1): el desmontaje del soporte
+                // no se deshace; se declara.
+                + (quitadoDelSoporte
+                   ? " Se quitó del soporte: vuelve a "
+                       + "colocarlo si lo quieres puesto."
+                   : "")
                 + " Sigue en tu colección; revisa el espacio "
                 + "libre y vuelve a intentarlo."
             return
@@ -1082,6 +1181,15 @@ struct AmiiboColeccionView: View {
                 tienda.superficie.amiiboPorJuego
                     .filter { !idsQueSeVanSet.contains($0.value) }
         }
+        // r255 (06-2): foto y carpeta de áreas ya se
+        // borraron de disco y la fila solo quedaba en
+        // la pausa de guardado de 400 ms: morir ahí
+        // resucitaba el amiibo sin su foto ni sus
+        // áreas, pérdida silenciosa (gemelo de r252
+        // 06-4). El orden disco-primero se queda: si
+        // algo no se deja borrar, la fila sigue para
+        // reintentarlo (r220).
+        tienda.guardarEstadoAhora()
     }
 }
 
@@ -1111,6 +1219,9 @@ struct FotoAmiibo: View {
             }
         }
         .frame(width: 36, height: 36)
+        // Decorativa (r264-07.2): foto o icono
+        // junto al nombre del amiibo.
+        .accessibilityHidden(true)
         .task(id: amiiboID + (encendido ? "-on" : "-off")) {
             // Al encender amiibo/fotos la tarea se relanza (con
             // id solo amiiboID no lo hacía y la foto nunca

@@ -847,11 +847,21 @@ enum CompanionRuntime {
         let minimo = max(
             numeroJSON(paqueteObj, "min_runtime"),
             numeroJSON(manifiestoObj, "min_runtime"))
+        // r262 (05-1): name ausente/vacío/solo
+        // invisibles salía en blanco en el aviso y
+        // la confirmación (paqueteArchivo ?? nombre),
+        // gemelo del instalado de r256 (05-1). Sin
+        // nombre visible manda el del archivo o el
+        // DualScreen-<title ID> de nombrePaquete.
+        let nombreInfo = ModsYTrucosAplicados
+            .nombreVisibleSeguro(textoAcotado(
+                paqueteObj["name"] as? String ?? "",
+                maximo: 128))
         return (Info(titleID: titleID, version: version,
-                    nombre: ModsYTrucosAplicados
-                        .nombreVisibleSeguro(textoAcotado(
-                            paqueteObj["name"] as? String ?? "",
-                            maximo: 128)),
+                    nombre: enBlancoVisible(nombreInfo)
+                        ? (paqueteArchivo
+                           ?? "DualScreen-\(titleID)")
+                        : nombreInfo,
                     paqueteArchivo: paqueteArchivo,
                     runtimeMinimo: minimo,
                     traeModuloAndroid: traeModulo), entradas)
@@ -1162,6 +1172,21 @@ enum CompanionRuntime {
             return valor.isEmpty ? nil : valor
         }
         return nil
+    }
+
+    /// Sin nada visible: blancos y los que se
+    /// pintan en blanco sin serlo (U+2800/
+    /// U+FFFC, KitsPnk r120; r265 (05-3): el
+    /// juicio de r256/r262 solo recortaba
+    /// blancos y un nombre/version de solo
+    /// eso salia en blanco igual).
+    private static func enBlancoVisible(
+        _ texto: String) -> Bool {
+        texto.unicodeScalars.allSatisfy({
+            CharacterSet.whitespaces.contains($0)
+                || $0.value == 0x2800
+                || $0.value == 0xFFFC
+        })
     }
 
     /// Los primeros bytes de un JSON instalado, sin cargar
@@ -2207,7 +2232,22 @@ enum CompanionRuntime {
                 carpeta.appendingPathComponent(nombre),
                 maximo: 256 << 10),
                let version = campo(texto, "version") {
-                return textoSeguroAcotado(version, maximo: 64)
+                // r256 (05-1): campo() ya da nil en
+                // «»/blancos Java, pero una versión de
+                // solo invisibles (ZWSP/BOM de un
+                // installed.json viejo o puesto a mano)
+                // salía « » de textoSeguroAcotado: no
+                // era nil, el freno de bajada la
+                // comparaba como 0 y la fila enseñaba
+                // un blanco. Sin nada visible no hay
+                // versión legible: se prueba el otro
+                // archivo y, si no, nil como ausente.
+                let segura = textoSeguroAcotado(
+                    version, maximo: 64)
+                    .trimmingCharacters(in: .whitespaces)
+                if !enBlancoVisible(segura) {
+                    return segura
+                }
             }
         }
         return nil
@@ -2477,7 +2517,7 @@ enum CompanionRuntime {
                + Int64(entradas.count) * 4096 + (16 << 20) {
             throw Rechazo.danado(
                 "no hay espacio libre para extraerlo "
-                + "(necesita unos \(bytesExtraidos / (1 << 20)) "
+                + "(necesita unos \(numeroEspanol(bytesExtraidos / (1 << 20))) "
                 + "MiB además del companion actual); libera "
                 + "espacio y vuelve a intentarlo")
         }
@@ -2922,6 +2962,47 @@ enum CompanionRuntime {
             titleID: titleID, reparar: false)
     }
 
+    /// ¿Queda companion de este juego en disco, activo
+    /// o archivado? nil = no se puede saber (sin raíz o
+    /// raíz enlace: instaladoEnDisco da nil igual que
+    /// sin companion, r244). r260 (05-4): quitar el
+    /// juego solo declaraba el activo (r258 05-1); con
+    /// solo archivadas en .peanuts-versions, o la raíz
+    /// enlace, quedaba en el iPhone sin decirlo.
+    static func quedaEnDisco(titleID: String) -> Bool? {
+        guard let raiz = raizInstalacion, !raizEsEnlace
+        else { return nil }
+        if instaladoEnDisco(titleID: titleID) != nil {
+            return true
+        }
+        let versiones = raiz.appendingPathComponent(
+            ".peanuts-versions", isDirectory: true)
+        guard !PartidasJuegoView.esEnlace(versiones)
+        else { return nil }
+        // <paquete>/<versión>/dualscreen/manifest.json,
+        // acotado como el escaneo de la raíz.
+        var miradas = 0
+        for paquete in hijosRaiz(versiones)
+        where !PartidasJuegoView.esEnlace(paquete) {
+            for version in hijosRaiz(paquete)
+            where !PartidasJuegoView.esEnlace(version) {
+                miradas += 1
+                if miradas > 4096 { return nil }
+                if dualscreenReal(version),
+                   textoPrefijo(
+                       version.appendingPathComponent(
+                           "dualscreen/manifest.json"),
+                       maximo: 4095).map({
+                           tituloManifiestoEs(
+                               $0, titleID: titleID)
+                       }) == true {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Con `reparar`, el llamante ya tiene el cerrojo de
     /// operación (instalar/descargar o el envoltorio de
     /// arriba): nadie más mueve carpetas a la vez.
@@ -3097,12 +3178,25 @@ enum CompanionRuntime {
             var nombre = ModsYTrucosAplicados
                 .nombreVisibleSeguro(textoAcotado(
                     nombreHijo, maximo: 128))
+            // r262 (05-1): carpeta de solo invisibles
+            // (puesta en Archivos) y package.json sin
+            // nombre visible: la fila salía en blanco,
+            // como el name de arriba. Mismo defecto.
+            if enBlancoVisible(nombre) {
+                nombre = "DualScreen-\(titleID)"
+            }
             if let paquete = textoPrefijo(
                 hijo.appendingPathComponent("package.json")),
                let delPaquete = campo(paquete, "name") {
-                nombre = ModsYTrucosAplicados
+                // r256 (05-1): idem el nombre: uno de
+                // solo invisibles pisaba el de la
+                // carpeta con un blanco.
+                let seguro = ModsYTrucosAplicados
                     .nombreVisibleSeguro(textoAcotado(
                         delPaquete, maximo: 128))
+                if !enBlancoVisible(seguro) {
+                    nombre = seguro
+                }
             }
             return InstaladoEnDisco(
                 nombre: nombre,
@@ -3140,6 +3234,67 @@ enum CompanionRuntime {
         var quitadas = 0
         var enlaces = 0
         var fallo = false
+        // r263 (05-2): marcador de borrado en curso,
+        // junto a la carpeta y no dentro: morir a
+        // mitad de retirar el activo/.new podía
+        // llevarse antes su manifiesto (o el
+        // marcador de extracción) y la carpeta
+        // parcial ya no se reconocía como de este
+        // juego al reintentar quitar: quedaba para
+        // siempre, «sin companion» y con su sitio
+        // ocupado al reinstalar. El nombre lleva
+        // una huella corta del de la carpeta (un
+        // paquete de 251 bytes no admite prefijo) y
+        // el contenido nombra juego y carpeta; un
+        // manifiesto legible de otro juego manda
+        // sobre el marcador y no se toca nada.
+        func marcadorQuitar(_ nombre: String) -> URL {
+            raiz.appendingPathComponent(
+                ".quitando-"
+                    + ModKits.sha256Hex(
+                        Data(nombre.utf8)).prefix(16))
+        }
+        func marcadorQuitarVale(_ nombre: String) -> Bool {
+            let marcador = marcadorQuitar(nombre)
+            return !PartidasJuegoView.esEnlace(marcador)
+                && textoPrefijo(marcador, maximo: 1024)
+                    == titleID.lowercased()
+                        + "\n" + nombre + "\n"
+        }
+        // Marcador sin su carpeta: el borrado
+        // entró y el corte fue antes de retirarlo.
+        // r268 (05-3): la carpeta se mira en disco,
+        // no en la lista de hijos: hijosRaiz corta
+        // en 4.096 y una carpeta tras el corte
+        // contaba ausente, asi que su marcador se
+        // borraba y el borrado cortado de esa
+        // carpeta ya no se reconocia al reintentar.
+        for hijo in hijos
+        where hijo.lastPathComponent
+            .hasPrefix(".quitando-") {
+            guard let texto = textoPrefijo(
+                    hijo, maximo: 1024),
+                  texto.hasPrefix(
+                      titleID.lowercased() + "\n")
+            else { continue }
+            guard texto.hasSuffix("\n") else { continue }
+            let nombre = String(
+                texto.dropFirst(
+                    titleID.count + 1).dropLast())
+            let carpetaSigue =
+                PartidasJuegoView.componenteSeguro(nombre)
+                && (FileManager.default.fileExists(
+                        atPath: raiz
+                            .appendingPathComponent(nombre)
+                            .path)
+                    || PartidasJuegoView.esEnlace(
+                        raiz.appendingPathComponent(
+                            nombre)))
+            if !nombre.isEmpty, !nombre.contains("\n"),
+               !carpetaSigue {
+                _ = borrarSoloArchivo(hijo)
+            }
+        }
         // También .new/.old de este juego: un .old que queda
         // resucita en la reparación de la próxima instalación
         // (Installer.remove los borra). Las archivadas en
@@ -3202,16 +3357,24 @@ enum CompanionRuntime {
             // fuera no nombra esta carpeta.
             // r246 (05-1): o la extracción cortada
             // con su marcador, aún sin manifiesto.
-            let manifiestoEs = dualscreenReal(hijo)
-                && textoPrefijo(manifiesto, maximo: 4095)
-                    .map {
-                        tituloManifiestoEs(
-                            $0, titleID: titleID)
-                    } == true
+            let textoManifiesto = dualscreenReal(hijo)
+                ? textoPrefijo(manifiesto, maximo: 4095)
+                : nil
+            let manifiestoEs = textoManifiesto.map {
+                    tituloManifiestoEs(
+                        $0, titleID: titleID)
+                } == true
+            // r263 (05-2): con manifiesto legible
+            // que no nombra este juego el marcador
+            // no manda; sin manifiesto (se lo llevó
+            // el borrado cortado) sí nombra la
+            // carpeta parcial que hay que terminar.
             guard manifiestoEs
                     || (nombreHijo.hasSuffix(".new")
                         && extraccionCortadaDe(
                             hijo, titleID: titleID))
+                    || (textoManifiesto == nil
+                        && marcadorQuitarVale(nombreHijo))
             else { continue }
             let esEnlace = PartidasJuegoView.esEnlace(hijo)
             if esOld(),
@@ -3232,6 +3395,20 @@ enum CompanionRuntime {
                 }
                 continue
             }
+            // r263 (05-2): el marcador entra antes
+            // de retirar una carpeta de verdad (un
+            // enlace se retira de una pieza); sin
+            // marcador no se borra a ciegas.
+            if !esEnlace,
+               (try? Data(
+                    (titleID.lowercased() + "\n"
+                        + nombreHijo + "\n").utf8)
+                    .write(
+                        to: marcadorQuitar(nombreHijo),
+                        options: .atomic)) == nil {
+                fallo = true
+                continue
+            }
             try? FileManager.default.removeItem(at: hijo)
             if FileManager.default.fileExists(atPath: hijo.path)
                 || PartidasJuegoView.esEnlace(hijo) {
@@ -3239,6 +3416,11 @@ enum CompanionRuntime {
             } else if esEnlace {
                 enlaces += 1
             } else {
+                // Si no se deja retirar, el barrido
+                // de arriba lo limpia al reintentar:
+                // su carpeta ya no está.
+                _ = borrarSoloArchivo(
+                    marcadorQuitar(nombreHijo))
                 quitadas += 1
             }
         }
@@ -3269,6 +3451,14 @@ enum CompanionRuntime {
         // las conservadas solo se materializan desde
         // la primera retirada, mismo manual y orden.
         var conservadas: [Substring]?
+        // r267 (05-1): la linea propia exacta ya en su
+        // sitio se repone en el, no al final: retirar y
+        // reanadir la movia tras las de mods/trucos en
+        // cada sincronizacion y las tres se perseguian
+        // reescribiendo el entorno (y volcando el
+        // estado) en cada arranque, sin cambio real.
+        var offTotal = 0
+        var indiceOffExacta: Int?
         for (indiceLinea, linea) in lineas.enumerated() {
             // trim() de Java, como lineasManuales (r69):
             // un PN_COMPANION con NBSP delante no manda
@@ -3299,6 +3489,10 @@ enum CompanionRuntime {
                 continue
             }
             if valor == "off" {
+                offTotal += 1
+                if linea == "PN_COMPANION=off" {
+                    indiceOffExacta = indiceLinea
+                }
                 if conservadas == nil {
                     conservadas = Array(
                         lineas[..<indiceLinea])
@@ -3345,8 +3539,17 @@ enum CompanionRuntime {
             estado = "Companion permitido al arrancar: el panel lo "
                 + "muestra si hay paquete instalado para este juego."
         } else {
-            lineas.append("PN_COMPANION=off")
-            cambio = true
+            if offTotal == 1, let indiceOffExacta {
+                // Unica y exacta: vuelve a su indice
+                // (todo lo anterior se conservo) y el
+                // entorno queda como estaba.
+                lineas.insert("PN_COMPANION=off",
+                              at: indiceOffExacta)
+                cambio = lineas.count != lineasAntes
+            } else {
+                lineas.append("PN_COMPANION=off")
+                cambio = true
+            }
             estado = "PN_COMPANION=off emitido: al arrancar no se "
                 + "busca ni se carga ningún companion, aunque haya "
                 + "uno instalado."
@@ -3430,6 +3633,38 @@ enum CompanionRuntime {
               url.host == "github.com" else {
             throw Rechazo.danado("dirección no válida")
         }
+        // r260 (05-3): la bajada de versión y el
+        // instalado sin versión legible se rechazaban
+        // en instalarInterno, tras bajar el zip entero
+        // (hasta 256 MiB) y su .sha256: repetir la
+        // entrada vieja lo bajaba todo para morir con
+        // el mismo motivo, gemelo de r257 (05-1) con
+        // el kit ya aquí. Con la versión de la entrada
+        // conocida se juzga antes de bajar; sin ella
+        // (sale del package.json) solo el instalado
+        // ilegible, que instalar rechaza igual sea
+        // cual sea la nueva. instalarInterno re-juzga
+        // tras bajar, por si el disco cambió fuera.
+        if let instaladaPrevia = instaladoEnDiscoInterno(
+               titleID: entrada.titleID, reparar: true) {
+            guard let versionPrevia = instaladaPrevia.version
+            else {
+                throw Rechazo.danado(
+                    "ya hay un companion instalado para "
+                    + "este juego pero no se lee su "
+                    + "versión: no se instala encima sin "
+                    + "poder comprobar que no es una "
+                    + "bajada de versión")
+            }
+            if !entrada.version.isEmpty,
+               ModKits.compararVersiones(
+                   entrada.version, versionPrevia) < 0 {
+                throw Rechazo.danado(
+                    "es la versión \(entrada.version) y ya tienes la "
+                    + "\(versionPrevia) instalada: no se baja de "
+                    + "versión sin decirlo")
+            }
+        }
         // Sin huella publicada no se instala, como
         // Installer.verify, y se sabe antes de bajar el
         // zip: primero el digest, si no el activo
@@ -3480,36 +3715,6 @@ enum CompanionRuntime {
                 "el catálogo no publica su huella SHA-256: "
                 + "no se instala sin verificar")
         }
-        var peticion = URLRequest(url: url)
-        peticion.timeoutInterval = 60
-        // Corte a los 256 MiB durante la transferencia y
-        // redirecciones solo a GitHub: antes se bajaba a
-        // disco sin tope y el tamaño se miraba después.
-        // El tamaño publicado manda como tope si es válido:
-        // bajar 256 MiB para un paquete de KiB era red y
-        // memoria regaladas a un catálogo que miente.
-        // r199 (05-9): tamano publicado tres veces
-        // (tope, maximo y juicio tras bajar).
-        // r205 (05-1): r203 ya lo ligaba arriba en el
-        // mismo ambito; la segunda declaracion no
-        // compilaba (invalid redeclaration).
-        let maximoDescarga = (1...(256 << 20))
-            .contains(tamanoEntrada)
-            ? tamanoEntrada : 256 << 20
-        let (datos, respuesta) = try await ModKits.descargarAcotado(
-            peticion, maximo: maximoDescarga,
-            anfitriones: ["github.com",
-                          "objects.githubusercontent.com",
-                          "release-assets.githubusercontent.com"])
-        guard (respuesta as? HTTPURLResponse)?.statusCode == 200,
-              tamanoEntrada <= 0 || datos.count == tamanoEntrada
-        else {
-            throw Rechazo.danado("la descarga no llegó entera")
-        }
-        guard ModKits.sha256Hex(datos) == sha else { // r163 (05-8): sha ya baja (entrada y shaEnTexto)
-            throw Rechazo.danado(
-                "no coincide con la huella publicada; se ha descartado")
-        }
         // r200 (05-10): titleID/version/paquete se
         // releian en el nombre, la instalacion y la
         // carpeta de cache de la descarga.
@@ -3519,6 +3724,78 @@ enum CompanionRuntime {
             ? "\(tituloEntrada).dsmod.zip"
             : "\(tituloEntrada)-\(entrada.paquete)"
                 + "-\(versionEntrada).dsmod.zip"
+        // r267 (05-2): el zip de la cache se escribia
+        // tras instalar y nadie lo volvia a leer:
+        // repetir la misma entrada bajaba hasta
+        // 256 MiB otra vez aunque el zip guardado ya
+        // casara tamano y huella publicados, como el
+        // acierto de cache del kit del feed y el kit
+        // de mods ya aqui (r257). Sin enlace en la
+        // ruta y con la huella casada es el mismo
+        // paquete; instalarInterno lo re-juzga entero
+        // igual que el bajado.
+        let datosEnCache: Data? = {
+            guard let base = FileManager.default.urls(
+                    for: .cachesDirectory,
+                    in: .userDomainMask).first
+            else { return nil }
+            let carpeta = base.appendingPathComponent(
+                "companion/\(tituloEntrada)",
+                isDirectory: true)
+            let archivo = carpeta
+                .appendingPathComponent(nombre)
+            guard !PartidasJuegoView.esEnlace(carpeta),
+                  !PartidasJuegoView.esEnlace(
+                      carpeta.deletingLastPathComponent()),
+                  !PartidasJuegoView.esEnlace(archivo),
+                  let guardados = archivo
+                      .datosSiNoPasaDe(256 << 20),
+                  tamanoEntrada <= 0
+                      || guardados.count == tamanoEntrada,
+                  ModKits.sha256Hex(guardados) == sha
+            else { return nil }
+            return guardados
+        }()
+        let datos: Data
+        if let datosEnCache {
+            datos = datosEnCache
+        } else {
+            var peticion = URLRequest(url: url)
+            peticion.timeoutInterval = 60
+            // Corte a los 256 MiB durante la transferencia y
+            // redirecciones solo a GitHub: antes se bajaba a
+            // disco sin tope y el tamaño se miraba después.
+            // El tamaño publicado manda como tope si es válido:
+            // bajar 256 MiB para un paquete de KiB era red y
+            // memoria regaladas a un catálogo que miente.
+            // r199 (05-9): tamano publicado tres veces
+            // (tope, maximo y juicio tras bajar).
+            // r205 (05-1): r203 ya lo ligaba arriba en el
+            // mismo ambito; la segunda declaracion no
+            // compilaba (invalid redeclaration).
+            let maximoDescarga = (1...(256 << 20))
+                .contains(tamanoEntrada)
+                ? tamanoEntrada : 256 << 20
+            let (bajados, respuesta) =
+                try await ModKits.descargarAcotado(
+                    peticion, maximo: maximoDescarga,
+                    anfitriones: ["github.com",
+                                  "objects.githubusercontent.com",
+                                  "release-assets.githubusercontent.com"])
+            guard (respuesta as? HTTPURLResponse)?
+                      .statusCode == 200,
+                  tamanoEntrada <= 0
+                      || bajados.count == tamanoEntrada
+            else {
+                throw Rechazo.danado(
+                    "la descarga no llegó entera")
+            }
+            guard ModKits.sha256Hex(bajados) == sha else { // r163 (05-8): sha ya baja (entrada y shaEnTexto)
+                throw Rechazo.danado(
+                    "no coincide con la huella publicada; se ha descartado")
+            }
+            datos = bajados
+        }
         // Sin pre-leer: instalarInterno lee, decide e
         // instala con las mismas entradas infladas.
         let instalada = try instalarInterno(
@@ -3530,7 +3807,10 @@ enum CompanionRuntime {
         // ocupaba hasta 256 MiB que la extracción también
         // necesitaba, y un fallo de caché se contaba como
         // instalación fallida sin haberla intentado.
-        if let base = FileManager.default.urls(
+        // r267 (05-2): de cache no se reescribe ni se
+        // poda: ya estaba en su sitio verificado.
+        if datosEnCache == nil,
+           let base = FileManager.default.urls(
             for: .cachesDirectory, in: .userDomainMask).first {
             let carpeta = base.appendingPathComponent(
                 "companion/\(tituloEntrada)", isDirectory: true)

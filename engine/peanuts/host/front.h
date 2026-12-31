@@ -1,8 +1,11 @@
 // Host front end (Android: plat/front_android.c).
 #pragma once
+#include <stdint.h>   /* r271 (01-1): arriba, fuera del extern "C" de abajo */
+#ifdef __cplusplus
+extern "C" {   /* r271 (01-1): gemelo de apple/front/front.h (r264 01-1); definiciones C, un includer Cxx manglaba cada simbolo */
+#endif
 // Run the guest: with a window the guest runs on its own thread and the main thread belongs to the system UI; without a window it runs directly on the current thread.
 void front_run(void (*guest)(void));
-#include <stdint.h>
 // Text input box (for the software keyboard swkbd): the main thread shows a native input box and the calling thread blocks until the user confirms / cancels.
 // All text is UTF-8; max_chars is the maximum character count (0 = unlimited, only a hint for the front end; truncation is done uniformly by the caller hle_swkbd.c in UTF-16 units).
 // Confirm returns 1 and writes the result into out (including the terminating 0); cancel returns 0;
@@ -33,3 +36,6 @@ void dm_touch_script(const dm_touch *t, int n);   // scripted touches (DM_KEYS, 
 // Timing: when a save write fails (disk full etc.) within one of the game's save transactions (between two Commits), so that this Commit is refused and the previously committed save is unchanged, it is called once per refused transaction;
 // the next transaction that succeeds commits as usual, and the front end need not do any recovery. err = the first failing errno (ENOSPC = 28 means out of space). Called on the game thread; the front end switches to the main thread itself and must not block
 void front_save_failed(int err);
+#ifdef __cplusplus
+}   /* r271 (01-1) */
+#endif

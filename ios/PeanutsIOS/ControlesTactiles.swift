@@ -49,7 +49,7 @@ struct EditorTactilView: View {
     /// original): foto de la disposición por cambio,
     /// arrastre/deslizador continuo = una foto (r63).
     @State private var pilaDeshacer: [DisposicionTactil] = []
-    @State private var ultimaFotoDeshacer: Date?
+    @State private var ultimaFotoDeshacer: Double? // r267 (01-2)
     @State private var deshaciendo = false
     /// Juego de la última foto: el cambio de juego
     /// también cambia la disposición y su onChange
@@ -130,12 +130,12 @@ struct EditorTactilView: View {
                     Text(usaGlobal
                          ? "Este juego hereda el mando global, como en el original. Si editas algo aquí, se crea su copia propia y deja de heredar."
                          : "Este juego tiene su propia disposición.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 }
                 lienzo
                 HStack {
                     Text(disposicion.wrappedValue.textoMostrados)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                     Spacer()
                     // Objetivo 44 pt (r91): este HStack
                     // vive en el ScrollView del editor,
@@ -150,6 +150,16 @@ struct EditorTactilView: View {
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                         .disabled(pilaDeshacer.isEmpty)
+                        // Apagado con su
+                        // motivo (r265-07.5):
+                        // sin nada que
+                        // deshacer solo se
+                        // oía en gris.
+                        .accessibilityLabel(
+                            pilaDeshacer.isEmpty
+                            ? "Deshacer: no hay "
+                                + "nada que deshacer"
+                            : "Deshacer")
                         .accessibilityFocused(
                             $focoDeshacer)
                     Button("Ajustar a pantalla") { ajustarAPantalla() }
@@ -173,14 +183,14 @@ struct EditorTactilView: View {
                      + "flotante va a la pantalla táctil del juego. "
                      + "Aún no llega: el aspecto con imágenes (solo "
                      + "Plano/Negrita).")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 if let seleccionado,
                    disposicion.wrappedValue.elementos
                        .contains(where: { $0.id == seleccionado }) {
                     editorElemento(id: seleccionado)
                 } else if !probando {
                     Text("Toca un botón para moverlo y cambiarlo. Arrástralo sobre la rejilla.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 }
                 ajustesGenerales
             }
@@ -218,13 +228,14 @@ struct EditorTactilView: View {
                 deshaciendo = false
             } else if antes != despues,
                       ultimaFotoDeshacer.map({
-                          Date().timeIntervalSince($0) > 1
-                      }) ?? true {
+                          ProcessInfo.processInfo
+                              .systemUptime - $0 > 1
+                      }) ?? true { // r267 (01-2)
                 pilaDeshacer.append(antes)
                 if pilaDeshacer.count > 50 {
                     pilaDeshacer.removeFirst()
                 }
-                ultimaFotoDeshacer = Date()
+                ultimaFotoDeshacer = ProcessInfo.processInfo.systemUptime // r267 (01-2)
             }
         }
         .background(tema.fondo)
@@ -462,6 +473,16 @@ struct EditorTactilView: View {
             .accessibilityHint(probando
                 ? "Toca dos veces para probarlo"
                 : "Toca dos veces para elegirlo y editarlo")
+            // Accion de verdad (r275 10-1): la pista
+            // prometia el doble toque pero elegir solo
+            // vivia en onTapGesture/arrastre, sin accion
+            // por defecto para VoiceOver (clase r248-07.2
+            // en las tarjetas); sin ella el editor no se
+            // podia abrir por boton con VoiceOver.
+            .accessibilityAction(.default) {
+                if probando { vibrarSiToca() }
+                else { seleccionado = elemento.id }
+            }
     }
 
     private func colorElemento(_ elemento: ElementoTactil) -> Color {
@@ -523,7 +544,7 @@ struct EditorTactilView: View {
                 pilaDeshacer.removeFirst()
             }
         }
-        ultimaFotoDeshacer = Date()
+        ultimaFotoDeshacer = ProcessInfo.processInfo.systemUptime // r267 (01-2)
     }
 
     private func deshacer() {
@@ -597,6 +618,7 @@ struct EditorTactilView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Botón \(elemento.etiqueta)").font(.headline)
+                        .accessibilityAddTraits(.isHeader) // r264-07.2
                     Spacer()
                     Button("Restablecer") {
                         fotoDeshacer()
@@ -635,6 +657,7 @@ struct EditorTactilView: View {
                 }
                 HStack {
                     Text("Tamaño")
+                        .accessibilityHidden(true) // r262-07.4
                     // Gets desde el elemento ligado
                     // (r160-07.6): cada deslizador y
                     // el picker rebuscaban el id en
@@ -656,9 +679,11 @@ struct EditorTactilView: View {
                             formatoJava(elemento.escala, 1) + "×")
                     Text(formatoJava(elemento.escala, 1) + "×")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 HStack {
                     Text("Opacidad")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: Binding(
                         get: { elemento.opacidadPropia
                             ?? 0 },
@@ -686,6 +711,7 @@ struct EditorTactilView: View {
                         "\(Int(($0 * 100).rounded())) %"
                     } ?? "Como los demás")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 // Mover solo se podía arrastrando sobre
                 // el lienzo: con VoiceOver o motricidad
@@ -696,6 +722,7 @@ struct EditorTactilView: View {
                 // (r89). Mismos topes que al arrastrar.
                 HStack {
                     Text("Posición horizontal")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: Binding(
                         get: { elemento.x },
                         set: { nuevo in
@@ -712,9 +739,11 @@ struct EditorTactilView: View {
                             "\(Int((elemento.x * 100).rounded())) %")
                     Text("\(Int((elemento.x * 100).rounded())) %")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 HStack {
                     Text("Posición vertical")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: Binding(
                         get: { elemento.y },
                         set: { nuevo in
@@ -731,6 +760,7 @@ struct EditorTactilView: View {
                             "\(Int((elemento.y * 100).rounded())) %")
                     Text("\(Int((elemento.y * 100).rounded())) %")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 Picker("Color", selection: Binding(
                     get: { elemento.color },
@@ -758,12 +788,14 @@ struct EditorTactilView: View {
                            _ escalaTexto: Double) -> some View {
         HStack {
             Text(titulo)
+                .accessibilityHidden(true) // r262-07.4
             Slider(value: valor, in: rango, step: paso)
                 .accessibilityLabel(titulo)
                 .accessibilityValue(
                     textoShift(valor.wrappedValue * escalaTexto))
             Text(textoShift(valor.wrappedValue * escalaTexto))
                 .monospacedDigit()
+                .accessibilityHidden(true) // r262-07.4
         }
     }
 
@@ -777,7 +809,7 @@ struct EditorTactilView: View {
             pasos.isEmpty
                 ? SensacionVibracion.pasosPropios("click:100:0")
                 : pasos))
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
         ForEach(pasos.indices, id: \.self) { indice in
             let paso = pasos[indice]
             Picker("Paso \(indice + 1)",
@@ -884,12 +916,20 @@ struct EditorTactilView: View {
                     var lista = pasos
                     guard lista.indices.contains(indice)
                     else { return }
+                    fotoDeshacer()
                     lista.remove(at: indice)
                     if !lista.isEmpty {
                         lista[0].espera = 0
                     }
                     disposicion.wrappedValue.vibracionPropia =
                         SensacionVibracion.escribir(lista)
+                    // La fila quitada desaparece y con
+                    // un paso el boton tambien
+                    // (r271-07.3, gemelo de r268-07.1/
+                    // r270-07.3): el foco va a
+                    // «Deshacer», como al quitar un
+                    // combinado.
+                    focoDeshacer = true
                 }
                 .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
@@ -945,6 +985,7 @@ struct EditorTactilView: View {
                 Toggle("Toque junto a los botones va al juego", isOn: disposicion.toqueJuntoBotones)
                 HStack {
                     Text("Sensibilidad de deslizar")
+                        .accessibilityHidden(true) // r262-07.4
                     // ControllerSettings.SWIPE: 25 a 300 %
                     // de 5 en 5 (TouchPage.SLIDER_STEP;
                     // r60 lo dejó de uno en uno, r61).
@@ -955,6 +996,7 @@ struct EditorTactilView: View {
                             "\(Int((disposicion.wrappedValue.sensibilidadDeslizar * 100).rounded())) %")
                     Text("\(Int((disposicion.wrappedValue.sensibilidadDeslizar * 100).rounded())) %")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
             }
             Section("Aspecto y háptica") {
@@ -967,6 +1009,7 @@ struct EditorTactilView: View {
                 }
                 HStack {
                     Text("Opacidad general")
+                        .accessibilityHidden(true) // r262-07.4
                     // ControllerSettings.OPACITY: 10 a
                     // 100 % de 5 en 5 (SLIDER_STEP, r61).
                     Slider(value: Binding(
@@ -984,16 +1027,18 @@ struct EditorTactilView: View {
                             "\(Int((disposicion.wrappedValue.opacidadGlobal * 100).rounded())) %")
                     Text("\(Int((disposicion.wrappedValue.opacidadGlobal * 100).rounded())) %")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 if let opacidadJuego {
                     Text("En este juego manda su opacidad del "
                          + "\(Int((opacidadJuego * 100).rounded())) % "
                          + "(Controles de su página o menú en el "
                          + "juego); esta es la de la disposición.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 }
                 HStack {
                     Text("Tamaño")
+                        .accessibilityHidden(true) // r262-07.4
                     // ControllerSettings.SIZE: 60–250 %
                     // de 5 en 5; era «Espaciado» 70–140 %
                     // escalando el lado (r61).
@@ -1004,6 +1049,7 @@ struct EditorTactilView: View {
                             "\(Int((disposicion.wrappedValue.espaciado * 100).rounded())) %")
                     Text("\(Int((disposicion.wrappedValue.espaciado * 100).rounded())) %")
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 // Fit del original: encoge en ventana
                 // corta; antes no existía (r63).
@@ -1017,7 +1063,7 @@ struct EditorTactilView: View {
                      + "dibuja aquí; si importas un .pnc con imágenes, "
                      + "se te avisa y no se guardan. Plano/Negrita sí "
                      + "mandan ya.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 Toggle("Vibración al pulsar", isOn: disposicion.vibracion)
                 if disposicion.wrappedValue.vibracion {
                     // PressFeel del original: preset o la
@@ -1042,6 +1088,7 @@ struct EditorTactilView: View {
                     .contentShape(Rectangle())
                     HStack {
                         Text("Fuerza")
+                            .accessibilityHidden(true) // r262-07.4
                         // PressFeel.STRENGTH: 10 a 100 %
                         // de 5 en 5 (SLIDER_STEP, r61).
                         Slider(value: disposicion.fuerzaVibracion,
@@ -1051,6 +1098,7 @@ struct EditorTactilView: View {
                                 "\(Int((disposicion.wrappedValue.fuerzaVibracion * 100).rounded())) %")
                         Text("\(Int((disposicion.wrappedValue.fuerzaVibracion * 100).rounded())) %")
                             .monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.4
                     }
                 }
                 // AutoHide.AFTER del original: 0, 5, 10, 30.
@@ -1090,6 +1138,7 @@ struct EditorTactilView: View {
                 // apaisado: el juego iPhone va en apaisado.
                 HStack {
                     Text("Espaciado horizontal")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: disposicion.espaciadoX,
                            in: -0.2...0.2, step: 0.01)
                         .accessibilityLabel("Espaciado horizontal")
@@ -1097,9 +1146,11 @@ struct EditorTactilView: View {
                             textoShift(disposicion.wrappedValue.espaciadoX))
                     Text(textoShift(disposicion.wrappedValue.espaciadoX))
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 HStack {
                     Text("Espaciado vertical")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: disposicion.espaciadoY,
                            in: -0.2...0.2, step: 0.01)
                         .accessibilityLabel("Espaciado vertical")
@@ -1107,9 +1158,11 @@ struct EditorTactilView: View {
                             textoShift(disposicion.wrappedValue.espaciadoY))
                     Text(textoShift(disposicion.wrappedValue.espaciadoY))
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 HStack {
                     Text("Desplazamiento horizontal")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: disposicion.desplazamientoX,
                            in: -4...4, step: 0.2)
                         .accessibilityLabel("Desplazamiento horizontal")
@@ -1117,9 +1170,11 @@ struct EditorTactilView: View {
                             textoShift(disposicion.wrappedValue.desplazamientoX * 0.05))
                     Text(textoShift(disposicion.wrappedValue.desplazamientoX * 0.05))
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 HStack {
                     Text("Desplazamiento vertical")
+                        .accessibilityHidden(true) // r262-07.4
                     Slider(value: disposicion.desplazamientoY,
                            in: -4...4, step: 0.2)
                         .accessibilityLabel("Desplazamiento vertical")
@@ -1127,12 +1182,13 @@ struct EditorTactilView: View {
                             textoShift(disposicion.wrappedValue.desplazamientoY * 0.05))
                     Text(textoShift(disposicion.wrappedValue.desplazamientoY * 0.05))
                         .monospacedDigit()
+                        .accessibilityHidden(true) // r262-07.4
                 }
                 // Los mismos en vertical (@portrait del
                 // original): mandan si la ventana va en
                 // vertical y viajan en el .pnc (r63).
                 Text("En vertical")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 filaShift("Espaciado horizontal (vertical)",
                           disposicion.espaciadoXVertical,
                           -0.2...0.2, 0.01, 1)
@@ -1146,7 +1202,7 @@ struct EditorTactilView: View {
                           disposicion.desplazamientoYVertical,
                           -4...4, 0.2, 0.05)
                 Text("El lienzo de arriba es apaisado: estos cuatro mandan al jugar en vertical y aquí no se ven mover.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
                 // TouchControls confirma el reset de la
                 // disposición; aquí un toque devolvía todo
                 // (botones, combinados, fondo, ajustes) a
@@ -1182,7 +1238,7 @@ struct EditorTactilView: View {
             Section("Botones combinados") {
                 if disposicion.wrappedValue.botonesCombinados.isEmpty {
                     Text("Ninguno. Un botón combinado pulsa varios a la vez.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-07.3
                 } else {
                     // Por posición, no por texto: una
                     // disposición importada con el mismo
@@ -1219,6 +1275,13 @@ struct EditorTactilView: View {
                                     disposicion.wrappedValue
                                         .botonesCombinados
                                         .remove(at: posicion)
+                                    // La fila quitada
+                                    // desaparece
+                                    // (r268-07.1): el foco
+                                    // va a «Deshacer»,
+                                    // como al ocultar un
+                                    // control.
+                                    focoDeshacer = true
                                 }
                             } label: {
                                 // Objetivo 44 pt (r89): el
@@ -1253,6 +1316,19 @@ struct EditorTactilView: View {
                             } else { Text(combo) }
                         }
                         .disabled(yaEsta)
+                        // Ya anadido solo por el
+                        // checkmark y el gris
+                        // (r297 (06-1)): VoiceOver
+                        // oia el combo atenuado sin
+                        // decir que ya esta; rasgo
+                        // de seleccionado como en
+                        // Ordenar/Vista de Biblioteca.
+                        .accessibilityAddTraits(
+                            yaEsta
+                                ? AccessibilityTraits(
+                                    [.isButton,
+                                     .isSelected])
+                                : .isButton)
                     }
                 }
                 .frame(minHeight: 44, alignment: .leading)
@@ -1281,7 +1357,7 @@ struct EditorTactilView: View {
                      + "capa de RetroArch (.cfg normalizado) y un perfil "
                      + "de ARMSX2 (.touch.json), convertidos a nuestra "
                      + "disposición como en el original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
             }
             .sheet(isPresented: $exportandoDisposicion) {
                 NavigationStack {
@@ -1294,13 +1370,13 @@ struct EditorTactilView: View {
                             }
                             if let notaExportacion {
                                 Text(notaExportacion)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(tema.texto2) // r265-07.3
                             }
                         } else {
                             Text("No se pudo preparar el .pnc: "
                                  + "comprueba que queda espacio "
                                  + "libre.")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(tema.texto2) // r265-07.3
                         }
                     }.temaFormulario()
                     .navigationTitle("Compartir disposición")
@@ -1386,7 +1462,7 @@ struct EditorTactilView: View {
                         textoSeguroAcotado($0, maximo: 256)
                     }.joined(separator: "; ")
                     + (convertido.fuera.count > 20
-                       ? "; y \(convertido.fuera.count - 20) cosas más"
+                       ? "; y \(numeroEspanol(convertido.fuera.count - 20)) cosas más"
                        : "") + "."
             return
         }
@@ -1404,7 +1480,7 @@ struct EditorTactilView: View {
                         textoSeguroAcotado($0, maximo: 256)
                     }.joined(separator: "; ")
                     + (quedaFuera.count > 20
-                       ? "; y \(quedaFuera.count - 20) cosas más"
+                       ? "; y \(numeroEspanol(quedaFuera.count - 20)) cosas más"
                        : "") + "."
             return
         } catch let error as FormatoPncV2.ErrorPnc {
@@ -1412,8 +1488,13 @@ struct EditorTactilView: View {
             // antes del .pnc v2 se sigue leyendo.
             if !ValorJSON.anidamientoExcesivo(
                     String(decoding: datos, as: UTF8.self)),
+               // BOM fuera (r250-07.1), como el
+               // estado propio en r249-07.4: el
+               // JSON legado editado en Windows
+               // se rechazaba entero.
                let nueva = try? JSONDecoder().decode(
-                    DisposicionTactil.self, from: datos) {
+                    DisposicionTactil.self,
+                    from: datosSinBOM(datos)) {
                 fotoDeshacer()
                 disposicion.wrappedValue = nueva
                 seleccionado = nil
@@ -1445,6 +1526,8 @@ struct EditorTactilView: View {
 /// Una línea DM_PAD_MAP manual gana sobre ella al
 /// arrancar, así que con esa línea no se aplica en vivo.
 struct AsignacionBotonesJuegoView: View {
+    @EnvironmentObject var tienda: Tienda // r265-07.3
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) } // r265-07.3
     @Binding var asignacion: [String: String]
     var lineaManual = false
 
@@ -1489,7 +1572,7 @@ struct AsignacionBotonesJuegoView: View {
             Text(lineaManual
                  ? "Tienes una línea DM_PAD_MAP tuya en Avanzado o en tu env.txt y gana sobre esta asignación, también en vivo: quítala para que mande esta."
                  : "Reasigna los botones del mando físico para este juego, incluidos los traseros GL y GR de Switch 2. Se aplica al momento y queda guardada para el próximo arranque.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.3
         }
     }
 
@@ -1558,17 +1641,19 @@ enum TactoVibracion {
             let intensidad = CGFloat(min(1, max(0.01,
                 Double(paso.fuerza) / 100
                     * disposicion.fuerzaVibracion)))
-            // asyncAfter cuenta uptime: suspendida la
-            // app entre pasos, el resto sonaba al
-            // volver, minutos después de la pulsación.
-            // Plazo de pared con margen: tarde = fuera.
-            let plazo = Date().addingTimeInterval(cuando)
+            // r267 (01-3): asyncAfter cuenta uptime:
+            // suspendida la app entre pasos, el resto
+            // sonaba al volver. Plazo continuo (cuenta
+            // el sueño, no salta con la hora) con
+            // margen: tarde = fuera.
+            let plazo = ContinuousClock.now
+                .advanced(by: .milliseconds(Int64(min(max(cuando, 0), 3600) * 1000)))
             _ = generador(estilo)   // preparado por adelantado
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + cuando) {
                 guard mia == generacion,
-                      Date() <= plazo
-                          .addingTimeInterval(0.25)
+                      ContinuousClock.now <= plazo
+                          .advanced(by: .milliseconds(250))
                 else { return }
                 generador(estilo)
                     .impactOccurred(intensity: intensidad)
@@ -1875,6 +1960,16 @@ enum GeometriaTactil {
     private static let cerrojoBitsCombinado = NSLock()
     nonisolated(unsafe) private static var
         cacheBitsCombinado: [String: UInt64] = [:]
+
+    /// Presión de memoria (r249, 10-3): la caché de
+    /// bits es pura y acotada (256 etiquetas cortas),
+    /// pero era la única de controles que el aviso
+    /// de iOS no soltaba; se rehace igual al publicar.
+    static func soltarCachesPresion() {
+        cerrojoBitsCombinado.lock()
+        cacheBitsCombinado.removeAll()
+        cerrojoBitsCombinado.unlock()
+    }
 
     static func bitsCombinado(_ texto: String) -> UInt64 {
         // Tope por prefijo (r174-07.5): la
@@ -2297,7 +2392,7 @@ struct MandoTactilEnJuegoView: View {
     @State private var ocultaPorTiempo = false
     @State private var mandoFisico = false
     @State private var generacionSuelta = 0
-    @State private var ultimoToque = Date()
+    @State private var ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
     /// Dedos que la vista de toques tiene agarrados, tal
     /// cual (AutoHide.down del original): un stick o la
     /// cámara swipe con el dedo puesto y el eje a cero
@@ -2339,6 +2434,17 @@ struct MandoTactilEnJuegoView: View {
     private var puedeLlegarAMostrar: Bool {
         activo && disposicion.mostrarMando != "Nunca"
             && faseEscena == .active
+    }
+    /// r298 (10-1): con «Siempre» el mando fisico no
+    /// esconde nada y sin auto-ocultado (0, el defecto)
+    /// el poll de 500 ms no decide nada: despertaba
+    /// toda la partida para releer el mando. Duerme
+    /// largo como sin poder mostrar; el id relanza al
+    /// cambiar de modo o de segundos.
+    private var sondeoRapido: Bool {
+        puedeLlegarAMostrar
+            && (disposicion.mostrarMando != "Siempre"
+                || disposicion.ocultarTrasSegundos > 0)
     }
 
     var body: some View {
@@ -2442,7 +2548,7 @@ struct MandoTactilEnJuegoView: View {
                     Button {
                         visible.toggle()
                         ocultaPorTiempo = false
-                        ultimoToque = Date()
+                        ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
                         if !visible { soltarTodo() }
                     } label: {
                         Image(systemName: visible ? "eye" : "eye.slash")
@@ -2472,7 +2578,7 @@ struct MandoTactilEnJuegoView: View {
             // El reloj nace al crear la vista: si esta
             // tardaba en aparecer (menú, ventana), los
             // controles se auto-ocultaban nada más salir.
-            ultimoToque = Date()
+            ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
         }
         .onDisappear { soltarTodo() }
         .onChange(of: activo) { _, ahora in
@@ -2481,7 +2587,7 @@ struct MandoTactilEnJuegoView: View {
             // menú/panel abierto ni en pausa: al volver
             // al juego los controles se escondían al
             // instante por el tiempo pasado en el menú.
-            if ahora { ultimoToque = Date() }
+            if ahora { ultimoToque = ProcessInfo.processInfo.systemUptime } // r267 (01-1)
         }
         .onChange(of: faseEscena) { _, nueva in
             // El reloj no corre en fondo: al volver,
@@ -2489,7 +2595,7 @@ struct MandoTactilEnJuegoView: View {
             // y los controles se auto-ocultaban al
             // instante (como con el menú, r36).
             if nueva == .active {
-                ultimoToque = Date()
+                ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
             } else {
                 // Botón/stick mantenido al salir: si el
                 // touchesCancelled no llega (o el cero
@@ -2504,7 +2610,7 @@ struct MandoTactilEnJuegoView: View {
             // lo pulsado se suelta y el dibujo sigue a la nueva.
             soltarTodo()
         }
-        .task(id: puedeLlegarAMostrar) {
+        .task(id: sondeoRapido) {
             while !Task.isCancelled {
                 let fisico = dm_touch_ext_pad_connected()
                 if fisico != mandoFisico {
@@ -2514,7 +2620,7 @@ struct MandoTactilEnJuegoView: View {
                     // último toque táctil: los controles
                     // reaparecían y se auto-ocultaban al
                     // instante (el menú sí reinicia, r36).
-                    ultimoToque = Date()
+                    ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
                     if fisico { soltarTodo() }
                 }
                 // Independiente del botón mostrar/ocultar
@@ -2533,8 +2639,9 @@ struct MandoTactilEnJuegoView: View {
                 if activo && visible && puedeMostrar
                     && !dedoPuesto
                     && disposicion.ocultarTrasSegundos > 0
-                    && Date().timeIntervalSince(ultimoToque)
-                        > Double(disposicion.ocultarTrasSegundos) {
+                    && ProcessInfo.processInfo.systemUptime
+                        - ultimoToque
+                        > Double(disposicion.ocultarTrasSegundos) { // r267 (01-1)
                     visible = false
                     ocultaPorTiempo = true
                     soltarTodo()
@@ -2543,9 +2650,15 @@ struct MandoTactilEnJuegoView: View {
                 // largo (10 s) en vez de despertar 2/s; el
                 // id de la task relanza el poll al volver
                 // activo/Nunca/escena, sin esperar el resto.
+                // r266 (01-4): sin tolerancia, el poll de
+                // auto-ocultado despertaba exacto toda la
+                // partida; el plazo se juzga en segundos
+                // enteros y el id relanza al cambiar.
                 try? await Task.sleep(
-                    for: puedeLlegarAMostrar
-                        ? .milliseconds(500) : .seconds(10))
+                    for: sondeoRapido
+                        ? .milliseconds(500) : .seconds(10),
+                    tolerance: sondeoRapido
+                        ? .milliseconds(100) : .seconds(1))
             }
         }
     }
@@ -2779,7 +2892,7 @@ struct MandoTactilEnJuegoView: View {
     private func despertar() {
         visible = true
         ocultaPorTiempo = false
-        ultimoToque = Date()
+        ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
     }
 
     private func soltarTodo() {
@@ -2815,7 +2928,7 @@ struct MandoTactilEnJuegoView: View {
     }
 
     private func pulsar(_ id: String, _ abajo: Bool) {
-        ultimoToque = Date()
+        ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
         let antes = cuentas[id] ?? 0
         let ahora = max(0, antes + (abajo ? 1 : -1))
         cuentas[id] = ahora
@@ -2964,7 +3077,7 @@ struct MandoTactilEnJuegoView: View {
 
     private func moverEje(_ id: String, _ eje: CGPoint,
                           _ centroFlotante: CGPoint?) {
-        ultimoToque = Date()
+        ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
         if id == "stickL" { ejeL = eje } else { ejeR = eje }
         if let centroFlotante {
             centrosFlotantes[id] = centroFlotante
@@ -2975,14 +3088,14 @@ struct MandoTactilEnJuegoView: View {
     }
 
     private func moverCruceta(_ bits: UInt64) {
-        ultimoToque = Date()
+        ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
         if bits != 0 && crucetaBits == 0 { vibrar() }
         crucetaBits = bits
         publicar()
     }
 
     private func accion(_ id: String) {
-        ultimoToque = Date()
+        ultimoToque = ProcessInfo.processInfo.systemUptime // r267 (01-1)
         vibrar()
         if id == "home" {
             soltarTodo()
@@ -3091,8 +3204,8 @@ private final class VistaToquesTactiles: UIView {
     /// Cuándo bajó cada dedo: el toque corto sobre un
     /// stick flotante se distingue del arrastre por
     /// duración y desplazamiento al levantarse.
-    private var iniciosFecha: [ObjectIdentifier: Date] = [:]
-    private var ultimoSwipe: [ObjectIdentifier: (CGPoint, Date)] = [:]
+    private var iniciosFecha: [ObjectIdentifier: Double] = [:] // r267 (01-2)
+    private var ultimoSwipe: [ObjectIdentifier: (CGPoint, Double)] = [:] // r267 (01-2)
     private var generacionSwipe: [ObjectIdentifier: Int] = [:]
     /// Monótona de la vista, no por dedo: al soltar se
     /// borra la entrada del dedo y un UITouch nuevo
@@ -3147,11 +3260,9 @@ private final class VistaToquesTactiles: UIView {
     private func controlEn(_ p: CGPoint) -> ControlTactilReal? {
         var mejor: ControlTactilReal?
         var mejorDistancia: CGFloat = .greatestFiniteMagnitude
+        var ocupadaDistancia: CGFloat =
+            .greatestFiniteMagnitude
         for control in controles {
-            if (control.tipo == .stickL || control.tipo == .stickR
-                || control.tipo == .cruceta) && ocupado(control.id) {
-                continue
-            }
             let grab: CGFloat = control.tipo == .cruceta ? 1.3
                 : control.tipo == .stickL || control.tipo == .stickR
                     ? 1.4 : 1.5
@@ -3163,10 +3274,32 @@ private final class VistaToquesTactiles: UIView {
                     / max(control.semiancho ?? control.radio, 1),
                 (p.y - control.centro.y)
                     / max(control.radio, 1))
+            if (control.tipo == .stickL || control.tipo == .stickR
+                || control.tipo == .cruceta) && ocupado(control.id) {
+                // r251 (10-2): sobre un stick/cruceta
+                // ocupado el dedo se consume (r239),
+                // pero controlEn lo saltaba y caia al
+                // boton lejano en grab, al otro stick
+                // flotante o a la camara: la palma
+                // sobre un stick agarraba el otro.
+                // Solo un control mas cercano que el
+                // ocupado manda.
+                if distancia <= grab {
+                    ocupadaDistancia = min(
+                        ocupadaDistancia, distancia)
+                }
+                continue
+            }
             if distancia <= grab && distancia < mejorDistancia {
                 mejor = control
                 mejorDistancia = distancia
             }
+        }
+        if let mejor, mejorDistancia < ocupadaDistancia {
+            return mejor
+        }
+        if ocupadaDistancia != .greatestFiniteMagnitude {
+            return nil
         }
         if let mejor { return mejor }
         if flotantes {
@@ -3238,7 +3371,19 @@ private final class VistaToquesTactiles: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>,
                                with event: UIEvent?) {
-        for toque in touches {
+        // r248 (10-5): Set<UITouch> no tiene orden; dos
+        // dedos en el mismo evento sobre el mismo
+        // stick/cruceta/acción dejaban el dueño (y el
+        // eje/bits de su posición) al orden del hash.
+        // Por posición (x, luego y) el dueño es fijo;
+        // con un dedo o controles distintos no cambia
+        // el estado final.
+        let ordenados = touches.sorted(by: {
+            let a = $0.location(in: self)
+            let b = $1.location(in: self)
+            return a.x != b.x ? a.x < b.x : a.y < b.y
+        })
+        for (posicion, toque) in ordenados.enumerated() {
             let p = toque.location(in: self)
             guard let control = controlEn(p) else {
                 // Sin dueño pero reclamado por hitTest
@@ -3259,16 +3404,37 @@ private final class VistaToquesTactiles: UIView {
                 && ocupado(control.id)
             duenos[clave] = (control.id, control.tipo)
             inicios[clave] = p
-            iniciosFecha[clave] = Date()
+            iniciosFecha[clave] = ProcessInfo.processInfo.systemUptime // r267 (01-2)
             switch control.tipo {
             case .boton:
                 alPulsar(control.id, true)
             case .accion:
-                if !accionYaPuesta { alAccion(control.id) }
+                if !accionYaPuesta {
+                    alAccion(control.id)
+                    if control.id == "home" {
+                        // r251 (10-1): home suelta todo
+                        // (soltarTodo) a mitad del lote:
+                        // un dedo posterior del mismo
+                        // evento pulsaba tras la suelta
+                        // y al levantarse ya era olvidado,
+                        // sin descuento: boton/eje/cruceta
+                        // quedaban puestos sin dedo. El
+                        // resto del lote cuenta como dedo
+                        // olvidado y no manda.
+                        for resto in ordenados
+                            .dropFirst(posicion + 1) {
+                            olvidados.insert(
+                                ObjectIdentifier(resto))
+                        }
+                        alDedos(duenos.count
+                                + olvidados.count)
+                        return
+                    }
+                }
             case .cruceta:
                 alCruceta(bitsCruceta(control, en: p))
             case .stickL, .stickR:
-                ultimoSwipe[clave] = (p, Date())
+                ultimoSwipe[clave] = (p, ProcessInfo.processInfo.systemUptime) // r267 (01-2)
                 moverStick(control, clave: clave, en: p)
             }
         }
@@ -3277,7 +3443,16 @@ private final class VistaToquesTactiles: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>,
                                with event: UIEvent?) {
-        for toque in touches {
+        // r251 (10-3): como touchesBegan (r248), por
+        // posicion: dos dedos cruzandose entre botones
+        // de la cara en el mismo evento transferian en
+        // orden de hash y el re-disparo (macro/
+        // interruptor/turbo) caia en un boton u otro.
+        for toque in touches.sorted(by: {
+            let a = $0.location(in: self)
+            let b = $1.location(in: self)
+            return a.x != b.x ? a.x < b.x : a.y < b.y
+        }) {
             let clave = ObjectIdentifier(toque)
             guard let dueno = duenos[clave] else { continue }
             let p = toque.location(in: self)
@@ -3349,7 +3524,14 @@ private final class VistaToquesTactiles: UIView {
     }
 
     private func soltar(_ touches: Set<UITouch>, esFin: Bool) {
-        for toque in touches {
+        // r251 (10-3): orden fijo tambien al soltar:
+        // dos toques cortos L/R devueltos a la pantalla
+        // del juego llegaban en orden de hash.
+        for toque in touches.sorted(by: {
+            let a = $0.location(in: self)
+            let b = $1.location(in: self)
+            return a.x != b.x ? a.x < b.x : a.y < b.y
+        }) {
             let clave = ObjectIdentifier(toque)
             // Dedo olvidado que se levanta: solo deja
             // de contar, no descuenta ninguna
@@ -3392,7 +3574,7 @@ private final class VistaToquesTactiles: UIView {
                 if esFin, flotantes, juntoBotones,
                    !(dueno.tipo == .stickR && camaraDerecha),
                    let inicio, let inicioFecha,
-                   Date().timeIntervalSince(inicioFecha) <= 0.25,
+                   ProcessInfo.processInfo.systemUptime - inicioFecha <= 0.25, // r267 (01-2)
                    bounds.width > 0, bounds.height > 0 {
                     let p = toque.location(in: self)
                     if hypot(p.x - inicio.x,
@@ -3417,7 +3599,15 @@ private final class VistaToquesTactiles: UIView {
                              en p: CGPoint) -> UInt64 {
         let dx = p.x - control.centro.x
         let dy = p.y - control.centro.y
-        if hypot(dx, dy) < control.radio * 0.25 { return 0 }
+        // r264 (10-2): radio no finito o no positivo
+        // dejaba pasar el centro muerto (hypot < NaN
+        // es falso) y atan2(0, 0) = 0 pulsaba derecha
+        // con el dedo en el centro.
+        let distancia = hypot(dx, dy)
+        guard control.radio.isFinite, control.radio > 0,
+              distancia.isFinite,
+              distancia >= control.radio * 0.25
+        else { return 0 }
         let angulo = atan2(-dy, dx) * 180 / .pi
         var bits: UInt64 = 0
         if angulo > -67.5 && angulo < 67.5 { bits |= 1 << 14 }
@@ -3449,7 +3639,14 @@ private final class VistaToquesTactiles: UIView {
                           radio: CGFloat) -> CGPoint {
         let distancia = hypot(dx, dy)
         let muerta = radio * 0.1
-        guard distancia > muerta, radio > 0 else { return .zero }
+        // r252 (10-2): dx/dy o radio no finitos daban
+        // eje NaN (inf/inf al normalizar): ejeC lo
+        // publicaba a cero, pero el knob dibujaba un
+        // offset NaN y ejeL != .zero contaba como
+        // inclinado. Como knobOffset del front
+        // (r190-01.1): sin geometria finita, a cero.
+        guard distancia.isFinite, radio.isFinite,
+              distancia > muerta, radio > 0 else { return .zero }
         let magnitud = min((distancia - muerta) / (radio * 0.8 - muerta), 1)
         return CGPoint(x: dx / distancia * magnitud,
                        y: -dy / distancia * magnitud)
@@ -3460,14 +3657,22 @@ private final class VistaToquesTactiles: UIView {
     /// al centro tras 60 ms sin moverse.
     private func moverSwipe(_ control: ControlTactilReal,
                             clave: ObjectIdentifier, en p: CGPoint) {
-        let ahora = Date()
+        let ahora = ProcessInfo.processInfo.systemUptime // r267 (01-2)
         let (antes, fechaAntes) = ultimoSwipe[clave] ?? (p, ahora)
         ultimoSwipe[clave] = (p, ahora)
-        let ms = min(max(ahora.timeIntervalSince(fechaAntes) * 1000, 4), 60)
+        let ms = min(max((ahora - fechaAntes) * 1000, 4), 60)
         let k = CGFloat(sensibilidad) * (1000.0 / 60.0)
             / (CGFloat(ms) * 0.15 * max(control.radio, 1))
         var eje = CGPoint(x: (p.x - antes.x) * k,
                           y: -(p.y - antes.y) * k)
+        // r264 (10-1): sensibilidad o radio no finitos
+        // daban eje NaN en swipe (magnitud NaN no pasa
+        // de 1 y no se normaliza): ejeC lo publicaba a
+        // cero, pero el knob y ejeR != .zero lo
+        // contaban inclinado, como ejeDesde (r252).
+        if !eje.x.isFinite || !eje.y.isFinite {
+            eje = .zero
+        }
         let magnitud = hypot(eje.x, eje.y)
         if magnitud > 1 {
             eje.x /= magnitud
@@ -3500,6 +3705,6 @@ private func dm_touch_ext_pad_connected() -> Bool
 @_silgen_name("dm_touch_ext_tap")
 private func dm_touch_ext_tap(_ x: Double, _ y: Double)
 @_silgen_name("dm_pad_map_set")
-private func dm_pad_map_set(_ spec: UnsafePointer<CChar>)
+private func dm_pad_map_set(_ spec: UnsafePointer<CChar>?)   // r264 (01-3): DmLayout.h lo declara _Nullable (NULL = mapa por defecto)
 @_silgen_name("front_screenshot_take")
 private func front_screenshot_take()

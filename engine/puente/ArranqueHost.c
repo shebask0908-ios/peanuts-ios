@@ -1878,6 +1878,14 @@ static int abrir_registro(const char *ruta) {
      * dos veces sobre 1/2. */
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static int abierto;
+    /* r300 (01-1): que flujos (1/2) ya apuntan al log de
+     * g_ruta_registro. Con un dup2 dentro y el otro fallido se
+     * marcaba abierto y el reintento con la misma ruta volvia 0
+     * por la guarda de abajo aunque un flujo nunca se redirigio:
+     * media consola fuera del log para todo el proceso, dado por
+     * bueno. El reintento completa solo el flujo que falta, en
+     * append y sin renombrar ni truncar el log vivo. */
+    static int flujo1, flujo2;
     pthread_mutex_lock(&mu);
     /* r239 (01-4): «una sola vez» era por proceso, no por ruta: un
      * intento en ERROR tras abrir el log y un reintento con otro
@@ -1887,7 +1895,33 @@ static int abrir_registro(const char *ruta) {
      * archivo como en la primera apertura. Si la nueva no abre, el
      * log viejo sigue puesto y el aviso de preparar lo dice. */
     if (abierto && !strcmp(g_ruta_registro, ruta)) {
-        pthread_mutex_unlock(&mu); return 0;
+        if (flujo1 && flujo2) {
+            pthread_mutex_unlock(&mu); return 0;
+        }
+        int fd = open(ruta, O_WRONLY | O_APPEND | O_NOFOLLOW |
+                            O_CLOEXEC);
+        if (fd < 0) { pthread_mutex_unlock(&mu); return -1; }
+        fflush(stdout);
+        fflush(stderr);
+        int d;
+        if (!flujo1) {
+            do { d = dup2(fd, 1); } while (d < 0 && errno == EINTR);
+            flujo1 = d >= 0;
+        }
+        if (!flujo2) {
+            do { d = dup2(fd, 2); } while (d < 0 && errno == EINTR);
+            flujo2 = d >= 0;
+        }
+        if (fd > 2) close(fd);
+        if (!flujo1 || !flujo2) {
+            pthread_mutex_unlock(&mu); return -1;
+        }
+        if (setvbuf(stdout, NULL, _IOLBF, 0) != 0 ||
+            setvbuf(stderr, NULL, _IOLBF, 0) != 0)
+            fprintf(stderr, "[arranque] aviso: el log no quedo con "
+                            "buffer por linea\n");
+        pthread_mutex_unlock(&mu);
+        return 0;
     }
     /* r201 (01-10): prev[1024] truncaba con rutas de 1019+ y el
      * .prev no se guardaba en silencio; y una ruta de 1200+
@@ -1945,9 +1979,13 @@ static int abrir_registro(const char *ruta) {
     do { d2 = dup2(fd, 2); } while (d2 < 0 && errno == EINTR);
     if (d1 < 0 || d2 < 0) {
         /* Si uno entró, stdout/stderr ya apunta al log: marcar
-         * abierto o el reintento renombra el log bajo el fd vivo. */
+         * abierto o el reintento renombra el log bajo el fd vivo,
+         * y anotar cual entro para que el reintento con la misma
+         * ruta complete el otro en vez de darlo por abierto. */
         if (d1 >= 0 || d2 >= 0) {
             abierto = 1;
+            flujo1 = d1 >= 0;
+            flujo2 = d2 >= 0;
             snprintf(g_ruta_registro, sizeof g_ruta_registro, "%s", ruta);
         }
         if (fd > 2) close(fd);
@@ -1955,6 +1993,7 @@ static int abrir_registro(const char *ruta) {
         return -1;
     }
     abierto = 1;
+    flujo1 = flujo2 = 1;
     snprintf(g_ruta_registro, sizeof g_ruta_registro, "%s", ruta);
     if (fd > 2) close(fd);
     /* r244 (01-4): setvbuf sin mirar: sin line-buffered el log

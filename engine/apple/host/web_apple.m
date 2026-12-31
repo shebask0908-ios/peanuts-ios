@@ -530,8 +530,16 @@ static NSString *const SHIM = @R"JS(
 @property (nonatomic) int log_n;   /* r118 (01-9): cota de logs de ESTA pagina, no del proceso */
 @property (nonatomic, strong) NSMutableArray<NSString *> *pending;   // content messages sent before the page loaded
 @property (nonatomic, strong) NSTimer *timer;
+#if TARGET_OS_IPHONE
+@property (nonatomic, strong) id obsActiva, obsInactiva;   /* r270 (02-1): foco para parar/rearrancar el poll */
+#endif
+#if TARGET_OS_IPHONE
+@property (nonatomic, weak) UIAlertController *panelAlert;   /* r248 (01-1): panel JS puesto, para retirarlo al cerrar la caja */
+@property (nonatomic, copy) void (^panelCancel)(void);   /* r248 (01-1): contestar el panel como cancelado, una sola vez */
+#endif
 @property (nonatomic) uint64_t mask, last_b; @property (nonatomic) int32_t last_ax0, last_ax1, last_ax2, last_ax3;
 @property (nonatomic) uint32_t mask_ax;   /* r115 (01-3): ejes mantenidos al aparecer, un bit por eje */
+- (void)cancelPanel;   /* r248 (01-1): en Mac el panel es modal sincrono, sin nada que retirar */
 - (void)place;   /* r111 (01-1): front_web_reattach */
 - (void)remaskInput;   /* r116 (01-3) */
 @end
@@ -661,6 +669,13 @@ static int web_env_01(const char *name, int fallback) {
 - (void)setHiddenState:(BOOL)h {   // hidden: not drawn and takes no input, but still in the window, so its scripts and timers run at full speed while it loads
 #if TARGET_OS_IPHONE
     self.alpha = h ? 0 : 1;
+    /* r275 (04-1): oculta solo con alpha, VoiceOver
+     * recorria la pagina invisible mientras cargaba
+     * y tras cerrarla; visible, es modal sobre el
+     * juego y el foco entra en ella al mostrarse. */
+    self.accessibilityElementsHidden = h;
+    self.accessibilityViewIsModal = !h;
+    if (!h) UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, _web);
 #else
     self.alphaValue = h ? 0 : 1;
 #endif
@@ -872,7 +887,35 @@ static int web_env_01(const char *name, int fallback) {
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;   /* r118 (01-7): en transicion no es nil: presentPanel espera, como front_ios_present_alert */
 }
-- (void)presentPanel:(void (^)(UIViewController *))present cancel:(void (^)(void))cancel retries:(int)r {
+/* r248 (01-1): el panel puesto no se guardaba en ningun sitio:
+ * cerrar la caja (callback/end/back/fallo o front_web_close)
+ * dejaba la alerta modal huerfana sobre el juego y el completion
+ * de WebKit sin contestar hasta que el jugador la tocara. Se
+ * guarda alerta y cancelacion con guarda de una sola vez: al
+ * cerrar se retira y se contesta como cancelado, y el toque
+ * posterior (o el reintento ya encolado) no contesta dos veces. */
+- (void)cancelPanel {
+    UIAlertController *panel = _panelAlert;
+    void (^cancel)(void) = _panelCancel;
+    if (panel.presentingViewController) [panel dismissViewControllerAnimated:NO completion:nil];
+    if (cancel) cancel();
+}
+- (void)presentPanel:(void (^)(UIViewController *, void (^)(void)))present cancel:(void (^)(void))cancel retries:(int)r {
+    __block int answered = 0;
+    void (^finish)(void) = ^{
+        if (answered) return; answered = 1;
+        self.panelCancel = nil; self.panelAlert = nil;
+    };
+    void (^cancelOnce)(void) = ^{
+        if (answered) return; answered = 1;
+        self.panelCancel = nil; self.panelAlert = nil;
+        cancel();
+    };
+    self.panelCancel = cancelOnce;
+    [self presentPanelTry:^(UIViewController *vc) { present(vc, finish); }
+                   cancel:cancelOnce retries:r];
+}
+- (void)presentPanelTry:(void (^)(UIViewController *))present cancel:(void (^)(void))cancel retries:(int)r {
     /* r121 (01-5): pagina cerrada mientras el panel esperaba
      * presentador: se contesta cancelado, no se presenta huerfano. */
     if (_closed) { cancel(); return; }
@@ -888,7 +931,7 @@ static int web_env_01(const char *name, int fallback) {
      * pagina quedaba colgada. Se espera como en transicion. */
     if (((vc.isBeingPresented || vc.isBeingDismissed) || !vc.view.window) && r > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            [self presentPanel:present cancel:cancel retries:r - 1];
+            [self presentPanelTry:present cancel:cancel retries:r - 1];   /* r248 (01-1) */
         });
         return;
     }
@@ -897,32 +940,36 @@ static int web_env_01(const char *name, int fallback) {
 }
 - (void)webView:(WKWebView *)wv runJavaScriptAlertPanelWithMessage:(NSString *)msg initiatedByFrame:(WKFrameInfo *)fr completionHandler:(void (^)(void))done {
     (void)wv; (void)fr;
-    [self presentPanel:^(UIViewController *vc) {
+    [self presentPanel:^(UIViewController *vc, void (^finish)(void)) {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"" message:trunc4000(msg) preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; done(); }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; done(); finish(); }]];   /* r248 (01-1) */
+        self.panelAlert = ac;
         [vc presentViewController:ac animated:YES completion:nil];
     } cancel:^{ LOG("[RED] web: alert panel with no presenter: %s", panel_log(msg).UTF8String ?: ""); done(); } retries:20];   /* r118 (01-7) */
 }
 - (void)webView:(WKWebView *)wv runJavaScriptConfirmPanelWithMessage:(NSString *)msg initiatedByFrame:(WKFrameInfo *)fr completionHandler:(void (^)(BOOL))done {
     (void)wv; (void)fr;
-    [self presentPanel:^(UIViewController *vc) {
+    [self presentPanel:^(UIViewController *vc, void (^finish)(void)) {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"" message:trunc4000(msg) preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; done(YES); }]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; done(NO); }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; done(YES); finish(); }]];   /* r248 (01-1) */
+        [ac addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; done(NO); finish(); }]];
+        self.panelAlert = ac;
         [vc presentViewController:ac animated:YES completion:nil];
     } cancel:^{ LOG("[RED] web: confirm panel with no presenter, answered as cancelled: %s", panel_log(msg).UTF8String ?: ""); done(NO); } retries:20];   /* r118 (01-7) */
 }
 - (void)webView:(WKWebView *)wv runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)def initiatedByFrame:(WKFrameInfo *)fr completionHandler:(void (^)(NSString *))done {
     (void)wv; (void)fr;
-    [self presentPanel:^(UIViewController *vc) {
+    [self presentPanel:^(UIViewController *vc, void (^finish)(void)) {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"" message:trunc4000(prompt) preferredStyle:UIAlertControllerStyleAlert];
         [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = def; }];
-        [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; done(ac.textFields.firstObject.text ?: @""); }]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; done(nil); }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; done(ac.textFields.firstObject.text ?: @""); finish(); }]];   /* r248 (01-1) */
+        [ac addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; done(nil); finish(); }]];
+        self.panelAlert = ac;
         [vc presentViewController:ac animated:YES completion:nil];
     } cancel:^{ LOG("[RED] web: prompt panel with no presenter, answered as cancelled: %s", panel_log(prompt).UTF8String ?: ""); done(nil); } retries:20];   /* r118 (01-7) */
 }
 #else
+- (void)cancelPanel {}   /* r248 (01-1) */
 - (void)webView:(WKWebView *)wv runJavaScriptAlertPanelWithMessage:(NSString *)msg initiatedByFrame:(WKFrameInfo *)fr completionHandler:(void (^)(void))done {
     (void)wv; (void)fr;
     NSAlert *al = [NSAlert new]; al.messageText = trunc4000(msg); [al addButtonWithTitle:@"Aceptar"];
@@ -958,7 +1005,7 @@ static int web_env_01(const char *name, int fallback) {
          [@"/" @"?#" containsString:[u substringWithRange:NSMakeRange(_callback.length, 1)]]);
     if (callback_hit) {   // the page's end: the URL is its last URL
         done(WKNavigationActionPolicyCancel);
-        if (!_closed) { _closed = YES; [self stopInput]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(3, u.UTF8String); }
+        if (!_closed) { _closed = YES; [self stopInput]; [self cancelPanel]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(3, u.UTF8String); }   /* r248 (01-1) */
         return;
     }
     NSString *s = a.request.URL.scheme.lowercaseString;
@@ -1006,12 +1053,12 @@ static int web_env_01(const char *name, int fallback) {
     if ([e.domain isEqualToString:NSURLErrorDomain] && e.code == NSURLErrorCancelled) return;
     if (_closed) return;
     _loading = NO;
-    _closed = YES; [self stopInput]; [self setHiddenState:YES]; _shown = NO; g_touch = 0;
+    _closed = YES; [self stopInput]; [self cancelPanel]; [self setHiddenState:YES]; _shown = NO; g_touch = 0;   /* r248 (01-1) */
     dm_web_failed(e.localizedDescription.UTF8String);
 }
 - (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
 - (void)webView:(WKWebView *)wv didFailNavigation:(WKNavigation *)n withError:(NSError *)e { (void)wv; (void)n; [self failed:e]; }
-- (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv { (void)wv; LOG("[RED] web: the page's process ended"); if (!_closed) { _closed = YES; [self stopInput]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(4, NULL); } }   /* r108 (01-2): mismo cierre visual que callback/back/end */
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv { (void)wv; LOG("[RED] web: the page's process ended"); if (!_closed) { _closed = YES; [self stopInput]; [self cancelPanel]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(4, NULL); }   /* r248 (01-1) */ }   /* r108 (01-2): mismo cierre visual que callback/back/end */
 
 - (void)script:(WKScriptMessage *)m {
     if (_closed || ![m.body isKindOfClass:NSDictionary.class]) return;
@@ -1023,10 +1070,10 @@ static int web_env_01(const char *name, int fallback) {
     /* r110 (01-2): d no textual construia su description entera */
     if ([k isEqualToString:@"msg"] && [b[@"d"] isKindOfClass:NSString.class]) { const char *s = [b[@"d"] UTF8String] ?: ""; dm_web_message(s, [b[@"d"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]); }   /* r114 (01-5): strlen cortaba en un NUL incrustado; dm_web_message recibe n */
     else if ([k isEqualToString:@"back"] && _web.canGoBack) [_web goBack];   // B: back, or the end from the first page (exit reason 1)
-    else if ([k isEqualToString:@"back"]) { _closed = YES; [self stopInput]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(1, NULL); }
+    else if ([k isEqualToString:@"back"]) { _closed = YES; [self stopInput]; [self cancelPanel]; [self setHiddenState:YES]; _shown = NO; g_touch = 0; dm_web_ended(1, NULL); }   /* r248 (01-1) */
     else if ([k isEqualToString:@"end"]) {   /* r108 (01-4): solo enteros 0-4 (razones del host); -1/enorme/fraccion cae a 0 */
         double r = [b[@"r"] isKindOfClass:NSNumber.class] ? [b[@"r"] doubleValue] : 0;
-        _closed = YES; [self stopInput]; [self setHiddenState:YES]; _shown = NO; g_touch = 0;
+        _closed = YES; [self stopInput]; [self cancelPanel]; [self setHiddenState:YES]; _shown = NO; g_touch = 0;   /* r248 (01-1) */
         dm_web_ended(r >= 0 && r <= 4 && r == (double)(int)r ? (uint32_t)r : 0, NULL);
     }
     else if ([k isEqualToString:@"log"] && [b[@"d"] isKindOfClass:NSString.class]) {
@@ -1064,15 +1111,66 @@ static int web_env_01(const char *name, int fallback) {
     _mask_ax = 0; for (int i = 0; i < 4; i++) if (a[i] >= DM_STICK_MAX / 8 || a[i] <= -DM_STICK_MAX / 8) _mask_ax |= 1u << i;   /* r115 (01-3); r125 (01-10): sin abs */
     [_web evaluateJavaScript:@"window.__dm&&__dm.show()" completionHandler:nil];
 }
+#if TARGET_OS_IPHONE
+/* r270 (02-1): gemelo del poll Joy-Con y del tick de rumble
+ * de r266 (01-3/02-2): resignada la app (banner, Centro de
+ * Control) el poll de 60 Hz seguia despertando main leyendo
+ * dm_input_peek sin que la entrada llegue a la pagina, y
+ * startInput en inactiva lo arrancaba igual. Se para al
+ * resignar y se rearranca al volver si la pagina sigue
+ * mostrada; stopInput (cierre) retira los observadores. */
+- (void)vigilarFoco {
+    if (_obsActiva) return;
+    __weak DmWebBox *me = self;
+    _obsInactiva = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationWillResignActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(NSNotification *n) {
+            (void)n; [me.timer invalidate]; me.timer = nil;
+        }];
+    _obsActiva = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (me.shown && !me.closed) [me startInput];
+        }];
+}
+#endif
 - (void)startInput {
     [self remaskInput];
     __weak DmWebBox *me = self;
+#if TARGET_OS_IPHONE
+    [self vigilarFoco];
+    if (UIApplication.sharedApplication.applicationState
+            != UIApplicationStateActive) {
+        [_timer invalidate]; _timer = nil; return;
+    }
+#endif
+    /* r266 (02-3): asignar sin invalidar dejaba vivo el
+     * timer anterior si startInput se repetia sin stopInput
+     * (dos polls de 60 Hz y el apagado solo paraba el ultimo),
+     * como el contador fps de r257 (01-4). Y sin tolerancia
+     * despertaba main en el instante exacto 60 veces/s; un
+     * decimo del intervalo lo deja coalescer, como el poll
+     * Joy-Con, y la entrada ya se cuantiza a 16,7 ms. */
+    [_timer invalidate];
     _timer = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { (void)t; [me poll]; }];
+    _timer.tolerance = (1.0 / 60.0) / 10.0;
     [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
-- (void)stopInput { [_timer invalidate]; _timer = nil; }
+- (void)stopInput {
+    [_timer invalidate]; _timer = nil;
+#if TARGET_OS_IPHONE
+    if (_obsActiva) [NSNotificationCenter.defaultCenter
+        removeObserver:_obsActiva];   /* r270 (02-1) */
+    if (_obsInactiva) [NSNotificationCenter.defaultCenter
+        removeObserver:_obsInactiva];
+    _obsActiva = nil; _obsInactiva = nil;
+#endif
+}
 - (void)close {
-    _closed = YES; [self stopInput]; _shown = NO; g_touch = 0;
+    _closed = YES; [self stopInput]; [self cancelPanel]; _shown = NO; g_touch = 0;   /* r248 (01-1) */
     [_web.configuration.userContentController removeScriptMessageHandlerForName:@"dm"];
     [_web stopLoading]; _web.navigationDelegate = nil; _web.uiDelegate = nil;   /* r116 (01-9) */
     front_web_detach(self); [self removeFromSuperview];

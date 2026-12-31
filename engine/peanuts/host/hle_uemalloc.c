@@ -39,12 +39,12 @@
 
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions (the enum UE5 ... UE4_20 is in ue_malloc_row.h)
 // name: the slot of the name getter, which the rewriter reports (UE_MALLOC_SLOT); size32: the size arguments and results are 32-bit (UE3); try_malloc / try_realloc 0: no such slot
-static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, nothing[6]; bool size32; } k_lay[] = {
-    [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, { 13, 14, 15, 19 } },      // Trim, the TLS cache setup and teardown, DumpAllocatorStats
-    [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, { 10, 11, 12, 16 } },
-    [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
-    [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, { 13, 21, 22 }, true },   // the TLS cache flush and setup, Trim
-    [UE4_20] = { 17, 18, 3, 0, 4, 0, 5, 6, 7, { 8, 9, 10, 14 } },   // Trim, the two TLS cache calls, DumpAllocatorStats; no TryMalloc / TryRealloc
+static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, trim, nothing[6]; bool size32; } k_lay[] = {   /* r256 (04-1): Trim con slot propio, ya no entre los nada */
+    [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, 13, { 14, 15, 19 } },      // Trim, the TLS cache setup and teardown, DumpAllocatorStats
+    [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, 10, { 11, 12, 16 } },
+    [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, 15, { 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
+    [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, 22, { 13, 21 }, true },   // the TLS cache flush and setup, Trim
+    [UE4_20] = { 17, 18, 3, 0, 4, 0, 5, 6, 7, 8, { 9, 10, 14 } },   // Trim, the two TLS cache calls, DumpAllocatorStats; no TryMalloc / TryRealloc
 };
 _Static_assert(sizeof k_lay / sizeof k_lay[0] == UE_NLAYOUT, "ue_malloc_row.h names every slot layout");
 enum { NSLOT = 32 };
@@ -112,7 +112,7 @@ static void blocks_put(void *p, size_t n) {
                 nb[j] = g_blocks[i];
             }
             free(g_blocks); g_blocks = nb; g_blocks_cap = cap;
-        } else if (!g_blocks) { static int once; if (!once++) LOG("[RED] Unreal heap: no memory for the live-block registry: dm_ue_heap_owns refuses host ranges"); }
+        } else { static int once; if (!once++) LOG("[RED] Unreal heap: no memory to grow the live-block registry: new blocks are not in it and dm_ue_heap_owns refuses them"); }   /* r263 (10-3): solo se decia si aun no habia tabla; al crecer tambien quedan bloques fuera */
     }
     if (g_blocks && (g_blocks_n + 1) * 2 <= g_blocks_cap) {
         size_t j = blocks_slot(p, g_blocks_cap);
@@ -218,7 +218,25 @@ static void *m_Malloc32(void *self, uint32_t n, uint32_t a) { return m_Malloc(se
 static void *m_Realloc32(void *self, void *p, uint32_t n, uint32_t a) { return m_Realloc(self, p, n, a); }
 static uint32_t m_QuantizeSize32(void *self, uint32_t n, uint32_t a) { (void)self; (void)a; size_t q = plat_malloc_good_size(n); return q > UINT32_MAX ? n : (uint32_t)q; }
 static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p || !out) return false; size_t s = plat_malloc_size(p); if (s > UINT32_MAX) return false; uint32_t v = (uint32_t)s; return !plat_mem_write((uint64_t)(uintptr_t)out, &v, sizeof v); }   /* r130 (04-10) */
-static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
+static void m_Nothing(void *self) { (void)self; }   // the thread-local cache setup and teardown, DumpAllocatorStats
+/* r256 (04-1): Trim era un no-op entre los nada: el guest pide
+ * devolver la cache del asignador (tras cargar/descargar nivel,
+ * bajo presion de memoria) y la zona host retenia sus paginas
+ * libres para siempre. La funcion del original es esa: en Apple
+ * plat_pressure_relief (malloc_zone_pressure_relief, debil como
+ * en loader.c; sin ella, no-op). El bool del guest no cambia
+ * nada: no hay caches TLS propias que vaciar. */
+__attribute__((weak)) void plat_pressure_relief(void);
+__attribute__((weak)) void plat_zone_pressure_relief(plat_zone_t *z);   /* r260 (04-1) */
+static void m_Trim(void *self) { (void)self;
+    /* r260 (04-1): r256 llamaba a plat_pressure_relief, que en
+     * Apple alivia la zona por defecto (NULL): la zona propia
+     * del heap Unreal (g_zone) retenia sus paginas libres igual
+     * que con el no-op. Aliviar g_zone; sin la funcion de zona
+     * (otra plataforma), la general de r256. */
+    if (plat_zone_pressure_relief) plat_zone_pressure_relief(g_zone);
+    else if (plat_pressure_relief) plat_pressure_relief();
+}
 static void *g_vt_storage[2 + NSLOT];   // keep the Itanium offset-to-top and RTTI words before the address point
 static void **const g_vt = g_vt_storage + 2;
 static const char *g_what;
@@ -335,6 +353,7 @@ static void fill(const uint8_t *vtable, int L, const char *what) {
     if (k_lay[L].try_realloc) g_vt[k_lay[L].try_realloc] = (void *)m_TryRealloc;
     g_vt[k_lay[L].free_] = (void *)m_Free;
     g_vt[k_lay[L].quantize] = s32 ? (void *)m_QuantizeSize32 : (void *)m_QuantizeSize; g_vt[k_lay[L].get_size] = s32 ? (void *)m_GetAllocationSize32 : (void *)m_GetAllocationSize;
+    g_vt[k_lay[L].trim] = (void *)m_Trim;   /* r256 (04-1) */
     for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
     g_zone = plat_zone_create("guest Unreal heap"); g_what = what;
 }

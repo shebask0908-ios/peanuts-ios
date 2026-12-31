@@ -8,7 +8,13 @@
 #include <sys/stat.h>   /* r128 (02-7): fstat/struct stat propios */
 #include "../../host/romfs_image.h"
 #include <sys/mman.h>
+#ifdef __cplusplus
+extern "C" {   /* r270 (02-3): gemelo de r269 (02-1/02-2); un includer C++ manglaba getpagesize y no enlazaba con libSystem */
+#endif
 int getpagesize(void);   // tanda 23 (CI #47): idem nvn_rows.h
+#ifdef __cplusplus
+}   /* r270 (02-3) */
+#endif
 
 // A file by name in the image's root, NULL when it has none. Read only: any thread
 static inline const img_ent *msl_image_find(const romfs_img *m, const char *name) {

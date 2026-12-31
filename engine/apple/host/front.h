@@ -7,6 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>   /* tanda 38: uint32_t de dm_web_opts, sin depender del front.h de Peanuts */
 #include "../../peanuts/host/front.h"
+#ifdef __cplusplus
+extern "C" {   /* r271 (01-1): gemelo de apple/front/front.h (r264 01-1); definiciones C/ObjC, un includer Cxx manglaba cada simbolo */
+#endif
 void *front_metal_layer(void);
 typedef struct { uint32_t repeat_delay, repeat_pulse; } dm_web_opts;
 int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *opts);
@@ -24,3 +27,6 @@ void dm_web_failed(const char *why);
 int front_screen_max_fps(void);
 int front_screen_variable_refresh(void);
 void front_picture_shape(int w, int h);
+#ifdef __cplusplus
+}   /* r271 (01-1) */
+#endif

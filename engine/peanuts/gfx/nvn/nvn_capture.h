@@ -13,6 +13,9 @@
 #include <stdatomic.h>
 #include <string.h>   /* r196 (03-2): strlen/strncmp de cap_layout_matches */
 #include "nvn_obj.h"
+#ifdef __cplusplus
+extern "C" {   /* r271 (02-1): gemelo de la copia Apple (r270 02-3); definiciones C, un includer Cxx manglaba cada simbolo */
+#endif
 
 #define CAP_MAGIC "NVNCAP\0\0"
 #define CAP_VERSION 1u
@@ -122,3 +125,6 @@ static inline void cap_buf_free(cap_buf *b) { if (!b) return; free(b->p); b->p =
 // Host hooks (vka_capture.c): nvn_present.c calls them at each submit (under the submit lock, before the replay) and each present (before it is queued)
 void nvn_cap_submit(int n, const uint64_t *handles);
 void nvn_cap_present(const tex_t *t, const int crop[4]);
+#ifdef __cplusplus
+}   /* r271 (02-1) */
+#endif

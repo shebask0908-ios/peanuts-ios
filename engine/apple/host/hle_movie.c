@@ -977,7 +977,7 @@ static void md_pump(mdec_t *d) {
         // `depth` pictures, a black flash before the movie's last frames. No picture carries the flag: CRI Sofdec2 (Catherine: Full Body) drops a picture flagged end-of-stream and then
         // waits for it for good, so every picture leaves as a frame of the movie and an output without one ends it, as for VP9 and Baseline streams whose end-of-stream packet has no data
         if ((pk.size > 0 && (MD_VPX(d) || MD_AUDIO(d) || avc)) || (avc && eos)) {
-            d->jp = d->in[pk.in] + pk.off; d->jn = pk.size; d->jslot = slot; d->jpts = pk.pts; d->jflush = avc && eos; md_job(d, MDJ_DECODE); got = d->jgot; }
+            d->jp = d->in[pk.in] ? d->in[pk.in] + pk.off : (uint8_t *)"";   /* r256 (04-3): EOS sin buffer pedido, jn=0 */ d->jn = pk.size; d->jslot = slot; d->jpts = pk.pts; d->jflush = avc && eos; md_job(d, MDJ_DECODE); got = d->jgot; }
         int more = avc && eos && got;   // a picture in this output: the queued ones follow it, then the end-of-stream output (the drain)
         dm_host_mutex_lock(&d->mu);
         d->infree[d->ninfree++] = pk.in;
@@ -994,6 +994,24 @@ static void md_pump(mdec_t *d) {
         if (sig_out) md_pump_ev(d, 1);
     }
     pthread_mutex_unlock(&d->dmu);
+}
+
+/* r292 (04-1): deshacer un decoder aun sin publicar (fallo de
+ * hilos o self que deja de ser escribible al publicar, gemelo
+ * peanuts r146): parar los hilos creados, liberar y devolver
+ * el hueco de g_md_n y el token de 32-bit. Sin esto el segundo
+ * fallo retornaba con pk/wk corriendo y el impl fugado, y
+ * repetido consumia el tope MD_MAX con decoders que nadie
+ * puede destruir (md_of no los encuentra). */
+static void md_deshacer_sin_publicar(mdec_t *d, unsigned wk_on, unsigned md32_tok) {
+    if (d->pk_on) { pthread_mutex_lock(&d->pkm); d->pk_quit = 1; pthread_cond_signal(&d->pkc); pthread_mutex_unlock(&d->pkm); pthread_join(d->pk, NULL); }
+    if (wk_on) { dm_host_lock(&d->dmu); md_job(d, MDJ_QUIT); pthread_mutex_unlock(&d->dmu); pthread_join(d->wk, NULL); }
+    for (int i = 0; i < md_input_count(d); i++) md_free_in(d->in[i]);
+    pthread_mutex_destroy(&d->pkm); pthread_cond_destroy(&d->pkc);
+    pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->dmu); pthread_mutex_destroy(&d->wmu); pthread_cond_destroy(&d->wcv);
+    free(d);
+    if (md32_tok) md32_set(md32_tok, NULL);
+    atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
 }
 
 HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", "movie decoder: host implementation (no NVIDIA hardware decoder; VP8 / VP9 with libvpx, AVC with VideoToolbox)",
@@ -1060,8 +1078,13 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     d->nout = !audio ? MD_NOUT_VIDEO : type == MD_TYPE_AAC ? MD_NOUT_AAC : MD_NOUT;
     if (!audio && mode == MD_MODE_CPU) d->nout_cli = MD_NOUT_VIDEO_CPU;
     d->ninfree = md_input_count(d);
+    /* r256 (04-3): los buffers de entrada se asignaban todos al
+     * construir (4 MiB x 4, el de video x 10 = 40 MiB por decoder, con
+     * MD_MAX 32 decoders vivos hasta 512 MiB/1,25 GiB solo de
+     * entrada, aunque el guest no pida ninguno). Perezosos: se
+     * asignan en GetInputBuffer, como los slots de salida. */
     int in_ok = 1;
-    for (int i = 0; i < d->ninfree; i++) { d->in[i] = md_alloc_in(); d->infree[i] = i; if (!d->in[i]) in_ok = 0; }
+    for (int i = 0; i < d->ninfree; i++) d->infree[i] = i;
     pthread_mutex_init(&d->pkm, NULL); pthread_cond_init(&d->pkc, NULL);
     /* Sin memoria de entrada o sin hilos no se mata el proceso: el
      * impl queda a NULL y los métodos devuelven el fallo del SDK,
@@ -1075,17 +1098,17 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     }
     if (!th_ok) {
         LOG("[RED] movie: decoder setup failed (input buffers or threads), this one returns failure");
-        if (d->pk_on) { pthread_mutex_lock(&d->pkm); d->pk_quit = 1; pthread_cond_signal(&d->pkc); pthread_mutex_unlock(&d->pkm); pthread_join(d->pk, NULL); }
-        for (int i = 0; i < md_input_count(d); i++) md_free_in(d->in[i]);
-        pthread_mutex_destroy(&d->pkm); pthread_cond_destroy(&d->pkc);
-        pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->dmu); pthread_mutex_destroy(&d->wmu); pthread_cond_destroy(&d->wcv);
-        free(d);
-        if (md32_tok) md32_set(md32_tok, NULL);
-        atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
+        md_deshacer_sin_publicar(d, 0, md32_tok);
         return;
     }
-    if (g_is_arm32) { self_words[0] = (uint64_t)arm32_addr(vt) | (uint64_t)md32_tok << 32; if (!md_self_write(self, self_words)) { LOG("[RED] movie: decoder self %p stopped being writable; every method returns failure", self); md32_set(md32_tok, NULL); return; } md32_set(md32_tok, d); }   /* r124 (04-5) */
-    else { self_words[1] = (uint64_t)(uintptr_t)d; if (!md_self_write(self, self_words)) { LOG("[RED] movie: decoder self %p stopped being writable; every method returns failure", self); return; } }
+    if (g_is_arm32) self_words[0] = (uint64_t)arm32_addr(vt) | (uint64_t)md32_tok << 32;
+    else self_words[1] = (uint64_t)(uintptr_t)d;
+    if (!md_self_write(self, self_words)) {
+        LOG("[RED] movie: decoder self %p stopped being writable; every method returns failure", self);
+        md_deshacer_sin_publicar(d, 1, md32_tok);   /* r292 (04-1) */
+        return;
+    }
+    if (g_is_arm32) md32_set(md32_tok, d);   /* r124 (04-5) */
     LOG("[movie] decoder %p: type %d output %d mode %d priority %d", (void *)self, type, fmt, mode, prio);
 }
 // SDK 4's constructor has no priority argument (Dark Souls Remastered, NintendoSDK_movie 4.5.0). Without this take-over the SDK built its own decoder and the host's Configure read it as a host one (a call through a null pointer)
@@ -1282,7 +1305,12 @@ HLE_FORCE("_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_", "movie decoder: ac
 HLE_FORCE("_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE", "movie decoder: hand out an input buffer", int, h_movie_GetIn, void *self, int i, void *buf) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (!buf || i < 0 || i >= md_input_count(d)) return 0x100b;
-    md_g_set_data(buf, d->in[i], MD_INCAP); md_g_set_range(buf, 0, (int)MD_INCAP);
+    dm_host_mutex_lock(&d->mu);   /* r256 (04-3): asignacion perezosa, una sola vez por indice */
+    if (!d->in[i]) d->in[i] = md_alloc_in();
+    uint8_t *in = d->in[i];
+    pthread_mutex_unlock(&d->mu);
+    if (!in) { LOG("[RED] movie: input buffer allocation failed"); return 0x100b; }
+    md_g_set_data(buf, in, MD_INCAP); md_g_set_range(buf, 0, (int)MD_INCAP);
     return 0;
 }
 HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: send a packet for decoding (VP8 / VP9 with libvpx, AVC with VideoToolbox)", int, h_movie_SendIn,
@@ -1304,6 +1332,7 @@ HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: s
         MD_TRACE(d, 7, "SendInputBufferForDecode index %d after end of stream: returned without decoding", i);
         return 0;
     }
+    if (size > 0 && !d->in[i]) { pthread_mutex_unlock(&d->mu); if (!d->red_dec++) LOG("[RED] movie: packet sent on an input buffer never handed out, dropped (first case)"); return 0x100b; }   /* r256 (04-3): sin GetInputBuffer no hay donde leer */
     if (d->npend == nin) { pthread_mutex_unlock(&d->mu); if (!d->red_dec++) LOG("[RED] movie: more packets pending than input buffers, one dropped (first case)"); return 0x100b; }
     // An index the client acquired before a Flush and sends after it (Big Brain Academy: Brain vs. Brain loops its activity previews this way): the flush put it back in the free list,
     // so it is claimed from there now. Before, it could be handed out a second time, two packets shared one buffer (VideoToolbox -12909 on the overwritten one) and the fifth pending
@@ -1500,7 +1529,10 @@ static int md_out_tex(mdec_t *d, int i, void *buf) {
                 src = d->bgra;
             }   /* sin memoria para el intercambio BGR: se escribe RGBA tal cual antes que en NULL */
         }
-        nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL);
+        /* r264 (04-2): si la textura murio entre la sonda y la
+         * escritura, el -1 se ignoraba, se senalaba el sync y
+         * GetOutputBuffer salia 0 con el fotograma anterior. */
+        if (nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL) < 0) { LOG("[RED] movie: the client texture is gone, the frame was not written"); return 0x100b; }
     }
     void *sy = md_g_nvn_sync(buf); if (sy && nvn_host_signal_sync(sy) && !d->red_dec++) LOG("[RED] movie: the buffer's sync object %p is not an NVNsync", sy);
     MD_TRACE(d, 12, "GetOutputBuffer index %d → texture %p (%d×%d format %#x)%s", i, tex, tw, th, f, d->out[i].pic ? "" : " (no picture: the texture keeps its last frame)");

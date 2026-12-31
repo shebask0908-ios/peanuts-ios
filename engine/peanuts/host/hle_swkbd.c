@@ -11,6 +11,7 @@
 // No window and DM_KBD unset: return as cancel (no popup, no hang). DM_KBD="text": no popup, return that text directly as OK (windowless testing / lockstep comparison).
 #include "hle.h"
 #include <stddef.h>
+#include <limits.h>   /* r252 (04-2): SIZE_MAX */
 #include <stdatomic.h>
 #include <unistd.h>
 #include "front.h"
@@ -77,7 +78,7 @@ void swkbd_layout_read(const uint32_t *init_utf8, const uint32_t *tc_cb, const u
 
 
 // UTF-16 (at most n units, stops at 0) → UTF-8, written to out (cap includes the terminating 0), returns the number of bytes written
-size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
+static size_t u16_to_u8_inner(const uint16_t *s, size_t n, char *out, size_t cap) {
     size_t o = 0;
     for (size_t i = 0; i < n && s[i]; i++) {
         uint32_t c = s[i];
@@ -92,8 +93,34 @@ size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
     if (cap) out[o] = 0;
     return o;
 }
+/* r252 (04-2): ninguno de los dos conversores era seguro con
+ * entrada y salida solapadas (UTF-16->UTF-8 escribe hasta 3 bytes
+ * por unidad de 2 y UTF-8->UTF-16 2 bytes por byte ASCII: la
+ * escritura adelanta a la lectura y embarra el resto). Los
+ * llamantes de hoy pasan buffers distintos, pero el contrato no
+ * lo decia; con solape se convierte desde una foto de la entrada
+ * y sin memoria para ella se devuelve vacio, no embarrado. */
+size_t swkbd_u16_to_u8(const uint16_t *s, size_t n, char *out, size_t cap) {
+    /* r255 (04-1): con n > SIZE_MAX/2 la deteccion de solape se
+     * saltaba entera y convertia en sitio embarrando; y out+cap /
+     * s+n*2 podian envolver. Solape por diferencias, sin envolver:
+     * si la foto no cabe (n enorme) se devuelve vacio, como sin
+     * memoria. */
+    if (s && out && cap &&
+        ((uintptr_t)out >= (uintptr_t)s ? (uintptr_t)out - (uintptr_t)s < n * 2 || n > SIZE_MAX / 2
+                                        : (uintptr_t)s - (uintptr_t)out < cap)) {
+        if (n > SIZE_MAX / 2) { out[0] = 0; return 0; }
+        uint16_t *copy = malloc(n ? n * 2 : 2);
+        if (!copy) { out[0] = 0; return 0; }
+        memcpy(copy, s, n * 2);
+        size_t o = u16_to_u8_inner(copy, n, out, cap);
+        free(copy);
+        return o;
+    }
+    return u16_to_u8_inner(s, n, out, cap);
+}
 // UTF-8 → UTF-16, at most max_units units (surrogate pairs are not split), written to out (cap units including the terminating 0), returns the unit count
-size_t swkbd_u8_to_u16(const char *s, size_t max_units, uint16_t *out, size_t cap) {
+static size_t u8_to_u16_inner(const char *s, size_t max_units, uint16_t *out, size_t cap) {
     size_t o = 0; const uint8_t *p = (const uint8_t *)s;
     while (*p) {
         // r85: overlong forms, surrogates and codepoints past U+10FFFF were
@@ -114,6 +141,22 @@ size_t swkbd_u8_to_u16(const char *s, size_t max_units, uint16_t *out, size_t ca
     }
     if (cap) out[o] = 0;
     return o;
+}
+
+size_t swkbd_u8_to_u16(const char *s, size_t max_units, uint16_t *out, size_t cap) {   /* r252 (04-2): idem, foto si solapa */
+    if (s && out && cap) {   /* r255 (04-1): idem u16_to_u8, cap enorme saltaba la deteccion y cap*2 envolvia */
+        size_t n = strlen(s) + 1;
+        if ((uintptr_t)s >= (uintptr_t)out ? (uintptr_t)s - (uintptr_t)out < cap * 2 || cap > SIZE_MAX / 2
+                                           : (uintptr_t)out - (uintptr_t)s < n) {
+            char *copy = malloc(n);
+            if (!copy) { out[0] = 0; return 0; }
+            memcpy(copy, s, n);
+            size_t o = u8_to_u16_inner(copy, max_units, out, cap);
+            free(copy);
+            return o;
+        }
+    }
+    return u8_to_u16_inner(s, max_units, out, cap);
 }
 
 // Core (called directly by unit tests): decode the display parameters from arg, get the user text through input (returns 1 OK / 0 cancel / -1 no window), write back out per the arg convention

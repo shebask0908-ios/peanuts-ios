@@ -7,9 +7,24 @@
 #include <unistd.h>
 #include <sched.h>   /* r204 (03-10): sched_yield en la espera de publicacion */
 // No LZFSE outside Apple: captures are written uncompressed (CAP_RAW), and an LZFSE chunk from a Mac capture does not decode
+/* r254 (02-1): el stub era incondicional, tambien en Apple: en
+ * iOS esta TU es la que escribe/lee la captura (cap_put/cap_next
+ * del backend Metal), asi que la captura salia siempre raw y un
+ * chunk LZFSE de una captura de Mac no decodificaba, contra el
+ * comentario de arriba. En Apple, las de libcompression como
+ * weak_import (patron r247: sin la libreria enlazada valen NULL
+ * y se sigue en raw, sin tumbar el enlace) con el valor real de
+ * COMPRESSION_LZFSE de <compression.h> (0x801); fuera de Apple,
+ * el stub de siempre. */
+#if defined(__APPLE__)
+#define COMPRESSION_LZFSE 0x801
+__attribute__((weak_import)) size_t compression_encode_buffer(uint8_t *d, size_t dn, const uint8_t *s, size_t sn, void *scratch, int alg);
+__attribute__((weak_import)) size_t compression_decode_buffer(uint8_t *d, size_t dn, const uint8_t *s, size_t sn, void *scratch, int alg);
+#else
 #define COMPRESSION_LZFSE 0
 static size_t compression_encode_buffer(uint8_t *d, size_t dn, const uint8_t *s, size_t sn, void *scratch, int alg) { (void)d; (void)dn; (void)s; (void)sn; (void)scratch; (void)alg; return 0; }
 static size_t compression_decode_buffer(uint8_t *d, size_t dn, const uint8_t *s, size_t sn, void *scratch, int alg) { (void)d; (void)dn; (void)s; (void)sn; (void)scratch; (void)alg; return 0; }
+#endif
 
 // The walk below names every pointer field of every payload by its offset. A change to a payload struct in nvn_obj.h must come here too: these asserts stop the build
 // instead of letting a capture carry a host pointer or relocate the wrong bytes. The numbers are the layout the walk was written against.
@@ -280,7 +295,7 @@ static void cap_put2(cap_writer *w, uint32_t tag, uint32_t submit, const void *d
      * (mas de 2 GiB en un chunk maximo) solo para liberarlo y
      * escribir raw era presion de memoria/jetsam sin beneficio.
      * Sin encoder real no se intenta; el formato raw no cambia. */
-    if (compress && n >= 256 && COMPRESSION_LZFSE) {
+    if (compress && n >= 256 && COMPRESSION_LZFSE && compression_encode_buffer) {   /* r254 (02-1): weak_import sin libreria = NULL, raw como antes */
         size_t cap = (size_t)n + n / 16 + 4096;
         if (n <= SIZE_MAX - n / 16 - 4096 && (z = malloc(cap))) {   // a wrapped cap would hand the encoder a buffer smaller than the chunk
             size_t zn = compression_encode_buffer(z, cap, data, (size_t)n, NULL, COMPRESSION_LZFSE);
@@ -359,7 +374,7 @@ int cap_next(cap_reader *r, cap_chunk *c, uint8_t **data) {
     if (c->codec != CAP_RAW && c->codec != CAP_LZFSE) return -1;
     uint8_t *d = malloc(c->raw ? (size_t)c->raw : 1); if (!d) return -1;
     if (c->codec == CAP_RAW) { memcpy(d, r->buf + r->pos + sizeof *c, (size_t)c->raw); }
-    else if (compression_decode_buffer(d, (size_t)c->raw, r->buf + r->pos + sizeof *c, (size_t)c->stored, NULL, COMPRESSION_LZFSE) != c->raw) { free(d); return -1; }
+    else if (!compression_decode_buffer || compression_decode_buffer(d, (size_t)c->raw, r->buf + r->pos + sizeof *c, (size_t)c->stored, NULL, COMPRESSION_LZFSE) != c->raw) { free(d); return -1; }   /* r254 (02-1) */
     r->pos += sizeof *c + (size_t)c->stored; *data = d; return 1;   /* r126 (03-5) */
 }
 void cap_unload(cap_reader *r) { if (!r) return; free(r->buf); memset(r, 0, sizeof *r); }   // r91

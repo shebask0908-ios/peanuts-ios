@@ -26,7 +26,17 @@ enum AreaSeguraVentana {
         // ventana clave en el mismo orden, sin arrays.
         var ventana: UIWindow?
         for escena in UIApplication.shared.connectedScenes {
-            guard let escena = escena as? UIWindowScene
+            // Solo la del teléfono (r256-07.2):
+            // connectedScenes es un conjunto
+            // sin orden y una escena externa
+            // (TV) con ventana clave daba su
+            // área segura a los botones del
+            // iPhone, como ya filtraban
+            // hzPantallaTelefono y la escala
+            // del panel (r131).
+            guard let escena = escena as? UIWindowScene,
+                  escena.session.role
+                      == .windowApplication
             else { continue }
             if let clave = escena.windows.first(
                 where: { $0.isKeyWindow }) {
@@ -57,8 +67,8 @@ enum AreaSeguraVentana {
 // fotograma del juego mostrado (nvn_mtl.m, como vka_present.c;
 // los generados no cuentan), así que el frametime es el real
 // entre presents. El muestreo queda de respaldo hasta que el
-// anillo junta 10 intervalos; su resolución es el tick de
-// pantalla (8,3 ms a 120 Hz) y se declara aquí.
+// anillo junta 10 intervalos; su resolución es el tick del
+// medidor (16,7 ms, r256 (01-3)) y se declara aquí.
 final class MedidorFotogramas: ObservableObject {
     @Published private(set) var fps: Double?
     @Published private(set) var frametimeMs: Double?
@@ -76,7 +86,11 @@ final class MedidorFotogramas: ObservableObject {
     // Si la vista dueña se desmontaba sin ese aviso,
     // el medidor vivía y tickeaba para siempre. El
     // target es un proxy débil y deinit invalida.
-    private final class ProxyTick {
+    // r247 (01-1): el target de CADisplayLink se despacha por
+    // el runtime ObjC (@objc/#selector); una clase Swift pura
+    // anidada no es representable en ObjC. NSObject, como los
+    // demás delegados Swift del árbol.
+    private final class ProxyTick: NSObject {
         weak var medidor: MedidorFotogramas?
         @objc func tick(_ link: CADisplayLink) {
             medidor?.tick(link)
@@ -123,6 +137,16 @@ final class MedidorFotogramas: ObservableObject {
         let link = CADisplayLink(
             target: proxy,
             selector: #selector(ProxyTick.tick(_:)))
+        // r256 (01-3): sin rango, en ProMotion el medidor
+        // tickeaba a 120 Hz (y pedía esa tasa a la pantalla)
+        // aunque solo publica 4 veces/s y el juego vaya a
+        // 30/60: despertares y refresco por nada. A 60 el
+        // conteo sigue exacto (a 120 fps delta=2 por tick,
+        // intervalo medio el mismo) y el anillo del host
+        // manda en frametime en cuanto trae datos; solo la
+        // resolución del respaldo pasa de 8,3 a 16,7 ms.
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 30, preferred: 60, maximum: 60)
         link.add(to: .main, forMode: .common)
         enlace = link
     }
@@ -386,20 +410,37 @@ func textoMenuEnJuego(_ textoMenu: String,
 /// el mismo orden, sin array (r131: con TV la
 /// primera puede ser la externa).
 func hzPantallaTelefono() -> Int {
+    // La activa primero (r261-07.2): el
+    // arranque ya prefería la escena en
+    // primer plano (r256-07.3) y esta vía,
+    // que alimenta la etiqueta y el cambio
+    // en vivo, tomaba la primera del
+    // conjunto sin orden; con dos escenas
+    // del teléfono la etiqueta podía decir
+    // los Hz de la otra ventana.
+    var hzRespaldo: Int? = nil
     for escena in UIApplication.shared.connectedScenes {
         if let escena = escena as? UIWindowScene,
            escena.session.role == .windowApplication {
             let hz = escena.screen.maximumFramesPerSecond
-            // r235 (01-1): con Low Power Mode un ProMotion
-            // va a 60 Hz; el arranque y front_ios ya
-            // capaban y esta vía no, así que cambiar el
-            // límite en vivo emitía 120 y la etiqueta
-            // decía que corría a 120 en esta pantalla.
-            return ProcessInfo.processInfo
-                .isLowPowerModeEnabled && hz > 60 ? 60 : hz
+            if escena.activationState
+                == .foregroundActive {
+                hzRespaldo = hz
+                break
+            }
+            if hzRespaldo == nil {
+                hzRespaldo = hz
+            }
         }
     }
-    return 0
+    guard let hz = hzRespaldo else { return 0 }
+    // r235 (01-1): con Low Power Mode un ProMotion
+    // va a 60 Hz; el arranque y front_ios ya
+    // capaban y esta vía no, así que cambiar el
+    // límite en vivo emitía 120 y la etiqueta
+    // decía que corría a 120 en esta pantalla.
+    return ProcessInfo.processInfo
+        .isLowPowerModeEnabled && hz > 60 ? 60 : hz
 }
 
 /// Píldora del overlay, presets del original (HudSettings):
@@ -632,7 +673,13 @@ struct PildoraOverlay: View {
                 pn_host_battery_set(
                     porcentaje.map { Int32($0) } ?? -1,
                     cargando ? 1 : 0)
-                try? await Task.sleep(for: .seconds(30))
+                // r251 (01-4): sin tolerancia, los dos bucles
+                 // de 30 s (píldora y juego) despertaban el
+                 // proceso cada uno por su lado sin poder
+                 // coalescer; la lectura caduca a los 60 s en
+                 // el host, 5 s de margen no la deja caducar.
+                try? await Task.sleep(
+                    for: .seconds(30), tolerance: .seconds(5))
             }
         }
         .onDisappear {
@@ -1283,6 +1330,13 @@ struct VistaPreviaEnJuegoView: View {
     @State private var sesionAbierta = false
     @State private var rapidoAbierto = false
     @State private var panelAbierto = false
+    /// Foco VoiceOver de menús/panel (r268-07.3):
+    /// al abrir un menú modal el botón de borde
+    /// enfocado quedaba bajo el velo y al cerrar
+    /// el control enfocado desaparecía; el foco
+    /// entra al menú y vuelve a su botón de borde.
+    @AccessibilityFocusState
+    private var focoVozEnJuego: String?
     @State private var pausado = false
     @State private var pausaInicialDecidida = false
     @State private var frameCompanion: UIImage?
@@ -1377,6 +1431,34 @@ struct VistaPreviaEnJuegoView: View {
                 }
             }
         }
+        // Foco de menús/panel (r268-07.3): al abrir
+        // entra a su primer control y al cerrar
+        // vuelve a su botón de borde, salvo que el
+        // cierre sea para abrir el otro menú/panel
+        // (ese onChange pone su entrada). El menú
+        // de sesión y el rápido son modales: con
+        // VoiceOver el foco no puede estar fuera.
+        .onChange(of: sesionAbierta) { _, abierta in
+            if abierta {
+                focoVozEnJuego = "sesion-Volver al juego"
+            } else if !rapidoAbierto, !panelAbierto {
+                focoVozEnJuego = "borde-sesion"
+            }
+        }
+        .onChange(of: rapidoAbierto) { _, abierto in
+            if abierto {
+                focoVozEnJuego = "rapido-cerrar"
+            } else if !panelAbierto, !sesionAbierta {
+                focoVozEnJuego = "borde-rapido"
+            }
+        }
+        .onChange(of: panelAbierto) { _, abierto in
+            if abierto {
+                focoVozEnJuego = "panel-cerrar"
+            } else if !sesionAbierta, !rapidoAbierto {
+                focoVozEnJuego = "borde-panel"
+            }
+        }
         .onAppear {
             // «Empezar en pausa» solo al nacer, como en
             // el juego real (pausaInicialDecidida): al
@@ -1433,6 +1515,11 @@ struct VistaPreviaEnJuegoView: View {
                 CompanionRuntime.reentregarFrame()
             }
             while !Task.isCancelled {
+                // r257 (01-3): plazo desde el inicio de la
+                // vuelta, no dormir el periodo tras el trabajo:
+                // el sondeo era trabajo+33 ms y las cuentas de
+                // rancio (15/60 sondeos = ~0,5/2 s) se estiraban.
+                let vuelta = ContinuousClock.now
                 guard UIApplication.shared.applicationState == .active
                 else {
                     // En fondo el frame envejece sin que la
@@ -1450,7 +1537,10 @@ struct VistaPreviaEnJuegoView: View {
                     if sinFrameCompanion != 0 {
                         sinFrameCompanion = 0
                     }
-                    try? await Task.sleep(for: .seconds(1))
+                    // r262 (01-4): en fondo/otro juego no hay
+                    // ritmo que guardar: tolerancia para
+                    // coalescer el despertar (abajo igual).
+                    try? await Task.sleep(until: vuelta.advanced(by: .seconds(1)), tolerance: .milliseconds(100), clock: .continuous)
                     continue
                 }
                 if !frameEsDeEsteJuego {
@@ -1464,8 +1554,7 @@ struct VistaPreviaEnJuegoView: View {
                     // r193 (05-1): cada 250 ms se reescribia
                     // paginaEspejo aunque ya fuera false.
                     if paginaEspejo { paginaEspejo = false }
-                    try? await Task.sleep(
-                        for: .milliseconds(250))
+                    try? await Task.sleep(until: vuelta.advanced(by: .milliseconds(250)), tolerance: .milliseconds(50), clock: .continuous) // r262 (01-4)
                     continue
                 }
                 CompanionRuntime.presente(
@@ -1543,7 +1632,7 @@ struct VistaPreviaEnJuegoView: View {
                 }
                 CompanionRuntime.tocarHaptico(
                     vibracionApp: tienda.ajustes.vibracionApp)
-                try? await Task.sleep(for: .milliseconds(33))
+                try? await Task.sleep(until: vuelta.advanced(by: .milliseconds(33)), clock: .continuous)
             }
         }
         .onDisappear {
@@ -1618,7 +1707,7 @@ struct VistaPreviaEnJuegoView: View {
                              + "iPhone y tu ID de jugador van ocultos; "
                              + "compártelo solo con quien quieras que "
                              + "lo vea.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                     }
                 }.temaFormulario()
                 .navigationTitle("Compartir registro")
@@ -1656,6 +1745,12 @@ struct VistaPreviaEnJuegoView: View {
             Image(uiImage: imagen).resizable().scaledToFill()
                 .overlay(Color.black.opacity(0.45))
                 .clipped()
+                // Fondo decorativo (r297 (05-2)):
+                // la caratula de fondo de la previa
+                // era una parada de imagen muda
+                // antes del nombre; gemelo del
+                // fondo del lienzo del editor (r96).
+                .accessibilityHidden(true)
         } else {
             LinearGradient(colors: [.black, tema.tinte],
                            startPoint: .top, endPoint: .bottom)
@@ -1663,6 +1758,10 @@ struct VistaPreviaEnJuegoView: View {
         VStack(spacing: 6) {
             Text(juego?.catalogo.nombre ?? "Juego")
                 .font(.title3.bold()).foregroundStyle(.white)
+                // Encabezado del rotor (r268-07.4),
+                // como el nombre en la página del
+                // juego (r255-07.3).
+                .accessibilityAddTraits(.isHeader)
             Text("Vista previa de los menús. El juego real se abre con "
                  + "Jugar en la biblioteca o en su página; aquí nada "
                  + "finge estar en marcha.")
@@ -1716,6 +1815,9 @@ struct VistaPreviaEnJuegoView: View {
             }
             .accessibilityLabel("Menú de sesión")
             .accessibilityValue(sesionAbierta ? "Abierto" : "Cerrado")
+            .accessibilityFocused(
+                $focoVozEnJuego,
+                equals: "borde-sesion") // r268-07.3
             Spacer()
             VStack(spacing: 10) {
                 Button { rapidoAbierto.toggle(); sesionAbierta = false } label: {
@@ -1727,6 +1829,9 @@ struct VistaPreviaEnJuegoView: View {
                 }
                 .accessibilityLabel("Menú rápido")
                 .accessibilityValue(rapidoAbierto ? "Abierto" : "Cerrado")
+                .accessibilityFocused(
+                    $focoVozEnJuego,
+                    equals: "borde-rapido") // r268-07.3
                 // Sin «Panel en el juego» el botón no abría nada
                 // y en el juego real además escondía el mando
                 // táctil (activo = !panelAbierto).
@@ -1741,6 +1846,9 @@ struct VistaPreviaEnJuegoView: View {
                     }
                     .accessibilityLabel("Pantalla compañera")
                     .accessibilityValue(panelAbierto ? "Abierto" : "Cerrado")
+                    .accessibilityFocused(
+                        $focoVozEnJuego,
+                        equals: "borde-panel") // r268-07.3
                 }
             }
         }
@@ -1766,9 +1874,10 @@ struct VistaPreviaEnJuegoView: View {
                         CaratulaJuego(juego: juegoActual).frame(width: 54, height: 54)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(juegoActual.catalogo.nombre).font(.headline)
+                                .accessibilityAddTraits(.isHeader) // r268-07.4
                             Text("\(juegoActual.textoVersion) · Jugado "
                                  + textoTiempo(juegoActual.tiempoJugadoSegundos))
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                         }
                     }
                 }
@@ -1816,6 +1925,9 @@ struct VistaPreviaEnJuegoView: View {
                                    alignment: .leading)
                             .contentShape(Rectangle())
                     }
+                    .accessibilityFocused(
+                        $focoVozEnJuego,
+                        equals: "sesion-Compartir registro") // r268-07.3
                 }
                 Spacer()
                 Button(role: .destructive) { confirmarParar = true } label: {
@@ -1824,8 +1936,11 @@ struct VistaPreviaEnJuegoView: View {
                                alignment: .leading)
                         .contentShape(Rectangle())
                 }
+                .accessibilityFocused(
+                    $focoVozEnJuego,
+                    equals: "sesion-Parar el juego") // r268-07.3
                 Text("En esta vista previa solo se ve el menú; al jugar, pausa y parar actúan sobre el motor real.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(tema.texto2) // r265-07.2
             }
             .padding(16)
             .frame(minHeight: max(0, tamano.height - 32),
@@ -1860,6 +1975,11 @@ struct VistaPreviaEnJuegoView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(tema.texto)
+        // Foco por título (r268-07.3): «Volver al
+        // juego» es la entrada del menú de sesión.
+        .accessibilityFocused(
+            $focoVozEnJuego,
+            equals: "sesion-" + titulo)
     }
 
     // Formateador compartido (r162-07.2),
@@ -1899,6 +2019,14 @@ struct VistaPreviaEnJuegoView: View {
             }
         }
         if let ultima {
+            // r288 (07-1): sin fecha es el centinela
+            // distantPast (r262 en Partidas); aquí el
+            // formateador lo pintaba como año 1 en el
+            // menú de sesión. Sin fecha, como allí.
+            if ultima.fecha == .distantPast {
+                return "Última copia: sin fecha. La copia "
+                    + "en caliente se hace al jugar con el motor."
+            }
             Self.cerrojoUltimaCopia.lock()
             let fechaTexto = Self.formatoUltimaCopia
                 .string(from: ultima.fecha)
@@ -1913,7 +2041,7 @@ struct VistaPreviaEnJuegoView: View {
     private func registro(_ juego: JuegoBiblioteca) -> String {
         let registroMotor = PuenteMotor.registro()
         return """
-        Peanuts Native iOS 0.2.3
+        Peanuts Native iOS 0.2.3-1
         Juego: \(juego.catalogo.nombre) (\(juego.catalogo.titleID))
         Estado: \(juego.textoEstado)
         Versión con perfil: \(juego.textoVersionPerfil)
@@ -1942,7 +2070,8 @@ struct VistaPreviaEnJuegoView: View {
                                panelAbierto = true
                            },
                            cerrar: { rapidoAbierto = false },
-                           medidor: medidorPrevia) // r207 (05-4)
+                           medidor: medidorPrevia, // r207 (05-4)
+                           focoVoz: $focoVozEnJuego) // r268-07.3
                 .frame(width: anchoMenuEnJuego(
                     tienda.ajustes.tamanoMenu, en: tamano))
                 .frame(maxHeight: .infinity)
@@ -1980,6 +2109,7 @@ struct VistaPreviaEnJuegoView: View {
                 HStack {
                     Label("Pantalla compañera", systemImage: "rectangle.on.rectangle")
                         .font(.headline)
+                        .accessibilityAddTraits(.isHeader) // r268-07.4
                     Spacer()
                     Button { panelAbierto = false } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -1988,6 +2118,9 @@ struct VistaPreviaEnJuegoView: View {
                             .accessibilityLabel(
                                 "Cerrar panel de pantalla compañera")
                     }
+                    .accessibilityFocused(
+                        $focoVozEnJuego,
+                        equals: "panel-cerrar") // r268-07.3
                 }
                 if let frameCompanion {
                     Image(uiImage: frameCompanion)
@@ -2027,15 +2160,15 @@ struct VistaPreviaEnJuegoView: View {
                          + "del juego: en la segunda pantalla "
                          + "del original se ve el juego, y "
                          + "este panel no puede pintarlo.")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(tema.texto2) // r265-07.2
                 } else {
                     Text(contenidoPanelCache ?? contenidoPanel)
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(tema.texto2) // r265-07.2
                 }
                 Text(frameEsDeEsteJuego
                      ? CompanionRuntime.textoEstadoRuntime()
                      : "El companion en marcha es de otro juego.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(tema.texto2) // r265-07.2
                 // Sin frame manda «Juegos sin companion»
                 // (r72: carátula/nada se guardaban y
                 // siempre salían estadísticas).
@@ -2075,6 +2208,7 @@ struct VistaPreviaEnJuegoView: View {
                               ?? ajustes.wrappedValue.panelTamano)
                                 * 100).rounded())
                         Text("Tamaño del panel").font(.caption)
+                            .accessibilityHidden(true) // r262-07.5
                         Slider(value: ajustes.panelTamano,
                                in: 0.25...0.7, step: 0.01)
                             .accessibilityLabel("Tamaño del panel")
@@ -2082,6 +2216,7 @@ struct VistaPreviaEnJuegoView: View {
                                 "\(porcentaje) %")
                         Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.5
                     }
                     HStack {
                         // r192 (05-10): el porcentaje se
@@ -2095,14 +2230,16 @@ struct VistaPreviaEnJuegoView: View {
                               ?? ajustes.wrappedValue
                                 .panelTransparencia)
                                 * 100).rounded())
-                        Text("Transparencia").font(.caption)
+                        Text("Opacidad").font(.caption) // r284 (05-1)
+                            .accessibilityHidden(true) // r262-07.5
                         Slider(value: ajustes.panelTransparencia,
                                in: 0.4...1.0, step: 0.02)
-                            .accessibilityLabel("Transparencia del panel")
+                            .accessibilityLabel("Opacidad del panel")
                             .accessibilityValue(
                                 "\(porcentaje) %")
                         Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.5
                     }
                 }
                 Text("En Android va en la segunda pantalla; aquí es un panel "
@@ -2111,7 +2248,7 @@ struct VistaPreviaEnJuegoView: View {
                      + "iOS no carga, las páginas las dibuja el runtime "
                      + "del motor cuando el paquete está junto a la "
                      + "construcción.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(tema.texto2) // r265-07.2
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -2159,7 +2296,7 @@ struct VistaPreviaEnJuegoView: View {
     private func estadistica(_ titulo: String, _ valor: String) -> some View {
         VStack(spacing: 2) {
             Text(valor).font(.headline.monospacedDigit())
-            Text(titulo).font(.caption2).foregroundStyle(.secondary)
+            Text(titulo).font(.caption2).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 }
@@ -2183,6 +2320,10 @@ struct EnJuegoRealView: View {
     @State private var sesionAbierta = false
     @State private var rapidoAbierto = false
     @State private var panelAbierto = false
+    /// Foco VoiceOver de menús/panel (r268-07.3),
+    /// como en la vista previa.
+    @AccessibilityFocusState
+    private var focoVozEnJuego: String?
     /// La pausa vive en la ventana: al volver de segundo
     /// plano, los eventos de foco del front reabren la
     /// puerta gráfica y devuelven el foco al juego, y la
@@ -2205,6 +2346,7 @@ struct EnJuegoRealView: View {
     /// parar el propio al cerrarse la sala.
     @State private var anuncioReadyTratado = false
     @State private var anuncioReadyPropio = false
+    @State private var anuncioReadyGen = 0
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     private var juego: JuegoBiblioteca? {
@@ -2228,6 +2370,20 @@ struct EnJuegoRealView: View {
         guard let manual = ArranqueJuego.overlayManual else { return elegido }
         if !manual { return "Apagado" }
         return elegido == "Apagado" ? "Completo" : elegido
+    }
+
+    /// r251 (01-1): quién lee el medidor. Con el overlay
+    /// apagado y sin menús ni panel, nadie lo pintaba, pero su
+    /// CADisplayLink seguía tickeando a la tasa de la pantalla
+    /// (120 Hz en ProMotion) toda la partida y publicando 4
+    /// veces/s, invalidando el cuerpo entero de esta vista en
+    /// cada publicación: despertares y repintados sin lector,
+    /// batería y calor por nada. Solo corre con consumidor;
+    /// al abrir un menú arranca y la primera cifra llega en
+    /// el primer cuarto de segundo, como al volver de fondo.
+    private var medidorNecesario: Bool {
+        presetOverlay != "Apagado" || sesionAbierta
+            || rapidoAbierto || (panelAbierto && panelPermitido)
     }
 
     var body: some View {
@@ -2292,7 +2448,8 @@ struct EnJuegoRealView: View {
                     PanelCompanionRealView(
                         juegoID: juegoID,
                         cerrar: { panelAbierto = false },
-                        medidor: medidor)
+                        medidor: medidor,
+                        focoVoz: $focoVozEnJuego) // r268-07.3
                 }
                 if sesionAbierta {
                     menuSesion(geo.size)
@@ -2318,9 +2475,39 @@ struct EnJuegoRealView: View {
                 }
             }
         }
+        // Foco de menús/panel (r268-07.3): al abrir
+        // entra a su primer control y al cerrar
+        // vuelve a su botón de borde, salvo que el
+        // cierre sea para abrir el otro menú/panel
+        // (ese onChange pone su entrada). El menú
+        // de sesión y el rápido son modales: con
+        // VoiceOver el foco no puede estar fuera.
+        .onChange(of: sesionAbierta) { _, abierta in
+            if abierta {
+                focoVozEnJuego = "sesion-Volver al juego"
+            } else if !rapidoAbierto, !panelAbierto {
+                focoVozEnJuego = "borde-sesion"
+            }
+        }
+        .onChange(of: rapidoAbierto) { _, abierto in
+            if abierto {
+                focoVozEnJuego = "rapido-cerrar"
+            } else if !panelAbierto, !sesionAbierta {
+                focoVozEnJuego = "borde-rapido"
+            }
+        }
+        .onChange(of: panelAbierto) { _, abierto in
+            if abierto {
+                focoVozEnJuego = "panel-cerrar"
+            } else if !sesionAbierta, !rapidoAbierto {
+                focoVozEnJuego = "borde-panel"
+            }
+        }
         .onAppear {
-            medidor.arrancar(
-                escenaActiva: faseEscena == .active)
+            if medidorNecesario {   // r251 (01-1)
+                medidor.arrancar(
+                    escenaActiva: faseEscena == .active)
+            }
             // La disposición guardada gobierna el mando en
             // pantalla de este proceso, también con «Mando en
             // pantalla» apagado (sin dibujo y todo toque a la
@@ -2338,9 +2525,18 @@ struct EnJuegoRealView: View {
         .onChange(of: faseEscena) { _, nueva in
             // El display link no corre en fondo ni el
             // hueco cuenta como fotograma (ver arrancar).
-            if nueva == .active {
+            if nueva == .active && medidorNecesario {
                 medidor.arrancar(escenaActiva: true)
             } else {
+                medidor.parar()
+            }
+        }
+        .onChange(of: medidorNecesario) { _, necesario in
+            // r251 (01-1): overlay apagado/encendido en vivo y
+            // menús/panel que abren y cierran.
+            if necesario && faseEscena == .active {
+                medidor.arrancar(escenaActiva: true)
+            } else if !necesario {
                 medidor.parar()
             }
         }
@@ -2366,7 +2562,9 @@ struct EnJuegoRealView: View {
                      || estadoBateria == .full)
                         ? 1 : 0)
                 do {
-                    try await Task.sleep(for: .seconds(30))
+                    // r251 (01-4): tolerancia como la píldora.
+                    try await Task.sleep(
+                        for: .seconds(30), tolerance: .seconds(5))
                 } catch { break }
             }
             MonitorBateria.apagar()
@@ -2383,7 +2581,7 @@ struct EnJuegoRealView: View {
                              + "iPhone y tu ID de jugador van ocultos; "
                              + "compártelo solo con quien quieras que "
                              + "lo vea.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                     }
                 }.temaFormulario()
                 .navigationTitle("Compartir registro")
@@ -2409,13 +2607,27 @@ struct EnJuegoRealView: View {
                         let ajustesJuego = ajustes.wrappedValue
                         AsignacionBotonesJuegoView(
                             asignacion: ajustes.asignacionBotones,
+                            // Solo si el fijado sale de
+                            // verdad (r253-07.4): uno
+                            // vacío o con controles ya
+                            // no va al env y el aviso
+                            // decía que ganaba sobre la
+                            // asignación sin correr.
                             lineaManual:
-                                ajustesJuego
-                                    .interruptores["DM_PAD_MAP"]
-                                    != nil
-                                || tienda.ajustes
+                                [ajustesJuego
+                                    .interruptores["DM_PAD_MAP"],
+                                 tienda.ajustes
                                     .interruptoresGlobales[
-                                        "DM_PAD_MAP"] != nil
+                                        "DM_PAD_MAP"]]
+                                    .compactMap { $0 }
+                                    .contains {
+                                        CatalogoInterruptores
+                                            .valorQueSale(
+                                                clave:
+                                                    "DM_PAD_MAP",
+                                                valor: $0)
+                                            != nil
+                                    }
                                 || ajustesJuego
                                     .entornoExtra
                                     .contains("DM_PAD_MAP="))
@@ -2479,6 +2691,15 @@ struct EnJuegoRealView: View {
     // (@MainActor) sin await: carrera con la vista.
     @MainActor
     private func vigilarSalaReady() async {
+        // r255 (01-3): al reaparecer la vista arranca otro
+        // vigilante mientras el cancelado aun duerme; su
+        // limpieza al despertar paraba el anuncio vigente y
+        // rearmaba las marcas (hueco de hasta 2 s). Cada
+        // vigilante anota su generacion y solo limpia el
+        // ultimo; si la vista no vuelve, el suyo sigue siendo
+        // el ultimo y limpia como r252 (01-4).
+        anuncioReadyGen += 1
+        let miGen = anuncioReadyGen
         while !Task.isCancelled {
             let sala = LocalRed.salaDelMotor()
             let anfitriona = sala?.rol == "host"
@@ -2550,7 +2771,41 @@ struct EnJuegoRealView: View {
                     anuncioReadyPropio = false
                 }
             }
-            try? await Task.sleep(for: .seconds(2))
+            // r262 (01-1): con DM_COOP manual que cancela
+            // lo local (fijo del arranque, coopManual no
+            // cambia en partida) la primera pasada ya
+            // paró el anuncio propio o reanunció la sala
+            // preparada ajena, y ninguna pasada posterior
+            // puede anunciar: el bucle seguía despertando
+            // cada 2 s toda la partida, parseando la sala
+            // del motor y llamando pararAnuncio() en cada
+            // vuelta si no había sala preparada. Salir;
+            // la limpieza de abajo deja las marcas como
+            // al cancelar la tarea.
+            if cancela { break }
+            // r256 (01-4): sin tolerancia, el vigilante
+            // despertaba el proceso cada 2 s exactos sin
+            // poder coalescer con otro trabajo, toda la
+            // partida aunque no haya sala; medio segundo
+            // de margen no cambia el anuncio (su refresco
+            // es de 2 s) ni deja una sala cerrada anunciada
+            // más que ese margen.
+            try? await Task.sleep(
+                for: .seconds(2), tolerance: .milliseconds(500))
+        }
+        // r252 (01-4): la tarea cancelada al desaparecer la
+        // vista dejaba su anuncio Bonjour puesto sin vigilante
+        // que lo parara al cerrarse la sala. Parar el propio
+        // (si no es el de una sala preparada de otro juego,
+        // que sigue armada) y rearmar las marcas: si la vista
+        // reaparece con la sala anfitriona viva, se reanuncia.
+        if miGen == anuncioReadyGen {
+            if anuncioReadyPropio,
+               !tienda.superficie.local.salaPreparada {
+                RedLocalBonjour.compartida.pararAnuncio()
+            }
+            anuncioReadyTratado = false
+            anuncioReadyPropio = false
         }
     }
 
@@ -2580,6 +2835,9 @@ struct EnJuegoRealView: View {
             }
             .accessibilityLabel("Menú de sesión")
             .accessibilityValue(sesionAbierta ? "Abierto" : "Cerrado")
+            .accessibilityFocused(
+                $focoVozEnJuego,
+                equals: "borde-sesion") // r268-07.3
             Spacer()
             VStack(spacing: 10) {
                 Button { rapidoAbierto.toggle(); sesionAbierta = false } label: {
@@ -2591,6 +2849,9 @@ struct EnJuegoRealView: View {
                 }
                 .accessibilityLabel("Menú rápido")
                 .accessibilityValue(rapidoAbierto ? "Abierto" : "Cerrado")
+                .accessibilityFocused(
+                    $focoVozEnJuego,
+                    equals: "borde-rapido") // r268-07.3
                 // Sin «Panel en el juego» el botón no abría nada
                 // y en el juego real además escondía el mando
                 // táctil (activo = !panelAbierto).
@@ -2604,6 +2865,9 @@ struct EnJuegoRealView: View {
                     }
                     .accessibilityLabel("Pantalla compañera")
                     .accessibilityValue(panelAbierto ? "Abierto" : "Cerrado")
+                    .accessibilityFocused(
+                        $focoVozEnJuego,
+                        equals: "borde-panel") // r268-07.3
                 }
             }
         }
@@ -2627,12 +2891,13 @@ struct EnJuegoRealView: View {
                             .frame(width: 54, height: 54)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(juegoActual.catalogo.nombre).font(.headline)
+                                .accessibilityAddTraits(.isHeader) // r268-07.4
                             Text("\(juegoActual.textoVersion) · \(ArranqueJuego.estadoTexto)")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                             Text(medidor.fps.map {
                                 "\(Int($0.rounded())) fps" } ?? "— fps")
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(tema.texto2) // r265-07.2
                         }
                     }
                 }
@@ -2684,6 +2949,9 @@ struct EnJuegoRealView: View {
                                    alignment: .leading)
                             .contentShape(Rectangle())
                     }
+                    .accessibilityFocused(
+                        $focoVozEnJuego,
+                        equals: "sesion-Compartir registro") // r268-07.3
                 }
                 Spacer()
                 Button(role: .destructive) { confirmarParar = true } label: {
@@ -2692,8 +2960,11 @@ struct EnJuegoRealView: View {
                                alignment: .leading)
                         .contentShape(Rectangle())
                 }
+                .accessibilityFocused(
+                    $focoVozEnJuego,
+                    equals: "sesion-Parar el juego") // r268-07.3
                 Text("Pausa real: foco fuera, audio/gráficos suspendidos, reloj e hilos del juego parados, como el panel del original. Parar es la salida limpia del motor y cierra la app.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(tema.texto2) // r265-07.2
             }
             .padding(16)
             .padding(.leading, seguraMenu.leading)
@@ -2731,12 +3002,17 @@ struct EnJuegoRealView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(tema.texto)
+        // Foco por título (r268-07.3): «Volver al
+        // juego» es la entrada del menú de sesión.
+        .accessibilityFocused(
+            $focoVozEnJuego,
+            equals: "sesion-" + titulo)
     }
 
     private func registro(_ juego: JuegoBiblioteca) -> String {
         let registroMotor = PuenteMotor.registro()
         return """
-        Peanuts Native iOS 0.2.3
+        Peanuts Native iOS 0.2.3-1
         Juego: \(juego.catalogo.nombre) (\(juego.catalogo.titleID))
         Estado: \(ArranqueJuego.estadoTexto)
 
@@ -2762,7 +3038,8 @@ struct EnJuegoRealView: View {
                            },
                            enMarcha: true,
                            cerrar: { rapidoAbierto = false },
-                           medidor: medidor)
+                           medidor: medidor,
+                           focoVoz: $focoVozEnJuego) // r268-07.3
                 .padding(.trailing, seguraMenu.trailing)
                 .padding(.top, seguraMenu.top)
                 .padding(.bottom, seguraMenu.bottom)
@@ -2790,6 +3067,9 @@ struct PanelCompanionRealView: View {
     // r207 (05-4): sin valor por defecto; lo pasa
     // siempre el dueño (overlay o previa).
     @ObservedObject var medidor: MedidorFotogramas
+    /// Foco VoiceOver del dueño (r268-07.3), como
+    /// el menú rápido.
+    var focoVoz: Binding<String?> = .constant(nil)
     @State private var frame: UIImage?
     /// Página espejo del juego (r103), como en la
     /// previa: se dice en español en vez de dejar la
@@ -2845,6 +3125,7 @@ struct PanelCompanionRealView: View {
                 HStack {
                     Label("Pantalla compañera", systemImage: "rectangle.on.rectangle")
                         .font(.headline)
+                        .accessibilityAddTraits(.isHeader) // r268-07.4
                     Spacer()
                     Button { cerrar() } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -2853,6 +3134,9 @@ struct PanelCompanionRealView: View {
                             .accessibilityLabel(
                                 "Cerrar panel de pantalla compañera")
                     }
+                    .accessibilityFocused(
+                        focoVoz,
+                        equals: "panel-cerrar") // r268-07.3
                 }
                 if let frame {
                     Image(uiImage: frame).resizable().scaledToFit()
@@ -2897,7 +3181,7 @@ struct PanelCompanionRealView: View {
                          + "del original se ve el juego, y "
                          + "este panel no puede pintarlo.")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-07.2
                 } else {
                     // «Juegos sin companion» manda (r72).
                     switch tienda.ajustes.juegoSinCompanion {
@@ -2925,7 +3209,7 @@ struct PanelCompanionRealView: View {
                     }
                 }
                 Text(CompanionRuntime.textoEstadoRuntime())
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                 // Tamaño/transparencia también en real,
                 // como en la previa (r67).
                 if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
@@ -2943,6 +3227,7 @@ struct PanelCompanionRealView: View {
                               ?? ajustes.wrappedValue.panelTamano)
                                 * 100).rounded())
                         Text("Tamaño del panel").font(.caption)
+                            .accessibilityHidden(true) // r262-07.5
                         Slider(value: ajustes.panelTamano,
                                in: 0.25...0.7, step: 0.01)
                             .accessibilityLabel("Tamaño del panel")
@@ -2950,6 +3235,7 @@ struct PanelCompanionRealView: View {
                                 "\(porcentaje) %")
                         Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.5
                     }
                     HStack {
                         // r192 (05-10): el porcentaje se
@@ -2963,14 +3249,16 @@ struct PanelCompanionRealView: View {
                               ?? ajustes.wrappedValue
                                 .panelTransparencia)
                                 * 100).rounded())
-                        Text("Transparencia").font(.caption)
+                        Text("Opacidad").font(.caption) // r284 (05-1)
+                            .accessibilityHidden(true) // r262-07.5
                         Slider(value: ajustes.panelTransparencia,
                                in: 0.4...1.0, step: 0.02)
-                            .accessibilityLabel("Transparencia del panel")
+                            .accessibilityLabel("Opacidad del panel")
                             .accessibilityValue(
                                 "\(porcentaje) %")
                         Text("\(porcentaje) %")
                             .font(.caption).monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.5
                     }
                 }
             }
@@ -3019,6 +3307,11 @@ struct PanelCompanionRealView: View {
                 CompanionRuntime.reentregarFrame()
             }
             while !Task.isCancelled {
+                // r257 (01-3): plazo desde el inicio de la
+                // vuelta, no dormir el periodo tras el trabajo:
+                // el sondeo era trabajo+33 ms y las cuentas de
+                // rancio (15/60 sondeos = ~0,5/2 s) se estiraban.
+                let vuelta = ContinuousClock.now
                 guard UIApplication.shared.applicationState == .active
                 else {
                     // r193 (05-1): sin reescribir @State
@@ -3029,7 +3322,7 @@ struct PanelCompanionRealView: View {
                         generacionSuelta += 1
                     }
                     if sinFrame != 0 { sinFrame = 0 }
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(until: vuelta.advanced(by: .seconds(1)), tolerance: .milliseconds(100), clock: .continuous) // r262 (01-4)
                     continue
                 }
                 // r193 (05-7): frameEsDeEsteJuego se juzgaba
@@ -3103,7 +3396,12 @@ struct PanelCompanionRealView: View {
                     CompanionRuntime.tocarHaptico(
                         vibracionApp: tienda.ajustes.vibracionApp)
                 }
-                try? await Task.sleep(for: .milliseconds(33))
+                // r256 (01-1): con el frame de otro juego no
+                // hay nada que pintar ni háptico que consumir,
+                // pero el panel real sondeaba a 33 ms para
+                // siempre; la previa ya espera 250 ms en ese
+                // caso. El propio sigue a 33 ms.
+                try? await Task.sleep(until: vuelta.advanced(by: .milliseconds(esEsteJuego ? 33 : 250)), tolerance: esEsteJuego ? nil : .milliseconds(50), clock: .continuous) // r262 (01-4): el propio a 33 ms sin tolerancia, el de otro juego coalesce
             }
         }
         .onDisappear {
@@ -3184,6 +3482,11 @@ struct MenuRapidoView: View {
     /// de Local/editor/colección eran botones muertos;
     /// en la vista previa empujaban y aquí no hacían nada.
     @State private var destinoHoja: DestinoHoja?
+    /// Foco VoiceOver del dueño (r268-07.3/08.4):
+    /// «Cerrar menú rápido» y las pestañas son
+    /// destinos del traspaso al abrir y del
+    /// repliegue cuando una pestaña desaparece.
+    var focoVoz: Binding<String?> = .constant(nil)
 
     enum DestinoHoja: String, Identifiable {
         case local, editorTactil, coleccionAmiibo, asignacionBotones
@@ -3380,9 +3683,12 @@ struct MenuRapidoView: View {
                     Image(systemName: "xmark")
                         .frame(width: 62)
                         .frame(minHeight: 44)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(tema.texto2) // r265-07.2
                 }
                 .accessibilityLabel("Cerrar menú rápido")
+                .accessibilityFocused(
+                    focoVoz,
+                    equals: "rapido-cerrar") // r268-07.3
                 ForEach(pestanasActuales, id: \.self) { nombre in
                     // r198 (05-7): pestana == nombre se
                     // juzgaba tres veces por pestaña y
@@ -3408,7 +3714,7 @@ struct MenuRapidoView: View {
                         .frame(width: 62)
                         .frame(minHeight: 52)
                         .foregroundStyle(seleccionada
-                                         ? tema.acento : .secondary)
+                                         ? tema.acento : tema.texto2) // r265-07.2
                         .background(seleccionada
                                     ? tema.acento.opacity(0.15)
                                     : Color.clear,
@@ -3419,6 +3725,10 @@ struct MenuRapidoView: View {
                             ? AccessibilityTraits(
                                 [.isButton, .isSelected])
                             : .isButton)
+                    .accessibilityFocused(
+                        focoVoz,
+                        equals: "rapido-pestana-"
+                            + nombre) // r268-08.4
                 }
             }
             .padding(.vertical, 10)
@@ -3446,7 +3756,26 @@ struct MenuRapidoView: View {
                 ? ultimaPestanaGuardada : "Peanuts"
         }
         .onChange(of: pestanasActuales) { _, nuevas in
-            if !nuevas.contains(pestana) { pestana = "Peanuts" }
+            if !nuevas.contains(pestana) {
+                // La pestaña en uso desaparece
+                // (r268-08.4: apagar amiibo en la
+                // previa, cerrarse la sala de
+                // Jugadores, quedarse sin
+                // trucos/mods): el contenido se
+                // cambia por Peanuts y el foco que
+                // estaba en él o en su pestaña va a
+                // la pestaña Peanuts; si estaba en
+                // «Cerrar» u otra pestaña, no se
+                // roba.
+                let anterior = pestana
+                pestana = "Peanuts"
+                if focoVoz.wrappedValue == nil
+                    || focoVoz.wrappedValue
+                        == "rapido-pestana-" + anterior {
+                    focoVoz.wrappedValue =
+                        "rapido-pestana-Peanuts"
+                }
+            }
         }
         // Sin parar al desaparecer: en marcha el medidor
         // es del overlay y sigue con la píldora tras
@@ -3480,13 +3809,25 @@ struct MenuRapidoView: View {
                                 AsignacionBotonesJuegoView(
                                     asignacion: ajustes
                                         .asignacionBotones,
+                                    // Como la otra hoja
+                                    // (r253-07.4): solo
+                                    // si el fijado sale.
                                     lineaManual:
-                                        ajustesHoja
+                                        [ajustesHoja
                                             .interruptores[
-                                                "DM_PAD_MAP"] != nil
-                                        || tienda.ajustes
+                                                "DM_PAD_MAP"],
+                                         tienda.ajustes
                                             .interruptoresGlobales[
-                                                "DM_PAD_MAP"] != nil
+                                                "DM_PAD_MAP"]]
+                                            .compactMap { $0 }
+                                            .contains {
+                                                CatalogoInterruptores
+                                                    .valorQueSale(
+                                                        clave:
+                                                            "DM_PAD_MAP",
+                                                        valor: $0)
+                                                    != nil
+                                            }
                                         || ajustesHoja
                                             .entornoExtra.contains(
                                                 "DM_PAD_MAP="))
@@ -3740,12 +4081,12 @@ struct MenuRapidoView: View {
                 LabeledContent("Estado térmico",
                                value: textoTermicoOverlay())
                 Text("Contadores reales del present de Metal; iOS no da grados del SoC ni carga de GPU, y no se inventan.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             } else {
                 LabeledContent("fps", value: "—")
                 LabeledContent("Tiempo por fotograma", value: "—")
                 Text("Vista previa sin motor: no hay cifras que mostrar; no se inventan.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
         }
         if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
@@ -3961,7 +4302,7 @@ struct MenuRapidoView: View {
                 Text(enMarcha
                      ? "En vivo: límite de fps con su present/objetivo (90/120 necesitan reiniciar para el ritmo de pantalla), mantener 60, velocidad completa y modo consola. La variante de fps/aspecto del pack, la escala, el reescalador, la resolución dinámica y la generación de fotogramas mandan en el próximo arranque. Escala mayor de 1×, bilineal interno y vecino más cercano no tienen lector en iOS; ahorro de RAM tampoco (sin lector en iOS) y los núcleos rápidos ya van por la prioridad del motor."
                      : "Al jugar: límite de fps, mantener 60, velocidad completa y modo consola aplican en vivo; escala (solo bajar de 1×), reescalador MetalFX, resolución dinámica y generación de fotogramas se escriben en el env de arranque. Escala mayor de 1×, bilineal interno, vecino más cercano y ahorro de RAM no tienen lector en iOS.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
         }
     }
@@ -3990,7 +4331,7 @@ struct MenuRapidoView: View {
                 Text(manual
                      ? "DM_OVERLAY=1 mantiene la superposición activa. Si eliges Apagado, se usa Completo en esta partida."
                      : "DM_OVERLAY=0 mantiene la superposición oculta en esta partida.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
             if tienda.ajustes.overlay == "Personalizado" {
                 Toggle("Gráfico de fotogramas",
@@ -4004,7 +4345,7 @@ struct MenuRapidoView: View {
                 Toggle("RAM", isOn: $tienda.ajustes.overlayRAM)
             }
             Text("Píldora sobre el juego real: Mínimo fps; Normal añade estado térmico; Completo añade gráfico, 1 % más bajo, batería y RAM (el tiempo por fotograma va en Rendimiento, no en la píldora). «Mostrar fps» apaga solo la línea de fps. Personalizado enseña las líneas elegidas arriba. DM_OVERLAY=0 en el catálogo la esconde. iOS no da grados del procesador ni carga de GPU.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
         Section("Imagen") {
             // Display y CRT de este juego, como el original:
@@ -4045,6 +4386,7 @@ struct MenuRapidoView: View {
             }
             HStack {
                 Text("Tamaño")
+                    .accessibilityHidden(true) // r262-07.5
                 Slider(value: Binding<Double>(
                     get: { TamanoImagen.normalizado(
                         ajustesJuego?
@@ -4065,6 +4407,7 @@ struct MenuRapidoView: View {
                         "\(tamanoTextoValor) %")
                 Text("\(tamanoTextoValor) %")
                     .monospacedDigit()
+                    .accessibilityHidden(true) // r262-07.5
             }
             if ajustesJuego?.tamanoPantallaEleccion
                 != nil {
@@ -4118,7 +4461,7 @@ struct MenuRapidoView: View {
                 }
             }
             Text("Forma, tamaño, posición y filtro CRT son de este juego; sin elección manda el Predeterminado de Ajustes. Tamaño y posición aplican en vivo (viewport del front, escala 0,6–1). Forma Estirar/Rellenar y filtro CRT son de la imagen Vulkan de Android: en iOS no tienen lector y no cambian la imagen; rellenar de verdad es «Forma de la pantalla» en Relación de aspecto de su página, en los juegos con plan o cámara.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             // Misma puerta que sesión/borde (r68):
             // incondicional era botón muerto sin
             // «Panel en el juego» y abría contra el
@@ -4137,7 +4480,7 @@ struct MenuRapidoView: View {
                      + "para este juego o en Ajustes › "
                      + "Controles.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.2
             }
         }
     }
@@ -4195,7 +4538,7 @@ struct MenuRapidoView: View {
             }
             if indices.isEmpty {
                 Text("Sin trucos importados para este juego.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.2
             }
             ForEach(indices, id: \.self) { indice in
                 let truco = trucosSuperficie[indice] // r204 (05-1)
@@ -4204,10 +4547,18 @@ struct MenuRapidoView: View {
                         Text(truco.nombre)
                         Spacer()
                         Text("Principal").font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.2
                         Image(systemName: "lock.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(tema.texto2) // r265-07.2
+                            .accessibilityHidden(true) // r265-08.4: «Principal» ya va en el texto
                     }
+                    // Una parada
+                    // (r265-08.4), como
+                    // en Mods r264-08.1:
+                    // nombre y «Principal»
+                    // eran paradas sueltas.
+                    .accessibilityElement(
+                        children: .combine)
                 } else {
                     // El valor de la fila ya viene de la
                     // lista de este render; buscarlo otra
@@ -4275,7 +4626,7 @@ struct MenuRapidoView: View {
                        !otroJuegoEnMarcha,
                        tienda.ajustesDeJuego(id: juegoID)?
                            .wrappedValue.trucosActivados
-                           != false {
+                           == true {
                         let claves = ModsYTrucosAplicados
                             .clavesEnVivoPorIndice(
                                 tienda: tienda,
@@ -4291,11 +4642,27 @@ struct MenuRapidoView: View {
                     }
                     notaTrucos = ModsYTrucosAplicados.sincronizarTrucos(
                         tienda: tienda, juegoID: juegoID)
+                    // Fin anunciado
+                    // (r265-08.3), gemelo
+                    // de r264-08.3: los
+                    // interruptores de
+                    // arriba cambiaban en
+                    // silencio, y sin
+                    // ninguno encendido
+                    // el botón no decía
+                    // nada.
+                    AccessibilityNotification
+                        .Announcement(
+                            hayApagar
+                            ? "Todos los trucos apagados."
+                            : "No había trucos "
+                                + "encendidos que apagar.")
+                        .post()
                 }
             }
             if let notaTrucos {
                 Text(notaTrucos)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
             Text(enMarcha
                  ? "Al tocar, el archivo de trucos se sincroniza y se "
@@ -4306,7 +4673,7 @@ struct MenuRapidoView: View {
                  : "Vista previa: al tocar, el archivo de trucos se "
                    + "sincroniza y manda desde el próximo arranque; "
                    + "aquí no hay motor al que aplicarlos en vivo.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 
@@ -4335,7 +4702,7 @@ struct MenuRapidoView: View {
         var nota: String?
         if enMarcha,
            tienda.ajustesDeJuego(id: juegoID)?
-               .wrappedValue.trucosActivados == false {
+               .wrappedValue.trucosActivados != true {
             // Con «Trucos activados» apagado no se llama
             // al puente (r104): encender un truco suelto
             // lo aplicaba en vivo y la sincronización de
@@ -4398,7 +4765,7 @@ struct MenuRapidoView: View {
                 indices.append(indice)
             }
             if indices.isEmpty {
-                Text("Sin mods para este juego.").foregroundStyle(.secondary)
+                Text("Sin mods para este juego.").foregroundStyle(tema.texto2) // r265-07.2
             }
             ForEach(indices, id: \.self) { indice in
                 let mod = modsSuperficie[indice] // r202 (05-6)
@@ -4430,13 +4797,13 @@ struct MenuRapidoView: View {
             }
             if let notaMods {
                 Text(notaMods)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
             Text("El orden y los interruptores mandan desde el "
                  + "próximo arranque (la superposición se lee al montar el "
                  + "romfs); el juego en marcha no cambia. El código "
                  + "exefs necesita construcción con mods.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 
@@ -4461,14 +4828,41 @@ struct MenuRapidoView: View {
                               ? "Jugador \(indiceNodo)" : nombreNodo,
                               systemImage: indiceNodo == 0
                                   ? "crown" : "person")
+                        // Anfitrión solo por la
+                        // corona (r265-07.4),
+                        // gemelo de Local
+                        // r264-07.3: VoiceOver
+                        // no lo decía, y «Este
+                        // dispositivo» era otra
+                        // parada suelta.
+                        .accessibilityValue(
+                            [indiceNodo == 0
+                                ? "Anfitrión" : nil,
+                             indiceNodo == sala.propio
+                                ? "Este dispositivo"
+                                : nil]
+                                .compactMap { $0 }
+                                .joined(
+                                    separator: ". "))
                         Spacer()
                         if indiceNodo == sala.propio {
                             Text("Este dispositivo").font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(tema.texto2) // r265-07.2
+                                .accessibilityHidden(true) // r265-07.4: va en el valor
                         } else if sala.rol == "host" {
                             Button("Expulsar", role: .destructive) {
                                 expulsarJugador(nodo)
                             }
+                            // Con el jugador
+                            // (r265-07.4): en el
+                            // rotor todos los
+                            // «Expulsar» eran
+                            // iguales.
+                            .accessibilityLabel(
+                                "Expulsar a "
+                                + (nombreNodo.isEmpty
+                                    ? "Jugador \(indiceNodo)"
+                                    : nombreNodo))
                             .font(.caption)
                             // Objetivo 44 pt (r91): en el
                             // HStack de la fila, caption.
@@ -4480,10 +4874,10 @@ struct MenuRapidoView: View {
                 Text("Sala \(sala.fase == "open" ? "abierta" : sala.fase == "closed" ? "cerrada" : "en curso"): "
                      + "\(sala.cuenta) de \(sala.maximo). Expulsar es del "
                      + "anfitrión, como el original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                 if let notaJugadores {
                     Text(notaJugadores)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                 }
             } else if salaPreparadaDeEsteJuego {
                 Label("\(tienda.superficie.usuarioActivo(paraJuego: juegoID)?.nombre ?? "Jugador 1") (anfitrión)",
@@ -4496,18 +4890,18 @@ struct MenuRapidoView: View {
                        + "juego local inalámbrico, como en una consola."
                      : "Sala preparada, pero aún no anunciada en tu "
                        + "Wi-Fi: entra en Peanuts Local para anunciarla.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             } else if listo {
                 Text("Listo para juego local: crea o únete a una sala en "
                      + "Peanuts Local, o desde el propio juego.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.2
             } else if cancela {
                 Text("Peanuts Local está cancelado en este arranque "
                      + "por tu línea DM_COOP manual.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.2
             } else {
                 Text("Este juego no ofrece Peanuts Local.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.2
             }
             if listo {
                 Button("Peanuts Local") { destinoHoja = .local }
@@ -4569,6 +4963,7 @@ struct MenuRapidoView: View {
                           ?? deDisposicion) * 100).rounded())
                     HStack {
                         Text("Opacidad")
+                            .accessibilityHidden(true) // r262-07.5
                         Slider(value: Binding<Double>(
                             get: { ajustes.wrappedValue
                                 .opacidadControles
@@ -4586,6 +4981,7 @@ struct MenuRapidoView: View {
                                 "\(porcentajeOpacidad) %")
                         Text("\(porcentajeOpacidad) %")
                             .monospacedDigit()
+                            .accessibilityHidden(true) // r262-07.5
                     }
                     if ajustesActuales.opacidadControles != nil {
                         Button("Predeterminado (\(Int((deDisposicion * 100).rounded())) %)") {
@@ -4604,7 +5000,7 @@ struct MenuRapidoView: View {
                 destinoHoja = .asignacionBotones
             }
             Text("Vibración y sensibilidad de movimiento aplican en vivo. El mando en pantalla es la disposición guardada del editor, aplicada sobre el juego real e inyectando en el motor; apagado, no se dibuja y todo toque va a la pantalla táctil del juego. La opacidad de aquí sustituye a la de la disposición. Con un mando físico conectado el mando en pantalla se esconde y vuelve al desconectarlo, salvo con Mostrar en Siempre en su disposición. La asignación de botones del mando físico se aplica al momento y queda guardada para este juego.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 
@@ -4632,7 +5028,7 @@ struct MenuRapidoView: View {
                     .frame(minHeight: 80)
                     .accessibilityLabel("Nota de este juego")
                 Text("Se guarda solo para este juego, como la nota de la pestaña Peanuts del original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
         }
         if listoLocal {
@@ -4641,13 +5037,13 @@ struct MenuRapidoView: View {
                     destinoHoja = .local
                 }
                 Text("Misma Wi-Fi, desde el propio juego, como el original.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
         }
         Section("Peanuts Online") {
             LabeledContent("Estado", value: "Apagado")
             Text("Apagado también en Android: Nextendo cerró sus servidores.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 
@@ -4663,7 +5059,7 @@ struct MenuRapidoView: View {
                 }
                 Text("La elección manda sobre el global y entra en el "
                      + "próximo arranque del juego (PN_AMIIBO).")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
                 // Atado a la asignación por id
                 // (r224-07.1, gemelo de
                 // r223-07.2 en la página del
@@ -4692,7 +5088,7 @@ struct MenuRapidoView: View {
                      + "proceso: su soporte amiibo no se "
                      + "toca desde este juego.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tema.texto2) // r265-07.2
             } else if let estado = AmiiboBase.estado() {
                 LabeledContent("Soporte",
                                value: !estado.activado
@@ -4722,15 +5118,15 @@ struct MenuRapidoView: View {
             } else {
                 Text("El soporte amiibo del motor no está en esta "
                      + "compilación.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
             if let notaAmiibo {
                 Text(notaAmiibo)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
             }
             Text("Cuando el juego busca un amiibo, esta tarjeta lo coloca "
                  + "por software, sin NFC fingido.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 
@@ -4830,7 +5226,7 @@ struct MenuRapidoView: View {
                  + "menú mandan aquí. Sin efecto en iOS todavía: botón "
                  + "de menú rápido, sonidos de menú y «Un menú a la "
                  + "derecha» se guardan y nada los lee aún.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(tema.texto2) // r265-07.2
         }
     }
 }

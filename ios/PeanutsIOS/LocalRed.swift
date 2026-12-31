@@ -686,7 +686,7 @@ enum LocalRed {
     /// Palabras de código en mayúsculas cortadas a 8 dígitos.
     static func lineasTrucos(_ trucos: [TrucoJuego],
                              build: String? = nil,
-                             trucosActivados: Bool = true) -> [String] {
+                             trucosActivados: Bool = false) -> [String] {
         guard trucosActivados else { return [] }
         // Solo los que corren de verdad: sin build del pack
         // no hay archivo fusionado que el motor lea, y uno
@@ -966,12 +966,27 @@ enum LocalRed {
                     }
                 }
             }
-            cerrojoVarianteEnv.lock()
-            if cacheVarianteEnv.count > 64 {
-                cacheVarianteEnv.removeAll()
+            // r287 (05-1): el tope era de archivos
+            // (65), no de bytes: cada valor podía
+            // ser la línea entera de 1 MiB y tres
+            // claves por env-<title>.txt retenían
+            // ~195 MiB entre todos. Pasado un total
+            // generoso se devuelve igual sin
+            // cachear, como cacheEnvManual; un env
+            // real trae valores cortos.
+            let bytesValores = encontrados.values
+                .reduce(0) {
+                    $0 + $1.utf8.prefix(8193).count
+                }
+            if bytesValores <= 8192 {
+                cerrojoVarianteEnv.lock()
+                if cacheVarianteEnv.count > 64 {
+                    cacheVarianteEnv.removeAll()
+                }
+                cacheVarianteEnv[nombreArchivo] =
+                    (sello, encontrados)
+                cerrojoVarianteEnv.unlock()
             }
-            cacheVarianteEnv[nombreArchivo] = (sello, encontrados)
-            cerrojoVarianteEnv.unlock()
             return encontrados
         }
         func aplicaValores(_ valores: [String: String]) {
@@ -1014,18 +1029,23 @@ enum LocalRed {
             // trae, gana la global); sin espejarlo, un
             // fijado «\n60»/«\n4:3» corría y la huella
             // no lo veía, y uno con NUL se contaba sin
-            // correr.
+            // correr. Y con el juicio de tipo del
+            // catálogo (r253-07.4): una variante o un
+            // aspecto fuera de sus opciones ya no
+            // salen al env y la huella los seguía
+            // contando, con el global válido tapado.
             func fijadoEnv(_ clave: String) -> String? {
-                let crudo = [ajustes.interruptores[clave],
-                             tienda.ajustes
-                                 .interruptoresGlobales[clave]]
-                    .compactMap { $0 }
-                    .first { !$0.utf8.contains(0) }
-                return crudo.map {
-                    textoAcotado($0, maximo: 4096)
-                        .components(separatedBy: .newlines)
-                        .joined(separator: " ")
+                for crudo in [ajustes.interruptores[clave],
+                              tienda.ajustes
+                                  .interruptoresGlobales[clave]]
+                    .compactMap({ $0 }) {
+                    if let sale = CatalogoInterruptores
+                        .valorQueSale(
+                            clave: clave, valor: crudo) {
+                        return sale
+                    }
                 }
+                return nil
             }
             if let fijada = fijadoEnv("DM_PATCH_VARIANT") {
                 aplicaVariante(fijada)
@@ -1382,11 +1402,27 @@ enum LocalRed {
         } ?? lineasTrucos(
             trucos.filter { $0.juegoID == juegoID },
             build: build, trucosActivados: trucosActivados)
-        if let manualRomfs {
+        // r249 (05-5): un overlay manual vacío o de solo
+        // separadores («DM_ROMFS_OVERLAY=», «:», espacios)
+        // no monta nada en el motor (hle_fs recorta y
+        // strtok no da raíces), pero su marca hacía la
+        // huella distinta de «sin mods» y dos dispositivos
+        // sin nada corriendo se rechazaban. La zona
+        // escenificada sigue sin contar (manualRomfs/SD
+        // no son nil y emitir no emite la capa), solo se
+        // va la marca. DM_CHEATS vacío no es esto: el
+        // motor cae a <DM_ROOT>/cheats y su marca queda.
+        func overlaySinRaices(_ valor: String) -> Bool {
+            valor.utf8.allSatisfy {
+                $0 == 0x20 || $0 == 0x09 || $0 == 0x0D
+                    || $0 == 0x0A || $0 == 0x3A
+            }
+        }
+        if let manualRomfs, !overlaySinRaices(manualRomfs) {
             lineas.append("r\t\u{1}manual\t"
                 + ModKits.sha256Hex(Data(manualRomfs.utf8)))
         }
-        if let manualSD {
+        if let manualSD, !overlaySinRaices(manualSD) {
             lineas.append("s\t\u{1}manual\t"
                 + ModKits.sha256Hex(Data(manualSD.utf8)))
         }
@@ -1691,14 +1727,38 @@ enum LocalRed {
             }
             return
         }
-        cacheHashSucia = false
-        let texto = (cacheHash ?? [:])
-            .map { "\($0.key)\t\($0.value)" }
-            .sorted().joined(separator: "\n") + "\n"
+        // r259 (05-5): la sucia se apagaba antes de escribir
+        // y la escritura iba con try?: un fallo (disco
+        // lleno) daba la caché por volcada y no se
+        // reintentaba hasta que entrara un hash nuevo,
+        // aunque volcarCacheHash se llama en cada huella.
+        // Solo se apaga si la escritura entró (abajo).
+        // r251 (05-5): el tope era de entradas
+        // (20.000), no de bytes: con rutas largas el
+        // volcado pasaba de los 8 MiB que la carga
+        // acepta (datosSiNoPasaDe) y la caché entera
+        // se descartaba al reabrir, tras ocupar ese
+        // total en disco. Se vuelca hasta ese mismo
+        // tope agregado; lo que no entra se rehashea.
+        var texto = ""
+        var bytesTexto = 0
+        for linea in (cacheHash ?? [:])
+            .map({ "\($0.key)\t\($0.value)" }).sorted() {
+            let bytesLinea = linea.utf8.count + 1
+            guard bytesTexto + bytesLinea <= 8 << 20
+            else { break }
+            texto += linea
+            texto += "\n"
+            bytesTexto += bytesLinea
+        }
+        if texto.isEmpty { texto = "\n" }
         try? FileManager.default.createDirectory(
             at: base, withIntermediateDirectories: true)
-        try? texto.write(
-            to: archivo, atomically: true, encoding: .utf8)
+        if (try? texto.write(
+                to: archivo, atomically: true,
+                encoding: .utf8)) != nil {
+            cacheHashSucia = false // r259 (05-5)
+        }
         RutasJuego.excluirDeCopia(archivo)
     }
 
@@ -2386,6 +2446,41 @@ enum LocalRed {
     private static var cacheOfreceLocal:
         [String: (sello: String, ofrece: Bool)] = [:]
 
+    /// Presión de memoria (r287 (09-1)): las
+    /// cachés de Local (hashes hasta 20.000
+    /// entradas, variante/build/ofrece por pack
+    /// e IP/huella de TTL) son puras y el aviso de
+    /// iOS no las soltaba, al contrario que las
+    /// de Ajustes/Biblioteca/kits/mods/amiibo
+    /// (r243/r249). La de hashes sucia se da
+    /// por no volcada sin escribir bajo presión:
+    /// se recarga del TSV y lo no volcado se
+    /// rehashea; sin apagar la marca, el próximo
+    /// volcado escribiría la caché vacía encima.
+    /// La de armado no se suelta: releerla aplica
+    /// el tope de 512 y no es pura del todo.
+    static func soltarCachesPresion() {
+        cerrojoIpLocal.lock()
+        cacheIpLocal = nil
+        cerrojoIpLocal.unlock()
+        cerrojoHuella.lock()
+        cacheHuella = nil
+        cerrojoHuella.unlock()
+        cerrojoVarianteEnv.lock()
+        cacheVarianteEnv.removeAll()
+        cerrojoVarianteEnv.unlock()
+        cerrojoHash.lock()
+        cacheHash = nil
+        cacheHashSucia = false
+        cerrojoHash.unlock()
+        cerrojoBuildPack.lock()
+        cacheBuildPack.removeAll()
+        cerrojoBuildPack.unlock()
+        cerrojoOfreceLocal.lock()
+        cacheOfreceLocal.removeAll()
+        cerrojoOfreceLocal.unlock()
+    }
+
     /// `LdnGames.importsLdn` con sus bounds exactos: MOD0,
     /// primera aparición de cada tag dinámico (4/5/6/10,
     /// máx. 4.096 entradas; un valor negativo no fija el
@@ -2587,7 +2682,7 @@ enum LocalRed {
                 mods: tienda?.superficie.mods ?? [],
                 trucos: trucos,
                 trucosActivados: tienda?.ajustesDeJuego(id: juegoID)?
-                    .wrappedValue.trucosActivados ?? true,
+                    .wrappedValue.trucosActivados ?? false,
                 build: buildDelPack(juegoID: juegoID))
         }
         // Ready solo con ID válido y juego ofrecido; el
@@ -2717,8 +2812,9 @@ enum LocalRed {
         var nodos: [Nodo] = []
     }
 
+    // r272 (05-3): size_t de la C ABI es UInt, no Int.
     private typealias FnSala = @convention(c)
-        (UnsafeMutablePointer<CChar>?, Int) -> Int
+        (UnsafeMutablePointer<CChar>?, UInt) -> UInt
     private typealias FnExpulsar = @convention(c) (Int32) -> Int32
     private typealias FnAnfitriones = @convention(c)
         (UnsafePointer<CChar>?) -> Int32
@@ -2745,7 +2841,8 @@ enum LocalRed {
         var largo = 0
         let buffer = [CChar](unsafeUninitializedCapacity: 4096) {
             puntero, inicializados in
-            largo = funcion(puntero.baseAddress, puntero.count)
+            largo = Int(clamping: funcion(
+                puntero.baseAddress, UInt(puntero.count)))
             inicializados = largo > 0
                 ? min(largo, puntero.count) : 0
         }
@@ -3119,15 +3216,36 @@ final class RedLocalBonjour: NSObject, ObservableObject,
                     juegoID: titleID,
                     mods: tienda.superficie.mods,
                     trucos: tienda.superficie.trucos,
-                    trucosActivados: tienda.superficie
-                        .ajustesDeJuego(id: titleID)
-                        .trucosActivados,
+                    trucosActivados: tienda
+                        .ajustesDeJuego(id: titleID)?
+                        .wrappedValue.trucosActivados
+                        ?? false,
                     build: build)
             }
             if txt != self.ultimoTXT
                 || puerto != self.puertoAnuncio {
                 self.anunciar(txt: txt, puerto: puerto)
             }
+        }
+        // r262 (01-3): sin tolerancia el refresco
+        // despertaba cada 2 s exactos sin coalescer
+        // con el vigilante de sala (también 2 s) ni
+        // con otro trabajo; el TXT solo se republica
+        // si cambia y medio segundo no deja la sala
+        // invisible ni con la cuenta vieja más que
+        // ese margen, como r256 (01-4).
+        temporizadorAnuncio?.tolerance = 0.5
+        // r288 (06-1): scheduledTimer solo va en el
+        // modo por defecto: durante el seguimiento
+        // de un scroll/menú el refresco de 2 s se
+        // paraba entero (TXT/cuenta viejos y la
+        // caducidad del armado sin juzgar), como el
+        // poll Joy-Con antes de r257 y el contador
+        // fps antes de r112. En common, como ellos
+        // y TiempoJugado.
+        if let temporizadorAnuncio {
+            RunLoop.main.add(temporizadorAnuncio,
+                             forMode: .common)
         }
     }
 

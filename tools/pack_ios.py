@@ -278,10 +278,21 @@ _RE_BLANCO_ANTES_TAB = re.compile(r"[^\S\t]+(\t|$)")
 _RE_CONTROL_GAME_TSV = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]"
     r"|\r(?!\n)")
+# «v 1.2» también al colocar/fijar
+# (r260-08.1): se enseña «1.2» y
+# versionMayor/_tupla_version ya la
+# comparan (r257/r259), pero aquí se
+# rechazaba el kit entero y el fijado
+# perdía su versión. Tope total 80,
+# como versionMayor.
 _RE_VERSION_PNK = re.compile(
-    r"[0-9A-Za-z][0-9A-Za-z.+-]{0,79}")
+    r"(?=[\s\S]{1,80}\Z)"
+    r"(?:[vV][ \t]+(?=[0-9]))?"
+    r"[0-9A-Za-z][0-9A-Za-z.+-]*")
 _RE_VERSION_OPC = re.compile(
-    r"([0-9A-Za-z][0-9A-Za-z.+-]{0,79})?")
+    r"(?=[\s\S]{0,80}\Z)"
+    r"((?:[vV][ \t]+(?=[0-9]))?"
+    r"[0-9A-Za-z][0-9A-Za-z.+-]*)?")
 _RE_SHA256_OPC = re.compile(r"([0-9a-f]{64})?")
 _RE_NOMBRE_MODULO = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
@@ -303,8 +314,11 @@ _RE_VERSION_CADENA = re.compile(
 # «1.0-alpha..1» casaba aquí y Swift versionMayor lo lee
 # no-versión; el anti-rollback juzgaba otra versión que
 # la selección del kit. El build sigue como en Swift.
+# «v 1.2» como en Swift versionMayor (r259-08.1):
+# se enseña «1.2» y el anti-rollback lo leía
+# no-versión y se saltaba la rebaja.
 _RE_TUPLA_VERSION = re.compile(
-    r"[vV]?([0-9]+(?:\.[0-9]+)*)"
+    r"(?:[vV][ \t]*)?([0-9]+(?:\.[0-9]+)*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+[0-9A-Za-z.-]+)?")
 _RE_CARPETA_B = re.compile(r"b-[0-9a-f]{12}")
@@ -347,6 +361,21 @@ _RE_PARTES_MAPA = re.compile(
 
 class Error(Exception):
     pass
+
+
+def _numero_es(n):
+    """Entero con punto de miles en español
+    (r263-08.4), como numeroEspanol de la
+    app: los conteos de los mensajes del
+    packer salían crudos junto a los textos
+    de topes ya agrupados."""
+    digitos = str(abs(n))
+    salida = "-" if n < 0 else ""
+    for indice, caracter in enumerate(digitos):
+        if indice > 0 and (len(digitos) - indice) % 3 == 0:
+            salida += "."
+        salida += caracter
+    return salida
 
 
 _SECUENCIA_PARCIAL = 0
@@ -1041,6 +1070,19 @@ def _copiar_seguro(origen, destino, maximo):
         except OSError:
             pass
         raise
+    # r251 (09-3): escribir_lf fsynca la carpeta tras
+    # el rename y esta copia no: un corte podia
+    # resucitar el destino anterior (o ninguno) con el
+    # sello/marca posterior ya fsyncado apuntando al
+    # contenido nuevo. Tolerante como escribir_lf.
+    try:
+        fd_dir = os.open(destino.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd_dir)
+        finally:
+            os.close(fd_dir)
+    except OSError:
+        pass
 
 
 def _sin_controles(texto):
@@ -1390,7 +1432,7 @@ def _descargar(url, maximo, al_progresar=None):
                                    and declarado.isdigit())
                               or len(declarado) > 12
                               or int(declarado) > maximo):
-                raise Error(f"la descarga de kits pasa de {maximo} bytes: no se acepta")
+                raise Error(f"la descarga de kits pasa de {_numero_es(maximo)} bytes: no se acepta")  # r267-08.2
             trozos, total = [], 0
             # read1, no read: read(64K) espera a llenar el buffer y
             # un servidor que gotea 1 byte cada 29 s retenía esa
@@ -1408,7 +1450,7 @@ def _descargar(url, maximo, al_progresar=None):
                     break
                 total += len(trozo)
                 if total > maximo:
-                    raise Error(f"la descarga de kits pasa de {maximo} bytes: no se acepta")
+                    raise Error(f"la descarga de kits pasa de {_numero_es(maximo)} bytes: no se acepta")  # r267-08.2
                 trozos.append(trozo)
                 if al_progresar is not None:
                     al_progresar(total)
@@ -2460,7 +2502,7 @@ def _abrir_zip(ruta, que):
                 if entradas > MAX_ENTRADAS_ZIP \
                         or tam_cd > (16 << 20):
                     raise Error(f"{que} trae más de "
-                                f"{MAX_ENTRADAS_ZIP} entradas: "
+                                f"{_numero_es(MAX_ENTRADAS_ZIP)} entradas: "
                                 "rechazado")
                 if candidato is None:
                     candidato = (tamano - cola + i, tam_cd)
@@ -2525,7 +2567,7 @@ def _abrir_zip(ruta, que):
             contadas += 1
             if contadas > MAX_ENTRADAS_ZIP:
                 raise Error(f"{que} trae más de "
-                            f"{MAX_ENTRADAS_ZIP} entradas: "
+                            f"{_numero_es(MAX_ENTRADAS_ZIP)} entradas: "
                             "rechazado")
         archivo.seek(0)
         z = _ZipArchivo(archivo)
@@ -2543,7 +2585,7 @@ def _abrir_zip(ruta, que):
     # o colocar. Mismo orden y objetos.
     if len(z.filelist) > MAX_ENTRADAS_ZIP:
         z.close()
-        raise Error(f"{que} trae más de {MAX_ENTRADAS_ZIP} entradas: rechazado")
+        raise Error(f"{que} trae más de {_numero_es(MAX_ENTRADAS_ZIP)} entradas: rechazado")  # r265-08.2
     # Nombre sin el flag UTF-8 (bit 11) (r237-08.1):
     # zipfile lo decodifica cp437 y el lector Swift
     # exige UTF-8 estricto sin mirar el flag, así el
@@ -3440,7 +3482,9 @@ def _colocar_pnk(z, entradas, destino, title, perfil_app, nivel):
                     raise Error("el kit.toml del kit .pnk declara dos juegos: rechazado")
                 declarado = valor
             else:
-                if version and version != valor:
+                if version and version != valor \
+                        and not _versiones_equivalentes(
+                            version, valor):
                     raise Error("el kit.toml del kit .pnk declara dos versiones: rechazado")
                 version = valor
     if version and not _RE_VERSION_PNK.fullmatch(version):
@@ -3474,9 +3518,22 @@ def _colocar_pnk(z, entradas, destino, title, perfil_app, nivel):
             # de MiB para la tarjeta/log. Solo la muestra
             # ordenada (r165-08.6): sorted ordenaba los
             # miles para enseñar 16 y contar el resto.
-            muestra = ", ".join(heapq.nsmallest(16, faltan))
+            # En blanco se nombra (r263-08.3):
+            # la muestra salía vacía y el motivo
+            # acababa en «tiene: » sin decir qué.
+            # Recortar antes de ordenar/deduplicar
+            # (r266-08.1): « b» ordenaba antes que
+            # «a» y la muestra enseñaba «b, a», y
+            # «x»/« x » salían dos veces contando
+            # dos en el «y N más» aunque se enseña
+            # una sola función. El rechazo no
+            # cambia: un blanco no concede nada.
+            faltan = {n.strip() or "(en blanco)"
+                      for n in faltan}
+            muestra = ", ".join(
+                heapq.nsmallest(16, faltan))
             if len(faltan) > 16:
-                muestra += f" y {len(faltan) - 16} más"
+                muestra += f" y {_numero_es(len(faltan) - 16)} más"
             raise Error("este kit necesita funciones que esta app no "
                         f"tiene: {muestra}")
         # core_api/profile_schema/shader_chain de una app más
@@ -3635,7 +3692,7 @@ def _colocar_pnk(z, entradas, destino, title, perfil_app, nivel):
                 n[barra + 1:segunda].casefold())
     conjuntos = list(conjuntos_set)
     if len(conjuntos) > 1:
-        raise Error(f"el kit .pnk trae {len(conjuntos)} conjuntos de shaders "
+        raise Error(f"el kit .pnk trae {_numero_es(len(conjuntos))} conjuntos de shaders "
                     "y no declara cuál usar en esta construcción: no se usa")
     _limpiar_dir(destino, "la carpeta del kit")
     juegos = destino / "games" / title
@@ -5584,6 +5641,15 @@ def etapa_kit(a):
                     pass
             raise Error("no se pudo poner el kit en su carpeta "
                         f"({type(e).__name__}): vuelve a construir") from None
+        # r251 (09-3): los dos rename del swap sin
+        # fsync de trabajo/: un corte podia perder el
+        # staging->kit con el pendiente (fsyncado) ya
+        # puesto; el sello impedia reutilizar un kit
+        # equivocado, pero se perdia el kit entero.
+        try:
+            _fsync_dir(trabajo)
+        except OSError:
+            pass
         # El kit nuevo ya está puesto: que no salga el apartado
         # no tumba el build ni deja el fijado sin escribir (el
         # siguiente poner_staging lo limpia antes de apartar).
@@ -6488,7 +6554,7 @@ def _progreso_importador():
     español, con freno por porcentaje (lo llaman hilos del
     importador; imprimir es lo único que se hace)."""
     import ctypes
-    ultimo = [-1]
+    ultimo = [None]
 
     def al_progresar(_usuario, paso, hechos, total):
         if total <= 0 or hechos < 0:
@@ -6497,9 +6563,6 @@ def _progreso_importador():
         # desbordaba con longlong enormes y hechos>total
         # imprimía porcentajes imposibles en la tarjeta.
         porcentaje = min(100, hechos * 100 // total)
-        if porcentaje == ultimo[0]:
-            return
-        ultimo[0] = porcentaje
         nombre = paso.decode("utf-8", "replace") if paso else ""
         if nombre.startswith("update/"):
             texto = "importando la actualización"
@@ -6511,6 +6574,15 @@ def _progreso_importador():
             texto = "importando el juego con su actualización y DLC"
         else:
             texto = "importando el juego"
+        # El freno es por % y paso (r266-08.2):
+        # solo por % el cambio de base a
+        # actualización/DLC al mismo % no se
+        # enseñaba y la tarjeta seguía diciendo
+        # el paso anterior hasta que el % se
+        # movía.
+        if (porcentaje, texto) == ultimo[0]:
+            return
+        ultimo[0] = (porcentaje, texto)
         progreso(min(hechos, total), total, texto)
 
     tipo = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p,
@@ -6801,7 +6873,7 @@ def _asegurar_importacion(a, trabajo, principal):
     extras = [tipo for tipo, _ in entradas[1:]]
     que = ("con su actualización y DLC" if extras else "de nuevo")
     progreso(0, 1, f"importando el juego {que} "
-             f"({len(rutas)} "
+             f"({_numero_es(len(rutas))} "
              f"archivo{'' if len(rutas) == 1 else 's'})")
     importado = trabajo / "importado"
     importado.mkdir(parents=True, exist_ok=True)
@@ -6889,8 +6961,8 @@ def _asegurar_importacion(a, trabajo, principal):
             # «512 MB y quedan 512 MB» parecía que cabía.
             raise Error("no hay espacio libre para importar el juego con "
                         f"su actualización/DLC: hacen falta unos "
-                        f"{-(-necesario // (1 << 20))} MB y quedan "
-                        f"{libre // (1 << 20)} MB")
+                        f"{_numero_es(-(-necesario // (1 << 20)))} MB y quedan "
+                        f"{_numero_es(libre // (1 << 20))} MB")
         salida = importado / f"{a.title}-completo.nup"
         parcial = importado / f"{a.title}-completo.nup.parcial"
         _limpiar_dir(parcial, "la importación parcial anterior")
@@ -9267,7 +9339,7 @@ def etapa_encontrar(a):
             if duros:
                 raise Error(
                     f"{'falta' if len(duros) == 1 else 'faltan'} "
-                    f"{len(duros)} "
+                    f"{_numero_es(len(duros))} "
                     f"shader{'' if len(duros) == 1 else 's'} "
                     "del perfil en el dump "
                     f"(primero {duros[0]}): otra versión "
@@ -11779,7 +11851,7 @@ def etapa_shaders(a):
         permitidos = pa.may_lack(ctx.g, ctx.ver,
                                  pa.other_version_keys(ctx.g, ctx.ver))
         if duros := sorted(ausentes - permitidos):
-            raise Error(f"el paquete marca ausentes {len(duros)} "
+            raise Error(f"el paquete marca ausentes {_numero_es(len(duros))} "
                         "shaders que esta versión sí trae (primero "
                         f"{duros[0]}): vuelve a construir")
     cadena_packer = _version_cadena(dmsh_chain)
@@ -13253,6 +13325,42 @@ def _cerrojos_build(a):
 ETAPAS = {"kit": etapa_kit, "reescribir": etapa_reescribir,
           "encontrar": etapa_encontrar, "shaders": etapa_shaders,
           "terminar": etapa_terminar}
+
+
+def _versiones_equivalentes(a, b):
+    """Misma versión con otra grafía
+    (r263-08.2), como versionesKitEquivalentes
+    de la app: la raíz y [kit] declarando
+    «v1.2» y «1.2.0» se rechazaban como dos
+    versiones aunque se enseña y se compara
+    una sola. Lo no numérico solo casa
+    idéntico ya sin la v inicial."""
+    def canonica(v):
+        texto = v.strip()
+        if texto[:1] in ("v", "V"):
+            resto = texto[1:].strip(" \t")
+            if resto[:1].isascii() and resto[:1].isdigit():
+                texto = resto
+        if "+" in texto:
+            cabeza, _, cola = texto.partition("+")
+            if cola:
+                texto = cabeza
+        pre = None
+        if "-" in texto:
+            texto, _, crudo = texto.partition("-")
+            pre = ".".join(
+                (x.lstrip("0") or "0")
+                if x.isascii() and x.isdigit() else x
+                for x in crudo.split("."))
+        partes = [
+            (x.lstrip("0") or "0")
+            if x.isascii() and x.isdigit() else x
+            for x in texto.split(".")]
+        while len(partes) > 1 and partes[-1] == "0":
+            partes.pop()
+        return ".".join(partes) + (
+            "-" + pre if pre is not None else "")
+    return canonica(a) == canonica(b)
 
 
 def _tupla_version(v):

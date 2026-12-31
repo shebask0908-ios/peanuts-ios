@@ -238,10 +238,13 @@ int nx_move_tree(const char *src, const char *dst, int how) {
     struct dirent *e;
     char a[1400], b[1400];
     int rc = 0;
-    while (!rc && (e = readdir(d))) {
+    for (;;) {   /* r295 (06-1): un error de readdir se leia como fin y el arbol parcial se daba por movido (importacion incompleta con rc 0 y manifiesto publicado) */
+        errno = 0; e = readdir(d);
+        if (!e) { if (errno) { nx_err("cannot list %s: %s", src, strerror(errno)); rc = -1; } break; }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (snprintf(a, sizeof a, "%s/%s", src, e->d_name) >= (int)sizeof a || snprintf(b, sizeof b, "%s/%s", dst, e->d_name) >= (int)sizeof b) { nx_err("output path too long"); rc = -1; break; }
         rc = nx_move_tree(a, b, how);
+        if (rc) break;
     }
     closedir(d);
     if (!rc) rmdir(src);

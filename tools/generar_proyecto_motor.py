@@ -663,7 +663,15 @@ targets:
                "nxhost_fps", "nxhost_overlay_set", "nxhost_overlay_state",
                "vka_pso_watch", "vka_pso_watch_learn",
                # shim_readback.cpp (companion)
-               "vka_rb_available", "vka_rb_submit"]
+               "vka_rb_available", "vka_rb_submit",
+               # r294: weak_import sin definición garantizada en
+               # el enlace final (hook oe sin implementar, cola
+               # NVN no compilada en iOS, depth-bounds del
+               # backend y libcompression no enlazada): sin -U,
+               # weak_import solo tumba el enlace (CI #110).
+               "dm_oe_push_exit_request", "nvn_queue_wait_range",
+               "mtl_depth_bounds_hw", "compression_encode_buffer",
+               "compression_decode_buffer"]
     # Packer: traductor C# NativeAOT estático
     packer_ld = ("-force_load $(SRCROOT)/../engine/packer-stage/dmsh/dmsh_xlate.a "
                  "$(SRCROOT)/../engine/packer-stage/dmsh/bootstrapper.o "

@@ -37,20 +37,54 @@ static int dummy_kind(NSString *t, uint8_t *tt, uint8_t *pf) {
     else if (dummy_type_is(t, tlen, @"texture2d", &lt) || dummy_type_is(t, tlen, @"depth2d", &lt)) y = MTLTextureType2D;
     else return 0;
     *tt = (uint8_t)y;
-    if ([t characterAtIndex:0] == 'd') *pf = NVN_DPF_DEPTH;   /* r164 (02-8): solo depth* empieza por d; hasPrefix reescaneaba */
-    else {
+    /* r249 (03-4): el elemento se casaba por prefijo y el resto
+     * no se miraba: "texture2d<uintbasura", "texture2d<float>junk"
+     * y "depth2d<loquesea>" entraban como tipos validos. Elemento
+     * exacto delimitado por ',' o '>', cierre '>' al final y, si
+     * hay cualificador, solo ", access::..." como escribe
+     * SPIRV-Cross. */
+    if ([t characterAtIndex:tlen - 1] != '>') return 0;
+    if ([t characterAtIndex:0] == 'd') {
+        NSUInteger at = lt + 1;
+        int el_ok = (tlen - at > 5 && [t compare:@"float" options:0 range:NSMakeRange(at, 5)] == NSOrderedSame &&
+                     ([t characterAtIndex:at + 5] == ',' || [t characterAtIndex:at + 5] == '>')) ||
+                    (tlen - at > 4 && [t compare:@"half" options:0 range:NSMakeRange(at, 4)] == NSOrderedSame &&
+                     ([t characterAtIndex:at + 4] == ',' || [t characterAtIndex:at + 4] == '>'));
+        if (!el_ok) return 0;
+        *pf = NVN_DPF_DEPTH;   /* r164 (02-8): solo depth* empieza por d; hasPrefix reescaneaba */
+    } else {
         /* r162 (02-8): hasta diez containsString escaneaban el
          * tipo entero (hasta 1024) por binding de textura; el
          * elemento va tras el primer '<' (dummy_type_is ya lo
          * exigio) y se compara ahi, sin escanear el resto.
          * r164 (02-8): ese '<' es lt, sin rangeOfString. */
         NSUInteger at = lt + 1;
-        #define EL_IS(w) (tlen - at >= sizeof(w) - 1 && [t compare:@w options:0 range:NSMakeRange(at, sizeof(w) - 1)] == NSOrderedSame)
+        #define EL_IS(w) (tlen - at > sizeof(w) - 1 && [t compare:@w options:0 range:NSMakeRange(at, sizeof(w) - 1)] == NSOrderedSame && \
+                          ([t characterAtIndex:at + sizeof(w) - 1] == ',' || [t characterAtIndex:at + sizeof(w) - 1] == '>'))
         if (EL_IS("uint") || EL_IS("ulong") || EL_IS("ushort") || EL_IS("uchar")) *pf = NVN_DPF_UINT;
         else if (EL_IS("int") || EL_IS("long") || EL_IS("short") || EL_IS("char")) *pf = NVN_DPF_SINT;
         else if (EL_IS("float") || EL_IS("half")) *pf = NVN_DPF_FLOAT;
         else return 0;
         #undef EL_IS
+    }
+    {   /* r249 (03-4): tras el elemento, solo ", access::...".
+         * r250 (03-5): aquello solo miraba el primer ", ": un
+         * ", access::basura>", ", access::>" o un segundo campo
+         * tras el acceso entraban igual. El sufijo entero es
+         * ">" o ", access::<sample|read|write|read_write>>",
+         * como escribe SPIRV-Cross, hasta el fin. */
+        NSUInteger fin = lt + 1;
+        while (fin < tlen && [t characterAtIndex:fin] != ',' && [t characterAtIndex:fin] != '>') fin++;
+        if (fin >= tlen) return 0;
+        if ([t characterAtIndex:fin] == '>') { if (fin != tlen - 1) return 0; }
+        else {
+            static NSString *const sufijos[] = {@", access::sample>", @", access::read>", @", access::write>", @", access::read_write>"};
+            int ok = 0;
+            for (int i = 0; i < 4 && !ok; i++)
+                ok = tlen - fin == sufijos[i].length &&
+                     [t compare:sufijos[i] options:0 range:NSMakeRange(fin, tlen - fin)] == NSOrderedSame;
+            if (!ok) return 0;
+        }
     }
     return 1;
 }
@@ -228,7 +262,12 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
              * NSString con surrogate solitario da UTF8String NULL igual.
              * nm desde el principio y strings sin UTF-8 = corrupta. */
             for (int i = 0; i < 4; i++) { id sv = skv[i];   /* r168 (02-1) */
-                if (sv && ![sv UTF8String]) FAIL("B binding: a string field is not valid UTF-8"); }   /* r151 (02-6) */
+                const char *su = sv ? [sv UTF8String] : NULL;
+                if (sv && !su) FAIL("B binding: a string field is not valid UTF-8");   /* r151 (02-6) */
+                /* r270 (03-4): reaplicada r267 (03-3), ausente en el arbol
+                 * vivo: un control o ESC se ecoaba crudo en los FAIL. */
+                if (su) for (const unsigned char *q = (const unsigned char *)su; *q; q++)
+                    if (*q < 0x20 || *q == 0x7f) FAIL("B binding: a string field holds a control character"); }
             NSString *nm = skv[1] ?: @"";   /* r152 (02-6) */
             const char *nm_utf8 = nm.UTF8String;   /* r167 (02-1): UTF8String pedido en cada FAIL del binding (60 sitios); nm vive todo el binding */
             if (![k isKindOfClass:[NSString class]]) FAIL("B binding: missing kind");
@@ -301,7 +340,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if (kind_id == RBK_TEX_UBO) { r->kind = NVN_RB_TEXU; if (!dummy_kind(el, &r->dtt, &r->dpf)) FAIL("B binding %s: unknown texture type %s", nm_utf8, [el isKindOfClass:[NSString class]] ? [el UTF8String] : "(missing)"); /* r128 (03-10): off obligatorio, alineado a 4 y handle entero en el bloque (como SBUF_PUSH) */ if (!nkv[1] || (nki[1] & 3) || nki[1] > 0xfff8) FAIL("B binding %s: uniform-buffer handle offset %#x out of range", nm_utf8, nki[1]); r->off = (uint16_t)nki[1]; o->bindless = 1;
                 if (nkv[2]) { r->soff = (uint16_t)(nki[2] + 1); r->sreg = (uint8_t)nki[3]; }
                 if (n) { if (n < 0 || n > 32) FAIL("B binding %s: array of %d", nm_utf8, n); r->n = (uint16_t)n; } }
-            else if (kind_id == RBK_SAMP_UBO) { r->kind = NVN_RB_SAMPU; if (n > 0 && ![el hasPrefix:@"sampler"]) FAIL("B binding %s: sampler array of %s", nm_utf8, el.UTF8String);   /* r133 (03-2): array<, n> o de textura se aceptaba como samplers */ /* r128 (03-10): off obligatorio, alineado a 4 y handle entero en el bloque (como SBUF_PUSH) */ if (!nkv[1] || (nki[1] & 3) || nki[1] > 0xfff8) FAIL("B binding %s: uniform-buffer handle offset %#x out of range", nm_utf8, nki[1]); r->off = (uint16_t)nki[1]; o->bindless = 1;
+            else if (kind_id == RBK_SAMP_UBO) { r->kind = NVN_RB_SAMPU; if (n > 0 && ![el isEqualToString:@"sampler"]) FAIL("B binding %s: sampler array of %s", nm_utf8, el.UTF8String);   /* r133 (03-2): array<, n> o de textura se aceptaba como samplers */ /* r128 (03-10): off obligatorio, alineado a 4 y handle entero en el bloque (como SBUF_PUSH) */ if (!nkv[1] || (nki[1] & 3) || nki[1] > 0xfff8) FAIL("B binding %s: uniform-buffer handle offset %#x out of range", nm_utf8, nki[1]); r->off = (uint16_t)nki[1]; o->bindless = 1;
                 if (nkv[2]) { r->soff = (uint16_t)(nki[2] + 1); r->sreg = (uint8_t)nki[3]; }
                 if (n) { if (n < 0 || n > 32) FAIL("B binding %s: array of %d", nm_utf8, n); r->n = (uint16_t)n; } }
             else if (kind_id == RBK_SAMP_ID) r->kind = NVN_RB_SAMPI;
@@ -324,7 +363,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 int samp = kind_samp;   /* r165 (02-2) */
                 if (n < 1 || n > 32) FAIL("B binding %s: array of %d", nm_utf8, n);
                 if (samp) {
-                    if (![el hasPrefix:@"sampler"]) FAIL("B binding %s: dynamic slot sampler array of %s", nm_utf8, el.UTF8String);
+                    if (![el isEqualToString:@"sampler"]) FAIL("B binding %s: dynamic slot sampler array of %s", nm_utf8, el.UTF8String);
                     r->kind = NVN_RB_SAMPD;
                 } else if ([el hasPrefix:@"texture_buffer"]) {
                     r->kind = NVN_RB_TEXD; r->dtt = (uint8_t)MTLTextureTypeTextureBuffer; uint8_t tt; if (!dummy_kind(el, &tt, &r->dpf)) FAIL("B binding %s: unknown texture type %s", nm_utf8, [el isKindOfClass:[NSString class]] ? [el UTF8String] : "(missing)");
@@ -344,7 +383,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 if (soff < 0 || soff % DMSH_C2_ROW || soff >= DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS) FAIL("B binding %s: sampler word at c2 byte %#x", nm_utf8, soff);
                 r->kind = kind_tex_c2a ? NVN_RB_TEXA : NVN_RB_SAMPA; r->n = (uint16_t)n; r->off = (uint16_t)off; r->soff = (uint16_t)soff;   /* r165 (02-2) */
                 if (r->kind == NVN_RB_TEXA) { if (!dummy_kind(el, &r->dtt, &r->dpf)) FAIL("B binding %s: unknown texture type %s", nm_utf8, [el isKindOfClass:[NSString class]] ? [el UTF8String] : "(missing)"); }
-                else if (![el hasPrefix:@"sampler"]) FAIL("B binding %s: sampler array of %s", nm_utf8, el.UTF8String);   /* r133 (03-2) */
+                else if (![el isEqualToString:@"sampler"]) FAIL("B binding %s: sampler array of %s", nm_utf8, el.UTF8String);   /* r133 (03-2) */
             }
             else if (kind_id == RBK_IMG) { r->kind = NVN_RB_IMG; if (!dummy_kind(ty, &r->dtt, &r->dpf)) FAIL("B binding %s: unknown texture type %s", nm_utf8, ty_utf8);   // rw: the shader writes it (access::write / read_write; a load-only view of the slot is not)
                 r->img_rd = ty_str && [ty containsString:@"access::read_write"];
@@ -540,7 +579,10 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             for (id e in uf8) {
                 if (![e isKindOfClass:[NSString class]]) FAIL("drv_unfillable holds a non-string");
                 if ([e length] > 1024) FAIL("reads driver-bank locations at run time that the replay layer cannot fill (%lu locations)", (unsigned long)uf_n);   /* r165 (02-1) */
-                if (![e UTF8String]) FAIL("drv_unfillable holds a non-string");   /* r102: componentsJoinedByString lanzaba; r135 (03-1): surrogate solitario, UTF8String NULL al %s */
+                const char *eu = [e UTF8String];
+                if (!eu) FAIL("drv_unfillable holds a non-string");   /* r102: componentsJoinedByString lanzaba; r135 (03-1): surrogate solitario, UTF8String NULL al %s */
+                for (const unsigned char *q = (const unsigned char *)eu; *q; q++)   /* r270 (03-4): reaplicada r267 (03-3): el join de abajo lo ecoaba */
+                    if (*q < 0x20 || *q == 0x7f) FAIL("reads driver-bank locations at run time that the replay layer cannot fill (%lu locations)", (unsigned long)uf_n);
             }
             /* r143 (02-2): unir la lista entera para un error que
              * snprintf recorta a errlen duplicaba en memoria una

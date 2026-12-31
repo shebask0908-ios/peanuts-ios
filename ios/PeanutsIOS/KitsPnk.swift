@@ -1083,6 +1083,91 @@ enum KitsPnk {
         let error: String?
     }
 
+    /// Característica de kit (`[abi] needs`) en español
+    /// para la ficha y los avisos (r247-08.1): salía el
+    /// id crudo («gfx.vulkan») en medio del texto en
+    /// español. Las conocidas son las de FEATURES y
+    /// FEATURES_NO_IOS del verificador; el id queda
+    /// entre paréntesis para poder citarlo, y una
+    /// desconocida sale tal cual, sin inventar.
+    static func textoCaracteristica(_ id: String) -> String {
+        switch id {
+        case "kit.options":
+            return "opciones del kit (kit.options)"
+        case "kit.recommend":
+            return "recomendaciones del kit (kit.recommend)"
+        case "gfx.metal":
+            return "gráficos Metal (gfx.metal)"
+        case "companion.panel":
+            return "panel companion (companion.panel)"
+        case "gfx.vulkan":
+            return "gráficos Vulkan (gfx.vulkan)"
+        case "driver.turnip":
+            return "driver Turnip (driver.turnip)"
+        case "gfx.lsfg":
+            return "generación de fotogramas LSFG (gfx.lsfg)"
+        case "companion.second-screen":
+            return "companion en segunda pantalla "
+                + "(companion.second-screen)"
+        default:
+            return id
+        }
+    }
+
+    /// Lista de faltantes ya en español (r247-08.1).
+    static func textoFaltan(_ faltan: [String]) -> String {
+        // Enumeración en español (r252-08.3): la
+        // última va con «y», no con coma («Falta:
+        // gráficos Vulkan, driver Turnip y
+        // opciones del kit»), y el «y N más» que
+        // ya trae su «y» no lo duplica.
+        // Sin repetidos (r256-08.5): un
+        // faltante duplicado del
+        // verificador salía «Falta:
+        // gráficos Vulkan y gráficos
+        // Vulkan»; la primera forma manda
+        // y el orden no cambia. El «y N
+        // más» de cola no se deduplica
+        // contra un faltante de verdad.
+        var textos: [String] = []
+        for indice in faltan.indices {
+            // Vacío no enumera (r257-08.4): un
+            // faltante en blanco salía «Falta: .»
+            // o «…,  y …» en la lista en español.
+            let crudo = faltan[indice]
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            if crudo.isEmpty { continue }
+            let texto = textoCaracteristica(crudo)
+            if indice == faltan.count - 1,
+               texto.hasPrefix("y ") {
+                textos.append(texto)
+            } else if !textos.contains(texto) {
+                textos.append(texto)
+            }
+        }
+        guard let ultimo = textos.last else { return "" }
+        if textos.count == 1 { return ultimo }
+        let previos = textos.dropLast()
+            .joined(separator: ", ")
+        if ultimo.hasPrefix("y ") {
+            return previos + " " + ultimo
+        }
+        // «e» ante i-/hi- (r255-08.5):
+        // un faltante desconocido que
+        // empieza por i («input…») salía
+        // «… y input…» en la enumeración
+        // en español; ante hie- va «y».
+        let bajo = ultimo.lowercased()
+        let conjuncion = bajo.hasPrefix("i")
+            || bajo.hasPrefix("í")
+            || (bajo.hasPrefix("hi")
+                && !bajo.hasPrefix("hie")
+                && !bajo.hasPrefix("hié"))
+            ? " e " : " y "
+        return previos + conjuncion + ultimo
+    }
+
     /// Nivel de confianza de un texto/número del verificador o del
     /// feed (`tier`/`tier_level` del original): `official` 0,
     /// `trusted_creator`/`trusted` 1, cualquier otra cosa 2.
@@ -1394,7 +1479,7 @@ enum KitsPnk {
             }
             if lista.count > 64 {
                 saneados.append(
-                    "y \(lista.count - 64) más")
+                    "y \(numeroEspanol(lista.count - 64)) más")
             }
             faltan = saneados
         } else if let texto = campoMissing as? String,
@@ -1410,7 +1495,7 @@ enum KitsPnk {
             // falta nada», espejo del packer (missing == []):
             // el verificador siempre emite la lista, y sin
             // ella el kit se encolaba/instalaba como completo.
-            faltan = ["respuesta del verificador sin missing"]
+            faltan = ["respuesta del verificador sin la lista de faltantes"]
         }
         let titleFicha = diccionario["title_id"] as? String ?? ""
         // «fixes» es el kit global del feed, no un juego:

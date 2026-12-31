@@ -15,6 +15,7 @@
 #include <limits.h>   /* r144 (01-4): INT_MAX en screen_refresh, no de rebote por UIKit */
 #include <stdint.h>   /* r191 (01-8): INT64_MAX propio, no de rebote por UIKit */
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <pthread.h>   /* r259 (01-1): pareja termica since/cache */
 #include <unistd.h>
 #include <time.h>   /* r103 (01-8): identificador único de notificación */
 #include "front.h"
@@ -28,8 +29,9 @@
 #include "dm_lan_peers.h"
 #import "CloudSaves.h"
 
-void dm_gamepad_active(void);
-void dm_gamepad_inactive(void);
+/* r261 (01-3): dm_gamepad_active/inactive declaradas a mano aqui
+ * y en DmLayout.h (r207): una sola declaracion, la de DmLayout.h,
+ * que esta TU importa antes de cualquier uso. */
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
@@ -42,6 +44,9 @@ const char *front_ios_device_check(void);   // main.m: why this device cannot ru
 bool front_ios_hud_enabled_from_saved_choice(void);   // main.m: the saved choice enabled Metal's HUD at launch
 bool dm_show_launcher(void *view_controller, void (*done)(void));   // Launcher.swift: false = no launcher (no dm/launcher.json, or DM_LAUNCHER=0)
 void dm_prewarm_upload_schedule(void);
+/* r301: minimo del teclado del juego (hle_swkbd.c lo fija
+ * antes de llamar y lo restaura despues; mismo target). */
+extern int g_swkbd_min_chars;
 
 static CAMetalLayer *g_layer;
 static _Atomic int g_hdr_layer_ready;   /* r151 (01-3): la capa existe (startGame); r219 (01-1): publicacion acquire/release de g_layer para lectores fuera de main */
@@ -319,6 +324,12 @@ static void launcher_done(void) { [g_root startGame]; }
     UILabel *lb = [[UILabel alloc] initWithFrame:CGRectInset(hintBounds, ix, iy)];
     lb.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     lb.numberOfLines = 0; lb.textAlignment = NSTextAlignmentCenter; lb.textColor = UIColor.whiteColor;
+    /* r275 (01-4): el aviso de arranque era la unica
+     * etiqueta del front con fuente fija (17 por
+     * defecto); con Dynamic Type grande no crecia,
+     * como los overlays de r240. Mismo tope que el
+     * aviso de handoff. */
+    lb.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont systemFontOfSize:17] maximumPointSize:34 compatibleWithTraitCollection:[UITraitCollection traitCollectionWithPreferredContentSizeCategory:UIApplication.sharedApplication.preferredContentSizeCategory]];
     lb.text = text; [hintView addSubview:lb];   /* r168 (01-6) */
 }
 - (void)viewDidLoad {
@@ -516,6 +527,7 @@ static void launcher_done(void) { [g_root startGame]; }
     if (front_env_01("DM_METAL_HUD", getenv("DM_METAL_HUD"), 0)) {   /* r121 (01-8) */ g_layer.developerHUDProperties = @{@"mode": @"default"}; LOG("front end: Metal performance HUD on (DM_METAL_HUD)"); }   // Apple's HUD over the game: frame rate, frame and GPU time, memory
     else if (front_ios_hud_enabled_from_saved_choice()) g_layer.developerHUDProperties = @{@"mode": @"disabled"};   // the launcher switched off a HUD enabled by the saved choice
     dm_haptics_apple_init();
+    dm_haptics_set_enabled(front_env_01("DM_RUMBLE", getenv("DM_RUMBLE"), 1)); /* r290 (07-1): reaplicar por partida, como ganancia/minimo */
     __auto_type pad = dm_gamepad_view(rootBounds); self.pad = pad;   /* r166 (01-1); r171 (01-5): self.pad pedido tres veces */
     pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;   /* r171 (01-5) */
     [rootView addSubview:pad];   /* r171 (01-5) */
@@ -1045,7 +1057,7 @@ bool dm_setting_live(const char *env, const char *value) {
      * aplica: centinela -1, como rumble/mute. */
     if (idx == DM_LIVE_SHOW_FPS)   /* r182 (01-8) */ { if (value) [root showFPS:front_env_01(env, value, 0)]; return true; }   /* r121 (01-8); r189 (01-4): el dedup estatico quedaba obsoleto cuando startGame reaplicaba DM_SHOW_FPS del entorno sin pasar por aqui y el mismo valor en vivo se descartaba con el contador al contrario; showFPS ya es idempotente */
     if (idx == DM_LIVE_TOUCH_HAPTICS)   /* r182 (01-8) */ { if (value) dm_gamepad_touch_feedback(front_env_01(env, value, 0)); return true; }   /* r121 (01-8); r189 (01-5): idem 01-4, la vista nueva lee DM_TOUCH_HAPTICS al nacer y el dedup descartaba el mismo valor en vivo; el setter coalesce y es idempotente */
-    if (idx == DM_LIVE_RUMBLE)   /* r182 (01-8) */ { if (value) { int on = front_env_01(env, value, 0); static int rumble_last = -1; if (rumble_last != on) { rumble_last = on; dm_haptics_set_enabled(on); LOG("front end: game rumble %s (in-game menu)", on ? "on" : "off"); } } return true; }   /* r121 (01-8); r151 (01-5): mismo valor, sin reaplicar ni loguear (la primera llamada aplica: -1) */
+    if (idx == DM_LIVE_RUMBLE) { if (value) { int on = front_env_01(env, value, 0); dm_haptics_set_enabled(on); static int rumble_last = -1; if (rumble_last != on) { rumble_last = on; LOG("front end: game rumble %s (in-game menu)", on ? "on" : "off"); } } return true; } /* r290 (07-1): aplicar siempre, log deduplicado */
     if (idx == DM_LIVE_AUDIO_MUTE)   /* r182 (01-8) */ {
         if (value) {
             int m = front_env_01(env, value, 0);   /* r121 (01-8) */
@@ -1101,13 +1113,41 @@ static void dm_setting_pending_apply(void) {   /* main thread, en startGame ya c
     self.window = nil;
 }
 @end
+/* r247 (01-5): DmTVSceneDelegate solo se nombraba en el
+ * Info.plist (iOS 26) y en un NSClassFromString (iOS 27), sin
+ * referencia directa: con DEAD_CODE_STRIPPING la clase podia
+ * caer del enlace y la escena TV nacer sin delegado. La
+ * referencia directa retenida la mantiene, sin cambiar la
+ * escena ni su nombre en el plist. */
+__attribute__((used)) static Class dm_tv_delegate_class(void) { return [DmTVSceneDelegate class]; }
 
 // Thermal state and screen brightness for the power and present rows every 300 frames (hle_nvn.c; its weak defaults return -1 on the Mac). thermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
 // Brightness is read on the main thread at start and on each change; every change of the thermal state and of Low Power Mode (which lowers the CPU clock) is logged with the time since launch
 static _Atomic double g_brightness = -1;
-static _Atomic int g_disp_w, g_disp_h;   /* r130 (01-9): nativeBounds de la escena, cacheado en screen_refresh (main); front_display_pixels lo lee de cualquier hilo sin UIScreen.mainScreen (deprecado en iOS 26) */
+static _Atomic uint64_t g_disp_px;   /* r130 (01-9): nativeBounds de la escena, cacheado en screen_refresh (main); front_display_pixels lo lee de cualquier hilo sin UIScreen.mainScreen (deprecado en iOS 26). r259 (01-2): pareja empaquetada, ver front_display_pixels */
 static _Atomic int g_thermal_cache, g_low_power_cache, g_power_watch_on;   /* r158 (01-9): NSProcessInfo por llamada (cada 300 frames y en screen_refresh); con el watch puesto mandan sus notificaciones, sin el se lee en vivo como antes */
-int dm_thermal_now(void) { return atomic_load(&g_power_watch_on) ? atomic_load(&g_thermal_cache) : (int)NSProcessInfo.processInfo.thermalState; }
+static _Atomic uint64_t g_thermal_since_ns;   /* r256 (02-3); r267 (02-1): reloj continuo, el enfriamiento en suspension cuenta para la calma */
+/* r259 (01-1): el observer termico corre en el hilo que
+ * publica (queue nil) y la resiembra en main: dos
+ * thermal_store concurrentes se entrelazaban (since de uno,
+ * cache del otro, o el viejo pisando al nuevo) y la pareja
+ * since/cache quedaba de dos estados. Un cerrojo para la
+ * pareja, en escritura y en lectura. */
+static pthread_mutex_t g_thermal_mu = PTHREAD_MUTEX_INITIALIZER;
+/* r262 (02-4): la cache ya es atomica y un solo valor no necesita el cerrojo de la pareja (r259 (01-1) protege since+cache al escribir y al leer since); dm_thermal_now llega por present (fstep_tick) y tomaba g_thermal_mu contra el observer termico para leer un int atomico. Quien lee la pareja (thermal_capped) ya relee th tras since (r260 (01-4)). */
+int dm_thermal_now(void) { if (!atomic_load(&g_power_watch_on)) return (int)NSProcessInfo.processInfo.thermalState; return atomic_load(&g_thermal_cache); }
+uint64_t dm_thermal_since_ns(void) { if (!atomic_load(&g_power_watch_on)) return 0; pthread_mutex_lock(&g_thermal_mu); uint64_t since = atomic_load(&g_thermal_since_ns); pthread_mutex_unlock(&g_thermal_mu); return since; }   /* r256 (02-3): el cap termico cuenta la calma desde el cambio real, tambien si paso sin presents (pausa) */
+/* r256 (02-3): el since va antes que la cache: quien lee un
+ * estado nuevo ya lee su since nuevo, nunca la calma contada
+ * desde el estado anterior. */
+static void thermal_store(int th) {
+    pthread_mutex_lock(&g_thermal_mu);   /* r259 (01-1) */
+    if (atomic_load(&g_thermal_cache) != th || !atomic_load(&g_thermal_since_ns)) {
+        atomic_store(&g_thermal_since_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC));   /* r267 (02-1) */
+        atomic_store(&g_thermal_cache, th);
+    }
+    pthread_mutex_unlock(&g_thermal_mu);
+}
 int dm_low_power_now(void) { return atomic_load(&g_power_watch_on) ? atomic_load(&g_low_power_cache) : NSProcessInfo.processInfo.lowPowerModeEnabled; }   // the frame step does not probe in it (hle_nvn.c fstep_cpu_slowed)
 double dm_brightness_now(void) { return g_brightness; }
 static void front_ios_power_watch(void) {
@@ -1130,11 +1170,11 @@ static void front_ios_power_watch(void) {
     }];   /* r112 (01-8): la pantalla del juego, no mainScreen */
     NSProcessInfo *info = NSProcessInfo.processInfo;   /* r171 (01-6): processInfo pedido al sembrar y en cada bloque de notificacion */
     int thermal0 = (int)info.thermalState, lpm0 = info.lowPowerModeEnabled;   /* r182 (01-4): locales para sembrar y para la linea inicial, sin releer las caches */
-    atomic_store(&g_thermal_cache, thermal0);   /* r158 (01-9); r171 (01-6) */
+    thermal_store(thermal0);   /* r158 (01-9); r171 (01-6); r256 (02-3) */
     atomic_store(&g_low_power_cache, lpm0);   /* r171 (01-6) */
     atomic_store(&g_power_watch_on, 1);
     [center addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        (void)n; int thermal = (int)info.thermalState; atomic_store(&g_thermal_cache, thermal);   /* r171 (01-6); r182 (01-4): el log usa el valor que disparo el aviso, sin releer la cache */ LOG("front end: thermal state → %d (%.0f s after launch)", thermal, (now_ns() - g_t0_ns) / 1e9); }];
+        (void)n; int thermal = (int)info.thermalState; thermal_store(thermal);   /* r256 (02-3) */   /* r171 (01-6); r182 (01-4): el log usa el valor que disparo el aviso, sin releer la cache */ LOG("front end: thermal state → %d (%.0f s after launch)", thermal, (now_ns() - g_t0_ns) / 1e9); }];
     [center addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:main_q usingBlock:^(NSNotification *n) {
         (void)n; int lpm = info.lowPowerModeEnabled; atomic_store(&g_low_power_cache, lpm);   /* r171 (01-6); r182 (01-4): idem */ LOG("front end: Low Power Mode → %s (%.0f s after launch)", lpm ? "on" : "off", (now_ns() - g_t0_ns) / 1e9); screen_refresh(); }];
     [center addObserverForName:UIScreenModeDidChangeNotification object:nil queue:main_q usingBlock:^(NSNotification *n) { (void)n; screen_refresh(); }];
@@ -1155,7 +1195,7 @@ static void front_ios_power_watch(void) {
      * hilo), pero el mismo bucle lo deja igual de cerrado. */
     for (;;) {
         thermal0 = (int)info.thermalState; lpm0 = info.lowPowerModeEnabled;
-        atomic_store(&g_thermal_cache, thermal0);
+        thermal_store(thermal0);   /* r256 (02-3) */
         atomic_store(&g_low_power_cache, lpm0);
         if ((int)info.thermalState == thermal0 && info.lowPowerModeEnabled == lpm0) break;
     }
@@ -1186,6 +1226,11 @@ static UILabel *front_ios_fps_label(void) {
     __block long long last_fps = -1;   /* r183 (01-4): snprintf+strcmp cada segundo para el mismo entero; -1 = "-- fps" inicial */
     /* r112 (01-9): en el modo por defecto el timer se paraba durante
      * el scroll/seguimiento de un menu y la lectura saltaba a «--». */
+    /* r257 (01-4): asignar sin invalidar dejaba vivo el
+     * timer anterior si la etiqueta se recreaba sin pasar
+     * por el apagado (vista desmontada): dos timers de 1 s
+     * para siempre y el apagado solo paraba el ultimo. */
+    [g_fps_timer invalidate]; g_fps_timer = nil;
     g_fps_timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {   /* r110 (01-4) */
         (void)t; uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
         /* r241 (01-6): la fuente escalada de r240 se fijaba al crear
@@ -1317,6 +1362,7 @@ void front_progress(const char *title, long done, long total) {
         g_prog_pending = 1;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        static BOOL prog_foco_puesto;   /* r275 (01-3) */
         NSString *tt; long done, total;
         @synchronized ([DmRootVC class]) {
             tt = g_prog_want_title; done = g_prog_want_done; total = g_prog_want_total;
@@ -1325,13 +1371,19 @@ void front_progress(const char *title, long done, long total) {
         atomic_store(&g_prog_applied_valid, 0);   /* r152 (01-2): hasta que este bloque lo deje puesto */
         void (*hook)(const char *, long, long) = front_progress_hook;
         if (hook) { hook(tt.UTF8String, done, total); return; }   // the host app draws it (front.h); r115 (01-5): tambien sin capa
-        if (!tt) { g_prog_deferred = 0; [g_prog removeFromSuperview]; g_prog = nil; g_prog_box = nil; g_prog_title = nil; g_prog_bar = nil; g_prog_count = nil; atomic_store(&g_prog_applied_valid, 1); return; }   /* r112 (01-2); r115 (01-5): quitar cancela lo diferido */
+        if (!tt) { g_prog_deferred = 0; prog_foco_puesto = NO; [g_prog removeFromSuperview]; g_prog = nil; g_prog_box = nil; g_prog_title = nil; g_prog_bar = nil; g_prog_count = nil; atomic_store(&g_prog_applied_valid, 1); return; }   /* r112 (01-2); r115 (01-5): quitar cancela lo diferido */
         if (!g_layer) { g_prog_deferred = 1; atomic_store(&g_prog_applied_valid, 1); return; }   /* r115 (01-5): sin capa no se pinta sobre el launcher */
         g_prog_deferred = 0;
         if (!g_prog) {
             UIView *root = g_root.game.superview ?: g_root.view; if (!root) return;   /* r112 (01-2): sobre la imagen, no en el mando */
             g_prog = [[UIView alloc] initWithFrame:root.bounds]; g_prog.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             g_prog.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
+            /* r275 (01-3): la caja de preparacion tapa el
+             * juego entero pero VoiceOver seguia
+             * recorriendo lo de debajo y el foco no
+             * entraba en ella; modal como los menus
+             * Swift (r268) y foco a su titulo al nacer. */
+            g_prog.accessibilityViewIsModal = YES;
             g_prog_box = [[UIView alloc] initWithFrame:CGRectZero];
             g_prog_title = [[UILabel alloc] initWithFrame:CGRectZero]; g_prog_title.textAlignment = NSTextAlignmentCenter; g_prog_title.textColor = UIColor.whiteColor;
             g_prog_title.font = front_scaled_font([UIFont systemFontOfSize:20 weight:UIFontWeightSemibold], 28);   /* r240 (r238 02-8) */
@@ -1352,6 +1404,11 @@ void front_progress(const char *title, long done, long total) {
         /* r150 (01-5): avisos repetidos con el mismo estado
          * reasignaban textos y barra (relayout de etiquetas) en main. */
         if (![g_prog_title.text isEqualToString:tt]) g_prog_title.text = tt;
+        /* r275 (01-3): solo al nacer la caja (la marca
+         * se apaga al quitarla); anunciar cada aviso
+         * robaba el foco durante toda la preparacion. */
+        if (!prog_foco_puesto) { prog_foco_puesto = YES;
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, g_prog_title); }
         /* r106 (01-8): done negativo o mayor que total dejaba la barra
          * fuera de 0..1 (UIProgressView lo recorta en silencio en unas
          * versiones y lo pinta raro en otras); la cuenta se ensena tal cual. */
@@ -1400,7 +1457,12 @@ static void front_progress_layer_ready(void) {   /* r115 (01-5): startGame, ya c
 void *front_metal_layer(void) { return atomic_load_explicit(&g_hdr_layer_ready, memory_order_acquire) ? (__bridge void *)g_layer : NULL; }   /* r219 (01-1) */
 int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape (nativeBounds is portrait); any thread: the scene's nativeBounds cached by screen_refresh (r130 (01-9): UIScreen.mainScreen is deprecated in iOS 26, and the window scene is main-thread only)
     if (!w || !h) return 0;   /* r105 (01-8) */
-    int a = atomic_load_explicit(&g_disp_w, memory_order_relaxed), c = atomic_load_explicit(&g_disp_h, memory_order_relaxed);
+    /* r259 (01-2): w/h eran dos atomicos sueltos: un lector
+     * entre los dos stores de screen_refresh (cambio de
+     * pantalla/TV) recibia el ancho nuevo con el alto viejo,
+     * un tamano que ninguna pantalla tuvo. Una sola palabra. */
+    uint64_t px = atomic_load_explicit(&g_disp_px, memory_order_relaxed);
+    int a = (int)(px >> 32), c = (int)(px & 0xffffffffu);
     if (a <= 0 || c <= 0) return 0;
     *w = a > c ? a : c; *h = a > c ? c : a; return 1;
 }
@@ -1426,7 +1488,7 @@ static void screen_refresh(void) {
          * de abajo si se conserva si no se puede leer. Solo se
          * guarda un tamano positivo. */
         CGFloat nbW = nb.size.width, nbH = nb.size.height;   /* r166 (01-10): width/height pedidos cuatro veces por refresco */
-        if (nbW > 0 && nbH > 0 && nbW <= INT_MAX && nbH <= INT_MAX) { if (atomic_load_explicit(&g_disp_w, memory_order_relaxed) != (int)nbW) atomic_store_explicit(&g_disp_w, (int)nbW, memory_order_relaxed); if (atomic_load_explicit(&g_disp_h, memory_order_relaxed) != (int)nbH) atomic_store_explicit(&g_disp_h, (int)nbH, memory_order_relaxed); } }   /* r157 (01-2) */   /* r130 (01-9); r144 (01-4): cast a int de un lado enorme era UB */   /* r112 (01-8): con TV se leia el brillo del telefono */
+        if (nbW > 0 && nbH > 0 && nbW <= INT_MAX && nbH <= INT_MAX) { uint64_t px = ((uint64_t)(uint32_t)nbW << 32) | (uint32_t)nbH; if (atomic_load_explicit(&g_disp_px, memory_order_relaxed) != px) atomic_store_explicit(&g_disp_px, px, memory_order_relaxed); } }   /* r157 (01-2); r259 (01-2): pareja en un store */   /* r130 (01-9); r144 (01-4): cast a int de un lado enorme era UB */   /* r112 (01-8): con TV se leia el brillo del telefono */
     NSInteger max_hz = ws ? screen.maximumFramesPerSecond : 0;   /* r144 (01-4): idem el cast de Hz; r165 (01-8) */
     int hz = max_hz > INT_MAX ? INT_MAX : (int)max_hz;
     if (hz <= 0) return;   // no screen yet: keep what was read; r179 (01-4): dm_low_power_now se pedia antes de esta salida y se tiraba sin pantalla
@@ -1641,6 +1703,11 @@ static void handoff_notice(NSString *text) {   // the game is ending: no sound, 
         lb.font = front_scaled_font([UIFont systemFontOfSize:22 weight:UIFontWeightSemibold], 34); lb.text = text;   /* r240 (r238 02-8) */
         [o addSubview:lb]; [w addSubview:o];
         g_handoff = o;   /* r116 (01-10) */
+        /* r275 (01-2): gemelo del toast; el aviso de
+         * reinicio dura 1,5-3 s y el proceso termina,
+         * con VoiceOver no se oia que habia que abrir
+         * la app otra vez. */
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
     });
 }
 /* r206 (01-4): usleep volvia antes si una senal lo interrumpia y el
@@ -1714,6 +1781,17 @@ static UIViewController *front_ios_top_vc(void) {
 // Calls on_refused if no presenter exists or UIKit refuses presentation, so blocking callers never deadlock.
 static void front_ios_present_alert_try(int retries, bool reset_pad, UIAlertController *(^build)(void), void (^on_refused)(void), void (^set_out)(UIAlertController *)) {   /* r138 (01-1): bloques, no UIAlertController ** a la pila del guest */
     UIViewController *vc = front_ios_top_vc();
+    /* r252 (01-3): sin presentador al arrancar (la ventana aun
+     * no existe) se rechazaba en el acto y el guest recibia
+     * cancelado sin que nadie viera nada, mientras que un
+     * presentador sin ventana si esperaba (r120 (01-6)). La
+     * misma espera acotada para los dos huecos de arranque. */
+    if (!vc && retries > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            front_ios_present_alert_try(retries - 1, reset_pad, build, on_refused, set_out);
+        });
+        return;
+    }
     if (!vc) { if (on_refused) on_refused(); return; }
     /* r120 (01-6): gemelo del panel JS de r119 (01-5): presentador
      * aun sin ventana (arranque) rechazaba la alerta en el acto y
@@ -1873,10 +1951,28 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     NSUInteger sub_len = sub_s.length, guide_len = guide_s.length;
     NSString *m = !sub_len ? guide_s : !guide_len ? sub_s : [NSString stringWithFormat:@"%@\n%@", sub_s, guide_s];
     NSString *init = texto_acotado(initial, (size_t)MIN(out_cap, 65536)), *ph = guide_s;
+    /* r301 (01-2): g_swkbd_min_chars no lo leia nadie en iOS:
+     * «Aceptar» devolvia texto mas corto que el minimo del
+     * juego, cuando el applet mantiene OK deshabilitado hasta
+     * alcanzarlo. La caja vuelve con lo tecleado y la nota,
+     * como la re-presentacion del text check en hle_swkbd.c. */
+    int min_chars = g_swkbd_min_chars;
+    NSString *m_base = m;
+    for (;;) {
     __block UIAlertController *alerta_presentada = nil;
+    NSString *init_actual = init, *m_actual = m;
     front_ios_present_alert_out(true, ^UIAlertController *{
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
-        [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m_actual preferredStyle:UIAlertControllerStyleAlert];
+        /* r301 (01-1): sin apagar autocorreccion/autocapitalizacion
+         * el teclado del telefono reescribia nombres y codigos del
+         * juego segun su idioma; el applet no corrige y los campos
+         * Swift de nombre ya usan autocorrectionDisabled. */
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *f) {
+            f.text = init_actual; f.placeholder = ph;
+            f.autocorrectionType = UITextAutocorrectionTypeNo;
+            f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            f.spellCheckingType = UITextSpellCheckingTypeNo;
+        }];
         UITextField *field = ac.textFields.firstObject;
         [ac addAction:[UIAlertAction actionWithTitle:@"Aceptar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = field.text; dispatch_semaphore_signal(done); }]];
         [ac addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
@@ -1890,6 +1986,13 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
      * que un handler tardio aun puede escribir. */
     if (front_ios_espera_alerta_out(done, ^UIAlertController *{ return alerta_presentada; })) return 0;   /* r138 (01-1) */
     if (!r) return 0;
+    if (min_chars <= 0 || text.length >= (NSUInteger)min_chars) break;   /* r301: minimo alcanzado */
+    init = text ?: @"";
+    NSString *nota = [NSString stringWithFormat:@"Mínimo %d caracteres", min_chars];
+    m = m_base.length ? [NSString stringWithFormat:@"%@\n%@", m_base, nota] : nota;
+    r = 0;
+    done = dispatch_semaphore_create(0);
+    }
     NSUInteger text_len = text.length;   /* r167 (01-3): length en los dos recortes y UTF8String dos veces en el snprintf */
     if (max_chars > 0 && text_len > (NSUInteger)max_chars) {   /* max_chars se ignoraba: el guest recibía más de lo pedido */
         NSRange corta = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, (NSUInteger)max_chars)];
@@ -2077,6 +2180,11 @@ static void status_toast(NSString *text, NSString *symbol, int flash, int autohi
     status_toast_attach(pill, host, hb, mx);   /* r115 (01-1); r181 (01-2) */
     label.lineBreakMode = NSLineBreakByTruncatingTail;
     g_shot_toast = pill; pill.alpha = 0.0f;
+    /* r275 (01-2): el toast era solo visual (2,2 s y
+     * sin interaccion): con VoiceOver, guardar una
+     * captura o salir no se oia nunca. Se anuncia el
+     * mismo texto que se pinta. */
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
     [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
     if (!autohide) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2359,20 +2467,48 @@ static _Atomic long g_save_alert_dropped;
 static _Atomic int g_save_alert_state;
 static _Atomic int g_save_alert_check;   /* una sola comprobacion encolada, no una por reintento */
 static __weak UIAlertController *g_save_alert;
+static _Atomic unsigned g_save_alert_gen;   /* r258 (01-3): generacion de cierre, ver front_save_failed */
 static void save_alert_done(void) {
-    dm_gamepad_block_input(0);   /* r229 (01-7): balancea el bloqueo de present_alert(true), como la alerta GPU; handler, rechazo y desvanecida pasan por aqui una vez */
-    long dropped = atomic_exchange(&g_save_alert_dropped, 0);
+    /* r258 (01-3): se desbloqueaba la entrada y se contaba
+     * dropped antes de rearmar up (la alerta GPU lo hace al
+     * reves): un fallo tras el toque de cierre pero antes
+     * del rearme veia la alerta aun puesta, encolaba la
+     * comprobacion y esta lo descartaba sin avisar de nuevo.
+     * Rearmar primero, como la GPU; la generacion distingue
+     * ese fallo del que llego con la alerta puesta. Si un
+     * fallo nuevo reclama entre el rearme y el desbloqueo,
+     * su bloqueo y este desbloqueo se compensan y queda el
+     * de la alerta nueva. */
+    atomic_fetch_add(&g_save_alert_gen, 1);
     atomic_store(&g_save_alert_state, 0); g_save_alert = nil;
     atomic_store(&g_save_alert_up, 0);
+    long dropped = atomic_exchange(&g_save_alert_dropped, 0);
+    dm_gamepad_block_input(0);   /* r229 (01-7): balancea el bloqueo de present_alert(true), como la alerta GPU; handler, rechazo y desvanecida pasan por aqui una vez */
     if (dropped) LOG("front end: %ld more save failures while the alert was up, not shown again", dropped);
 }
 void front_save_failed(int err) {
+    /* r260 (01-1): r259 (01-3) capturo la generacion tras
+     * mirar/reclamar up, no al llegar: un cierre entre la
+     * mirada (up=1) y la captura la dejaba ya subida y el
+     * fallo, llegado con la alerta puesta, se clasificaba
+     * como posterior al cierre (re-aviso en vez de dropped).
+     * Capturar antes de mirar up; si el cierre fue antes de
+     * llegar, la generacion ya es la nueva y re-avisa. */
+    unsigned gen = atomic_load(&g_save_alert_gen);   /* r260 (01-1) */
     /* r159 (01-6): reintentos con la alerta ya puesta hacian dos
      * exchange (up y check) por fallo; cargar primero y solo
      * exchange al reclamar. Ademas, si la alerta se cerraba entre la
      * carga y el exchange viejo, up volvia a 1 sin alerta y todo
      * fallo posterior caia en dropped. */
     if (atomic_load(&g_save_alert_up) || atomic_exchange(&g_save_alert_up, 1)) {
+        /* r259 (01-3): la generacion se capturaba tras reclamar
+         * la comprobacion: un cierre entre el reclamo y la
+         * captura la dejaba ya subida y un fallo llegado con la
+         * alerta puesta se clasificaba como posterior al cierre
+         * (re-aviso en vez de dropped). Capturar al llegar: si
+         * el cierre fue antes, la generacion ya es la nueva y
+         * r258 (01-3) re-avisa igual. */
+        /* generacion capturada al llegar, r260 (01-1) */
         if (atomic_load(&g_save_alert_check) || atomic_exchange(&g_save_alert_check, 1)) { atomic_fetch_add(&g_save_alert_dropped, 1); return; }
         dispatch_async(dispatch_get_main_queue(), ^{   /* r108 (01-9): tras el bloque de presentacion encolado antes */
             atomic_store(&g_save_alert_check, 0);
@@ -2386,7 +2522,24 @@ void front_save_failed(int err) {
              * fantasma que el siguiente cierre logueaba como
              * «more save failures while the alert was up». Solo
              * cuenta si la alerta sigue en curso (estado != 0). */
-            } else if (atomic_load(&g_save_alert_state) != 0) atomic_fetch_add(&g_save_alert_dropped, 1);
+            /* r253 (01-2): el dueno reclama up por exchange y
+             * pone state=1 despues; una comprobacion encolada
+             * en ese hueco corria antes que el bloque de
+             * presentacion con state aun a 0 y este fallo no
+             * contaba en dropped. Con up todavia puesto la
+             * alerta sigue en curso aunque state no haya
+             * llegado; si ya cerro, up vale 0 y r231 manda. */
+            } else if (atomic_load(&g_save_alert_state) != 0 || atomic_load(&g_save_alert_up)) atomic_fetch_add(&g_save_alert_dropped, 1);
+            /* r258 (01-3): ya cerrada al correr la comprobacion.
+             * Si la generacion es la capturada, el fallo llego
+             * tras el cierre (done ya subio la generacion) pero
+             * antes del rearme: avisar de nuevo, no descartarlo.
+             * Si cambio, llego con la alerta puesta y el cierre
+             * no lo conto (encolo esta comprobacion en vez de
+             * sumar dropped): decirlo aqui, sin fantasma para
+             * el siguiente cierre (r231 (01-3)). */
+            else if (atomic_load(&g_save_alert_gen) == gen) front_save_failed(err);
+            else LOG("front end: 1 more save failure while the alert was up, not shown again");
         });
         return;
     }
@@ -2415,22 +2568,32 @@ static _Atomic int g_gpu_lost_alert_up;
 static _Atomic int g_gpu_lost_alert_state;   /* r109 (01-7): 0 sin alerta, 1 encolada, 2 construida, como la de guardado r108 (01-9) */
 static _Atomic int g_gpu_lost_alert_check;
 static __weak UIAlertController *g_gpu_lost_alert;
+static _Atomic unsigned g_gpu_lost_alert_gen;   /* r259 (01-4): generacion de cierre, gemela de la de guardado r258 (01-3) */
 void front_gpu_lost(void) {
+    unsigned gen = atomic_load(&g_gpu_lost_alert_gen);   /* r260 (01-2): al llegar, antes de mirar up, como r260 (01-1); r259 (01-4) la capturaba tras la mirada */
     if (atomic_load(&g_gpu_lost_alert_up) || atomic_exchange(&g_gpu_lost_alert_up, 1)) {   /* r159 (01-6): idem guardado */
         /* r109 (01-7, sospecha): si la alerta desaparecio sin handler
          * el flag y el bloqueo de input quedaban para siempre; al
          * siguiente aviso se comprueba, como la de guardado. */
+        /* generacion capturada al llegar, r260 (01-2) */
         if (atomic_load(&g_gpu_lost_alert_check) || atomic_exchange(&g_gpu_lost_alert_check, 1)) return;   /* r159 (01-6) */
         dispatch_async(dispatch_get_main_queue(), ^{
             atomic_store(&g_gpu_lost_alert_check, 0);
             UIAlertController *a = g_gpu_lost_alert;
             if (atomic_load(&g_gpu_lost_alert_state) == 2 && (!a || (!a.presentingViewController && !a.isBeingPresented && !a.isBeingDismissed))) {
                 LOG("[RED] front end: the GPU-lost alert vanished without its handler, telling the player again");
+                atomic_fetch_add(&g_gpu_lost_alert_gen, 1);   /* r259 (01-4) */
                 g_gpu_lost_alert = nil; atomic_store(&g_gpu_lost_alert_state, 0);
                 atomic_store(&g_gpu_lost_alert_up, 0);
                 dm_gamepad_block_input(0);   // balancea el bloqueo de la alerta muerta
                 front_gpu_lost();
-            }
+            /* r259 (01-4): gemelo sin cerrar de r258 (01-3): un
+             * aviso tras el cierre pero antes del rearme veia la
+             * alerta aun puesta, encolaba la comprobacion y esta
+             * lo descartaba sin avisar de nuevo. Misma generacion
+             * que al llegar = llego tras el cierre: re-avisar. Si
+             * cambio, llego con la alerta puesta y ya se conto. */
+            } else if (atomic_load(&g_gpu_lost_alert_state) == 0 && atomic_load(&g_gpu_lost_alert_gen) == gen) front_gpu_lost();
         });
         return;
     }
@@ -2443,12 +2606,13 @@ void front_gpu_lost(void) {
                       preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"Entendido"
                                               style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *x) { (void)x; g_gpu_lost_alert = nil; atomic_store(&g_gpu_lost_alert_state, 0); atomic_store(&g_gpu_lost_alert_up, 0); dm_gamepad_block_input(0); }]];   // r108-11; r109 (01-7); r118 (01-5): sin rearmar up, una segunda revocacion de GPU ya nunca avisaba (la de guardado si rearma en save_alert_done)
+                                            handler:^(UIAlertAction *x) { (void)x; atomic_fetch_add(&g_gpu_lost_alert_gen, 1); g_gpu_lost_alert = nil; atomic_store(&g_gpu_lost_alert_state, 0); atomic_store(&g_gpu_lost_alert_up, 0); dm_gamepad_block_input(0); }]];   /* r259 (01-4): generacion antes de rearmar, como save_alert_done */   // r108-11; r109 (01-7); r118 (01-5): sin rearmar up, una segunda revocacion de GPU ya nunca avisaba (la de guardado si rearma en save_alert_done)
         g_gpu_lost_alert = a; atomic_store(&g_gpu_lost_alert_state, 2);   /* r109 (01-7) */
         return a;
     }, ^{
         // r99: refused is not shown; leaving the flag set silenced every later
         // attempt even once a window existed (front_save_failed resets its own).
+        atomic_fetch_add(&g_gpu_lost_alert_gen, 1);   /* r259 (01-4) */
         atomic_store(&g_gpu_lost_alert_up, 0);
         g_gpu_lost_alert = nil; atomic_store(&g_gpu_lost_alert_state, 0);   /* r109 (01-7) */
         dm_gamepad_block_input(0);   // r108-11: rechazada, no quedo bloqueada
@@ -2702,7 +2866,7 @@ static void front_ios_resume_refresh(void) {
         NSProcessInfo *info = NSProcessInfo.processInfo;
         for (;;) {
             int thermal = (int)info.thermalState, lpm = info.lowPowerModeEnabled;
-            atomic_store(&g_thermal_cache, thermal);
+            thermal_store(thermal);   /* r256 (02-3) */
             atomic_store(&g_low_power_cache, lpm);
             if ((int)info.thermalState == thermal && info.lowPowerModeEnabled == lpm) break;
         }
@@ -2722,22 +2886,78 @@ void front_ios_focus_event(int ev) {
      * transicion de este front toca la pareja contador/freeze;
      * el resto del evento se repite como antes. Main thread. */
     static int focus_bg;
+    static int focus_inactive;   /* r252 (01-2): resign ya aplicado, no repetirlo al entrar en fondo */
     switch (ev) {
-        case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
+        /* r251 (01-3): al resignar (Control Center, llamada,
+         * banner) el idle timer seguia desactivado y la
+         * pantalla no se bloqueaba nunca con el juego en
+         * pausa de foco: bateria por una pantalla encendida
+         * sin nadie jugando. Se devuelve al sistema y el
+         * caso 3 lo vuelve a desactivar al activarse, como
+         * ya hacia tras el fondo (caso 1). */
+        case 0:
+            /* r252 (01-2): un 0 con focus_bg puesto no es un
+             * resign: es el inactive de vuelta a primer plano
+             * mal rotulado (onAppear de la ventana ya en fondo
+             * manda 0, no 2). Tratarlo como resign dejaba la
+             * puerta grafica cerrada y el freeze puesto hasta
+             * el siguiente ciclo fondo/primer plano, porque el
+             * 3 no los deshacia. Es el camino del caso 2. */
+            if (focus_bg) {
+                atomic_store(&g_app_background, 0);
+                front_ios_resume_refresh();
+                dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); focus_bg = 0;
+                g_audio_bg = 0; if (!g_audio_intr) front_ios_audio_session();
+                front_ios_audio_apply(); dm_focus_set(2);
+                break;
+            }
+            UIApplication.sharedApplication.idleTimerDisabled = NO; dm_movie_active(0); dm_gamepad_inactive(); focus_inactive = 1; dm_focus_set(2); break;
         case 1:
             atomic_store(&g_app_background, 1);   /* r206 (01-6) */
             UIApplication.sharedApplication.idleTimerDisabled = NO;
+            /* r252 (01-2): antes del foco de fondo, como el
+             * resign suelta antes del foco inactive. */
+            if (!focus_bg && !focus_inactive) { dm_movie_active(0); dm_gamepad_inactive(); focus_inactive = 1; }
             dm_focus_set(3);
             g_audio_bg = 1;
             front_ios_audio_apply();
             { int first_bg = !focus_bg; focus_bg = 1;
+              /* r252 (01-2): fondo sin resign previo (la ventana
+               * nace en fondo y el replay del arranque solo
+               * manda el 1): pelicula y mando nunca se
+               * inactivaban y el decodificador podia pedir
+               * hardware en segundo plano. Solo si el resign no
+               * lo hizo ya; el 3 lo reactiva como siempre. */
               if (first_bg) guest_clock_freeze_for(1, 1);
-              save_sync_background();
+              /* r263 (01-3): un fondo repetido (onAppear ya
+               * en fondo) encolaba otro flush de nube de
+               * hasta 20 s con su tarea de fondo; el flush
+               * es de la entrada, no de cada aviso. La
+               * siguiente entrada real lo vuelve a pedir. */
+              if (first_bg) save_sync_background();
               if (first_bg) dm_gfx_suspend(1); }
             break;
-        case 2: atomic_store(&g_app_background, 0); front_ios_resume_refresh(); if (focus_bg) { dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); focus_bg = 0; } g_audio_bg = 0; if (!g_audio_intr) front_ios_audio_session();   /* r112 (01-1): volver a primer plano interrumpida reactivaba la sesion contra la otra app */ front_ios_audio_apply(); dm_focus_set(2); break;
+        case 2:
+            /* r252 (01-2): un 2 sin fondo previo (replay en
+             * activa) bajaba el foco a inactive y reactivaba la
+             * sesion de audio sin que viniera un 3 despues que
+             * lo deshiciera. Sin transicion de fondo no hay
+             * nada que reanudar. */
+            if (!focus_bg) break;
+            atomic_store(&g_app_background, 0); front_ios_resume_refresh(); if (focus_bg) { dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); focus_bg = 0; } g_audio_bg = 0; if (!g_audio_intr) front_ios_audio_session();   /* r112 (01-1): volver a primer plano interrumpida reactivaba la sesion contra la otra app */ front_ios_audio_apply(); dm_focus_set(2); break;
         case 3:   // Becoming active again also ends an interruption whose "ended" never came (not every one sends it), and retries a session that would not activate on the way back
             UIApplication.sharedApplication.idleTimerDisabled = YES;
+            /* r252 (01-2): activa sin pasar por el 2 (secuencia
+             * 1 -> 3): la puerta grafica y el freeze del fondo
+             * quedaban puestos con el juego ya en activa. El 3
+             * completa la vuelta como el 2; en la secuencia
+             * normal focus_bg ya es 0 y no cambia nada. */
+            if (focus_bg) {
+                atomic_store(&g_app_background, 0);
+                dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); focus_bg = 0;
+                g_audio_bg = 0;
+            }
+            focus_inactive = 0;
             front_ios_resume_refresh();   /* r246 (01-3): tambien tras un resign sin fondo (Control Center) */
             dm_fstep_settle();   /* r246 (02-3): la pausa corta no es coste de la escena */
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }

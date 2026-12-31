@@ -143,10 +143,10 @@ static int r132_snap_str(r132_snap_t *s, const char *g, size_t cap) {
     }
     free(host); return 0;
 }
-typedef struct { r132_snap_t *v; int n, cap; } r132_list_t;
+typedef struct { r132_snap_t *v; int n, cap, trunc, depth; } r132_list_t;   /* r270 (03-1): trunc/depth, ver r132_list_add_chain */
 static void r132_list_done(r132_list_t *l) {
     for (int i = l->n - 1; i >= 0; i--) r132_snap_done(&l->v[i]);
-    free(l->v); l->v = NULL; l->n = l->cap = 0;
+    free(l->v); l->v = NULL; l->n = l->cap = l->trunc = l->depth = 0;   /* r270 (03-1) */
 }
 static int r132_list_push(r132_list_t *l, r132_snap_t *s) {
     int n = l->n, cap0 = l->cap; r132_snap_t *v0 = l->v;   /* r185 (02-1): l->n/cap/v releidos en guarda, realloc y alta por nodo copiado */
@@ -256,14 +256,26 @@ static int r132_list_add_chain(r132_list_t *l, void **slot, int wb) {
     for (int i = 0; i < 64 && guest; i++) {
         VkBaseOutStructure base;
         if (plat_mem_read((uint64_t)(uintptr_t)guest, &base, sizeof base)) return 0;
+        /* r270 (03-1): la recursion de Features2 de abajo volvia a
+         * copiar la misma cadena que este bucle sigue: una cadena de
+         * Features2 costaba copias exponenciales (2^n) y recursion
+         * sin cota antes de que check_feature_chain viera nada. Un
+         * nodo guest ya copiado se enlaza a su copia, no se recopia. */
+        int ya = 0;
+        for (int j = 0; j < l->n; j++) if (l->v[j].orig == guest && l->v[j].host) {
+            *link = l->v[j].host; link = (void **)&((VkBaseOutStructure *)l->v[j].host)->pNext; ya = 1; break;
+        }
+        if (ya) { guest = base.pNext; continue; }
         r132_snap_t s; VkStructureType stype = base.sType;   /* r185 (02-2): base.sType y s.host releidos en cada rama de la cadena pNext */
         if (!r132_snap_init(&s, guest, r132_pnext_size(stype), wb, 1)) return 0;
         s.slot = link; s.orig = guest;
         if (!r132_list_push(l, &s)) return 0;
         void *host = s.host;   /* r185 (02-2) */
         *link = host;
-        if (stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
-            !r132_list_add_chain(l, (void **)&((VkPhysicalDeviceFeatures2 *)host)->pNext, wb)) return 0;
+        if (stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            if (l->depth >= 8) { l->trunc = 1; ((VkPhysicalDeviceFeatures2 *)host)->pNext = NULL; }   /* r270 (03-1) */
+            else { l->depth++; int ok = r132_list_add_chain(l, (void **)&((VkPhysicalDeviceFeatures2 *)host)->pNext, wb); l->depth--; if (!ok) return 0; }
+        }
         if (stype == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
             VkImageFormatListCreateInfo *x = host;
             if (x->viewFormatCount > 4096 ||
@@ -286,7 +298,7 @@ static int r132_list_add_chain(r132_list_t *l, void **slot, int wb) {
     /* r194 (02-1): pasada la cota de 64 se cortaba la copia en
      * silencio: una cadena legitima larga o un ciclo perdia
      * nodos sin rastro. El corte queda, dicho una vez. */
-    if (guest) { *link = NULL; RED1("pNext chain past 64 nodes: the rest is not copied"); }
+    if (guest) { *link = NULL; l->trunc = 1; RED1("pNext chain past 64 nodes: the rest is not copied"); }   /* r270 (03-1): el corte se senala; quien aprueba (vkCreateDevice) no aprueba lo no copiado */
     return 1;
 }
 
@@ -580,12 +592,18 @@ static int sh_geom_vtx(const char **p, geom_vtx_layout *g) {
     if (!sh_u32(p, &g->stride) || !g->stride || (g->stride % 4) || **p != ',') return 0;
     (*p)++;
     if (!sh_u32(p, &g->pos_desc)) return 0;
+    uint32_t seen_loc = 0;
     while (**p == ',') {
         (*p)++;
         unsigned loc; uint32_t desc;
         if (!sh_number(p, &loc) || loc >= 32 || **p != '=') return 0;
         (*p)++;
         if (!sh_u32(p, &desc)) return 0;
+        /* r249 (03-1): una location repetida pisaba su descriptor
+         * con el ultimo en silencio (la tabla es artesanal y el
+         * resto de duplicados de la fila ya se rechaza). */
+        if (seen_loc >> loc & 1) return 0;
+        seen_loc |= 1u << loc;
         g->loc_desc[loc] = desc;
     }
     return !**p;
@@ -668,6 +686,27 @@ static int sh_read_resources(shinfo *s, char *res) {
       if (have_o && !have_q) { LOG("[vk] [RED] shader table %s: dynamic offsets with no offsets buffer (o without q); shader refused", s->key); free(entries); s->nres = 0; return 0; } }
     s->res = entries; return 1;
 }
+/* r249 (03-2): igualdad entera de fila para la deduplicacion de
+ * abajo (ver alli). */
+static int sh_row_equal(const shinfo *a, const shinfo *b) {
+    if (memcmp(a->key, b->key, 16) || strcmp(a->entry, b->entry) || strcmp(a->metal, b->metal) ||
+        a->frag != b->frag || a->comp != b->comp || a->nres != b->nres || a->geom_vp != b->geom_vp ||
+        memcmp(a->wg, b->wg, sizeof a->wg) ||
+        a->tess_domain != b->tess_domain || a->tess_points != b->tess_points ||
+        a->tess_partition != b->tess_partition || a->tess_winding != b->tess_winding ||
+        a->tess_input.stride != b->tess_input.stride || memcmp(a->tess_input.signature, b->tess_input.signature, sizeof a->tess_input.signature) ||
+        a->tess_control.stride != b->tess_control.stride || memcmp(a->tess_control.signature, b->tess_control.signature, sizeof a->tess_control.signature) ||
+        a->tess_patch.stride != b->tess_patch.stride || memcmp(a->tess_patch.signature, b->tess_patch.signature, sizeof a->tess_patch.signature) ||
+        a->geom_in != b->geom_in || a->geom_out_prim != b->geom_out_prim || a->geom_inv != b->geom_inv ||
+        a->geom_max_v != b->geom_max_v || a->geom_max_p != b->geom_max_p ||
+        memcmp(&a->geom_vtx, &b->geom_vtx, sizeof a->geom_vtx)) return 0;
+    for (int i = 0; i < a->nres; i++) {
+        const shres *x = &a->res[i], *y = &b->res[i];
+        if (x->kind != y->kind || x->set != y->set || x->slot != y->slot || x->count != y->count ||
+            x->binding != y->binding || x->arg_id != y->arg_id) return 0;
+    }
+    return 1;
+}
 static void sh_read_table(FILE *f) {
     /* r30: getline allocated a whole newline-free table before any
      * check (the r29 class, in the one reader it missed), an embedded
@@ -710,12 +749,27 @@ static void sh_read_table(FILE *f) {
                 /* r139 (03-9): entry es sha256(nombre)[:16] y metal
                  * "<key>[_<modelo>_<entry>]" (vk_spirv.h); con
                  * controles viajaban al nombre de funcion Metal y
-                 * al log de duplicados. Solo hex y '_' . */
+                 * al log de duplicados. Solo hex y '_' .
+                 * r249 (03-5): solo hex/'_' dejaba que metal
+                 * apuntara a la funcion de otro shader (la clave
+                 * de otra fila) y se enlazaba en silencio; y un
+                 * campo extra tras metal se ignoraba. Metal es
+                 * exactamente key_modelo_entry, con el modelo de
+                 * la etapa de la fila, y no hay mas campos. */
+                int modelo = s.frag ? 4 : !strncmp(stage, "comp:", 5) ? 5 :
+                    !strncmp(stage, "tesc:", 5) ? 1 : !strncmp(stage, "tese:", 5) ? 2 :
+                    !strncmp(stage, "geom", 4) ? 3 : 0;
+                char metal_want[52];
+                int metal_ok = entry && metal && strlen(entry) == 16 &&
+                    snprintf(metal_want, sizeof metal_want, "%s_%d_%s", key, modelo, entry) < (int)sizeof metal_want &&
+                    !strcmp(metal, metal_want) && !rest;
                 if (!entry || !metal || strlen(entry) != 16 || strspn(entry, "0123456789abcdef") != 16 ||
-                    !metal[0] || strlen(metal) >= sizeof s.metal || strspn(metal, "0123456789abcdef_") != strlen(metal)) {
+                    !metal[0] || strlen(metal) >= sizeof s.metal || strspn(metal, "0123456789abcdef_") != strlen(metal) || !metal_ok) {
                     LOG("[vk] [RED] shader table %s: malformed entry/metal fields; shader refused", key); continue;
                 }
                 strlcpy(s.entry, entry, sizeof s.entry); strlcpy(s.metal, metal, sizeof s.metal);
+            } else if (rest) {   /* r249 (03-5): campo extra tras entry/metal vacios */
+                LOG("[vk] [RED] shader table %s: malformed entry/metal fields; shader refused", key); continue;
             }
         }
         if (!strncmp(stage, "comp:", 5)) {
@@ -781,19 +835,32 @@ static void sh_read_table(FILE *f) {
      * solo la fila exactamente repetida se descarta con RED. Las
      * filas de una clave quedan contiguas tras el sort, así que el
      * duplicado, si lo hay, está en la cola conservada de esa clave. */
+    /* r249 (03-2): el duplicado se decidia solo por (key, entry,
+     * frag, comp, geom_vp, geom_in, tess_points, tess_domain):
+     * dos filas de la misma identidad que diferian en wg, metal,
+     * recursos o layouts se trataban como repetida y quedaba una
+     * arbitraria (qsort inestable), como el gemelo GL cerro en
+     * r105. Grupo identico entero: una fila. Grupo que difiere:
+     * ninguna, con RED. */
     int kept = 0;
-    for (int i = 0; i < g_nsh; i++) {
-        int dup = 0;
-        /* r198 (03-1): con sh_cmp_full el duplicado, si lo hay, es la
-         * ultima fila conservada (el grupo identico queda contiguo). */
-        if (kept) {
-            const shinfo *a = &g_sh[kept - 1], *b = &g_sh[i];
-            dup = !memcmp(a->key, b->key, 16) && !strcmp(a->entry, b->entry) && a->frag == b->frag && a->comp == b->comp &&
-                a->geom_vp == b->geom_vp && a->geom_in == b->geom_in &&
-                a->tess_points == b->tess_points && a->tess_domain == b->tess_domain;
+    for (int i = 0; i < g_nsh;) {
+        int j = i + 1;
+        while (j < g_nsh && !memcmp(g_sh[j].key, g_sh[i].key, 16) && !strcmp(g_sh[j].entry, g_sh[i].entry) &&
+               g_sh[j].frag == g_sh[i].frag && g_sh[j].comp == g_sh[i].comp &&
+               g_sh[j].geom_vp == g_sh[i].geom_vp && g_sh[j].geom_in == g_sh[i].geom_in &&
+               g_sh[j].tess_points == g_sh[i].tess_points && g_sh[j].tess_domain == g_sh[i].tess_domain) j++;
+        if (j == i + 1) { g_sh[kept++] = g_sh[i]; i = j; continue; }
+        int same = 1;
+        for (int k = i + 1; k < j && same; k++) same = sh_row_equal(&g_sh[i], &g_sh[k]);
+        if (same) {
+            LOG("[vk] [RED] shader table key %.16s entry %s is repeated; one row kept", g_sh[i].key, g_sh[i].entry[0] ? g_sh[i].entry : "(none)");
+            for (int k = i + 1; k < j; k++) free(g_sh[k].res);
+            g_sh[kept++] = g_sh[i];
+        } else {
+            LOG("[vk] [RED] shader table key %.16s entry %s: %d rows for one shader that differ; shader refused", g_sh[i].key, g_sh[i].entry[0] ? g_sh[i].entry : "(none)", j - i);
+            for (int k = i; k < j; k++) free(g_sh[k].res);
         }
-        if (dup) { LOG("[vk] [RED] shader table key %.16s entry %s is repeated; one row kept", g_sh[i].key, g_sh[i].entry[0] ? g_sh[i].entry : "(none)"); free(g_sh[i].res); continue; }
-        g_sh[kept++] = g_sh[i];
+        i = j;
     }
     g_nsh = kept;
 }
@@ -1280,7 +1347,7 @@ typedef struct {
     uint8_t f_fail, f_pass, f_dfail, f_cmp, f_rmask, f_wmask;
     uint8_t b_fail, b_pass, b_dfail, b_cmp, b_rmask, b_wmask;
 } dss_key_t;
-typedef struct { uint8_t used; dss_key_t k; __strong id<MTLDepthStencilState> dss; } dss_ent_t;
+typedef struct { uint8_t used; dss_key_t k; __strong id<MTLDepthStencilState> dss; uint64_t use; } dss_ent_t;   /* r262 (03-3): sello de uso */
 static dss_ent_t g_dss_cache[256];   // replay is serial under g_qmu
 struct VkPipeline_T {
     __strong id<MTLRenderPipelineState> pso; __strong id<MTLDepthStencilState> dss;
@@ -1811,9 +1878,14 @@ VK(vkGetPhysicalDeviceFeatures2, void, VkPhysicalDevice pd, VkPhysicalDeviceFeat
  * implementada. Cada struct conocida se compara con la plantilla que
  * pdev_feats_ext anuncia; Features2 ademas contra el core y su cadena. */
 static VkResult check_feature_chain(const void *pn, int depth) {
-    if (depth > 4) return VK_SUCCESS;
+    /* r269 (03-1): pasado el tope de anidamiento se devolvia
+     * SUCCESS sin mirar: cinco Features2 anidadas escondian una
+     * feature no presente tras la quinta y el guest la usaba.
+     * Lo que no se puede verificar no se aprueba. */
+    if (depth > 4) { RED8("feature chain nested past 4 Features2: not verified, refused"); return VK_ERROR_FEATURE_NOT_PRESENT; }
     int pn_n = 0;
-    for (const VkBaseInStructure *x = pn; x && pn_n++ < 64; x = x->pNext) {
+    const VkBaseInStructure *x = pn;
+    for (; x && pn_n++ < 64; x = x->pNext) {
         if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
             const VkPhysicalDeviceFeatures2 *f2 = (const void *)x;
             VkPhysicalDeviceFeatures have; pdev_feats(&have);
@@ -1851,6 +1923,7 @@ static VkResult check_feature_chain(const void *pn, int depth) {
         for (size_t i = 0; i < (size - sizeof(VkBaseInStructure)) / sizeof(VkBool32); i++)
             if (want[i] && !got[i]) { RED8("enabled pNext feature (sType %d, campo %zu) not present", x->sType, i); return VK_ERROR_FEATURE_NOT_PRESENT; }
     }
+    if (x) { RED8("feature chain past 64 nodes: not verified, refused"); return VK_ERROR_FEATURE_NOT_PRESENT; }   /* r270 (03-1): idem anidamiento r269, por longitud */
     return VK_SUCCESS;
 }
 VK(vkGetPhysicalDeviceMemoryProperties, void, VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *m) { /*r132 guest-en-sitio*/
@@ -2285,6 +2358,7 @@ VKB(vkCreateDevice, VkResult, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
     }
     { VkResult fr = check_feature_chain(ci->pNext, 0);   /* r110 (02-1) */
       if (fr) return fr; }
+    if (r132_l.trunc) { RED8("feature chain truncated in the snapshot: not verified, refused"); return VK_ERROR_FEATURE_NOT_PRESENT; }   /* r270 (03-1): una feature tras el nodo 64 quedaba aprobada sin mirar */
     /* r110 (02-2): colas fuera de lo anunciado (una familia, 16 colas)
      * se aceptaban y vkGetDeviceQueue entregaba la unica para todo. */
     uint32_t qcount = ci->queueCreateInfoCount; const VkDeviceQueueCreateInfo *qinfos = ci->pQueueCreateInfos;   /* r187 (02-1): queueCreateInfoCount/pQueueCreateInfos releidos en guarda, bucle y cota por device creado */
@@ -2950,6 +3024,11 @@ VKB(vkBindImageMemory, VkResult, VkDevice d, VkImage im, VkDeviceMemory m, VkDev
         im->tex = [b newTextureWithDescriptor:td offset:off bytesPerRow:im->pitch];
     }
     if (!im->tex) { RED8("cannot create linear image %ux%u format %d (offset %llu pitch %u)", im->w, im->h, im->fmt, (unsigned long long)off, im->pitch); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    /* r258 (03-1): la lineal no convertida no guardaba su memoria:
+     * dos VkImage lineales distintas sobre la misma asignacion
+     * tienen MTLTexture distintos sobre el mismo MTLBuffer y el
+     * staging de r252/r255 (a->tex == b->tex) no las veia. */
+    im->cmem = m; im->coff = off;
     return VK_SUCCESS;
 }
 VKB(vkBindImageMemory2, VkResult, VkDevice d, uint32_t n, const VkBindImageMemoryInfo *bi) { /*r132 guest-en-sitio*/
@@ -3520,11 +3599,24 @@ VK(vkUpdateDescriptorSets, void, VkDevice d, uint32_t nw, const VkWriteDescripto
         uint32_t c_count = c[i].descriptorCount, c_selem = c[i].srcArrayElement, c_delem = c[i].dstArrayElement;
         uint32_t c_sbind = c[i].srcBinding, c_dbind = c[i].dstBinding, c_total = c_dst->L->total;
         desc_cursor cur_s = {0}, cur_t = {0};   /* r190 (02-8): idem en la copia */
+        /* r263 (03-1): copia dentro del mismo set con rangos solapados
+         * y destino desplazado hacia adelante: el bucle directo leia
+         * descriptores ya sobrescritos y embarraba el primero sobre
+         * todos. Foto cruda del array fuente (memcpy sin retener: se
+         * libera sin tocar los __strong duplicados) y a leer de ella;
+         * sin memoria se salta la copia antes que embarrarla. */
+        desc_t *snap = NULL;
+        if (c_src == c_dst && c_count && c_total) {
+            snap = malloc((size_t)c_total * sizeof *snap);
+            if (!snap) { RED1("descriptor copy within one set: no memory for the source snapshot"); continue; }
+            memcpy(snap, c_src->d, (size_t)c_total * sizeof *snap);
+        }
         for (uint32_t j = 0; j < c_count && j <= c_total; j++) {
             /* r102: src/dstArrayElement cerca de 2^32 envolvían con j y
              * copiaban desde/hacia el descriptor 0 en silencio. */
             if (j > UINT32_MAX - c_selem || j > UINT32_MAX - c_delem) { RED1("copy descriptor: array element + %u wraps", j); break; }
             const lbind *la, *lb; desc_t *s = desc_next(c_src, c_sbind, c_selem + j, &la, &cur_s), *t = desc_next(c_dst, c_dbind, c_delem + j, &lb, &cur_t);   /* r190 (02-8) */
+            if (snap && s) s = snap + (s - c_src->d);   /* r263 (03-1) */
             /* r126 (02-3): pasado el fin del layout set_elem da NULL
              * y el bucle seguia llamandolo hasta agotar el total del
              * destino: la escritura y el template ya paraban, la
@@ -3533,6 +3625,7 @@ VK(vkUpdateDescriptorSets, void, VkDevice d, uint32_t nw, const VkWriteDescripto
             if (la->type != lb->type) { RED1("copy descriptor: type %d into a binding of type %d", la->type, lb->type); break; }   /* r121 (02-9) */
             desc_copy(t, lb, s);
         }
+        free(snap);   /* r263 (03-1): foto cruda, sin liberar los __strong duplicados */
     }
     for (uint32_t i = 0; i < nw; i++) { VkDescriptorSet dst = w[i].dstSet; if (dst && set_is_live(dst)) dst->gen = ++g_set_gen; }   /* r111 (02-7); r184 (02-4): dstSet releido tres veces por escritura/copia */
     for (uint32_t i = 0; i < nc; i++) { VkDescriptorSet dst = c[i].dstSet; if (dst && set_is_live(dst)) dst->gen = ++g_set_gen; }
@@ -4098,10 +4191,16 @@ static id<MTLDepthStencilState> dss_get(const dss_key_t *k) {
     uint32_t h = 2166136261u ^ seed; const uint8_t *p = (const uint8_t *)k;
     for (size_t i = 0; i < sizeof *k; i++) h = (h ^ p[i]) * 16777619u;
     uint32_t base = h & 255u, slot = base;
+    /* r262 (03-3): con los 8 sondeados ocupados se expulsaba siempre
+     * la ranura base, aunque fuera la caliente de cada draw, y el
+     * estado se recreaba al volver. Sello de uso (replay serial) y
+     * cae el menos usado de los 8 sondeados. */
+    static uint64_t tick;
     for (uint32_t i = 0; i < 8; i++) {
         uint32_t idx = (base + i) & 255u;
         if (!g_dss_cache[idx].used) { slot = idx; break; }
-        if (!memcmp(&g_dss_cache[idx].k, k, sizeof *k)) return g_dss_cache[idx].dss;
+        if (!memcmp(&g_dss_cache[idx].k, k, sizeof *k)) { g_dss_cache[idx].use = ++tick; return g_dss_cache[idx].dss; }
+        if (g_dss_cache[idx].use < g_dss_cache[slot].use) slot = idx;
     }
     MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
     if (k->dtest) { dd.depthCompareFunction = (MTLCompareFunction)k->dcmp; dd.depthWriteEnabled = k->dwrite != 0; }
@@ -4115,7 +4214,7 @@ static id<MTLDepthStencilState> dss_get(const dss_key_t *k) {
      * dibujaba sin depth/stencil en silencio todo el proceso;
      * sin cachear se reintenta y este draw cae a g_dss_off. */
     if (!dss) { RED1("cannot make a depth / stencil state; retrying on next draw"); return g_dss_off; }
-    g_dss_cache[slot].used = 1; g_dss_cache[slot].k = *k; g_dss_cache[slot].dss = dss;
+    g_dss_cache[slot].used = 1; g_dss_cache[slot].k = *k; g_dss_cache[slot].dss = dss; g_dss_cache[slot].use = ++tick;   /* r262 (03-3) */
     return dss;
 }
 static int tess_layout_matches(const tess_layout *a, const tess_layout *b) {
@@ -4810,6 +4909,10 @@ VK(vkCreateCommandPool, VkResult, VkDevice d, const VkCommandPoolCreateInfo *ci,
 static void cb_reset(VkCommandBuffer cb) {
     while (cb->pushes) {
         push_set *push = cb->pushes; cb->pushes = push->next;
+        /* r256 (03-2): la cuota global que el push reclamo al
+         * grabarse se devuelve aqui, como set_free con los del pool */
+        atomic_fetch_sub(&g_desc_sets_live, 1);
+        atomic_fetch_sub(&g_desc_live, push->set.L->total);
         set_live(&push->set, 0);   /* r111 (02-7) */
         set_release_contents(&push->set); handle_quarantine(push);   /* r222 (02-7): el set push vive dentro */
     }
@@ -5160,6 +5263,20 @@ static VkDescriptorSet record_push_set(VkCommandBuffer cb, VkPipelineBindPoint b
     if (!layout || !(layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)) {
         RED1("push descriptor: set %u has no push descriptor layout: set cleared", i); clear_set_slot(cb, k, l, i); return NULL;
     }
+    /* r256 (03-2): cada push graba una foto del set (hasta
+     * MAX_PUSH_DESCRIPTORS descriptores) retenida hasta el reset
+     * del command buffer, pero no pasaba por la cuota global de
+     * descriptores vivos de r43 (g_desc_live/g_desc_sets_live):
+     * grabar pushes sin reset acumulaba fotos sin cota agregada
+     * aunque los sets de pool estuvieran acotados. Misma cuota;
+     * pasado el tope el slot se limpia y se dice, como un push
+     * rechazado (r196). */
+    int claimed_set = vk_claim_n(&g_desc_sets_live, 1ull << 18, 1);
+    if (!claimed_set || !vk_claim_n(&g_desc_live, 8ull << 20, layout->total)) {
+        if (claimed_set) atomic_fetch_sub(&g_desc_sets_live, 1);
+        RED1("push descriptor past the global descriptor cap: set cleared");
+        clear_set_slot(cb, k, l, i); return NULL;
+    }
     push_set *push = zalloc(sizeof *push);
     VkDescriptorSet ds = &push->set;
     atomic_fetch_add(&layout->refs, 1);
@@ -5486,7 +5603,7 @@ VK(vkCmdCopyBufferToImage, void, VkCommandBuffer cb, VkBuffer src, VkImage dst, 
  r = (__typeof__(r))r132_s0.host;
  if (!cb) { RED1("vkCmdCopyBufferToImage with no command buffer"); return; }   /* r108 (02-1) */
     /* r116 (02-7): layout y uso se ignoraban, al reves que blit/resolve */
-    if (!n || n > 65536 || (n && !r) || !handle_kind_is(src, HK_BUFFER) || !(src->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !transfer_dst_image(dst, lay))   /* r221 (02-6) */ { RED1("vkCmdCopyBufferToImage usage, layout or region count"); return; }   /* r107 (02-9) */
+    if (!n || n > 65536 || (n && !r) || !handle_kind_is(src, HK_BUFFER) || !(src->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !transfer_dst_image(dst, lay) || dst->samples != 1)   /* r221 (02-6); r270 (03-2): buffer->MSAA abortaba en el blit, como blit/resolve ya exigian muestras */ { RED1("vkCmdCopyBufferToImage usage, layout, sample count or region count"); return; }   /* r107 (02-9) */
     c_copyb2i *c = rec(cb, C_COPYB2I, sizeof *c + n * sizeof *r); c->src = src; c->dst = dst; c->n = n; if (n) memcpy(c->r, r, n * sizeof *r);   /* r109 (02-6) */
 }
 VK(vkCmdDraw, void, VkCommandBuffer cb, uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst) { if (!cb) { RED1("vkCmdDraw with no command buffer"); return; }   /* r108 (02-1) */
@@ -5673,7 +5790,7 @@ VK(vkCreateEvent, VkResult, VkDevice d, const VkEventCreateInfo *ci, const VkAll
     VkEvent e = zalloc(sizeof *e); atomic_store(&e->val, FENCE_NONE); e->device_only = !!(ci->flags & VK_EVENT_CREATE_DEVICE_ONLY_BIT); *out = handle_live(e, HK_EVENT); return VK_SUCCESS;   /* r121 (02-8) */
 }
 VK(vkDestroyEvent, void, VkDevice d, VkEvent e, const VkAllocationCallbacks *a) { (void)d; (void)a; if (handle_claim(e, HK_EVENT)) handle_quarantine(e); }   /* r155 (02-5) */
-VK(vkGetEventStatus, VkResult, VkDevice d, VkEvent e) { (void)d; if (!handle_kind_is(e, HK_EVENT)) return VK_EVENT_RESET;   /* r221 (02-7) */ if (e->device_only) { RED1("vkGetEventStatus of a device-only event"); return VK_EVENT_RESET; }   /* r121 (02-8) */ uint64_t v = atomic_load(&e->val); return v != FENCE_NONE && atomic_load(&g_done) >= v ? VK_EVENT_SET : VK_EVENT_RESET; }   /* r108 (02-2) */
+VK(vkGetEventStatus, VkResult, VkDevice d, VkEvent e) { (void)d; if (!handle_kind_is(e, HK_EVENT)) { RED1("vkGetEventStatus with a forged or destroyed event"); return VK_ERROR_INITIALIZATION_FAILED; }   /* r255 (03-4): gemelo de vkGetFenceStatus r254 03-4, contestaba EVENT_RESET para siempre; vkSetEvent/vkResetEvent ya daban error */ if (e->device_only) { RED1("vkGetEventStatus of a device-only event"); return VK_EVENT_RESET; }   /* r121 (02-8) */ uint64_t v = atomic_load(&e->val); return v != FENCE_NONE && atomic_load(&g_done) >= v ? VK_EVENT_SET : VK_EVENT_RESET; }   /* r108 (02-2) */
 VK(vkSetEvent, VkResult, VkDevice d, VkEvent e) { (void)d; if (!handle_kind_is(e, HK_EVENT) || e->device_only) { if (handle_kind_is(e, HK_EVENT)) RED1("vkSetEvent of a device-only event"); return VK_ERROR_INITIALIZATION_FAILED; }   /* r221 (02-7) */   /* r121 (02-8) */ atomic_store(&e->val, 0); return VK_SUCCESS; }   /* r108 (02-2) */
 VK(vkResetEvent, VkResult, VkDevice d, VkEvent e) { (void)d; if (!handle_kind_is(e, HK_EVENT) || e->device_only) { if (handle_kind_is(e, HK_EVENT)) RED1("vkResetEvent of a device-only event"); return VK_ERROR_INITIALIZATION_FAILED; }   /* r221 (02-7) */   /* r121 (02-8) */ atomic_store(&e->val, FENCE_NONE); return VK_SUCCESS; }   /* r108 (02-2) */
 /* r119 (02-5): las etapas clasicas de eventos y barreras se
@@ -5804,7 +5921,11 @@ VK(vkCmdCopyQueryPoolResults, void, VkCommandBuffer cb, VkQueryPool q, uint32_t 
 VK(vkCmdPushConstants, void, VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off, uint32_t size, const void *v) { /*r132 guest-en-sitio*/
  r132_snap_t r132_s0 __attribute__((cleanup(r132_snap_done))) = {0};
  r132_list_t r132_l __attribute__((cleanup(r132_list_done))) = {0};
- { int64_t r132_n0 = (int64_t)(r132_bytes(size,1,65536)); if (r132_n0 < 0 || !r132_snap_in(&r132_s0, v, (size_t)r132_n0)) return; }
+ /* r263 (03-3): size pasado de la cota del snapshot (o v ilegible)
+  * retornaba en silencio y las constantes anteriores seguian vivas,
+  * contra la politica de cero de r195 de abajo. Sin foto, v nulo y
+  * la rama de rango graba el cero recortado. */
+ { int64_t r132_n0 = (int64_t)(r132_bytes(size,1,65536)); if (r132_n0 >= 0 && !r132_snap_in(&r132_s0, v, (size_t)r132_n0)) r132_s0.host = NULL; }
  v = (__typeof__(v))r132_s0.host;
  if (!cb) { RED1("vkCmdPushConstants with no command buffer"); return; }   /* r108 (02-1) */
     /* r195 (02-7): rechazar sin grabar dejaba vivas las
@@ -5911,7 +6032,7 @@ VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage src, VkImageLayout 
  { int64_t r132_n0 = (int64_t)(r132_bytes(n,sizeof *r,1<<20)); if (r132_n0 < 0 || !r132_snap_in(&r132_s0, r, (size_t)r132_n0)) return; }
  r = (__typeof__(r))r132_s0.host;
  if (!cb) { RED1("vkCmdCopyImageToBuffer with no command buffer"); return; }   /* r108 (02-1) */
-    if (!n || n > 65536 || (n && !r) || !transfer_src_image(src, lay) || !handle_kind_is(dst, HK_BUFFER) || !(dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))   /* r221 (02-6) */ { RED1("vkCmdCopyImageToBuffer usage, layout or region count"); return; }   /* r107 (02-9); r116 (02-7) */
+    if (!n || n > 65536 || (n && !r) || !transfer_src_image(src, lay) || !handle_kind_is(dst, HK_BUFFER) || !(dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) || src->samples != 1)   /* r221 (02-6); r270 (03-2): MSAA->buffer abortaba en el blit */ { RED1("vkCmdCopyImageToBuffer usage, layout, sample count or region count"); return; }   /* r107 (02-9); r116 (02-7) */
     c_copyi2b *c = rec(cb, C_COPYI2B, sizeof *c + n * sizeof *r); c->src = src; c->dst = dst; c->n = n; if (n) memcpy(c->r, r, n * sizeof *r);   /* r109 (02-6) */
 }
 /* r117 (02-6): pool nulo, indice/rango fuera del pool y flags de query
@@ -6205,16 +6326,31 @@ enum { VK_ARENA_N = 64, VK_ARENA_SLAB = 256u << 10 };
 static struct { __strong id<MTLBuffer> buf; size_t used; uint64_t serial; } g_vk_arena[VK_ARENA_N];
 static int g_vk_arena_cur = -1;
 static id<MTLBuffer> vk_arena_alloc(uint64_t serial, size_t n, NSUInteger *off) {
+    if (n > SIZE_MAX - 255u) return nil;   /* r253 (10-2): align envolvia a un slab pequeno, como la guarda GL r47 */
     size_t align = (n + 255u) & ~(size_t)255u;
     if (align < 256u) align = 256u;
     if (g_vk_arena_cur >= 0) {
         __typeof__(g_vk_arena[0]) *a = &g_vk_arena[g_vk_arena_cur];
-        if (a->buf && a->used + align <= a->buf.length) {
+        if (a->buf && a->used <= a->buf.length && align <= a->buf.length - a->used) {   /* r253 (10-2): used+align envolvia igual que en GL */
             *off = a->used; a->used += align; a->serial = serial; return a->buf;
         }
     }
     uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
     size_t sz = align > VK_ARENA_SLAB ? align : VK_ARENA_SLAB;
+    /* r262 (03-4): gemelo de la arena GL: cuota agregada y suelta del
+     * slab completado mas grande (el reemplazo elegia el menor, el
+     * enorme de un transitorio raro no salia nunca). */
+    { size_t total = 0;
+      for (int i = 0; i < VK_ARENA_N; i++) total += g_vk_arena[i].buf.length;
+      while (total > (64u << 20)) {
+          int big = -1;
+          for (int i = 0; i < VK_ARENA_N; i++)
+              if (i != g_vk_arena_cur && g_vk_arena[i].buf && g_vk_arena[i].serial <= done
+                  && g_vk_arena[i].buf.length > VK_ARENA_SLAB   /* r266 (03-2): idem arena GL */
+                  && (big < 0 || g_vk_arena[i].buf.length > g_vk_arena[big].buf.length)) big = i;
+          if (big < 0) break;
+          total -= g_vk_arena[big].buf.length; g_vk_arena[big].buf = nil; g_vk_arena[big].used = 0;
+      } }
     /* r240 (10-2): best-fit entre los slabs completados. Antes
      * mandaba el primer hueco/completado: si era pequeno y un
      * slab grande completado esperaba despues, se asignaba
@@ -6235,7 +6371,16 @@ static id<MTLBuffer> vk_arena_alloc(uint64_t serial, size_t n, NSUInteger *off) 
         g_vk_arena[k].used = align; g_vk_arena[k].serial = serial; g_vk_arena_cur = k; *off = 0; return g_vk_arena[k].buf;
     }
     k = vacio >= 0 ? vacio : menor;
-    id<MTLBuffer> b = [g_dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+    /* r253 (10-2): el slab minimo de 256 KiB fallaba bajo
+     * presion y el llamante saltaba el draw/update/copia
+     * aunque el pedido fuese de 256 B; reintentar a la
+     * mitad hasta el pedido, como la arena GL (r243). */
+    id<MTLBuffer> b = nil;
+    for (;;) {
+        b = [g_dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+        if (b || sz <= align) break;
+        sz = sz / 2 > align ? sz / 2 : align;
+    }
     if (!b) return nil;
     if (k >= 0) { g_vk_arena[k].buf = b; g_vk_arena[k].used = align; g_vk_arena[k].serial = serial; g_vk_arena_cur = k; }
     *off = 0; return b;
@@ -7476,6 +7621,29 @@ static const char transfer_msl[] =
     "fragment uint4 resolve_uint(V v [[stage_in]], texture2d_ms<uint> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())),0u); }\n"
     "fragment int4 resolve_int(V v [[stage_in]], texture2d_ms<int> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())),0u); }\n";
 enum { BLIT_FLOAT, BLIT_UINT, BLIT_INT, RESOLVE_UINT, RESOLVE_INT, BLIT_DEPTH };
+/* r266 (03-1): las caches de PSO de transferencia y de clear y sus
+ * negativas no tenian cuota agregada y retenian cada clave vista
+ * para todo el proceso, incluidas negativas ya caducadas. Cuota
+ * por cache con salida de una clave vieja y poda de caducadas. */
+static void vk_pso_cache_put(NSMutableDictionary *cache, id key, id pso, NSUInteger cap) {
+    if (!cache[key]) while (cache.count >= cap) [cache removeObjectForKey:cache.allKeys.firstObject];
+    cache[key] = pso;
+}
+static void vk_failed_cache_put(NSMutableDictionary *failed, id key) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!failed[key] && failed.count >= 256) {
+        NSMutableArray *fuera = nil;
+        for (id k in failed) if (now >= [failed[k] unsignedLongLongValue]) { if (!fuera) fuera = [NSMutableArray array]; [fuera addObject:k]; }
+        if (fuera) [failed removeObjectsForKeys:fuera];
+        while (failed.count >= 256) {
+            id vieja = nil; uint64_t hasta = UINT64_MAX;
+            for (id k in failed) { uint64_t v = [failed[k] unsignedLongLongValue]; if (v < hasta) { hasta = v; vieja = k; } }
+            if (!vieja) break;
+            [failed removeObjectForKey:vieja];
+        }
+    }
+    failed[key] = @(now + 60000000000ull);
+}
 static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int variant) {
     static id<MTLLibrary> lib;
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *psos;
@@ -7494,7 +7662,7 @@ static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int varian
      * vez por clave (y la libreria una vez), como conv_copy_pso.
      * Parcial: un fallo transitorio deja ese blit sin dibujar
      * hasta reiniciar. */
-    static NSMutableSet<NSNumber *> *failed_keys; static uint64_t lib_failed_until;
+    static NSMutableDictionary<NSNumber *, NSNumber *> *failed_keys; static uint64_t lib_failed_until;
     /* r242 (03-4): lib_failed era permanente y ademas la clave
      * entraba en failed_keys: un fallo transitorio al compilar
      * la libreria de transferencia apagaba ese blit (y todos)
@@ -7502,7 +7670,12 @@ static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int varian
      * host_msl (60 s, r228). La libreria se reintenta al
      * minuto; el PSO de una clave con libreria si queda
      * marcado, como antes. */
-    if ((lib_failed_until && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < lib_failed_until) || [failed_keys containsObject:key]) return nil;
+    /* r248 (03-1): la negativa del PSO seguia permanente: un
+     * fallo transitorio (OOM al crear el PSO con libreria ya
+     * compilada) apagaba ese formato/variante de blit para
+     * todo el proceso. Caduca al minuto, como la libreria. */
+    if ((lib_failed_until && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < lib_failed_until) ||
+        (failed_keys[key] && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < failed_keys[key].unsignedLongLongValue)) return nil;
     NSError *err = nil;
     if (!lib) {
         /* r241 (03-3): options:nil dejaba el modo matematico al
@@ -7530,9 +7703,9 @@ static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int varian
         else d.colorAttachments[0].pixelFormat = format;
         p = [g_dev newRenderPipelineStateWithDescriptor:d error:&err];
     }
-    if (!p) { if (!failed_keys) failed_keys = [NSMutableSet set]; [failed_keys addObject:key]; LOG("[vk] [RED] image transfer pipeline for format %lu: %s", (unsigned long)format, (err ? err.localizedDescription.UTF8String : NULL) ?: "no error given"); return nil; }
+    if (!p) { if (!failed_keys) failed_keys = [NSMutableDictionary dictionary]; vk_failed_cache_put(failed_keys, key); LOG("[vk] [RED] image transfer pipeline for format %lu: %s", (unsigned long)format, (err ? err.localizedDescription.UTF8String : NULL) ?: "no error given"); return nil; }   /* r248 (03-1) */
     if (!psos) psos = [NSMutableDictionary new];
-    psos[key] = p; last_key = keyv; last_pso = p;
+    vk_pso_cache_put(psos, key, p, 256); [failed_keys removeObjectForKey:key]; last_key = keyv; last_pso = p;   /* r248 (03-1): el exito limpia la negativa caducada */
     return p;
 }
 
@@ -7574,6 +7747,33 @@ static void draw_transfer(rs_t *s, id<MTLTexture> src, id<MTLTexture> dst, uint3
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [e endEncoding]; g_n_copy++;
 }
 
+/* r252 (03-5): copia dentro de la misma MTLTexture (dos VkImage
+ * sobre la misma asignacion, o la misma imagen): el blit directo
+ * embarra el solape desplazado. Textura temporal del rectangulo
+ * y dos blits en el mismo encoder; profundidad 1 (un volumen 3D
+ * entero sigue directo, residual declarado). */
+static id<MTLTexture> stage_tex(id<MTLTexture> src, NSUInteger w, NSUInteger h, NSUInteger layers) {   /* r255 (03-1): array si layers > 1, foto de todas las capas antes de escribir ninguna */
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:w height:h mipmapped:NO];
+    if (layers > 1) { td.textureType = MTLTextureType2DArray; td.arrayLength = layers; }
+    /* r270 (03-2): la foto de una imagen MSAA salia de una muestra y
+     * el blit MSAA->foto abortaba en validacion, gemelo de r268. */
+    if (src.sampleCount > 1) { td.textureType = layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample; td.sampleCount = src.sampleCount; }
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;   /* r260 (03-4): la foto tambien se muestrea en la rama shader del blit */
+    return [g_dev newTextureWithDescriptor:td];
+}
+/* r258 (03-1/03-2): alias lineal entre objetos distintos sobre la
+ * misma asignacion. Solo la lineal no convertida vive sobre el
+ * MTLBuffer de su memoria (la convertida tiene textura propia y
+ * conv_sync ordena su memoria); coff+size ya se valido contra la
+ * asignacion en el bind, sin desbordamiento. */
+static int lin_img_alias(VkImage a, VkImage b) {
+    return a->pitch && b->pitch && !a->f->conv && !b->f->conv && a->cmem && a->cmem == b->cmem &&
+           a->coff < b->coff + b->size && b->coff < a->coff + a->size;
+}
+static int lin_buf_alias(VkBuffer buf, VkDeviceSize boff, VkDeviceSize bsize, VkImage im) {
+    return im->pitch && !im->f->conv && im->cmem && buf->mem == im->cmem && bsize &&
+           boff < im->coff + im->size && im->coff < boff + bsize;
+}
 static void blit_image(rs_t *s, const c_blit *x) {
     VkImage a = x->src, b = x->dst;
     if (!handle_is_image(a) || !handle_is_image(b) || !a->tex || !b->tex) { RED1("blit with no live source or destination image"); return; }   /* r222 (02-4): a->f era la primera desreferencia */
@@ -7605,6 +7805,45 @@ static void blit_image(rs_t *s, const c_blit *x) {
                  a->fmt, a->type, a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, b->fmt, b->type, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z, aspect, x->filter);
             continue;
         }
+        /* r255 (03-1): idem GL, la foto por capa de r252 era
+         * secuencial entre capas de la region (0..n-1 sobre 1..n
+         * releia lo pisado). Foto array de todas las capas de la
+         * region antes de escribir ninguna. Entre regiones de un
+         * mismo comando sigue secuencial (residual declarado). */
+        if (copy && (a->tex == b->tex || lin_img_alias(a, b)) && dz == 1) {   /* r258 (03-1) */
+            id<MTLTexture> stage = stage_tex(a->tex, (NSUInteger)dx, (NSUInteger)dy, src.layerCount);
+            if (!stage) { RED1("cannot allocate staging texture for a same-image blit"); continue; }
+            id<MTLBlitCommandEncoder> be = blit(s, C_BLIT);
+            for (uint32_t l = 0; l < src.layerCount; l++)
+                [be copyFromTexture:a->tex sourceSlice:src.baseArrayLayer + l sourceLevel:src.mipLevel sourceOrigin:MTLOriginMake(a0.x,a0.y,a0.z)
+                         sourceSize:MTLSizeMake(dx,dy,1) toTexture:stage destinationSlice:src.layerCount > 1 ? l : 0 destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0,0,0)];
+            for (uint32_t l = 0; l < src.layerCount; l++)
+                [be copyFromTexture:stage sourceSlice:src.layerCount > 1 ? l : 0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                         sourceSize:MTLSizeMake(dx,dy,1) toTexture:b->tex destinationSlice:dst.baseArrayLayer + l destinationLevel:dst.mipLevel
+                  destinationOrigin:MTLOriginMake(b0.x,b0.y,b0.z)];
+            g_n_copy += src.layerCount; continue;
+        }
+        /* r260 (03-4): la rama shader (escala/conversion) del blit
+         * muestreaba la fuente mientras renderizaba sobre el
+         * destino: con la misma textura era el residual declarado
+         * desde r252, y con dos lineales distintas sobre la misma
+         * asignacion el gemelo que r258 (03-1) solo cerro en la
+         * rama copy. Foto array del rectangulo fuente de todas
+         * las capas antes de dibujar ninguna, como r255; el
+         * muestreo lee la foto con las coordenadas trasladadas. */
+        id<MTLTexture> blit_stage = nil; int stage_ox = 0, stage_oy = 0;
+        if (!copy && (a->tex == b->tex || lin_img_alias(a, b))) {
+            int sx = abs(a1.x - a0.x), sy = abs(a1.y - a0.y);
+            stage_ox = umin(a0.x, a1.x); stage_oy = umin(a0.y, a1.y);
+            blit_stage = stage_tex(a->tex, (NSUInteger)sx, (NSUInteger)sy, src.layerCount);
+            if (!blit_stage) { RED1("cannot allocate staging texture for an aliased blit"); continue; }
+            id<MTLBlitCommandEncoder> be = blit(s, C_BLIT);
+            for (uint32_t l = 0; l < src.layerCount; l++)
+                [be copyFromTexture:a->tex sourceSlice:src.baseArrayLayer + l sourceLevel:src.mipLevel sourceOrigin:MTLOriginMake(stage_ox,stage_oy,0)
+                         sourceSize:MTLSizeMake(sx,sy,1) toTexture:blit_stage destinationSlice:src.layerCount > 1 ? l : 0 destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0,0,0)];
+        }
         for (uint32_t l = 0; l < src.layerCount; l++) {
             uint32_t sl = src.baseArrayLayer + l, dl = dst.baseArrayLayer + l;
             if (copy) {
@@ -7613,9 +7852,11 @@ static void blit_image(rs_t *s, const c_blit *x) {
                                 destinationOrigin:MTLOriginMake(b0.x,b0.y,b0.z)];
                 g_n_copy++; continue;
             }
-            id<MTLTexture> view = transfer_view(a->tex, src.mipLevel, sl, MTLTextureType2D);
+            id<MTLTexture> view = blit_stage ? transfer_view(blit_stage, 0, src.layerCount > 1 ? l : 0, MTLTextureType2D)
+                                             : transfer_view(a->tex, src.mipLevel, sl, MTLTextureType2D);   /* r260 (03-4) */
             if (!view) { RED1("vkCmdBlitImage source view unavailable"); continue; }
             VkOffset3D start = {dx < 0 ? a1.x : a0.x, dy < 0 ? a1.y : a0.y}, end = {dx < 0 ? a0.x : a1.x, dy < 0 ? a0.y : a1.y};
+            if (blit_stage) { start.x -= stage_ox; end.x -= stage_ox; start.y -= stage_oy; end.y -= stage_oy; }   /* r260 (03-4) */
             MTLViewport vp = {umin(b0.x,b1.x), umin(b0.y,b1.y), abs(dx), abs(dy), 0, 1};
             int variant = sk == K_INT ? (sign ? BLIT_INT : BLIT_UINT) : BLIT_FLOAT;
             if (depth) variant = BLIT_DEPTH;
@@ -7710,8 +7951,11 @@ static id<MTLRenderPipelineState> attachment_clear_pso(MTLRenderPassDescriptor *
     /* r151 (02-2): la libreria tenia marca de fallo y el PSO no:
      * un PSO que no compila se reintentaba y se logueaba en cada
      * clear. Una vez por clave, como transfer_pso. */
-    static NSMutableSet<NSData *> *failed_keys;
-    if ([failed_keys containsObject:key]) return nil;
+    /* r248 (03-2): idem transfer_pso (03-1): la negativa del
+     * PSO era permanente y un fallo transitorio apagaba ese
+     * clear para todo el proceso; caduca al minuto. */
+    static NSMutableDictionary<NSData *, NSNumber *> *failed_keys;
+    if (failed_keys[key] && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < failed_keys[key].unsignedLongLongValue) return nil;
     NSError *e = nil;
     if (!lib) lib = host_msl_lib(g_dev, nil, "clear", &e);
     /* r228 (02-4): failed permanente dejaba los clears de
@@ -7728,8 +7972,8 @@ static id<MTLRenderPipelineState> attachment_clear_pso(MTLRenderPassDescriptor *
     }
     p.depthAttachmentPixelFormat = depth.pixelFormat; p.stencilAttachmentPixelFormat = stencil.pixelFormat; p.rasterSampleCount = t.sampleCount;
     pso = [g_dev newRenderPipelineStateWithDescriptor:p error:&e];
-    if (!pso) { if (!failed_keys) failed_keys = [NSMutableSet set]; [failed_keys addObject:key]; LOG("[vk] [RED] attachment clear pipeline (%u/%u/%u, %u samples): %s", k.color, k.depth, k.stencil, k.samples, (e ? e.localizedDescription.UTF8String : NULL) ?: "no error given"); return nil; }
-    if (!cache) cache = [NSMutableDictionary new]; cache[key] = pso; last_k = k; last_pso = pso; return pso;
+    if (!pso) { if (!failed_keys) failed_keys = [NSMutableDictionary dictionary]; vk_failed_cache_put(failed_keys, key); LOG("[vk] [RED] attachment clear pipeline (%u/%u/%u, %u samples): %s", k.color, k.depth, k.stencil, k.samples, (e ? e.localizedDescription.UTF8String : NULL) ?: "no error given"); return nil; }   /* r248 (03-2) */
+    if (!cache) cache = [NSMutableDictionary new]; vk_pso_cache_put(cache, key, pso, 128); [failed_keys removeObjectForKey:key]; last_k = k; last_pso = pso; return pso;   /* r248 (03-2): el exito limpia la negativa caducada */
 }
 static id<MTLDepthStencilState> attachment_clear_dss(int depth, int stencil) {
     static id<MTLDepthStencilState> cache[2][2];
@@ -8402,7 +8646,18 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb, int depth) {   /* r47: profu
                 for (uint32_t i = 0; i < x->n; i++) {
                     if (!x->r[i].size || !buf_range_ok(x->src, x->r[i].srcOffset, x->r[i].size) ||
                         !buf_range_ok(x->dst, x->r[i].dstOffset, x->r[i].size)) { RED1("buffer copy region outside its buffers"); continue; }   /* r46 */
-                    [be copyFromBuffer:sb sourceOffset:x->src->off + x->r[i].srcOffset toBuffer:db destinationOffset:x->dst->off + x->r[i].dstOffset size:x->r[i].size];
+                    uint64_t so = x->src->off + x->r[i].srcOffset, dof = x->dst->off + x->r[i].dstOffset;
+                    /* r252 (03-5): mismo MTLBuffer (dos VkBuffer sobre
+                     * la misma asignacion) con regiones solapadas y
+                     * desplazadas: el blit directo embarra la fuente
+                     * aun sin leer. Foto por la arena del serial. */
+                    if (sb == db && so != dof && so < dof + x->r[i].size && dof < so + x->r[i].size) {
+                        NSUInteger aoff = 0; id<MTLBuffer> stage = vk_arena_alloc(s->sq->v, (size_t)x->r[i].size, &aoff);
+                        if (!stage) { RED1("cannot allocate staging buffer for an overlapping buffer copy"); continue; }
+                        [be copyFromBuffer:sb sourceOffset:so toBuffer:stage destinationOffset:aoff size:x->r[i].size];
+                        [be copyFromBuffer:stage sourceOffset:aoff toBuffer:db destinationOffset:dof size:x->r[i].size];
+                    } else
+                    [be copyFromBuffer:sb sourceOffset:so toBuffer:db destinationOffset:dof size:x->r[i].size];
                 }
                 g_n_copy += x->n;
                 break;
@@ -8421,6 +8676,25 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb, int depth) {   /* r47: profu
                     if (f->conv && opt != MTLBlitOptionStencilFromDepthStencil) { conv_b2i(s, sb, x->src->off + r->bufferOffset, im, r, bpr, bpi, opt); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     int is3d = im->type == VK_IMAGE_TYPE_3D;
+                    /* r258 (03-2): buffer e imagen lineal sobre la
+                     * misma asignacion con solape desplazado: el
+                     * blit directo pisaba bytes fuente aun sin
+                     * leer (la textura lineal vive sobre ese
+                     * MTLBuffer). Foto en textura temporal; la
+                     * lineal es 2D de una capa y un nivel. */
+                    if (lin_buf_alias(x->src, x->src->off + r->bufferOffset, (VkDeviceSize)bpi * r->imageSubresource.layerCount, im) &&
+                        r->imageExtent.width && r->imageExtent.height) {
+                        id<MTLTexture> stage = stage_tex(im->tex, r->imageExtent.width, r->imageExtent.height, 1);
+                        if (!stage) { RED1("cannot allocate staging texture for an aliased buffer-to-image copy"); continue; }
+                        [be copyFromBuffer:sb sourceOffset:x->src->off + r->bufferOffset sourceBytesPerRow:bpr sourceBytesPerImage:bpi
+                                sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, 1) toTexture:stage
+                          destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0) options:opt];
+                        [be copyFromTexture:stage sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, 1) toTexture:im->tex
+                           destinationSlice:r->imageSubresource.baseArrayLayer destinationLevel:r->imageSubresource.mipLevel
+                          destinationOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, 0)];
+                        continue;
+                    }
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromBuffer:sb sourceOffset:x->src->off + r->bufferOffset + l * bpi sourceBytesPerRow:bpr sourceBytesPerImage:is3d || im->layers > 1 ? bpi : 0
                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, is3d ? r->imageExtent.depth : 1) toTexture:im->tex
@@ -8470,12 +8744,31 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb, int depth) {   /* r47: profu
                         !img_region_ok(a, r->srcSubresource, r->srcOffset, r->extent) ||
                         !img_region_ok(b, dsub, r->dstOffset, r->extent)) { RED1("image copy region outside its images"); continue; }   /* r46 */
                     uint32_t nl = a3 ? 1 : r->srcSubresource.layerCount;
-                    for (uint32_t l = 0; l < nl; l++)
+                    /* r255 (03-1): idem blit, foto array de todas las
+                     * capas de la region antes de escribir ninguna
+                     * (r252 stageaba capa a capa en secuencia). */
+                    if ((a->tex == b->tex || lin_img_alias(a, b)) && r->extent.depth == 1 && r->extent.width && r->extent.height) {   /* r258 (03-1) */
+                        id<MTLTexture> stage = stage_tex(a->tex, r->extent.width, r->extent.height, nl);
+                        if (!stage) { RED1("cannot allocate staging texture for a same-image copy"); continue; }
+                        for (uint32_t l = 0; l < nl; l++)
+                            [be copyFromTexture:a->tex sourceSlice:a3 ? 0 : r->srcSubresource.baseArrayLayer + l sourceLevel:r->srcSubresource.mipLevel
+                                   sourceOrigin:MTLOriginMake(r->srcOffset.x, r->srcOffset.y, a3 ? r->srcOffset.z : 0)
+                                     sourceSize:MTLSizeMake(r->extent.width, r->extent.height, 1) toTexture:stage
+                               destinationSlice:nl > 1 ? l : 0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        for (uint32_t l = 0; l < nl; l++)
+                            [be copyFromTexture:stage sourceSlice:nl > 1 ? l : 0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                     sourceSize:MTLSizeMake(r->extent.width, r->extent.height, 1) toTexture:b->tex
+                               destinationSlice:b3 ? 0 : r->dstSubresource.baseArrayLayer + l destinationLevel:r->dstSubresource.mipLevel
+                              destinationOrigin:MTLOriginMake(r->dstOffset.x, r->dstOffset.y, b3 ? r->dstOffset.z : 0)];
+                        continue;
+                    }
+                    for (uint32_t l = 0; l < nl; l++) {
                         [be copyFromTexture:a->tex sourceSlice:a3 ? 0 : r->srcSubresource.baseArrayLayer + l sourceLevel:r->srcSubresource.mipLevel
                                sourceOrigin:MTLOriginMake(r->srcOffset.x, r->srcOffset.y, a3 ? r->srcOffset.z : 0)
                                  sourceSize:MTLSizeMake(r->extent.width, r->extent.height, a3 ? r->extent.depth : 1) toTexture:b->tex
                            destinationSlice:b3 ? 0 : r->dstSubresource.baseArrayLayer + l destinationLevel:r->dstSubresource.mipLevel
                           destinationOrigin:MTLOriginMake(r->dstOffset.x, r->dstOffset.y, b3 ? r->dstOffset.z : 0)];
+                    }
                 }
                 g_n_copy += x->n;
                 break;
@@ -8493,6 +8786,22 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb, int depth) {   /* r47: profu
                         !buf_img_ok(x->dst, f, r, is3d, &bpr, &bpi)) { RED1("image-to-buffer copy region outside its image or buffer"); continue; }   /* r46 */
                     if (f->conv && opt != MTLBlitOptionStencilFromDepthStencil) { conv_i2b(s, im, db, x->dst->off + r->bufferOffset, r, bpr, bpi, opt); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
+                    /* r258 (03-2): idem imagen lineal -> buffer
+                     * sobre la misma asignacion: foto temporal
+                     * antes de escribir el buffer destino. */
+                    if (lin_buf_alias(x->dst, x->dst->off + r->bufferOffset, (VkDeviceSize)bpi * r->imageSubresource.layerCount, im) &&
+                        r->imageExtent.width && r->imageExtent.height) {
+                        id<MTLTexture> stage = stage_tex(im->tex, r->imageExtent.width, r->imageExtent.height, 1);
+                        if (!stage) { RED1("cannot allocate staging texture for an aliased image-to-buffer copy"); continue; }
+                        [be copyFromTexture:im->tex sourceSlice:r->imageSubresource.baseArrayLayer sourceLevel:r->imageSubresource.mipLevel
+                               sourceOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, 0)
+                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, 1)
+                                   toTexture:stage destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [be copyFromTexture:stage sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, 1)
+                                   toBuffer:db destinationOffset:x->dst->off + r->bufferOffset destinationBytesPerRow:bpr destinationBytesPerImage:bpi options:opt];
+                        continue;
+                    }
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromTexture:im->tex sourceSlice:is3d ? 0 : r->imageSubresource.baseArrayLayer + l sourceLevel:r->imageSubresource.mipLevel
                                sourceOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, is3d ? r->imageOffset.z : 0)
@@ -8915,7 +9224,10 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
         pthread_mutex_unlock(&g_qmu);
     }
     dm_gfx_leave();
-    return VK_SUCCESS;
+    /* r264 (03-3): el trabajo se reprodujo igual (la fence
+     * avanza como fallida y nadie queda colgado), pero con la
+     * GPU perdida el submit no es un exito. */
+    return atomic_load(&g_vk_gpu_lost) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 VKB(vkQueueSubmit2, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFence f) { /*r132 guest-en-sitio*/
  r132_snap_t r132_s0 __attribute__((cleanup(r132_snap_done))) = {0};
@@ -8973,7 +9285,9 @@ VK(vkQueueBindSparse, VkResult, VkQueue q, uint32_t n, const VkBindSparseInfo *b
      * los submits anteriores de la cola. */
     if (!n && f && !handle_kind_is(f, HK_FENCE)) { RED1("vkQueueBindSparse with a forged or destroyed fence"); return VK_ERROR_INITIALIZATION_FAILED; }   /* r221 (02-7) */
     if (!n && f) { pthread_mutex_lock(&g_qmu); fence_publish(f, g_ev_val); pthread_mutex_unlock(&g_qmu); }   /* r241 (02-3) */
-    return n ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
+    /* r265 (03-5): gemelo de r264 (03-3) que quedo: el bind vacio
+     * salia SUCCESS tras perder la GPU, con la fence publicada. */
+    return n ? VK_ERROR_FEATURE_NOT_PRESENT : atomic_load(&g_vk_gpu_lost) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 static void wait_done(uint64_t v) {
     pthread_mutex_lock(&g_done_mu);
@@ -8981,7 +9295,7 @@ static void wait_done(uint64_t v) {
     pthread_mutex_unlock(&g_done_mu);
 }
 void dm_vk_drain(void) { pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu); wait_done(v); }   // dm_gfx_suspend (hle_nvn.c)
-VKB(vkQueueWaitIdle, VkResult, VkQueue q) { (void)q; pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu); wait_done(v); return VK_SUCCESS; }
+VKB(vkQueueWaitIdle, VkResult, VkQueue q) { (void)q; pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu); wait_done(v); return atomic_load(&g_vk_gpu_lost) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }   /* r261 (03-2): tras AccessRevoked/DeviceRemoved las fences avanzan como fallidas y esto (y vkDeviceWaitIdle por aqui) devolvia SUCCESS: el guest daba el trabajo por hecho. Vulkan permite DEVICE_LOST aqui */
 VKB(vkDeviceWaitIdle, VkResult, VkDevice d) { (void)d; return h_vkQueueWaitIdle(&g_queue); }
 VK(vkCreateFence, VkResult, VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) { /*r132 guest-en-sitio*/
  r132_snap_t r132_s0 __attribute__((cleanup(r132_snap_done))) = {0};
@@ -9010,8 +9324,17 @@ VK(vkResetFences, VkResult, VkDevice d, uint32_t n, const VkFence *f) { /*r132 g
  { int64_t r132_n0 = (int64_t)(r132_bytes(n,sizeof *f,1<<20)); if (r132_n0 < 0 || !r132_snap_in(&r132_s0, f, (size_t)r132_n0)) return VK_ERROR_INITIALIZATION_FAILED; }
  f = (__typeof__(f))r132_s0.host;
  (void)d; if (!n || (n && !f)) return VK_ERROR_INITIALIZATION_FAILED;   /* r199 (02-7): fenceCount 0 */
- if (n > 65536) { RED1("vkResetFences with %u fences", n); return VK_ERROR_OUT_OF_HOST_MEMORY; }   /* r114 (02-7): truncaba y devolvia SUCCESS con el resto sin resetear, al reves que WaitForFences */ for (uint32_t i = 0; i < n; i++) if (handle_kind_is(f[i], HK_FENCE)) atomic_store(&f[i]->val, FENCE_NONE); return VK_SUCCESS; }   /* r221 (02-7) */  /* r42 */
-VK(vkGetFenceStatus, VkResult, VkDevice d, VkFence f) { (void)d; return fence_done(f) ? VK_SUCCESS : VK_NOT_READY; }
+ if (n > 65536) { RED1("vkResetFences with %u fences", n); return VK_ERROR_OUT_OF_HOST_MEMORY; }   /* r114 (02-7): truncaba y devolvia SUCCESS con el resto sin resetear, al reves que WaitForFences */
+ /* r254 (03-1): una fence forjada/destruida se saltaba y el resto se
+  * reseteaba con SUCCESS, al reves que vkWaitForFences (r221), que la
+  * rechaza. Validar todo antes de tocar ninguna (la nula se salta,
+  * como en la espera r47): o se resetean las vivas o ninguna. */
+ for (uint32_t i = 0; i < n; i++) if (f[i] && !handle_kind_is(f[i], HK_FENCE)) { RED1("vkResetFences with a forged or destroyed fence"); return VK_ERROR_INITIALIZATION_FAILED; }
+ for (uint32_t i = 0; i < n; i++) if (f[i]) atomic_store(&f[i]->val, FENCE_NONE); return VK_SUCCESS; }   /* r221 (02-7) */  /* r42 */
+/* r254 (03-4): una fence forjada/destruida/nula contestaba NOT_READY
+ * para siempre (el guest que la sondea no sale nunca), en vez del
+ * error que vkWaitForFences/vkResetFences ya dan por ese handle. */
+VK(vkGetFenceStatus, VkResult, VkDevice d, VkFence f) { (void)d; if (!handle_kind_is(f, HK_FENCE)) { RED1("vkGetFenceStatus with a forged or destroyed fence"); return VK_ERROR_INITIALIZATION_FAILED; } return fence_done(f) ? VK_SUCCESS : VK_NOT_READY; }
 VKB(vkWaitForFences, VkResult, VkDevice d, uint32_t n, const VkFence *fs, VkBool32 all, uint64_t timeout) { /*r132 guest-en-sitio*/
  r132_snap_t r132_s0 __attribute__((cleanup(r132_snap_done))) = {0};
  r132_list_t r132_l __attribute__((cleanup(r132_list_done))) = {0};
@@ -9040,7 +9363,10 @@ VKB(vkWaitForFences, VkResult, VkDevice d, uint32_t n, const VkFence *fs, VkBool
             if (!all && k) break;
             if (all && k + (total - seen) < total) break;   /* ya no se llega a total en este escaneo */
         }
-        if (all ? k == total : k > 0) { pthread_mutex_unlock(&g_done_mu); return VK_SUCCESS; }   /* r108 (02-6) */
+        /* r264 (03-3): tras perder la GPU las fences avanzan
+         * como fallidas; SUCCESS daba el trabajo por hecho,
+         * como la espera de idle antes de r261. */
+        if (all ? k == total : k > 0) { pthread_mutex_unlock(&g_done_mu); return atomic_load(&g_vk_gpu_lost) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }   /* r108 (02-6) */
         uint64_t el = now_ns() - t0;
         if (el >= timeout) { pthread_mutex_unlock(&g_done_mu); return VK_TIMEOUT; }
         if (!warned && el > 5000000000ull) { warned = 1; LOG("[vk] [RED] fence wait over 5 s (%u fences, %u done; a fence never submitted never completes)", n, k); }
@@ -9125,6 +9451,10 @@ VKB(vkGetQueryPoolResults, VkResult, VkDevice d, VkQueryPool q, uint32_t first, 
         }
         if (pending) wait_done(pending);   // a query no submit has written yet stays unavailable instead of waiting forever
     }
+    /* r265 (03-5): idem la espera de resultados: tras perder la GPU
+     * los tickets avanzan como fallidos y el WAIT salia SUCCESS con
+     * valores que el trabajo perdido nunca escribio. */
+    if ((fl & VK_QUERY_RESULT_WAIT_BIT) && atomic_load(&g_vk_gpu_lost)) return VK_ERROR_DEVICE_LOST;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t k = first + i; uint64_t t = q->ticket[k];
         int ok = t != FENCE_NONE && atomic_load(&g_done) >= t;

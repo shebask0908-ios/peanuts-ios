@@ -118,7 +118,7 @@ typedef struct esp_backend {
     uint64_t (*ahora_ns)(void *ctx);
     void (*dormir_ns)(void *ctx, uint64_t ns);
     void (*log)(void *ctx, const char *msg);
-    void (*lock)(void *ctx);
+    int (*lock)(void *ctx);   /* r250 (02-2): 1 si se puede reproducir/forzar (no suspendido); 0 = solo mirar, no forzar */
     void (*unlock)(void *ctx);
 } esp_backend;
 
@@ -131,7 +131,7 @@ int esp_predicado(uint32_t actual, uint32_t mode, uint32_t valor);
 uint64_t esp_enviar(uint64_t serial, int origin_ll, esp_pieza *piezas, unsigned n);
 /* nvnQueueWaitSync: el trabajo posterior de serial espera al fence
  * lógico. Cerrojo tomado. */
-void esp_espera_cola(uint64_t serial, uint64_t fence_logico);
+void esp_espera_cola(uint64_t serial, uint64_t fence_logico, int puede_forzar);   /* r248 (02-1): suspendido aparca la barrera sin forzar la valvula sin sitio */
 /* Drena aparcadas cuya espera ya vale; libera por tope las viejas.
  * Cerrojo tomado. Devuelve cuántas piezas se reprodujeron. */
 unsigned esp_drenar(void);

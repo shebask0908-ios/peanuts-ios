@@ -1008,7 +1008,9 @@ def symlinks_carpeta_engine():
             if os.path.islink(ruta) and rel != (
                     "engine/peanuts/peanuts/rt/include/core/mods"):
                 out.append(rel)
-    return out
+    # r248 (09-4): como archivos_engine, orden fijo y no
+    # el del walk (el primer error nombrado variaba).
+    return sorted(out)
 
 
 def comprobar(upstream_dir=None, exigir_fuentes=True):
@@ -1254,6 +1256,16 @@ def reunir(upstream_dir):
                             PARCHES[destino]["repo"],
                             PARCHES[destino]["origen"]),
                         temporal)
+                    # r251 (09-1): copymode tras el fsync
+                    # sin re-fsync (la copia upstream y el
+                    # manifiesto si lo hacen): un corte
+                    # podia resucitar el modo 0600 del
+                    # mkstemp y perder el bit ejecutable.
+                    _fd_cm = os.open(temporal, os.O_RDONLY)
+                    try:
+                        os.fsync(_fd_cm)
+                    finally:
+                        os.close(_fd_cm)
                     if sha256(temporal) != digest:
                         print(f"ERROR: reconstrucción corrupta: "
                               f"{destino}")
@@ -1367,6 +1379,11 @@ def reunir(upstream_dir):
                 salida.flush()
                 os.fsync(salida.fileno())
             _copymode_sin_especiales(fuente, temporal)
+            _fd_cm = os.open(temporal, os.O_RDONLY)
+            try:
+                os.fsync(_fd_cm)
+            finally:
+                os.close(_fd_cm)
             if sha256(temporal) != ARTE_SHA256:
                 print(f"ERROR: copia corrupta: {ARTE_DESTINO}")
                 return 1

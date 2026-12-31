@@ -19,6 +19,8 @@
 // The app reads nxhost_peanuts_amiibo_status: whether amiibo is on for this game, whether the game is searching, since when, which search it is, and what lies
 // on the stand.
 #include "../host/hle.h"
+#include <ctype.h>   /* r278 (06-1): barrido de temporales */
+#include <dirent.h>   /* r278 (06-1) */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -26,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>   /* r278 (06-1) */
 #include <time.h>
 #include <unistd.h>
 
@@ -217,6 +220,53 @@ static void queue_write(int idx) {   // under g_mu: the area idx of the tag on t
     w->access = g_on.area[idx].access; memcpy(w->data, g_on.area[idx].data, AREA); w->writes = g_on.writes; w->written = g_on.written;
     pthread_cond_signal(&g_cv);
 }
+/* r278 (06-1): morir a mitad de put dejaba su
+ * <nombre>.tmpXXXXXX para siempre en la carpeta del
+ * amiibo: el reintento del trio creaba otro temporal y
+ * nadie barria el patron (gemelo de save_sync r246).
+ * Antes de crear el siguiente se barren los huerfanos
+ * de ese nombre exacto: prefijo + 6 alfanumericos,
+ * archivo regular, sin seguir enlaces. El unico
+ * escritor es el hilo ticker (do_write en serie), asi
+ * que no se pisa un temporal en curso. */
+static void sweep_stale_put_temps(const char *dir, const char *name) {
+    char prefix[128];
+    if (snprintf(prefix, sizeof prefix, "%s.tmp", name) >= (int)sizeof prefix) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t plen = strlen(prefix);
+    char **stale = NULL;
+    size_t count = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *child = e->d_name;
+        if (strlen(child) != plen + 6 || memcmp(child, prefix, plen)) continue;
+        int pattern = 1;
+        for (size_t i = 0; i < 6; i++)
+            if (!isalnum((unsigned char)child[plen + i])) { pattern = 0; break; }
+        if (!pattern) continue;
+        if (count == cap) {
+            size_t next = cap ? cap * 2 : 16;
+            char **grown = realloc(stale, next * sizeof *grown);
+            if (!grown) break;
+            stale = grown;
+            cap = next;
+        }
+        stale[count] = strdup(child);
+        if (!stale[count]) break;
+        count++;
+    }
+    closedir(d);
+    for (size_t i = 0; i < count; i++) {
+        char path[640];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, stale[i]) < (int)sizeof path
+            && !lstat(path, &st) && S_ISREG(st.st_mode) && unlink(path))
+            LOG("[RED] amiibo: cannot remove the stale write temp %s (errno=%d)", path, errno);
+        free(stale[i]);
+    }
+    free(stale);
+}
 static int put(const char *dir, const char *name, const void *data, size_t n) {
     char path[600], tmp[620];
     if (!dir || !name || (!data && n)) return 0;   // r35
@@ -224,6 +274,7 @@ static int put(const char *dir, const char *name, const void *data, size_t n) {
     // r103: an exclusive temp (mkstemp), not the predictable "<path>.tmp" another writer
     // could already hold, and fsync of the file before the rename and of the folder
     // after it, so a power cut cannot leave the name pointing at unwritten bytes.
+    sweep_stale_put_temps(dir, name);   /* r278 (06-1) */
     int fd = mkstemp(tmp);
     if (fd < 0) { LOG("[RED] amiibo: cannot write %s: %s", tmp, strerror(errno)); return 0; }
     FILE *f = fdopen(fd, "wb");

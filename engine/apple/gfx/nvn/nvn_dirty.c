@@ -12,6 +12,7 @@
 #include <mach/mach.h>
 #include <sched.h>
 #include <errno.h>
+#include <time.h>   /* r251 (02-3): nanosleep en los giros largos (seguro en el handler) */
 
 // Order of page state and mprotect: the side changing protection first sets the state to BUSY and sets the final state only after mprotect has landed; other threads wait when they see BUSY.
 //   set read-only: NONE -> BUSY -> mprotect(read-only) -> PROT; unprotect: PROT -> BUSY -> mprotect(writable) -> NONE.
@@ -256,10 +257,18 @@ static int busy_wait(range_t *r, uintptr_t p) {
         if (n & 0x3f) continue;
         if (n & 0x3ff) { sched_yield(); continue; }
         uint64_t now = mach_absolute_time(); if (!t0) t0 = now;
-        if ((now - t0) * g_tb.numer / g_tb.denom > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
+        uint64_t espera_ns = (now - t0) * g_tb.numer / g_tb.denom;
+        if (espera_ns > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
             if (!atomic_load(&g_busy_red) && !atomic_exchange(&g_busy_red, 1))   /* r162 (02-5) */ LOG("[RED] dirty-page tracking: page %p stuck 'busy' for over %d ms (the thread changing its protection has not finished), no longer waiting", (void *)(rb(r) + (p << g_shift)), BUSY_WAIT_MS);
             return 0; }
-        sched_yield();
+        /* r251 (02-3): pasado 1 ms ya no es un mprotect al caer:
+         * seguir cediendo en bucle hasta 2 s quemaba un nucleo
+         * (y competia con el hilo que tiene que soltar la
+         * pagina, bajo presion termica el peor momento).
+         * Dormir 100 us entre miradas; nanosleep es seguro en
+         * el handler como sched_yield. */
+        if (espera_ns > 1000000ull) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
+        else sched_yield();
     }
     return 1;
 }
@@ -856,12 +865,31 @@ static void dirty_add_range_locked(const void *mem, size_t size) {   /* r123 (03
     atomic_fetch_add(&g_range_epoch, 1);
     { int lv = atomic_fetch_add(&g_live, 1) + 1, pk = atomic_load(&g_live_peak); while (lv > pk && !atomic_compare_exchange_weak(&g_live_peak, &pk, lv)) {} }
     range_t *r = rg(slot);
-    while (atomic_load(&r->pins)) sched_yield();   // a reader that found the retired pool live still uses its fields (pin); one in the fault hook may wait out a BUSY page (BUSY_WAIT_MS at most)
+    /* r251 (02-3): el giro era sched_yield sin cota con
+     * g_slot_mu tomado y un lector en el fault hook puede
+     * tardar hasta BUSY_WAIT_MS: un nucleo quemado y las
+     * demas registraciones detras. Tras unos giros, dormir. */
+    for (unsigned spin = 0; atomic_load(&r->pins); spin++) {
+        if (spin < 64) sched_yield();
+        else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
+    }   // a reader that found the retired pool live still uses its fields (pin); one in the fault hook may wait out a BUSY page (BUSY_WAIT_MS at most)
     uintptr_t base = (uintptr_t)mem & ~(g_pg - 1), end = ((uintptr_t)mem + size + g_pg - 1) & ~(g_pg - 1);
     size_t np = (end - base) >> g_shift;
     _Atomic uint8_t *state = r->state;
     _Atomic uint64_t *gen = r->gen;
-    if (r->cap < np) {
+    /* r262 (03-5): un slot que una vez sirvio a un pool enorme
+     * retenia state/gen/watch de ese tamano para siempre al reusarse
+     * para pools chicos, y muchos slots asi sumaban sin cuota.
+     * Encoger a np cuando la capacidad sobra de largo; si la
+     * asignacion chica falla se conserva la grande (memset abajo). */
+    if (r->cap > 16384 && r->cap > np * 4) {
+        _Atomic uint8_t *ns = calloc(np, 1); _Atomic uint64_t *ng = calloc(np, sizeof *ng);
+        if (ns && ng) {
+            free((void *)state); free((void *)gen); free((void *)atomic_load(&r->watch));
+            state = ns; gen = ng; atomic_store(&r->watch, NULL); r->cap = np;
+        } else { free((void *)ns); free((void *)ng); memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen);
+                 _Atomic uint8_t *w = atomic_load(&r->watch); if (w) memset((void *)w, 0, np); }
+    } else if (r->cap < np) {
         free((void *)state); free((void *)gen); free((void *)atomic_load(&r->watch));   // no reader holds them: none is pinned, and a reader pins before it reads the pointers
         state = calloc(np, 1); gen = calloc(np, sizeof *gen);
         if (!state || !gen) {   /* OOM al registrar: sin seguir, no morir; el slot queda limpio para reusarlo */
@@ -1095,11 +1123,15 @@ void nvn_dirty_close(void) {
                  * publicar PG_PROT; un escritor concurrente espera
                  * y no entra durante el hash. */
                 int difiere = page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h;
-                atomic_store(&r->state[g_open[k].p], PG_PROT);
+                /* r257 (10-2): sellar aun en BUSY, antes de
+                 * publicar el estado final: entre PG_PROT y el
+                 * sello un chequeo veia la generacion vieja y
+                 * daba por limpia una pagina cambiada en open. */
                 if (difiere) { stamp_page(r, g_open[k].p); watch_signal(r, g_open[k].p, 0); changed++; }
+                atomic_store(&r->state[g_open[k].p], PG_PROT);
             } else {
+                stamp_page(r, g_open[k].p); watch_signal(r, g_open[k].p, 0); changed++;   /* r257 (10-2) */
                 atomic_store(&r->state[g_open[k].p], PG_NONE);
-                stamp_page(r, g_open[k].p); watch_signal(r, g_open[k].p, 0); changed++;
             }
         }
     }
@@ -1224,7 +1256,7 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, uint8_t
                  * página writable: PG_NONE y stamped para re-subir y
                  * reintentar, no PG_PROT fingido. */
                 if (ok || mp(base + (k << g_shift), g_pg, PROT_READ)) atomic_store(&r->state[k], PG_PROT);
-                else { atomic_store(&r->state[k], PG_NONE); stamp_page(r, k); watch_signal(r, k, 0); }
+                else { stamp_page(r, k); watch_signal(r, k, 0); atomic_store(&r->state[k], PG_NONE); }   /* r257 (10-2) */
             }
             open = 0;
         }
@@ -1293,7 +1325,7 @@ static void prot_flush(uintptr_t run_lo, uintptr_t run_len, uint8_t watch) {
     for (size_t i = 0; i < g_nprot; i++) {
         range_t *r = g_prot[i].r; uintptr_t p = g_prot[i].p;
         if (ok || mp(rb(r) + (p << g_shift), g_pg, PROT_READ)) atomic_store(&r->state[p], PG_PROT);
-        else { atomic_store(&r->state[p], PG_NONE); stamp_page(r, p); watch_signal(r, p, 0); }
+        else { stamp_page(r, p); watch_signal(r, p, 0); atomic_store(&r->state[p], PG_NONE); }   /* r257 (10-2) */
     }
     g_nprot = 0;
 }

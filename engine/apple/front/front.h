@@ -1,7 +1,12 @@
 // Host front end (Mac: front_mac.m; iOS: dm/ios separately implements the same-named interface).
 #pragma once
+#include <stddef.h>   /* r261 (01-2): el tamano de front_web_send, arriba y no a mitad de cabecera */
+#include <stdint.h>   /* r261 (01-2): el entero de dm_touch/dm_web_opts, idem */
 #include <stdlib.h>
 #include <string.h>   /* r146 (01-1): strnlen propio */
+#ifdef __cplusplus
+extern "C" {   /* r264 (01-1): definiciones C/ObjC; un includer Cxx manglaba cada simbolo */
+#endif
 // Metal reads HUD switches when the first device is made. Called before host preload and again after the launcher applies its settings; explicit environment values win.
 static inline int front_hud_env(void) {   /* r193 (01-2): 0 si el entorno quedo como se pidio */
     const char *e = getenv("DM_METAL_HUD");
@@ -78,8 +83,6 @@ void front_progress(const char *title, long done, long total);
 // front_progress call's values on the front end's main thread (title NULL when the step ends; the title is valid during the call) and the front end shows no screen of its own.
 // NULL (the default): the front end's screen above
 extern void (*front_progress_hook)(const char *title, long done, long total);
-#include <stdint.h>
-#include <stddef.h>
 // Text input box (for the software keyboard swkbd): the main thread shows a native input box and the calling thread blocks until the user confirms / cancels.
 // All text is UTF-8; max_chars is the maximum character count (0 = unlimited, only a hint for the front end; truncation is done uniformly by the caller hle_swkbd.c in UTF-16 units).
 // Confirm returns 1 and writes the result into out (including the terminating 0); cancel returns 0;
@@ -171,3 +174,6 @@ void front_program_handoff(int index, const char *name);
 // Implemented in front_mac.m. On iOS there is no execve/fullscreen Space: front_adaptador.m gives weak defaults (r127 01-4: -1 = leave DM_FULLSCREEN untouched, before_exec no-op), so a reunited caller links and a real implementation would win. Any thread
 int front_fullscreen_handoff(void);
 void front_before_exec(void);
+#ifdef __cplusplus
+}
+#endif

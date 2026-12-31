@@ -1073,6 +1073,23 @@ struct JobParser {
         while (p < end && *p != '"') {
             unsigned char c = static_cast<unsigned char>(*p++);
             if (c < 0x20) return false;
+            /* r270 (03-4): reaplicada r267 (03-4), ausente en el arbol
+             * vivo: un byte alto suelto o una secuencia UTF-8 truncada,
+             * overlong, surrogate o pasada de U+10FFFF entraba cruda. */
+            if (c >= 0x80) {
+                int cont = c >= 0xc2 && c <= 0xdf ? 1 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xf0 && c <= 0xf4 ? 3 : -1;
+                if (cont < 0 || end - p < cont) return false;
+                unsigned char c1 = static_cast<unsigned char>(p[0]);
+                if ((c == 0xe0 && c1 < 0xa0) || (c == 0xed && c1 > 0x9f) ||
+                    (c == 0xf0 && c1 < 0x90) || (c == 0xf4 && c1 > 0x8f)) return false;
+                out += static_cast<char>(c);
+                for (int i = 0; i < cont; i++) {
+                    unsigned char cc = static_cast<unsigned char>(*p++);
+                    if (cc < 0x80 || cc > 0xbf) return false;
+                    out += static_cast<char>(cc);
+                }
+                continue;
+            }
             if (c != '\\') { out += static_cast<char>(c); continue; }
             if (p >= end) return false;
             char e = *p++;
@@ -1250,6 +1267,22 @@ bool write_atomic(const std::string &path, const std::string &data, std::string 
         std::remove(tmp.c_str());
         why = "cannot publish output";
         return false;
+    }
+    /* r261 (03-5): r246 fsynco el archivo antes del rename pero
+     * no la carpeta despues: un corte podia perder el rename
+     * entero con retorno de exito, como ya evitan los demas
+     * publicadores del arbol (cheats/mii/save_sync). El archivo
+     * ya esta publicado; si la carpeta no se puede fsyncar se
+     * dice que no, no se borra lo publicado. */
+    {
+        std::string dir = ".";
+        std::string::size_type slash = path.find_last_of('/');
+        if (slash == 0) dir = "/";
+        else if (slash != std::string::npos) dir = path.substr(0, slash);
+        int dfd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+        bool durable = dfd >= 0 && ::fsync(dfd) == 0;
+        if (dfd >= 0) ::close(dfd);
+        if (!durable) { why = "cannot fsync the output folder"; return false; }
     }
     return true;
 }

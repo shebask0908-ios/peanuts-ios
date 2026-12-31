@@ -97,8 +97,6 @@ struct PeanutsIOSApp: App {
                 // cachés Swift quedaban residentes.
                 PuenteMotor.soltarPresionMemoria()
                 JuegoCatalogo.soltarCachesBusqueda()
-                "aviso de presión de memoria de iOS"
-                    .withCString { pn_arranque_nota($0) }
                 // r243-07.1: también las cachés
                 // puras de Ajustes/Biblioteca.
                 AjustesView.soltarCachesPresion()
@@ -107,6 +105,21 @@ struct PeanutsIOSApp: App {
                 ModKits.soltarCachesPresion()
                 // r243 (06-3): y las de mods/trucos.
                 ModsYTrucosAplicados.soltarCachesPresion()
+                // r249 (10-4): y las de controles y
+                // amiibo (miniaturas/fotos NSCache y
+                // derivados puros), que el aviso no
+                // soltaba; la nota al log va la última
+                // de verdad: estaba en medio y su E/S
+                // de disco corría antes de soltar las
+                // cachés de Ajustes/Biblioteca/kits.
+                GeometriaTactil.soltarCachesPresion()
+                AmiiboBase.soltarCachesPresion()
+                // r287 (09-1): y las de Local y
+                // overlays del pack, puras igual.
+                LocalRed.soltarCachesPresion()
+                RutasJuego.soltarCachesPresion()
+                "aviso de presión de memoria de iOS"
+                    .withCString { pn_arranque_nota($0) }
             }
             .onAppear {
                 // La pantalla de inicio se fija al arrancar:
@@ -384,8 +397,49 @@ private struct EstadoGuardado: Codable {
                 JuegoBiblioteca.self, forKey: .biblioteca)
                 .filter { !$0.id.isEmpty })
             .prefix(10_000))
-        ajustes = c.decodeTolerante(AjustesApp.self, forKey: .ajustes) ?? AjustesApp()
-        superficie = c.decodeTolerante(EstadoSuperficie.self, forKey: .superficie) ?? EstadoSuperficie()
+        // r283 (06-1): ajustes presente manda su juicio
+        // ({} sin claves lanza, ver AjustesApp) en vez de
+        // caer a defectos con decodeTolerante y ganar al
+        // .bak; ausente/null sigue siendo el estado viejo
+        // sin ajustes. Como la superficie de r262 (06-4).
+        if c.contains(.ajustes),
+           !((try? c.decodeNil(forKey: .ajustes))
+             ?? false) {
+            ajustes = try c.decode(
+                AjustesApp.self, forKey: .ajustes)
+        } else {
+            ajustes = AjustesApp()
+        }
+        // r262 (06-4): superficie presente manda
+        // su juicio ({} sin claves lanza, ver
+        // EstadoSuperficie) en vez de caer a
+        // defectos con decodeTolerante y ganar
+        // al .bak; ausente/null sigue siendo el
+        // estado viejo sin superficie. Y un
+        // estado sin ninguna clave conocida ({})
+        // tampoco es un estado que esta app
+        // escriba: lanza y manda el .bak. Una
+        // biblioteca [] explícita sí vale.
+        if c.contains(.superficie),
+           !((try? c.decodeNil(forKey: .superficie))
+             ?? false) {
+            superficie = try c.decode(
+                EstadoSuperficie.self, forKey: .superficie)
+        } else {
+            superficie = EstadoSuperficie()
+        }
+        guard [CodingKeys.biblioteca, .ajustes,
+               .superficie, .huerfanos].contains(where: {
+            c.contains($0)
+                && !((try? c.decodeNil(forKey: $0))
+                     ?? false)
+        }) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription:
+                        "estado sin claves"))
+        }
         // Ids con el mismo tope que titleID
         // (r219-07.2): sin él, 10 000 huérfanos de
         // KiB en un estado artesanal se retenían,
@@ -668,14 +722,14 @@ final class Tienda: ObservableObject {
            datosConfig.count <= Self.maxConfiguracion,
            !ValorJSON.anidamientoExcesivo(datosConfig),
            let guardada = try? JSONDecoder()
-            .decode(ConfiguracionInicial.self, from: datosConfig) {
+            .decode(ConfiguracionInicial.self, from: datosSinBOM(datosConfig)) {
             configuracion = guardada
         } else if let copia = UserDefaults.standard
             .data(forKey: Self.claveConfiguracion + ".bak"),
                   copia.count <= Self.maxConfiguracion,
                   !ValorJSON.anidamientoExcesivo(copia),
                   let guardada = try? JSONDecoder()
-            .decode(ConfiguracionInicial.self, from: copia) {
+            .decode(ConfiguracionInicial.self, from: datosSinBOM(copia)) {
             configuracion = guardada
             configuracionRecuperada = true
             if let datosConfig {
@@ -962,6 +1016,20 @@ final class Tienda: ObservableObject {
         let comparteCarpeta = biblioteca.contains {
             $0.id != id && plegadoAPFS($0.id) == idPlegado
         }
+        // r258 (05-1): el companion instalado vive en
+        // packs/peanuts y no se borra al quitar el
+        // juego (es soporte del jugador, como el .pnk
+        // y las copias), pero tampoco se declaraba:
+        // si el juego reaparecía en un escaneo entraba
+        // con el panel encendido por defecto y el
+        // companion volvía activo aunque sus ajustes
+        // —también el «Mostrar» apagado— se hubieran
+        // ido con la entrada. Se captura antes de
+        // quitar registros y se declara abajo.
+        // r260 (05-4): también el archivado, y nil
+        // (raíz enlace/sin raíz) no es «no había».
+        let companionQueda = CompanionRuntime
+            .quedaEnDisco(titleID: id)
         biblioteca.removeAll { $0.id == id }
         idsHuerfanos.remove(id)
         caratulas[id] = nil
@@ -972,6 +1040,23 @@ final class Tienda: ObservableObject {
         // los archivos del jugador no se tocan.
         superficie.mods.removeAll { $0.juegoID == id }
         superficie.trucos.removeAll { $0.juegoID == id }
+        superficie.copiasPartida.removeAll {
+            $0.juegoID == id
+        }
+        superficie.disposicionesPorJuego[id] = nil
+        superficie.amiiboPorJuego[id] = nil
+        superficie.usuarioPorJuego[id] = nil
+        let teniaCaratulaPropia =
+            caratulasPropias[id] != nil
+        caratulasPropias[id] = nil
+        // r255 (05-2): el borrado se vuelca antes de
+        // retirar las derivadas de disco, como r252
+        // (06-4) con la foto de usuario: morir
+        // borrando el escenificado/kit/carátula
+        // resucitaba el juego con sus ajustes y
+        // registros ya sin lo derivado. Lo que no se
+        // deje borrar se sigue declarando abajo.
+        guardarEstadoAhora()
         var quedan: [String] = []
         // Carpetas derivadas que sí se borran: su
         // escenificado (root/mods-stage/<id>, root/cheats/<id>,
@@ -1078,6 +1163,22 @@ final class Tienda: ObservableObject {
                           + "kits-instalados, si lo había (iOS "
                           + "no dio la carpeta de la app)")
         }
+        if companionQueda != false {
+            // r258 (05-1): declarado, como el .pnk y las
+            // copias de abajo; quitarlo de verdad es
+            // «Quitar companion» en la página del juego
+            // si vuelve a aparecer. r260 (05-4): el
+            // archivado y el no-mirable también.
+            quedan.append(companionQueda == true
+                ? "su companion en Archivos › Peanuts "
+                    + "› packs › peanuts (activo o "
+                    + "archivado), que volverá a "
+                    + "mostrarse si el juego reaparece"
+                : "su companion, si lo había, en "
+                    + "Archivos › Peanuts › packs › "
+                    + "peanuts (no se pudo mirar esa "
+                    + "carpeta)")
+        }
         if kitRegistrado {
             // El .pnk de kits/ no se borra: es un archivo
             // traído por el jugador y puede ser su única
@@ -1104,12 +1205,7 @@ final class Tienda: ObservableObject {
                           + "› Peanuts › importadas, ya sin "
                           + "registro en la app")
         }
-        superficie.copiasPartida.removeAll { $0.juegoID == id }
-        superficie.disposicionesPorJuego[id] = nil
-        superficie.amiiboPorJuego[id] = nil
-        superficie.usuarioPorJuego[id] = nil
-        if caratulasPropias[id] != nil {
-            caratulasPropias[id] = nil
+        if teniaCaratulaPropia {
             if let carpeta = Self.carpetaCaratulas {
                 let nombreSeguro = Self.nombreBase64Seguro(id)
                 let archivo = carpeta.appendingPathComponent(
@@ -1433,16 +1529,26 @@ final class Tienda: ObservableObject {
     private static func cargarEstado() -> EstadoGuardado? {
         guard let url = urlEstado else { return nil }
         let copia = url.appendingPathExtension("bak")
+        // r253 (06-4): morir copiando el .bak dejaba su
+        // temporal (.bak.tmp, hasta 64 MiB) junto al
+        // estado para siempre si no volvía a guardarse:
+        // nadie lo lee (el principal aún era el anterior
+        // y el .bak bueno no se tocó hasta el reemplazo)
+        // y solo el siguiente guardado lo retiraba. Al
+        // cargar, antes de cualquier guardado de esta
+        // sesión, se barre como los demás huérfanos;
+        // solo archivo/enlace, nunca carpeta plantada.
+        borrarSoloArchivo(copia.appendingPathExtension("tmp"))
         if let datos = url.datosSiNoPasaDe(maxEstado),
            !ValorJSON.anidamientoExcesivo(datos),
-           let estado = try? JSONDecoder().decode(EstadoGuardado.self, from: datos) {
+           let estado = try? JSONDecoder().decode(EstadoGuardado.self, from: datosSinBOM(datos)) {
             return estado
         }
         // Principal ausente o roto: el .bak de la escritura anterior
         // es mejor que empezar de cero y perder biblioteca y ajustes.
         if let datos = copia.datosSiNoPasaDe(maxEstado),
            !ValorJSON.anidamientoExcesivo(datos),
-           let estado = try? JSONDecoder().decode(EstadoGuardado.self, from: datos) {
+           let estado = try? JSONDecoder().decode(EstadoGuardado.self, from: datosSinBOM(datos)) {
             if FileManager.default.fileExists(atPath: url.path) {
                 // El roto se aparta ya: si se quedara, la próxima
                 // escritura lo copiaría encima del .bak bueno.
@@ -1470,7 +1576,15 @@ final class Tienda: ObservableObject {
         // Pausa breve: mover un slider no debe escribir el JSON en cada tick.
         tareaGuardado?.cancel()
         tareaGuardado = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
+            // r270 (01-2): sin tolerancia despertaba exacto
+            // a los 400 ms tras cada tick de slider, como
+            // los sondeos de r266 (01-4); el volcado a
+            // segundo plano (guardarEstadoAhora) cancela
+            // esta pausa y escribe ya, asi que 100 ms de
+            // margen no retrasa ningun guardado debido.
+            try? await Task.sleep(
+                for: .milliseconds(400),
+                tolerance: .milliseconds(100))
             guard let self, !Task.isCancelled else { return }
             self.escribirEstado()
         }
@@ -1590,7 +1704,16 @@ final class Tienda: ObservableObject {
         // nil = guardado bien; "" = fallo genérico; texto =
         // fallo con ese mensaje. Corre en colaGuardado.
         let trabajo: () -> String? = {
-        guard let datos = try? JSONEncoder().encode(estado) else {
+        // r286 (01-1): claves ordenadas. Sin sortedKeys
+        // los diccionarios de superficie/ajustes salian
+        // en orden de hash, distinto en cada arranque:
+        // el mismo estado daba otros bytes y la huella
+        // de r257/r260 nunca casaba con el principal ya
+        // guardado tras reabrir (reescritura y copia
+        // .bak en cada primer guardado sin cambios).
+        let codificador = JSONEncoder()
+        codificador.outputFormatting = [.sortedKeys]
+        guard let datos = try? codificador.encode(estado) else {
             return ""
         }
         // Lo que se escribe tiene que poder leerse: un
@@ -1624,6 +1747,36 @@ final class Tienda: ObservableObject {
         // si difiere se cargan para comprobar que decodifican,
         // como antes.
         let copia = url.appendingPathExtension("bak")
+        // El mismo estado otra vez (r257, 06-3):
+        // guardarEstadoAhora se repite sin cambios
+        // (interruptores, sincronizaciones, el
+        // guardado en juego) y cada vez copiaba el
+        // principal al .bak y reescribía el
+        // principal idéntico; con el disco justo
+        // eso salía como «no se pudieron guardar»
+        // estando ya guardado tal cual. Si el
+        // principal y el .bak ya son estos bytes,
+        // no hay nada que rehacer. Si el .bak aún
+        // es el anterior, se sigue el camino de
+        // siempre y su copia se reintenta (r217).
+        let huellaDatos = Self.huellaEstado(datos)
+        // r260 (06-4): r257 solo saltaba si principal
+        // y .bak ya eran estos bytes; con el principal
+        // ya igual y el .bak viejo se copiaba el .bak
+        // y se reescribía el principal idéntico, y si
+        // esa reescritura fallaba salía «no se pudo
+        // guardar» estando ya guardado. El principal
+        // que ya casa no se rehace; el .bak se sigue
+        // poniendo al día abajo.
+        let principalYaEsta = Self.huellaEstadoEnDisco(
+            url, maximo: Self.maxEstado) == huellaDatos
+        if principalYaEsta,
+           Self.huellaEstadoEnDisco(
+               copia, maximo: Self.maxEstado)
+               == huellaDatos {
+            caja.huella = huellaDatos
+            return nil
+        }
         if let huella = caja.huella,
            Self.huellaEstadoEnDisco(url, maximo: Self.maxEstado)
                == huella {
@@ -1652,7 +1805,7 @@ final class Tienda: ObservableObject {
                   !ValorJSON.anidamientoExcesivo(anteriores),
                   (try? JSONDecoder().decode(
                       EstadoGuardado.self,
-                      from: anteriores)) != nil {
+                      from: datosSinBOM(anteriores))) != nil {
             // Atómico sobre el .bak: borrarlo y copiar
             // después perdía la copia buena si la copia
             // fallaba a mitad.
@@ -1662,9 +1815,20 @@ final class Tienda: ObservableObject {
                 bakFallo = true
             }
         }
+        if principalYaEsta {
+            // r260 (06-4): solo faltaba el .bak.
+            caja.huella = huellaDatos
+            return bakFallo
+                ? "Tus ajustes y tu biblioteca se guardaron, "
+                    + "pero no se pudo dejar la copia de "
+                    + "seguridad (.bak): si el archivo principal "
+                    + "se daña, puede perderse el estado. "
+                    + "Comprueba que queda espacio libre."
+                : nil
+        }
         do {
             try datos.write(to: url, options: .atomic)
-            caja.huella = Self.huellaEstado(datos)
+            caja.huella = huellaDatos // r257 (06-3): la de arriba
             return bakFallo
                 ? "Tus ajustes y tu biblioteca se guardaron, "
                     + "pero no se pudo dejar la copia de "
@@ -1729,7 +1893,7 @@ final class Tienda: ObservableObject {
                !ValorJSON.anidamientoExcesivo(anterior),
                (try? JSONDecoder().decode(
                    ConfiguracionInicial.self,
-                   from: anterior)) != nil {
+                   from: datosSinBOM(anterior))) != nil {
                 UserDefaults.standard.set(
                     anterior, forKey: Self.claveConfiguracion + ".bak")
             }
@@ -1935,13 +2099,73 @@ final class Tienda: ObservableObject {
             let codificado = String(
                 nombreArchivo.dropLast(4))
             if let id = idDesdeNombreBase64(codificado),
+               // r262 (06-2): .img de cero bytes no
+               // es carátula propia: tapaba la de
+               // la carpeta con un vacío.
                let datos = archivo.datosSiNoPasaDe(
-                   min(5 * 1024 * 1024, (64 << 20) - total)) {
+                   min(5 * 1024 * 1024, (64 << 20) - total)),
+               !datos.isEmpty {
                 resultado[id] = datos
                 total += datos.count
             }
         }
         return resultado
+    }
+
+    /// Escribe una imagen y la verifica byte a byte;
+    /// si la verificación falla, repone la anterior
+    /// (o retira la nueva si no había) antes de decir
+    /// que no se guardó. r258 (06-3): la escritura
+    /// atómica ya había sustituido el archivo cuando
+    /// la verificación fallaba y el aviso decía «no
+    /// se ha cambiado» con la imagen nueva en disco,
+    /// que resucitaba al reabrir aunque la pantalla
+    /// siguiera enseñando la anterior. La anterior
+    /// se lee acotada a los 5 MiB que cargan
+    /// carátulas y fotos; una mayor o ilegible ya la
+    /// pisó la escritura atómica, y retirar la nueva
+    /// deja al menos el «no se ha cambiado» sin una
+    /// imagen que nadie aceptó.
+    private func escribirImagenVerificada(
+        _ datos: Data, en archivo: URL) -> Bool {
+        // r262 (06-2): imagen vacía no es imagen:
+        // se escribía, verificaba (0 == 0) y
+        // contaba como carátula/foto/fondo
+        // guardados sin serlo. No se toca disco.
+        guard !datos.isEmpty else { return false }
+        let anterior = PartidasJuegoView.esEnlace(archivo)
+            ? nil
+            : archivo.datosSiNoPasaDe(5 * 1024 * 1024)
+        // r260 (06-2): la misma imagen otra vez se
+        // reescribía entera (carátula/foto/fondo) y con
+        // el disco justo salía «no se ha cambiado»
+        // estando ya en disco tal cual, gemelo de
+        // r257 (06-2/06-3). Ya verificada al leerla.
+        if anterior == datos { return true }
+        do {
+            try datos.write(to: archivo, options: .atomic)
+        } catch { return false }
+        if archivo.datosSiNoPasaDe(datos.count) == datos {
+            return true
+        }
+        if let anterior {
+            try? anterior.write(to: archivo,
+                                options: .atomic)
+            // r273 (06-3): si reponer la anterior
+            // tambien fallaba, la nueva no verificada
+            // quedaba en disco y resucitaba al reabrir
+            // pese al «no se ha cambiado» (gemelo
+            // r268). Sin reposicion verificada, fuera
+            // el archivo: ni la nueva sin aceptar ni
+            // una mezcla.
+            if archivo.datosSiNoPasaDe(
+                    anterior.count) != anterior {
+                _ = borrarSoloArchivo(archivo)
+            }
+        } else {
+            _ = borrarSoloArchivo(archivo)
+        }
+        return false
     }
 
     @discardableResult
@@ -1961,14 +2185,13 @@ final class Tienda: ObservableObject {
         let nombreSeguro = Self.nombreBase64Seguro(id)
         let archivo = carpeta.appendingPathComponent(
             nombreSeguro + ".img")
-        do {
-            try datos.write(to: archivo, options: .atomic)
-            guard archivo.datosSiNoPasaDe(datos.count) == datos
-            else { return false }
-            caratulasPropias[id] = datos
-            caratulas[id] = datos
-            return true
-        } catch { return false }
+        // r258 (06-3): con vuelta atrás si la
+        // verificación falla, como foto y fondo.
+        guard escribirImagenVerificada(datos, en: archivo)
+        else { return false }
+        caratulasPropias[id] = datos
+        caratulas[id] = datos
+        return true
     }
 
     /// ¿Hay carátula elegida a mano para este juego?
@@ -2057,8 +2280,11 @@ final class Tienda: ObservableObject {
                 continue   // la forma nueva ya mandó
             }
             if clave != "fondo-editor",
+               // r262 (06-2): idem foto vacía: no
+               // cuenta como foto que hay.
                let datos = archivo.datosSiNoPasaDe(
-                   min(5 * 1024 * 1024, (64 << 20) - total)) {
+                   min(5 * 1024 * 1024, (64 << 20) - total)),
+               !datos.isEmpty {
                 // Al pisar la vieja, su tamaño sale
                 // del presupuesto (r223-07.3).
                 total += datos.count
@@ -2152,10 +2378,9 @@ final class Tienda: ObservableObject {
         guard !PartidasJuegoView.esEnlace(
             archivo.deletingLastPathComponent())
         else { return false }
-        do {
-            try datos.write(to: archivo, options: .atomic)
-        } catch { return false }
-        guard archivo.datosSiNoPasaDe(datos.count) == datos
+        // r258 (06-3): con vuelta atrás si la
+        // verificación falla, como carátula y fondo.
+        guard escribirImagenVerificada(datos, en: archivo)
         else { return false }
         // La foto vieja con el nombre tal cual se quita
         // tras escribir y verificar la nueva
@@ -2186,8 +2411,10 @@ final class Tienda: ObservableObject {
         else { return nil }
         // Mismo tope que al elegirla: un archivo enorme en el
         // contenedor no debe tumbar cada arranque por memoria.
+        // r262 (06-2): fondo vacío es sin fondo.
         return carpeta.appendingPathComponent("fondo-editor.img")
             .datosSiNoPasaDe(5 * 1024 * 1024)
+            .flatMap { $0.isEmpty ? nil : $0 }
     }
 
     @discardableResult
@@ -2201,13 +2428,12 @@ final class Tienda: ObservableObject {
         else { return false }
         let archivo = carpeta.appendingPathComponent(
             "fondo-editor.img")
-        do {
-            try datos.write(to: archivo, options: .atomic)
-            guard archivo.datosSiNoPasaDe(datos.count) == datos
-            else { return false }
-            fotoFondoEditor = datos
-            return true
-        } catch { return false }
+        // r258 (06-3): con vuelta atrás si la
+        // verificación falla, como carátula y foto.
+        guard escribirImagenVerificada(datos, en: archivo)
+        else { return false }
+        fotoFondoEditor = datos
+        return true
     }
 
     /// Borra la foto de memoria y de disco; false si en
@@ -2672,11 +2898,11 @@ final class Tienda: ObservableObject {
                 let nombres = ilegibles.prefix(3)
                     .map { "«\($0)»" }.joined(separator: ", ")
                 let resto = ilegibles.count > 3
-                    ? " y \(ilegibles.count - 3) más" : ""
+                    ? " y \(numeroEspanol(ilegibles.count - 3)) más" : ""
                 self.avisoEscaneo = (self.avisoEscaneo
                     .map { $0 + " " } ?? "")
                     + "No se pudieron leer "
-                    + "\(ilegibles.count) subcarpeta"
+                    + "\(numeroEspanol(ilegibles.count)) subcarpeta"
                     + (ilegibles.count == 1 ? "" : "s")
                     + " de tu carpeta de juegos (\(nombres)\(resto)): "
                     + "los juegos que haya dentro no aparecen, y los que "
@@ -3413,8 +3639,20 @@ final class Tienda: ObservableObject {
                         $0.catalogo.nombre),
                     juego: $0) }
             .sorted {
-                $0.clave.lexicographicallyPrecedes(
-                    $1.clave)
+                // Empate de nombre por title ID
+                // (r256-07.1): sin desempate
+                // mandaba el orden de llegada
+                // (escaneo y huérfanos al final)
+                // y dos juegos con la misma
+                // clave se cambiaban entre
+                // escaneos.
+                if $0.clave != $1.clave {
+                    return $0.clave
+                        .lexicographicallyPrecedes(
+                            $1.clave)
+                }
+                return antesUTF16($0.juego.id,
+                                  $1.juego.id)
             }
             .map { $0.juego }
         // Si el constructor tiene un trabajo en curso o recién

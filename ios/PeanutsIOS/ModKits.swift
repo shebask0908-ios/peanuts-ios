@@ -841,6 +841,27 @@ enum ModKits {
         return dia >= 1 && dia <= diasMes
     }
 
+    /// Fecha de la lista enseñada en español
+    /// (r263-08.1): el estado del catálogo
+    /// salía con su fecha ISO cruda junto al
+    /// resto de fechas es_ES de la UI. Sin
+    /// pasar por Date/zona: es un día de
+    /// calendario ya validado por esFechaLista.
+    static func fechaVisibleLista(_ texto: String)
+        -> String {
+        guard esFechaLista(texto) else { return texto }
+        let meses = ["ene", "feb", "mar", "abr",
+                     "may", "jun", "jul", "ago",
+                     "sept", "oct", "nov", "dic"]
+        let partes = texto.split(separator: "-")
+        guard partes.count == 3,
+              let mes = Int(partes[1]),
+              (1...12).contains(mes),
+              let dia = Int(partes[2])
+        else { return texto }
+        return "\(dia) \(meses[mes - 1]) \(partes[0])"
+    }
+
     /// «[1-9][0-9]{0,n-1}» de necesita/tamaño.
     static func esEnteroLista(_ texto: some StringProtocol,
                               maximoDigitos: Int) -> Bool {
@@ -1237,14 +1258,28 @@ enum ModKits {
                 // tope de 128 queda fuera igual
                 // recortado a 256, y el corte por
                 // escalares solo mira 128 bytes.
+                // Nombre de solo espacios
+                // (r259-08.2): salía en blanco
+                // en los avisos del kit; cae al
+                // puerto, como el feed cae al
+                // title ID sin nombre.
+                let nombreMod = textoSeguroAcotado(
+                    String(decoding: c[3].utf8
+                        .prefix(256),
+                           as: UTF8.self),
+                    maximo: 128)
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
                 libro.mods.append(ModConKit(
                     titleID: String(c[1]),
                     port: String(c[2]),
-                    nombre: textoSeguroAcotado(
-                        String(decoding: c[3].utf8
-                            .prefix(256),
-                               as: UTF8.self),
-                        maximo: 128)))
+                    // r266 (05-1): solo U+2800/U+FFFC
+                    // tambien es en blanco (r265
+                    // 05-3); el recorte de blancos
+                    // no lo vacia y la fila salia
+                    // en blanco en vez del puerto.
+                    nombre: enBlancoVisible(nombreMod)
+                        ? String(c[2]) : nombreMod))
                 continue
             }
             if c[0] == "match", c.count == 4 {
@@ -1756,12 +1791,26 @@ enum ModKits {
                 UInt8(firma.count & 0xFF)])
             paquete.append(firma)
             paquete.append(datos)
+            // r267 (05-3): comprobar otra vez con la
+            // misma lista reescribia el firmado identico
+            // y exigia espacio para su temporal aunque
+            // ya estaba guardada tal cual, como el kit
+            // ya aqui de r257. Identico en disco no se
+            // rehace; la pareja antigua se retira igual.
+            let destinoFirmado = carpeta
+                .appendingPathComponent("modkits.firmado")
+            let yaGuardado = !PartidasJuegoView
+                    .esEnlace(destinoFirmado)
+                && destinoFirmado
+                    .datosSiNoPasaDe(paquete.count)
+                    == paquete
             // Espacio con el tamaño real
             // (r119-08.16): solo el
             // temporal atómico, el
             // paquete viejo ya ocupa su
             // sitio (r119-08.14).
-            if let libre = espacioLibreModKits(),
+            if !yaGuardado,
+               let libre = espacioLibreModKits(),
                libre < Int64(paquete.count) {
                 throw ErrorKits.mensaje(
                     "No hay espacio para guardar la "
@@ -1773,9 +1822,10 @@ enum ModKits {
                     + "Libera espacio y vuelve a "
                     + "intentarlo.")
             }
-            try paquete.write(
-                to: carpeta.appendingPathComponent("modkits.firmado"),
-                options: .atomic)
+            if !yaGuardado {
+                try paquete.write(
+                    to: destinoFirmado, options: .atomic)
+            }
             // La pareja antigua ya no manda: fuera, para
             // que un firmado borrado no resucite una lista
             // vieja. Si no se puede borrar, al leer manda
@@ -2025,9 +2075,13 @@ enum ModKits {
         if fallidos > 0 || pendientes > 0 {
             var mensaje = "Lista de kits de mods "
                 + "comprobada y verificada. Kits "
-                + "bajados: \(bajados); fallidos: "
-                + "\(fallidos); pendientes: "
-                + "\(pendientes)."
+                // r279 (08-1): fallidos puede pasar de
+                // 999 (lista de 5.000) y salia crudo
+                // junto a pendientes con miles.
+                + "bajados: \(numeroEspanol(bajados)); "
+                + "fallidos: \(numeroEspanol(fallidos)); "
+                + "pendientes: "
+                + "\(numeroEspanol(pendientes))." // r267-08.1
             if Task.isCancelled {
                 mensaje += " Comprobación cancelada: "
                     + "vuelve a comprobar para seguir "
@@ -2535,6 +2589,14 @@ enum ModKits {
             kitsDescargando.remove(kit.sha256)
             cerrojoActualizar.unlock()
         }
+        // Ya aquí y verificado por su huella
+        // (r257, 05-1): repetir la descarga lo
+        // bajaba entero otra vez para que guardar
+        // lo descartara como idéntico (r234), y
+        // con el disco justo moría por espacio
+        // aunque el kit ya estaba. Como en
+        // guardar, lo que ya casa no se rehace.
+        if estaAqui(kit) { return }
         // modkits como archivo, antes de bajar
         // (r116-08.13).
         if let mensaje = mensajeCarpetaComoArchivo() {
@@ -5087,6 +5149,40 @@ enum ModKits {
     /// claves distintas se respeta igual:
     /// las claves de otros títulos se cuentan
     /// en `vistas` sin construir su entrada.
+    /// Texto de catálogo saneado y sin blanco
+    /// en los bordes (r259-08.2): un name/by/
+    /// license de solo espacios no sanea a
+    /// vacío, consumía el campo y la fila
+    /// salía en blanco sin que la segunda
+    /// válida la rescatara, contra r128/r129.
+    /// En blanco visible (r266 05-1): blancos
+    /// y U+2800/U+FFFC, que se pintan en
+    /// blanco sin ser blanco (KitsPnk r120,
+    /// r265 05-3); nombreVisibleSeguro ya
+    /// volvio espacio los invisibles.
+    static func enBlancoVisible(
+        _ texto: String) -> Bool {
+        texto.unicodeScalars.allSatisfy({
+            CharacterSet.whitespacesAndNewlines
+                .contains($0)
+                || $0.value == 0x2800
+                || $0.value == 0xFFFC
+        })
+    }
+
+    private static func textoCatalogo(
+        _ texto: String) -> String {
+        let limpio = textoSeguroAcotado(
+            texto, maximo: 128)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        // r266 (05-1): solo U+2800/U+FFFC
+        // consumia name/by/license y la
+        // segunda valida no rescataba.
+        return enBlancoVisible(limpio)
+            ? "" : limpio
+    }
+
     static func catalogo(de libro: Libro,
                          titulo: String? = nil)
         -> [EntradaCatalogo] {
@@ -5186,14 +5282,14 @@ enum ModKits {
                 if !(lista[indice].tieneNombre
                         && !lista[indice].nombre.isEmpty) {
                     lista[indice].nombre =
-                        textoSeguroAcotado(libro.entradas[indiceFila][4], maximo: 128)
+                        textoCatalogo(libro.entradas[indiceFila][4])
                 }
                 lista[indice].tieneNombre = true
             case "by":
                 if !(lista[indice].tienePor
                         && !lista[indice].por.isEmpty) {
                     lista[indice].por =
-                        textoSeguroAcotado(libro.entradas[indiceFila][4], maximo: 128)
+                        textoCatalogo(libro.entradas[indiceFila][4])
                 }
                 lista[indice].tienePor = true
             case "site":
@@ -5211,8 +5307,7 @@ enum ModKits {
                 if lista[indice].licencia?.isEmpty
                     ?? true {
                     lista[indice].licencia =
-                        textoSeguroAcotado(libro.entradas[indiceFila][4],
-                                           maximo: 128)
+                        textoCatalogo(libro.entradas[indiceFila][4])
                 }
             case "kit":
                 if esClaveLista(libro.entradas[indiceFila][4], maximo: 32,
@@ -5279,21 +5374,51 @@ enum ModKits {
                     // repetido los recalculaba por cada
                     // estado guardado (hasta 64) y otra
                     // vez al construir el estado.
+                    // Sin blanco en los bordes
+                    // (r260-08.3), como name/by/
+                    // license en r259-08.2: un
+                    // estado/dice/dispositivo de
+                    // solo espacios salía en
+                    // blanco («—    (   , fecha)»)
+                    // y « works » no casaba con
+                    // su texto en español.
                     let estadoSaneado = textoSeguroAcotado(
                         libro.entradas[indiceFila][6], maximo: 32)
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
                     let dispositivoSaneado =
                         textoSeguroAcotado(libro.entradas[indiceFila][8], maximo: 64)
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
                     let diceSaneado = textoSeguroAcotado(
                         libro.entradas[indiceFila][9], maximo: 512)
-                    let porSaneado = libro.entradas[indiceFila].count > 10
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    // r266 (05-1): estado/dispositivo/
+                    // dice/por de solo U+2800/U+FFFC
+                    // salian en blanco como los de
+                    // solo espacios de r260-08.3.
+                    let estadoVisible = enBlancoVisible(
+                        estadoSaneado) ? "" : estadoSaneado
+                    let dispositivoVisible =
+                        enBlancoVisible(dispositivoSaneado)
+                        ? "" : dispositivoSaneado
+                    let diceVisible = enBlancoVisible(
+                        diceSaneado) ? "" : diceSaneado
+                    let porCrudo = libro.entradas[indiceFila].count > 10
                         ? textoSeguroAcotado(
                             libro.entradas[indiceFila][10], maximo: 128)
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
                         : nil
+                    let porSaneado = porCrudo.flatMap {
+                        enBlancoVisible($0) ? nil : $0
+                    }
                     let repetido = lista[indice].estados
                         .contains(where: {
                             $0.mod == libro.entradas[indiceFila][4]
                                 && $0.juego == libro.entradas[indiceFila][5]
-                                && $0.estado == estadoSaneado
+                                && $0.estado == estadoVisible
                                 && $0.fecha == libro.entradas[indiceFila][7]
                                 // La clave completa
                                 // (r126-08.14): mismo
@@ -5303,17 +5428,17 @@ enum ModKits {
                                 // mismo estado y se
                                 // perdía al deduplicar.
                                 && $0.dispositivo
-                                    == dispositivoSaneado
-                                && $0.dice == diceSaneado
+                                    == dispositivoVisible
+                                && $0.dice == diceVisible
                                 && $0.por == porSaneado
                         })
                     if !repetido {
                         lista[indice].estados.append(EstadoCatalogo(
                             mod: libro.entradas[indiceFila][4], juego: libro.entradas[indiceFila][5],
-                            estado: estadoSaneado,
+                            estado: estadoVisible,
                             fecha: libro.entradas[indiceFila][7],
-                            dispositivo: dispositivoSaneado,
-                            dice: diceSaneado,
+                            dispositivo: dispositivoVisible,
+                            dice: diceVisible,
                             por: porSaneado))
                     }
                     }

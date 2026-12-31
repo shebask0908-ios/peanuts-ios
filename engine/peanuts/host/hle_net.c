@@ -28,6 +28,10 @@ int dm_coop_send_guest(int s, const void *b, unsigned long n, int f, const void 
     free(hb); return r;
 }
 int dm_coop_recv_guest(int s, void *b, unsigned long n, int f, void *a, unsigned *al) {
+    /* r263 (04-2): b nulo con n>0 consumia el datagrama en el
+     * staging y luego la entrega fallaba EFAULT: el mensaje se
+     * perdia en vez de fallar sin tocar el socket, como send. */
+    if (n && !b) return -14;
     unsigned long cap = n > COOP_STAGE_MAX ? COOP_STAGE_MAX : n;
     unsigned hal = 0; uint8_t ha[256];
     if (al && plat_mem_read((uint64_t)(uintptr_t)al, &hal, sizeof hal)) return -14;
@@ -36,7 +40,12 @@ int dm_coop_recv_guest(int s, void *b, unsigned long n, int f, void *a, unsigned
     if (!hb) return -14;
     unsigned hal2 = hal;
     int r = coop_vnet_recvfrom(dm_coop_node(), s, hb, cap, f, a ? ha : NULL, al ? &hal2 : NULL);
-    if (r > 0 && plat_mem_write((uint64_t)(uintptr_t)b, hb, (size_t)r)) r = -14;
+    /* r268 (04-2): con MSG_TRUNC el modulo devuelve el largo
+     * entero del datagrama, mayor que cap si el buffer guest
+     * era corto: entregar r bytes leia hb mas alla del malloc
+     * y volcaba heap del host al guest. Se entrega lo copiado
+     * (min(r, cap)) y se devuelve r, como BSD. */
+    if (r > 0 && plat_mem_write((uint64_t)(uintptr_t)b, hb, (size_t)r < cap ? (size_t)r : cap)) r = -14;
     if (r >= 0 && a && hal2 && plat_mem_write((uint64_t)(uintptr_t)a, ha, hal2 < hal ? hal2 : hal)) r = -14;
     if (r >= 0 && al && plat_mem_write((uint64_t)(uintptr_t)al, &hal2, sizeof hal2)) r = -14;
     free(hb); return r;
@@ -50,6 +59,7 @@ int dm_coop_sa_in_guest(int s, const void *a, unsigned n, int connect_) {
 int dm_coop_sa_out_guest(int s, void *a, unsigned *n, int peer) {
     unsigned hn = 0; uint8_t ha[256];
     if (n && plat_mem_read((uint64_t)(uintptr_t)n, &hn, sizeof hn)) return -14;
+    if (hn && !a) return -14;   /* r265 (04-4): gemelo del getopt de r263 (04-2): exito con el largo y sin entregar la direccion */
     if (hn > sizeof ha) hn = sizeof ha;
     unsigned hn2 = hn;
     int r = peer ? coop_vnet_getpeername(dm_coop_node(), s, ha, &hn2) : coop_vnet_getsockname(dm_coop_node(), s, ha, &hn2);
@@ -68,6 +78,7 @@ int dm_coop_setopt_guest(int s, int l, int o, const void *v, unsigned n) {
 int dm_coop_getopt_guest(int s, int l, int o, void *v, unsigned *n) {
     unsigned hn = 0;
     if (n && plat_mem_read((uint64_t)(uintptr_t)n, &hn, sizeof hn)) return -14;
+    if (hn && !v) return -14;   /* r263 (04-2): exito con el largo y sin entregar el dato */
     if (hn > 65536) hn = 65536;
     uint8_t *hv = malloc(hn ? hn : 1);
     if (!hv) return -14;

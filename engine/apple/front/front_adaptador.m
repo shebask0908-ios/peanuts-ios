@@ -28,6 +28,7 @@ static _Atomic int g_pad_letters_cache;
  * valor viejo: el interruptor cambiado no se releia. Calcular y resetear
  * bajo el mismo mutex; la cache atomica sigue para la lectura rapida. */
 static pthread_mutex_t g_pad_letters_mu = PTHREAD_MUTEX_INITIALIZER;
+static int pn_ctl_env_get(const char *key, char *out, size_t n);   /* r255 (01-4): definida abajo, junto a la tabla de control */
 static int pad_letters_raw(void) {
     int raw = atomic_load_explicit(&g_pad_letters_cache, memory_order_relaxed);
     if (raw) return raw;
@@ -45,7 +46,16 @@ static int pad_letters_raw(void) {
          * mientras front_env_01/web_env_01 ya recortan y el vacio es
          * no puesto (r123 01-2). Recortar igual aqui; r124 (01-9):
          * el valor del log va saneado/acotado, no crudo. */
-        const char *e = getenv("DM_PAD_LETTERS");   /* r164 (01-10): labelled abajo, solo si letters no manda */
+        /* r255 (01-4): gemelo de r253 (01-1) sin cerrar. La
+         * linea viva de DM_PAD_LETTERS/DM_PAD_LABELLED hace
+         * setenv bajo g_ctl_mu y resetea esta cache (r228
+         * (01-1)); el getenv pelado de aqui recorria el puntero
+         * contra el setenv siguiente. Copia acotada por
+         * pn_ctl_env_get bajo ese mutex; 258 bytes distinguen
+         * el valor de hasta 256 del largo rechazado como antes
+         * y el vacio/no puesto sigue leyendose igual. */
+        char letras[258], labelled[258];
+        const char *e = pn_ctl_env_get("DM_PAD_LETTERS", letras, sizeof letras) ? letras : NULL;   /* r164 (01-10): labelled abajo, solo si letters no manda */
         /* valor recortado como (puntero,longitud) y copia saneada
          * solo para el log: truncar la copia no debe convertir
          * basura larga en un valor valido. r126 (01-5): el saneado
@@ -84,7 +94,7 @@ static int pad_letters_raw(void) {
             else if (PAD_IS(ep, en, '1')) raw = 2;
             else { PAD_LOG(ep, en, eb); fprintf(stderr, "[RED] front: DM_PAD_LETTERS=%s is not 0/1; using 0\n", eb); raw = 1; }
         } else {
-            PAD_VAL(getenv("DM_PAD_LABELLED"), lp, ln);   /* r164 (01-10) */
+            PAD_VAL(pn_ctl_env_get("DM_PAD_LABELLED", labelled, sizeof labelled) ? labelled : NULL, lp, ln);   /* r164 (01-10); r255 (01-4) */
             if (!ln || PAD_IS(lp, ln, '0')) raw = 1;
             else if (PAD_IS(lp, ln, '1')) raw = 2;
             else if (PAD_IS(lp, ln, '2')) raw = 3;
@@ -262,7 +272,7 @@ int front_controller_support(const void *arg, int *count) {
           /* r193 (01-3): si el setenv fallaba, el prompt salia sin
            * texto y sin rastro, como si el jugador lo hubiera vaciado. */
           if (setenv("DM_CTRL_PROMPT_TEXT",
-                 "{min} jugadores\n"
+                 "Jugadores necesarios: {min}\n"   /* r279 (01-3): con min 1 decia «1 jugadores» */
                  "Conecta un mando por jugador. Pulsa A para "
                  "terminar o B para cancelar.\n"
                  "Jugadores: {joined} de {min}\n"
@@ -428,6 +438,15 @@ void nvn_tf_ctl_note(const uint8_t key[8], const void *control) { (void)key; (vo
 typedef struct { int target, format, flags, samples;
                  uint32_t width, height, depth, levels, stride; int pkg_block_h; } esp_texdesc;
 _Static_assert(sizeof(esp_texdesc) == 40, "nvn_texdesc != 40");
+/* r261 (01-4): el tamano solo no fija el layout gemelo: un campo
+ * reordenado de 4 bytes pasaba la comprobacion y escribia format/width
+ * en el campo equivocado del descriptor real. Offsets fijados. */
+_Static_assert(__builtin_offsetof(esp_texdesc, target) == 0 && __builtin_offsetof(esp_texdesc, format) == 4 &&
+               __builtin_offsetof(esp_texdesc, flags) == 8 && __builtin_offsetof(esp_texdesc, samples) == 12 &&
+               __builtin_offsetof(esp_texdesc, width) == 16 && __builtin_offsetof(esp_texdesc, height) == 20 &&
+               __builtin_offsetof(esp_texdesc, depth) == 24 && __builtin_offsetof(esp_texdesc, levels) == 28 &&
+               __builtin_offsetof(esp_texdesc, stride) == 32 && __builtin_offsetof(esp_texdesc, pkg_block_h) == 36,
+               "esp_texdesc offsets != nvn_texdesc");
 __attribute__((weak_import)) void *dm_gl_retain_texture_2d(uint32_t name);   /* r128 (02-2): mismo patron, la comprobacion de nulo exige weak_import */
 int nvn_gl_tex_desc(uint32_t name, void *d) {
     if (!name || !d || !dm_gl_retain_texture_2d) return 0;
@@ -673,8 +692,16 @@ int dm_gfx_ctl(const char *line) {
 // event at DM_VSYNC_HZ; mirror it here so the display-link wait counts
 // the same tick. Anything else is the console's 60.
 int nvn_vsync_hz(void) {
-    const char *e = getenv("DM_VSYNC_HZ");
-    if (!e || !*e) return 60;
+    /* r253 (01-1): getenv pelado por espera del display link
+     * corria contra el setenv de dm_gfx_ctl_env (panel/DM_CTL
+     * en vivo, bajo g_ctl_mu): el puntero al entorno podia
+     * quedar liberado a mitad de strnlen/strtol. Copia acotada
+     * por pn_ctl_env_get, que lee tabla o entorno bajo ese
+     * mismo mutex; 34 bytes distinguen el valor valido de
+     * hasta 32 del largo que abajo se rechaza. */
+    char copia[34];
+    if (!pn_ctl_env_get("DM_VSYNC_HZ", copia, sizeof copia)) return 60;
+    const char *e = copia;
     /* r154 (01-9): se relee en cada espera del display link y el
      * mismo valor se recortaba y parseaba con strtol por frame.
      * Ultimo contenido (acotado a 32, como la cota de abajo) y su
@@ -715,6 +742,10 @@ guardar:
 }
 // The mod hook's viewport adjust (hle_mod.c host table): thread-local, reset by the draw that reads it; the Metal draw does not read it yet.
 typedef struct { int on; float fx, fy, kx, ky; } dm_mod_vp_adjust_t;
+_Static_assert(sizeof(dm_mod_vp_adjust_t) == 20 && __builtin_offsetof(dm_mod_vp_adjust_t, on) == 0 &&
+               __builtin_offsetof(dm_mod_vp_adjust_t, fx) == 4 && __builtin_offsetof(dm_mod_vp_adjust_t, fy) == 8 &&
+               __builtin_offsetof(dm_mod_vp_adjust_t, kx) == 12 && __builtin_offsetof(dm_mod_vp_adjust_t, ky) == 16,
+               "dm_mod_vp_adjust_t layout");   /* r264 (01-2): gemelo a mano del tipo de dm_mod.h, sin fijar */
 static _Thread_local dm_mod_vp_adjust_t g_vp_adjust;
 dm_mod_vp_adjust_t *vka_vp_adjust_get(void) { return &g_vp_adjust; }
 // The mod host table's frame and vertex hook (hle_mod.c): both lived in

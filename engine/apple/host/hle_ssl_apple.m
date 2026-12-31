@@ -52,6 +52,7 @@ static void *ssl_snap(const void *g, size_t n) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
+static _Atomic uint64_t g_anchor_bytes;   /* r266 (04-3): cuota agregada entre contextos */
 @interface DmTlsContext : NSObject {
 @public
     pthread_mutex_t lock;
@@ -59,16 +60,18 @@ static void *ssl_snap(const void *g, size_t n) {
 @property(nonatomic) uint64_t identifier;
 @property(nonatomic) unsigned version;
 @property(nonatomic) NSMutableDictionary<NSNumber *, NSArray *> *anchors;
+@property(nonatomic) NSMutableDictionary<NSNumber *, NSNumber *> *anchorSizes;   /* r266 (04-3) */
+@property(nonatomic) uint64_t anchorBytes;   /* r266 (04-3) */
 @property(nonatomic) id clientIdentity;
 @property(nonatomic) uint64_t clientIdentifier;
 @end
 @implementation DmTlsContext
 - (instancetype)init {
     self = [super init];
-    if (self) { pthread_mutex_init(&lock, NULL); _anchors = [NSMutableDictionary new]; }
+    if (self) { pthread_mutex_init(&lock, NULL); _anchors = [NSMutableDictionary new]; _anchorSizes = [NSMutableDictionary new]; }
     return self;
 }
-- (void)dealloc { pthread_mutex_destroy(&lock); }
+- (void)dealloc { if (_anchorBytes) atomic_fetch_sub_explicit(&g_anchor_bytes, _anchorBytes, memory_order_relaxed); pthread_mutex_destroy(&lock); }   /* r266 (04-3) */
 @end
 
 @interface DmTlsConnection : NSObject {
@@ -317,9 +320,27 @@ uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, uns
     /* r97: el 71 contaba importaciones, no certificados: 71 PEM con cientos de anclas cada uno quedaban en el contexto. La cota es sobre el total. */
     NSUInteger total = certificates.count;
     for (NSArray *a in c.anchors.allValues) total += a.count;
-    if (c.anchors.count >= 71 || total > 512) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
-    if (!ssl_put_u64(id, identifier)) { pthread_mutex_unlock(&c->lock); return DM_SSL_BAD_POINTER; }
+    /* r262 (04-2): la cuota era de conteo, no de bytes: 71 certificados
+     * DER de hasta 4 MiB por importacion retenian cientos de MiB por
+     * contexto (y hay 64 contextos). Cuota de bytes del contexto. */
+    NSUInteger bytes_total = 0, bytes_new = 0; int sin_medir = 0;
+    for (NSArray *a in c.anchors.allValues) for (id cert in a) { CFDataRef cd = SecCertificateCopyData((SecCertificateRef)cert); if (cd) { bytes_total += CFDataGetLength(cd); CFRelease(cd); } else sin_medir = 1; }
+    for (id cert in certificates) { CFDataRef cd = SecCertificateCopyData((SecCertificateRef)cert); if (cd) { bytes_new += CFDataGetLength(cd); CFRelease(cd); } else sin_medir = 1; }
+    bytes_total += bytes_new;
+    /* r265 (04-2): un certificado sin medir (CopyData nulo) contaba
+     * 0 bytes y la cuota de r262 se saltaba con el retenido igual;
+     * sin medida no hay cuota verificable y la importacion falla. */
+    if (sin_medir || c.anchors.count >= 71 || total > 512 || bytes_total > (8u << 20)) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
+    /* r266 (04-3): la cuota por contexto por sesenta y cuatro
+     * contextos retenia medio GiB de anclas. Reserva agregada. */
+    uint64_t agregado = atomic_load_explicit(&g_anchor_bytes, memory_order_relaxed);
+    for (;;) {
+        if (agregado > (32u << 20) || bytes_new > (32u << 20) - agregado) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
+        if (atomic_compare_exchange_weak_explicit(&g_anchor_bytes, &agregado, agregado + bytes_new, memory_order_relaxed, memory_order_relaxed)) break;
+    }
+    if (!ssl_put_u64(id, identifier)) { atomic_fetch_sub_explicit(&g_anchor_bytes, bytes_new, memory_order_relaxed); pthread_mutex_unlock(&c->lock); return DM_SSL_BAD_POINTER; }
     c.anchors[@(identifier)] = certificates;
+    c.anchorSizes[@(identifier)] = @(bytes_new); c.anchorBytes += bytes_new;
     pthread_mutex_unlock(&c->lock);
     return 0;
 } }
@@ -336,6 +357,7 @@ uint32_t dm_ssl_remove_pki(void *object, uint64_t identifier) { @autoreleasepool
         found = YES;
     } else {
         found = c.anchors[@(identifier)] != nil;
+        if (found) { uint64_t fuera = c.anchorSizes[@(identifier)].unsignedLongLongValue; c.anchorBytes -= fuera; atomic_fetch_sub_explicit(&g_anchor_bytes, fuera, memory_order_relaxed); [c.anchorSizes removeObjectForKey:@(identifier)]; }   /* r266 (04-3) */
         [c.anchors removeObjectForKey:@(identifier)];
     }
     pthread_mutex_unlock(&c->lock);
@@ -594,7 +616,28 @@ static uint32_t prepare(DmTlsConnection *c) {
     if (!s && !is_ip_literal(host)) s = SSLSetPeerDomainName(tls, host, strlen(host));   // RFC 6066: no IP literals in SNI; SecPolicy still checks IP SANs
     if (!s) s = SSLSetSessionOption(tls, kSSLSessionOptionBreakOnServerAuth, true);
     if (!s) s = SSLSetSessionOption(tls, kSSLSessionOptionEnableSessionTickets, c.sessionCache == 2);
-    NSString *peerID = [NSString stringWithFormat:@"nxnative:%llu:%@:%llu", c.context.identifier, c.hostname, c.sessionCache ? 0ull : c.identifier];
+    /* r248 (04-2): la clave de la cache de sesion era contexto
+     * + hostname: una sesion reanudada heredaba el ALPN (y el
+     * servicio) de otra conexion al mismo host con otra lista
+     * ALPN, otro puerto u otro modo de cache (tickets frente
+     * a session ID), porque en la reanudacion el ALPN no se
+     * renegocia. Puerto del socket ya conectado, modo y lista
+     * ALPN efectiva (con longitudes, sin ambiguedad) entran
+     * en la clave; sin cache sigue unica por conexion. */
+    unsigned peer_port = 0;
+    { struct sockaddr_storage peer; socklen_t peer_len = sizeof peer;
+      if (!getpeername(atomic_load(&c->descriptor), (struct sockaddr *)&peer, &peer_len)) {
+          if (peer.ss_family == AF_INET) peer_port = ntohs(((struct sockaddr_in *)&peer)->sin_port);
+          else if (peer.ss_family == AF_INET6) peer_port = ntohs(((struct sockaddr_in6 *)&peer)->sin6_port);
+      } }
+    /* r250 (04-3): el hostname iba sin longitud y admite ':'
+     * (imprimible, dm_ssl_set_hostname): "h:443:1:0" como host
+     * colisionaba con host "h", puerto 443, cache 1. Con
+     * longitud, como la lista ALPN. Y si getpeername no da
+     * puerto (0), la clave compartida cruzaba puertos otra
+     * vez: sin puerto conocido, unica por conexion. */
+    NSMutableString *peerID = [NSMutableString stringWithFormat:@"nxnative:%llu:%lu:%@:%u:%u:%llu", c.context.identifier, (unsigned long)c.hostname.length, c.hostname, peer_port, c.sessionCache, (c.sessionCache && peer_port) ? 0ull : c.identifier];
+    if (c.enableAlpn) for (NSString *proto in c.alpn) [peerID appendFormat:@":%lu:%@", (unsigned long)proto.length, proto];
     if (!s) s = SSLSetPeerID(tls, peerID.UTF8String, strlen(peerID.UTF8String));
     if (!s && c.enableAlpn && c.alpn.count) s = SSLSetALPNProtocols(tls, (__bridge CFArrayRef)c.alpn);
     if (s) { CFRelease(tls); return status_result(c, s); }

@@ -88,8 +88,15 @@ enum RutasJuego {
         var valores = URLResourceValues()
         valores.isExcludedFromBackup = true
         var mutable = url
-        try? mutable.setResourceValues(valores)
-        return true
+        // r273 (07-1): devolvia true aunque marcar
+        // fallara, y quien crea la carpeta despues
+        // (trucos) saltaba la segunda exclusion por
+        // «ya existia»: la carpeta quedaba en la copia
+        // dada por excluida hasta la proxima
+        // sincronizacion. Falso = no quedo marcada,
+        // la segunda pasada lo reintenta.
+        return (try? mutable.setResourceValues(
+            valores)) != nil
     }
 
     static func pack(titleID: String) -> URL? {
@@ -1262,6 +1269,15 @@ enum RutasJuego {
     private static var cacheOverlays:
         [String: (sello: String, valor: OverlaysPack)] = [:]
 
+    /// Presión de memoria (r287 (09-1)): overlays
+    /// es puro (sale de pack.tsv) y era de las
+    /// cachés que el aviso de iOS no soltaba.
+    static func soltarCachesPresion() {
+        cerrojoOverlays.lock()
+        cacheOverlays.removeAll()
+        cerrojoOverlays.unlock()
+    }
+
     static func overlaysPack(titleID: String, usarCache: Bool = true) -> OverlaysPack {
         guard let pack = pack(titleID: titleID),
               packSinEnlaces(pack) else {
@@ -1461,7 +1477,17 @@ enum RutasJuego {
                 incompleto = true   // r200 (01-5)
             }
         }
-        if !incompleto {
+        // r287 (07-1): el tope era de packs (65),
+        // no de filas por pack: pack.tsv de 1 MiB
+        // con decenas de miles de scene_res a la
+        // misma carpeta retenía esa lista por pack
+        // todo el proceso. Pasado un total
+        // generoso se devuelve igual sin cachear,
+        // como buildsPack (r130); un pack real
+        // trae un puñado de escenas/variantes.
+        if !incompleto,
+           resultado.escenas.count
+               + resultado.variantes.count <= 8192 {
             cerrojoOverlays.lock()
             if cacheOverlays.count > 64 { cacheOverlays.removeAll() }
             cacheOverlays[titleID] = (sello, resultado)
@@ -2061,7 +2087,7 @@ enum RutasJuego {
                 // una limpieza completa.
                 resultado.saltados.append(
                     "DLC: la carpeta de montaje trae más de "
-                    + "4096 entradas; algún enlace viejo puede "
+                    + "4.096 entradas; algún enlace viejo puede " // r265-08.2
                     + "seguir montado")
             }
             for hijo in listado.hijos {
@@ -2500,8 +2526,20 @@ enum ArranqueJuego {
         // el mismo tope de bajo consumo que screen_refresh
         // en front_ios.m: con Low Power Mode un ProMotion
         // va a 60 Hz y las líneas de arranque decían 120.
+        // Solo la escena del teléfono
+        // (r256-07.3): connectedScenes no
+        // tiene orden y una escena externa
+        // (TV) en primer plano daba sus Hz
+        // al arranque, mientras la etiqueta
+        // del límite enseña los del iPhone
+        // (hzPantallaTelefono, r131): el
+        // límite corría capado a otra
+        // pantalla que la enseñada.
         let escenasVentana = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
+            .filter {
+                $0.session.role == .windowApplication
+            }
         let hzCrudo = (escenasVentana.first {
                 $0.activationState == .foregroundActive
             } ?? escenasVentana.first)?
@@ -3471,7 +3509,8 @@ enum ArranqueJuego {
                 .datosSiNoPasaDe(64 << 20),
               !ValorJSON.anidamientoExcesivo(datos),
               let estado = try? JSONDecoder()
-                .decode(EstadoSoloSuperficie.self, from: datos)
+                .decode(EstadoSoloSuperficie.self,
+                        from: datosSinBOM(datos))
         else { return nil }
         return estado.superficie
     }
@@ -3492,7 +3531,8 @@ enum ArranqueJuego {
                 .datosSiNoPasaDe(64 << 20),
               !ValorJSON.anidamientoExcesivo(datos),
               let estado = try? JSONDecoder()
-                .decode(EstadoSoloAjustes.self, from: datos)
+                .decode(EstadoSoloAjustes.self,
+                        from: datosSinBOM(datos))
         else { return nil }
         return estado.ajustes
     }
@@ -3521,6 +3561,14 @@ private struct ControladorJuego: UIViewControllerRepresentable {
             etiqueta.text = "El juego no está preparado. "
                 + String(cString: pn_arranque_mensaje())
             etiqueta.textColor = .white
+            // Dynamic Type (r275 01-4), como el aviso
+            // de arranque del front: la fuente fija por
+            // defecto no crecia con el tamano del sistema.
+            etiqueta.font = UIFontMetrics(
+                forTextStyle: .body).scaledFont(
+                    for: .systemFont(ofSize: 17),
+                    maximumPointSize: 34)
+            etiqueta.adjustsFontForContentSizeCategory = true
             etiqueta.numberOfLines = 0
             etiqueta.textAlignment = .center
             etiqueta.translatesAutoresizingMaskIntoConstraints = false
@@ -3555,6 +3603,8 @@ struct VentanaJuegoView: View {
     @Environment(\.dismiss) private var cerrar
     @Environment(\.scenePhase) private var faseEscena
     @State private var faseAnterior: ScenePhase = .active
+    /// r263 (01-1): primera aparición de esta ventana.
+    @State private var aparecida = false
     /// Pausa manual del menú de sesión (ver EnJuegoRealView).
     @State private var pausado = false
 
@@ -3603,14 +3653,30 @@ struct VentanaJuegoView: View {
                 // inactiva, onChange no dispara y el foco inicial
                 // se perdía; se registra y front_ios_boot lo
                 // repite al crear la capa (o se aplica ya si
-                // existe). En activa no hace falta: es el estado
-                // de arranque del host.
+                // existe).
+                // r263 (01-1): nacer en activa tampoco disparaba
+                // onChange, y si esta ventana es una reaparición
+                // tras fondo/resign (identidad nueva, faseAnterior
+                // a su defecto) el front seguía en fondo/inactivo
+                // con la puerta gráfica cerrada hasta el próximo
+                // ciclo. En la primera aparición se manda también
+                // el 3 (antes de existir la capa queda registrado
+                // y el arranque no lo repite, como el -1 inicial);
+                // con pausa manual se reaplica entera, como en
+                // onChange. Reaparecer sin desaparecer (una hoja
+                // encima) no lo repite: onChange ya lo mandó.
                 if faseEscena == .background {
                     pn_arranque_evento_foco(1)
                     faseAnterior = .background
                 } else if faseEscena == .inactive {
                     pn_arranque_evento_foco(0)
+                    faseAnterior = .inactive
+                } else if faseEscena == .active, !aparecida {
+                    pn_arranque_evento_foco(3)
+                    if pausado { PuenteMotor.pausar() }
+                    faseAnterior = .active
                 }
+                aparecida = true
             }
             // r107-17: el aviso de memoria vive en la raiz
             // (PeanutsIOSApp), no solo con la ventana de
@@ -3683,6 +3749,21 @@ struct VentanaJuegoView: View {
                 "estado térmico: \(Self.texto(estado))".withCString {
                     pn_arranque_nota($0)
                 }
+            }
+            .onDisappear {
+                aparecida = false // r263 (01-1)
+                // r256 (01-2): startGame/el foco 3 dejan el
+                // autobloqueo desactivado y nadie lo devolvía
+                // al cerrar la ventana sin juego en marcha
+                // (el «Cerrar» sin juego preparado): la
+                // pantalla ya no se bloqueaba nunca en el
+                // lanzador. La misma fórmula de la raíz; con
+                // juego en marcha sigue desactivado.
+                UIApplication.shared.isIdleTimerDisabled =
+                    tienda.ajustes.pantallaEncendidaPreparando
+                    && (tienda.escaneando
+                        || tienda.hayConstruyendoBiblioteca)
+                    || ArranqueJuego.juegoEnMarchaID != nil
             }
             .onReceive(NotificationCenter.default.publisher(
                 for: Notification.Name.NSProcessInfoPowerStateDidChange)

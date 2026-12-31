@@ -69,6 +69,7 @@
 #include <ctype.h>
 #include <fenv.h>   /* r81: float_math */
 #include <math.h>   /* r108: isfinite en value_set_locked */
+#include "bounded_row.h"   /* r249 (04-4/04-5): filas acotadas enteras */
 
 // Limits of Atmosphère's own order (0x2000 dwords of program, 256 cheats per file): no shared cheat-site file and no
 // hand-made one can exhaust the arrays
@@ -174,7 +175,7 @@ static uint8_t *g_alias;       // the alias mapping of main's image (same layout
 // are the app's signed pages, which no mapping can make writable; cheats write only data there
 static void alias_setup(void) {
     module_t *m = g_main_mod;
-    long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 0x4000;   // 16 KB on Apple Silicon, a safe floor elsewhere
+    long pg = (long)plat_page_size();   /* r261 (10-1): pagina host cruda fuera del SVC (cruda): no potencia de dos torcia la mascara pg-1 del alias, de main_rx_end y del parche de modulo; plat_page_size da potencia de dos o 16384, como r258/r260 */
     uint64_t size = ((uint64_t)m->size + (uint64_t)pg - 1) & ~((uint64_t)pg - 1);   // the remap wants whole pages
     // The alias's protections are independent of the original mapping's: plat_mem_alias makes everything writable once. The key page
     // stays refused by the write path; the alias is only ever used by a check-passing write
@@ -544,11 +545,20 @@ static void changed_load(void) {
     if (!f) { LOG("[RED] cheats: no %s (the modules come from an older rewriter): code writes are refused; rewrite them with packer/patch_nso.py", p); return; }
     char line[256], bid[40] = ""; int cap = 0, have_bid = 0; uint64_t prev_end = 0;
     size_t total = 0;   /* r199 (04-6): sin cota total, un main.changed.tsv de GiB de comentarios se leia entero bajo el lock de cheats; pasado el tope, como ilegible: escrituras rechazadas */
-    while (fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
-        size_t ll = strlen(line);   // r76: an overlong line was read as two, a second BUILD_ID won, a read error looked like EOF
-        total += ll;
+    /* r267 (04-1): fgets y strlen se detenian en un NUL embebido:
+     * la basura tras el se descartaba, el total contaba de menos
+     * y una fila larga con un NUL temprano se leia en trozos, el
+     * resto como otra fila. Fila acotada entera, como el meta. */
+    for (;;) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+        size_t got = 0; int row_bad = 0;
+        int rc = pn_bounded_row(f, line, sizeof line, &got, &row_bad);
+        if (rc <= 0) {
+            if (rc < 0) { LOG("[RED] cheats: %s is not readable whole: code writes are refused", p); fclose(f); g_nchanged = 0; return; }
+            break;
+        }
+        total += got;
         if (total > (128u << 20)) { LOG("[RED] cheats: %s is over %d bytes: code writes are refused", p, 128 << 20); fclose(f); g_nchanged = 0; return; }
-        if ((ll == sizeof line - 1 && line[ll - 1] != '\n' && fgetc(f) != EOF) || ferror(f))   /* r166 (04-5): ultima linea de exactamente 127 bytes sin newline se rechazaba como ilegible entera */ { LOG("[RED] cheats: %s is not readable whole: code writes are refused", p); fclose(f); g_nchanged = 0; return; }
+        if (row_bad) { LOG("[RED] cheats: %s is not readable whole: code writes are refused", p); fclose(f); g_nchanged = 0; return; }
         if (!strncmp(line, "# BUILD_ID ", 11)) {
             char *t = line + 11, *e = t; while (*e && *e != ' ' && *e != '\t' && *e != '\r' && *e != '\n') e++;
             char *r = e; while (*r == ' ' || *r == '\t' || *r == '\r' || *r == '\n') r++;
@@ -570,10 +580,10 @@ static void changed_load(void) {
         while (*e2 == ' ' || *e2 == '\t' || *e2 == '\r' || *e2 == '\n') e2++;
         if (*e2) { LOG("[RED] cheats: %s has trailing junk on a run line: code writes are refused", p); fclose(f); g_nchanged = 0; return; }
         if (g_nchanged == cap) {
-            if (cap > (1 << 28)) { fclose(f); g_nchanged = 0; return; }
+            if (cap > (1 << 28)) { LOG("[RED] cheats: %s has too many changed runs: code writes are refused", p); fclose(f); g_nchanged = 0; return; }   /* r263 (10-4) */
             cap = cap ? cap * 2 : 1024;
             uint32_t (*grown)[2] = realloc(g_changed, (size_t)cap * sizeof *g_changed);
-            if (!grown) { fclose(f); g_nchanged = 0; return; }   // state -1: code writes stay refused
+            if (!grown) { LOG("[RED] cheats: no memory for the changed runs of %s: code writes are refused", p); fclose(f); g_nchanged = 0; return; }   /* r263 (10-4): el rechazo por presion era el unico mudo de la carga */
             g_changed = grown;
         }
         g_changed[g_nchanged][0] = (uint32_t)off; g_changed[g_nchanged][1] = (uint32_t)len; g_nchanged++;
@@ -606,7 +616,7 @@ static int changed_hit(uint64_t off, uint64_t len) {
 //     signed code, which can never be made writable
 // Data is written through the alias too when there is one, else directly (those pages are read + write). The checks
 // run in a dry run too (main_write_check, before the description), so the preview says the write would stop the cheat
-static uint64_t main_rx_end(void) { static long pg; if (!pg) pg = getpagesize(); if (pg < 0x4000) pg = 0x4000;   /* loader.c seals the text to 16 KB on every platform, a 4 KB phone too */ return (g_main_mod->text_end + pg - 1) & ~(uint64_t)(pg - 1); }
+static uint64_t main_rx_end(void) { static long pg; if (!pg) pg = (long)plat_page_size(); if (pg < 0x4000) pg = 0x4000;   /* r261 (10-1) */   /* loader.c seals the text to 16 KB on every platform, a 4 KB phone too */ return (g_main_mod->text_end + pg - 1) & ~(uint64_t)(pg - 1); }
 static int main_write_check(cheat_t *c, uint64_t addr, uint64_t len) {
     module_t *m = g_main_mod; uint64_t off = addr - (uint64_t)(uintptr_t)m->base;
     if (off + len > m->key_page_off) {
@@ -687,7 +697,7 @@ static void cheat_write(cheat_t *c, uint64_t addr, uint64_t len, uint64_t val) {
                                  // code and read-only data before data_off (read + execute), the key page (read-only), and the
                                  // patch area, which with patch_off >= 0 lies after the key page up to the image's end, page
                                  // rounded down as the loader sealed it read + execute: a memcpy into any of these is a SIGBUS
-        static long pg; if (!pg) pg = getpagesize();
+        static long pg; if (!pg) pg = (long)plat_page_size(); if (pg < 0x4000) pg = 0x4000;   /* r261 (10-1): <=0 casteado torcia la mascara del parche; r262 (10-3): el loader sella el parche a 16 KiB en toda plataforma (main_rx_end, module_data_query) y con pagina host de 4 KiB po quedaba por encima del sello: escritura permitida sobre RX sellado, SIGBUS en el memcpy */
         uint64_t off = addr - w.base, m_data = w.mod->data_off, kp0 = w.mod->key_page_off, kp1 = kp0 + w.mod->key_page_size;
         uint64_t po = w.mod->patch_off >= 0 ? (uint64_t)w.mod->patch_off & ~(uint64_t)(pg - 1) : (uint64_t)w.mod->size;
         if (off < m_data || (off < kp1 && off + len > kp0) || off + len > po) {
@@ -1114,8 +1124,29 @@ void dm_cheats_present(void) {
 static void *cheat_tick_thread(void *arg) {
     (void)arg;
     for (;;) {
+        /* r276 (06-1): presentando, el hilo despertaba 60
+         * veces/s solo para comprobar que el ultimo present
+         * era reciente y no pasar. Ningun pase toca hasta
+         * 250 ms tras ese present (la guarda de abajo), asi
+         * que se duerme hasta ese plazo: ~4 despertares/s
+         * presentando y el primer pase tras parar sigue
+         * cayendo a los 250 ms. Sin trucos activos o con el
+         * maestro apagado el pase vuelve en el acto: mirar
+         * cada 100 ms basta y reactivar tarda eso como
+         * mucho una vez. */
+        uint64_t present = atomic_load(&g_present_ns), now = now_ns();
+        if (present && now >= present && now - present < 250000000ull) {
+            usleep((useconds_t)((250000000ull - (now - present)) / 1000ull));
+            continue;
+        }
+        if (!atomic_load(&g_active) || !atomic_load(&g_master)) { usleep(100000); continue; }
         usleep(16667);   // ~60 Hz
-        if (now_ns() - atomic_load(&g_present_ns) < 250000000ull) continue;   // presenting again: the hook applies
+        /* r280 (05-1): present primero y now despues, como la
+         * primera guarda: al reves, un present entre ambas
+         * lecturas envolvia la resta y el hilo pasaba trucos
+         * encima del pase del present. */
+        uint64_t present2 = atomic_load(&g_present_ns);
+        if (present2 && now_ns() - present2 < 250000000ull) continue;   // presenting again: the hook applies
         cheats_pass();
     }
     return NULL;
@@ -1274,11 +1305,19 @@ static void states_save(void) {
  * nada. NULL = no leido entero; el llamante libera. */
 static char **cheat_read_lines(FILE *f, int *nout) {
     char **lines = NULL; int n = 0, cap = 0; char line[1024];
-    while (n < 8192 && fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+    /* r249 (04-5): fgets partia una linea de mas de 1023 en dos
+     * (un nombre/valor truncado casaba como otro), un NUL la
+     * truncaba, y pasadas 8192 lineas el resto se ignoraba en
+     * silencio aplicando el prefijo. Fila acotada entera y
+     * exceso = no leido entero, como r242 prometia. */
+    for (;;) {
+        size_t got = 0; int bad = 0;
+        int rc = pn_bounded_row(f, line, sizeof line, &got, &bad);
+        if (rc == 0) break;
+        if (rc < 0 || bad || n >= 8192) goto fail;
         if (n == cap) { int nc = cap ? cap * 2 : 64; char **grown = realloc(lines, (size_t)nc * sizeof *grown); if (!grown) goto fail; lines = grown; cap = nc; }
         lines[n] = strdup(line); if (!lines[n]) goto fail; n++;
     }
-    if (ferror(f)) goto fail;
     if (!lines) { lines = malloc(sizeof *lines); if (!lines) goto fail; }   /* r242 (04-4): vacio legitimo no es error: un .enabled vacio es "todos apagados", no "prueba el otro build" */
     *nout = n; return lines;
 fail:
@@ -1314,15 +1353,39 @@ static int states_read(const char *path) {
     return n;
 }
 
-// The source a meta file says it was compiled from ("" when none)
-static void meta_source(const char *meta_path, char *out, size_t n) {
+// The source a meta file says it was compiled from ("" when none); build is the 16 hex digits of the file it
+// belongs to, which the header must name
+static void meta_source(const char *meta_path, char *out, size_t n, const char *build) {
     out[0] = 0;
+    if (!build || strlen(build) < 16) return;
     FILE *f = cheat_fopen_read(meta_path);
     if (!f) return;
-    char line[512];
-    if (fgets(line, sizeof line, f) && !strncmp(line, "# cheat_anchor.py: compiled from ", 33)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
-        char *e = strstr(line, " for build ");
-        if (e) snprintf(out, n, "%.*s", (int)(e - line - 33), line + 33);
+    /* r257 (04-5): fgets truncaba la linea a 511 y un NUL la
+     * cortaba; el build tras " for build " no se casaba con el del
+     * archivo (un meta artesanal con la fuente de otro build
+     * arrastraba sus toggles), la primera aparicion de la frase
+     * partia una fuente que la contuviera y una fuente larga se
+     * truncaba a 255 colisionando por prefijo. Fila acotada
+     * entera, ultima aparicion, build exacto y fuente que cabe. */
+    char line[1024]; size_t got = 0; int bad = 0;
+    if (pn_bounded_row(f, line, sizeof line, &got, &bad) == 1 && !bad &&
+        !strncmp(line, "# cheat_anchor.py: compiled from ", 33)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+        char *e = NULL;
+        for (char *p = line + 33; (p = strstr(p, " for build ")) != NULL; p++) e = p;
+        char *bt = e ? e + 11 : NULL;   /* el build puede venir entero: casan los 16 del nombre y el resto, si lo hay, es hex */
+        if (bt && !strncasecmp(bt, build, 16)) { bt += 16; while (isxdigit((unsigned char)*bt)) bt++; } else bt = NULL;
+        /* r260 (04-2): tras el build bastaba un espacio para
+         * aceptar cualquier basura hasta el fin de linea, la
+         * misma clase que r257 (04-3) cerro en value_set: la
+         * cabecera del generador termina en el build, solo se
+         * admite blanco final. */
+        if (bt) while (*bt == ' ' || *bt == '\t' || *bt == '\r' || *bt == '\n') bt++;
+        if (e && e > line + 33 && bt && !*bt) {
+            size_t sl = (size_t)(e - line - 33);
+            int ctl = 0;
+            for (size_t i = 0; i < sl; i++) if ((uint8_t)line[33 + i] < 0x20 || (uint8_t)line[33 + i] == 0x7f) ctl = 1;
+            if (!ctl && sl < n) { memcpy(out, line + 33, sl); out[sl] = 0; }
+        }
     }
     fclose(f);
 }
@@ -1341,7 +1404,7 @@ static void newest_other_enabled(char *out, size_t n) {
         size_t L = strlen(e->d_name);
         if (L != 16 + 8 || strcasecmp(e->d_name + 16, ".enabled") || !strncasecmp(e->d_name, g_build, 16)) continue;
         char p[1400], src[256]; snprintf(p, sizeof p, "%s/%.16s.meta.tsv", g_dir, e->d_name);
-        meta_source(p, src, sizeof src);
+        meta_source(p, src, sizeof src, e->d_name);   /* r257 (04-5): el build del nombre .enabled */
         if (!g_meta_src[0] || strcmp(src, g_meta_src)) continue;
         snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);
         struct stat st;
@@ -1384,6 +1447,14 @@ static int value_base(const char *t) {
     if (*t == '-' || *t == '+') t++;
     return t[0] == '0' && (t[1] == 'x' || t[1] == 'X') ? 16 : 10;
 }
+/* r267 (04-5): el hex es de los enteros (value_base); en un
+ * float strtod lo leia como float hex (0x1p4, y 0x10 como 16)
+ * mientras cheat_anchor.py lo rechaza con float(). Decimal. */
+static int float_hex_text(const char *t) {
+    while (isspace((unsigned char)*t)) t++;
+    if (*t == '-' || *t == '+') t++;
+    return t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
+}
 
 // Set a cheat's value from text in its meta type, within its bounds: the program words that hold it are rewritten (an
 // 8-byte value: its high word, then its low word). 0 = done, -1 = refused (no ask, unparsable, out of bounds, no fit)
@@ -1393,7 +1464,15 @@ static int value_set_locked(cheat_t *c, const char *text) {
     char *end = NULL; uint64_t raw; double d;
     errno = 0;
     if (c->type[0] == 'f') {
+        if (float_hex_text(text)) return -1;   /* r267 (04-5) */
         d = strtod(text, &end);
+        /* r251 (04-2): ERANGE tambien es underflow a subnormal
+         * representable (1e-320), que se rechazaba como si
+         * desbordara; solo el desbordamiento a infinito sigue
+         * fuera (un literal desbordado no es un infinito
+         * escrito, como ask_bound). Los enteros conservan su
+         * ERANGE: ahi el valor viene saturado. */
+        if (errno == ERANGE && isfinite(d)) errno = 0;
         if (w == 4) { float f = (float)d; if (d == d && d <= 1.7976931348623157e308 && d >= -1.7976931348623157e308 && (f > 3.4028235e38f || f < -3.4028235e38f)) return -1; uint32_t u; memcpy(&u, &f, 4); raw = u; } else memcpy(&raw, &d, 8); /* r83: 1e300 cabia en las cotas double y se guardaba inf en f32 */
     } else if (c->type[0] == 's') {
         long long v = strtoll(text, &end, value_base(text)); d = (double)v;
@@ -1405,7 +1484,13 @@ static int value_set_locked(cheat_t *c, const char *text) {
         if (w < 8 && v > width_mask(w)) return -1;
         raw = v;
     }
-    if (errno || end == text || (end && *end && !isspace((unsigned char)*end))) return -1;
+    /* r257 (04-3): tras el numero bastaba un espacio para aceptar
+     * todo lo que siguiera ("5 basura", "5 6"), del panel y de
+     * <build>.values (values_load llama aqui); ask_bound ya exige
+     * el numero entero. Solo blanco final hasta el NUL. */
+    int converted = end && end != text;
+    if (end) while (isspace((unsigned char)*end)) end++;
+    if (errno || !converted || (end && *end)) return -1;
     /* r108: "inf" sin cota máxima entraba tal cual (f64 y f32) y el
      * panel lo mostraba como inf sin que ninguna cota lo autorizara;
      * simétrico -inf sin has_min, y NaN sin cotas. Solo entra un
@@ -1429,8 +1514,12 @@ static void value_get(const cheat_t *c, char *out, size_t n) {
     if (!c->ask || !w || !c->nvw) return;
     uint64_t raw = w == 8 && c->nvw >= 2 ? ((uint64_t)c->ins[c->vw[0]] << 32) | c->ins[c->vw[1]] : c->ins[c->vw[0]] & width_mask(w);
     char k = c->type[0];
-    if (k == 'f' && w == 4) { uint32_t u = (uint32_t)raw; float f; memcpy(&f, &u, 4); snprintf(out, n, "%g", f); }
-    else if (k == 'f') { double v; memcpy(&v, &raw, 8); snprintf(out, n, "%g", v); }
+    /* r251 (04-1): %g (6 cifras) no era solo pantalla: este
+     * texto se persiste en <build>.values y se relee, asi que
+     * 1.23456789 volvia 1.23457. 9/17 cifras son la ida y
+     * vuelta exacta de float/double. */
+    if (k == 'f' && w == 4) { uint32_t u = (uint32_t)raw; float f; memcpy(&f, &u, 4); snprintf(out, n, "%.9g", f); }
+    else if (k == 'f') { double v; memcpy(&v, &raw, 8); snprintf(out, n, "%.17g", v); }
     else if (k == 's') { int sh = 64 - 8 * (int)w; snprintf(out, n, "%lld", (long long)((int64_t)(raw << sh) >> sh)); }
     else snprintf(out, n, "%llu", (unsigned long long)raw);
 }
@@ -1750,15 +1839,34 @@ static int tsv_split(char *line, char **f, int max) {
     return n;
 }
 
+/* r267 (04-3): la version se truncaba a 23 en silencio, un
+ * control o ESC artesanal llegaba al panel y al log, y entre
+ * dos lineas del mismo build ganaba la primera en meta_load y
+ * la ultima aqui (el perfil las da por desconocidas, r239).
+ * Entera, sin controles y unica, o desconocida. */
+static int meta_version_copy(const char *v, char *out, size_t n) {
+    size_t len = strlen(v);
+    while (len && (v[len - 1] == ' ' || v[len - 1] == '\t' || v[len - 1] == '\r' || v[len - 1] == '\n')) len--;
+    if (!len || len >= n) return 0;
+    for (size_t i = 0; i < len; i++) if ((uint8_t)v[i] < 0x20 || (uint8_t)v[i] == 0x7f) return 0;
+    memcpy(out, v, len); out[len] = 0;
+    return 1;
+}
 // The display version a meta file's header names for a build ("# build <BID> <version>"), "" when none
 static void meta_version(const char *meta_path, const char *bid, char *out, size_t n) {
     out[0] = 0;
+    if (!bid || strlen(bid) < 16) return;
     FILE *f = cheat_fopen_read(meta_path);
     if (!f) return;
-    char line[512];
-    while (fgets(line, sizeof line, f) && line[0] == '#') {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+    char line[512]; int seen = 0;
+    for (;;) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
+        size_t got = 0; int bad = 0;
+        if (pn_bounded_row(f, line, sizeof line, &got, &bad) != 1 || bad || line[0] != '#') break;   /* r267 (04-3): fgets partia una cabecera larga y un NUL la cortaba */
         if (strncmp(line, "# build ", 8) || strncasecmp(line + 8, bid, 16) || line[24] != ' ') continue;
-        snprintf(out, n, "%s", line + 25); out[strcspn(out, "\r\n")] = 0;
+        char ver[24];
+        int ok = meta_version_copy(line + 25, ver, sizeof ver) && strlen(ver) < n;
+        if (seen) { if (!ok || strcmp(out, ver)) out[0] = 0; }
+        else { seen = 1; if (ok) snprintf(out, n, "%s", ver); }
     }
     fclose(f);
 }
@@ -1790,7 +1898,7 @@ static int value_word(const cheat_t *c, int k) {
  * cota, infinito solo escrito como tal; invalido desactiva ask. */
 static int ask_bound(const char *s, const char *end, double *out) {
     if (s == end) return 0;   // empty side: no bound (caller distinguishes)
-    if (*s == ' ' || *s == '\t') return -1;
+    if (*s == ' ' || *s == '\t' || float_hex_text(s)) return -1;   /* r267 (04-5) */
     errno = 0; char *e = NULL;
     double v = strtod(s, &e);
     if (e != end || isnan(v)) return -1;
@@ -1804,24 +1912,59 @@ static void meta_load(const char *txt_path) {
     snprintf(path, sizeof path, "%.*s.meta.tsv", (int)(L - 4), txt_path);
     FILE *f = cheat_fopen_read(path);
     if (!f) return;
-    g_have_meta = 1;
-    meta_source(path, g_meta_src, sizeof g_meta_src);
     enum { NAME, KIND, SECTION, TYPE, ACTION, ASK, VWORDS, ONCE, PAIR, RESOLVED, NOTE, ADDRESS, NCOL };
     static const char *cols[NCOL] = {"name", "kind", "section", "type", "action", "ask", "value_words", "once", "pair", "resolved", "note", "address"};
     int at[NCOL]; for (int k = 0; k < NCOL; k++) at[k] = -1;
     char line[4096]; int cursor = 0, head = 0;
+    /* r249 (04-4): fgets partia una fila de mas de 4095 en dos
+     * filas (la segunda podia casar otro cheat por nombre), un
+     * NUL la truncaba y no habia cota total: un meta artesanal de
+     * GiB se escaneaba entero bajo el lock. Filas acotadas
+     * enteras, total acotado (256 cheats + unresolved, filas de
+     * 4 KiB: 16 MiB sobra) y fila mala = meta no fiado entero,
+     * sin aplicar el prefijo ya leido... las filas anteriores ya
+     * se aplicaron, asi que primero se valida el archivo entero
+     * y se rebobina. */
+    { size_t total = 0;
+      for (;;) { size_t got = 0; int bad = 0; int rc = pn_bounded_row(f, line, sizeof line, &got, &bad);
+          if (rc == 0) break;
+          if (rc < 0 || bad || got > (16u << 20) || total > (16u << 20) - got) {
+              LOG("[RED] cheats: %s is not a readable meta file whole: its rows are not trusted", path);
+              fclose(f); return;
+          }
+          total += got;
+      }
+      if (fseek(f, 0, SEEK_SET)) { fclose(f); return; }
+    }
+    /* r250 (04-5): g_have_meta y la fuente se fiaban antes de
+     * validar: un meta rechazado entero seguia habilitando el
+     * arrastre de toggles de otro build por su primera linea
+     * (states_load/newest_other_enabled), contra el "no fiado
+     * entero" de r249. Solo tras validar el archivo entero. */
+    g_have_meta = 1;
+    { const char *base = strrchr(txt_path, '/');   /* r257 (04-5): el build del .txt cargado (tambien en DM_CHEATS_ANY_BUILD) */
+      meta_source(path, g_meta_src, sizeof g_meta_src, base ? base + 1 : txt_path); }
+    int version_seen = 0;   /* r267 (04-3) */
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#') {
-            if (!g_version[0] && !strncmp(line, "# build ", 8) && !strncasecmp(line + 8, g_build, 16) && line[24] == ' ') {
-                snprintf(g_version, sizeof g_version, "%s", line + 25); g_version[strcspn(g_version, "\r\n")] = 0;
+            if ((!g_version[0] || version_seen) && !strncmp(line, "# build ", 8) && !strncasecmp(line + 8, g_build, 16) && line[24] == ' ') {
+                char ver[24];
+                int ok = meta_version_copy(line + 25, ver, sizeof ver);
+                if (version_seen) { if (!ok || strcmp(g_version, ver)) g_version[0] = 0; }
+                else { version_seen = 1; if (ok) snprintf(g_version, sizeof g_version, "%s", ver); }
             }
             continue;
         }
         char *fld[24]; int nf = tsv_split(line, fld, 24);
         if (!head) {   // the header row: column names to indexes
             head = 1;
-            for (int i = 0; i < nf; i++) for (int k = 0; k < NCOL; k++) if (!strcmp(fld[i], cols[k])) at[k] = i;
-            if (at[NAME] < 0) break;
+            /* r249 (04-4): una columna repetida en la cabecera
+             * ganaba la ultima en silencio (name/type de otra
+             * columna). Repetida = cabecera no fiada. */
+            int dup_col = 0;
+            for (int i = 0; i < nf; i++) for (int k = 0; k < NCOL; k++)
+                if (!strcmp(fld[i], cols[k])) { if (at[k] >= 0) dup_col = 1; at[k] = i; }
+            if (at[NAME] < 0 || dup_col) { g_have_meta = 0; g_meta_src[0] = 0; g_version[0] = 0; break; }   /* r250 (04-5): cabecera no fiada, tampoco su fuente/version */
             continue;
         }
         #define COL(k) (at[k] >= 0 && at[k] < nf ? fld[at[k]] : "")
@@ -1858,12 +2001,21 @@ static void meta_load(const char *txt_path) {
                 if (!atomic_exchange(&said, 1)) LOG("[RED] cheats: meta ask bounds \"%s\" are not min..max: that cheat asks for no value", a);
                 c->ask = 0; c->has_min = c->has_max = 0;
             }
+            int vw0 = c->nvw;   /* r257 (04-4): indices de esta fila */
             for (const char *s = COL(VWORDS); *s;) {
                 if (*s < '0' || *s > '9') { c->ask = 0; break; }
                 long v = 0;
                 while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); if (v > 100000000L) { c->ask = 0; break; } s++; }
                 if (!c->ask) break;
                 if (v >= c->nins || c->nvw >= VW_MAX) { c->ask = 0; break; }
+                /* r257 (04-4): un indice repetido pasaba: en un valor
+                 * de 8 bytes "5,5" escribia la palabra alta y luego
+                 * la baja sobre la misma instruccion, dejando solo
+                 * la baja; solapado entre parejas pisaba igual. Un
+                 * sitio real es una instruccion distinta: repetido
+                 * desactiva ask, como el resto del meta invalido. */
+                for (int k = vw0; k < c->nvw; k++) if (c->vw[k] == (int)v) { c->ask = 0; break; }
+                if (!c->ask) break;
                 c->vw[c->nvw++] = (int)v;
                 if (*s) { s++; if (!*s) c->ask = 0; }   // one separator char between indexes
             }
@@ -2394,8 +2546,31 @@ void dm_cheats_master_set(int on) {
     atomic_store(&g_master, !!on);
     if (g_dir[0]) {
         char p[1100]; flag_file(p, sizeof p, "off");
-        if (on) unlink(p);
-        else { unlink(p); FILE *f = fopen(p, "wx"); if (f) fclose(f); }   /* r152 (04-7): symlink plantado truncaba su destino */
+        /* r253 (05-3): el flag maestro era el gemelo sin
+         * fsync de states_write (r239): crear/borrar
+         * .cheats-off-<title> sin fsync del archivo ni de
+         * la carpeta dejaba que un corte de energia
+         * resucitara el interruptor anterior (trucos
+         * apagados que vuelven, o encendidos que se
+         * apagan) tras darlo por guardado. Mismo orden
+         * durable que alli, y el fallo se dice. */
+        if (on) {
+            if (unlink(p) && errno != ENOENT)
+                LOG("[RED] cheats: cannot remove %s (errno %d); the master switch may come back off", p, errno);
+            else if (cheats_fsync_parent(p))
+                LOG("[RED] cheats: cannot fsync the folder of %s (errno %d); the master switch may not survive a power cut", p, errno);
+        } else {
+            unlink(p);
+            FILE *f = fopen(p, "wx");   /* r152 (04-7): symlink plantado truncaba su destino */
+            if (!f) LOG("[RED] cheats: cannot write %s (errno %d); the master switch may come back on", p, errno);
+            else {
+                int bad = fsync(fileno(f)) != 0;
+                if (fclose(f)) bad = 1;
+                if (bad) LOG("[RED] cheats: cannot fsync %s (errno %d); the master switch may not survive a power cut", p, errno);
+                else if (cheats_fsync_parent(p))
+                    LOG("[RED] cheats: cannot fsync the folder of %s (errno %d); the master switch may not survive a power cut", p, errno);
+            }
+        }
     }
     report_build();
     running_update();

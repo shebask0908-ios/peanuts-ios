@@ -593,7 +593,11 @@ void dm_fps_state_apply(void) {
         char buf[32]; int fits = rs_n < sizeof buf;
         if (fits) { memcpy(buf, rs, rs_n); buf[rs_n] = 0; }
         if (fits && !strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
-        char *end; sc = fits ? strtof(buf, &end) : 0; if (!fits || end == buf || *end || !(sc >= 0.5f && sc <= 1.0f)) { LOG("[RED] DM_RENDER_SCALE: must be 0.5 to 1.0; keeping the game's size"); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
+        /* r299 (02-1): sin caber, buf quedaba sin inicializar
+         * y *hx lo leia igual antes de la guarda fits. */
+        char *end; const char *hx = fits ? buf : ""; if (*hx == '-' || *hx == '+') hx++;   /* r270 (04-3): gemelo de r267 (04-5): «0x1p-1» era 0.5 en hex */
+        int hex = fits && hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X');
+        sc = fits && !hex ? strtof(buf, &end) : 0; if (hex) end = buf; if (!fits || end == buf || *end || !(sc >= 0.5f && sc <= 1.0f)) { LOG("[RED] DM_RENDER_SCALE: must be 0.5 to 1.0; keeping the game's size"); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     // Report the active clock mode in the launch log.
@@ -1146,18 +1150,25 @@ static void window_apply(module_t *m) {
     static const struct { const char *build; uint64_t wfn, hfn; unsigned w, h; } rows[] = DM_GAME_WINDOW_FN;
 #endif
     int r = -1, own = !e_view || (e && !strcmp(e, "original"));
+    /* r299 (01-1): el %5u del alto aceptaba signo y blanco
+     * tras la x («1920x+1080», «1920x 1080», «1920x-1» envolvia
+     * y sin fila el diagnostico era otro); el alto empieza
+     * por digito, como el ancho ya exigia, y el tope 0xFFFF
+     * juzga tambien sin fila. */
+    const char *sep = e ? strchr(e, 'x') : NULL;
+    int alto_digito = sep && sep[1] >= '0' && sep[1] <= '9';
     for (int i = 0; i < (int)DM_GAME_NWINDOW_FN; i++) if (!strcmp(rows[i].build, m->build_id)) r = i;
     if (r < 0) {
         unsigned a, b; char x;
         if (own) return;
-        if (!e || sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b) { LOG("[RED] DM_WINDOW_SIZE: must be <width>x<height> or original; the size stays the game's"); return; }
+        if (!e || sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !alto_digito || !a || !b || a > 0xFFFF || b > 0xFFFF) { LOG("[RED] DM_WINDOW_SIZE: must be <width>x<height> or original; the size stays the game's"); return; }
         LOG("[RED] DM_WINDOW_SIZE: the profile has no window_fn row for main build %s; the window stays the game's", m->build_id);
         return;
     }
     unsigned w = rows[r].w, h = rows[r].h;
     if (!own) {
         unsigned a, b; char x;
-        if (!e || sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b || a > 0xFFFF || b > 0xFFFF) LOG("[RED] DM_WINDOW_SIZE: must be <width>x<height> or original; the window stays %ux%u", w, h);
+        if (!e || sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !alto_digito || !a || !b || a > 0xFFFF || b > 0xFFFF) LOG("[RED] DM_WINDOW_SIZE: must be <width>x<height> or original; the window stays %ux%u", w, h);
         else w = a, h = b;
     }
     uint64_t fn[2] = {rows[r].wfn, rows[r].hfn}; unsigned v[2] = {w, h}, was[2];
@@ -1371,7 +1382,12 @@ static void arena_reserve(module_t *mods, int n, const char *dir) {
         /* r29: the sum (and total + ARENA_TAIL below) wrapped for a
          * torn layout naming a near-SIZE_MAX image: a small arena
          * was reserved and every module then died fitting into it. */
-        if (span > SIZE_MAX - ARENA_TAIL - total) { LOG("[RED] module arena size overflows: modules mapped apart"); return; }
+        /* r256 (10-2): la guarda contaba ARENA_TAIL pero
+         * el camino hook suma ademas las 3 paginas del
+         * rtld: un total al limite envolvia la reserva
+         * compartida a unas pocas paginas y el arena
+         * quedaba con un fin envuelto. */
+        if (span > SIZE_MAX - ARENA_TAIL - 3 * RTLD_PAGE - total) { LOG("[RED] module arena size overflows: modules mapped apart"); return; }
         total += span;
     }
     // 1 MiB more after the last module, for a companion's helper code (dm_module_arena_tail): with the modules back to back and other mappings

@@ -136,7 +136,20 @@ struct ElementoTactil: Codable, Equatable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let idDecodificado = c.decodeTolerante(String.self, forKey: .id)
             ?? UUID().uuidString
-        id = textoAcotado(idDecodificado, maximo: 128)
+        // r254 (10-1): un id vacio guardado es el
+        // centinela «fuera de la cara» de la vista de
+        // toques: el elemento vivo contaba al bajar y
+        // al soltar no descontaba (id vacio = ya
+        // soltado), dejando su combinado pulsado sin
+        // dedo. r255 (10-1): truncarlo a 128 bytes
+        // resucitaba el vacio (un grafema de mas de
+        // 128 bytes corta a «») y hacia colisionar
+        // dos ids que solo difieren tras el byte
+        // 128, y sinDuplicados tiraba la segunda
+        // fila. idFilaGuardado tal cual (r227):
+        // vacio o largo, UUID nuevo y la fila se
+        // conserva con su etiqueta.
+        id = idFilaGuardado(idDecodificado)
         // Id de serie: la etiqueta es la suya; una ajena
         // guardada pintaba «B» y pulsaba A (r75).
         etiqueta = DisposicionTactil.elementosPorDefecto
@@ -404,10 +417,48 @@ struct DisposicionTactil: Codable, Equatable {
 
     init() {}
 
+    // r283 (10-1): las mismas claves que sintetizaba el
+    // compilador (solo almacenadas), enumerables para la
+    // guardia de abajo; codificar no cambia.
+    private enum CodingKeys: String, CodingKey,
+        CaseIterable {
+        case elementos, opacidadGlobal, opacidadGlobalFijada
+        case vibracion, fuerzaVibracion, crucetaSeparada
+        case sticksNacenBajoPulgar, stickDerechoCamara
+        case invertirStickDerecho, sensibilidadDeslizar
+        case ocultarTrasSegundos, botonMostrarOcultar
+        case rejilla, snap, espaciado, espaciadoX
+        case espaciadoY, desplazamientoX, desplazamientoY
+        case tamanoRejilla, invertirStickDerechoX
+        case toqueJuntoBotones, mostrarMando
+        case ajustarPantalla, sensacionVibracion
+        case vibracionPropia, espaciadoXVertical
+        case espaciadoYVertical, desplazamientoXVertical
+        case desplazamientoYVertical, skin, fondoEditor
+        case botonesCombinados
+    }
+
     // Tolerante a campos nuevos; los elementos por defecto que falten
     // en un JSON guardado (p. ej. L3/R3) se añaden sin tocar los demás.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // r283 (10-1): sin ninguna clave conocida ({}, o
+        // cualquier JSON ajeno) no es una disposición
+        // vieja: la importación legada lo aceptaba como
+        // la de por defecto y pisaba la del jugador
+        // diciendo «importada (formato propio anterior)».
+        // Lanza; en superficie, la fila cae a la global.
+        guard CodingKeys.allCases.contains(where: {
+            c.contains($0)
+                && !((try? c.decodeNil(forKey: $0))
+                     ?? false)
+        }) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription:
+                        "disposición sin claves"))
+        }
         // Tope de filas: el mando real tiene 17 elementos
         // (24 por pantalla en el .pnc); millones de filas
         // mínimas en una disposición importada congelaban
@@ -603,6 +654,21 @@ struct DisposicionTactil: Codable, Equatable {
             desplazamientoYVertical, minimo: -4,
             maximo: 4, paso: 0.2)
         for indice in elementos.indices {
+            // r252 (10-4): x/y importados del .pnc
+            // llegan en 0...1 y el decode los acota a
+            // 0,02...0,98 / 0,04...0,96: sin acotar
+            // aqui el deslizador del editor enseñaba
+            // 0 %/100 % fuera de su rango y al reabrir
+            // el elemento se movia al clamp. Solo
+            // clamp, sin cuantizar al paso 0,01: el
+            // arrastre libre guarda continuo y
+            // cuantizarlo moveria botones al reabrir.
+            elementos[indice].x = min(max(
+                elementos[indice].x.isNaN
+                    ? 0.5 : elementos[indice].x, 0.02), 0.98)
+            elementos[indice].y = min(max(
+                elementos[indice].y.isNaN
+                    ? 0.5 : elementos[indice].y, 0.04), 0.96)
             if let propia = elementos[indice]
                 .opacidadPropia {
                 elementos[indice].opacidadPropia =
@@ -940,23 +1006,45 @@ struct Mii: Codable, Equatable, Identifiable {
             c.decodeTolerante(String.self, forKey: .barba)
                 ?? "Sin barba",
             en: ["Sin barba", "Bigote", "Barba corta", "Barba larga"], defecto: "Sin barba")
-        altura = acotadoGuardado(
+        // A la rejilla 1/127 del deslizador y del
+        // CharInfo (r247-07.1): un 0,501 guardado se
+        // enseñaba «64 de 127», se aplicaba el byte 64
+        // y el primer toque saltaba al paso vecino,
+        // como la escala del editor en r246-07.1.
+        altura = (acotadoGuardado(
             c.decodeTolerante(Double.self, forKey: .altura),
-            defecto: 0.5, minimo: 0, maximo: 1)
-        complexion = acotadoGuardado(
+            defecto: 0.5, minimo: 0, maximo: 1) * 127)
+            .rounded() / 127
+        complexion = (acotadoGuardado(
             c.decodeTolerante(Double.self, forKey: .complexion),
-            defecto: 0.5, minimo: 0, maximo: 1)
+            defecto: 0.5, minimo: 0, maximo: 1) * 127)
+            .rounded() / 127
         // Los 12 del CharInfo; los nombres viejos eran los
         // 8 fondos de avatar y se traducen al favorito
         // cercano (sin esto, «Rojo» guardado volvía «Ámbar»
         // al reabrir y el selector quedaba en blanco).
         let favoritoGuardado = c.decodeTolerante(
             String.self, forKey: .colorFavorito) ?? "Verde"
-        colorFavorito = MiiCharInfo.coloresFavoritos
-            .contains(favoritoGuardado) ? favoritoGuardado
+        // En otra caja ASCII o con blanco en
+        // los bordes es el mismo color
+        // (r263-07.5), como las demás opciones
+        // guardadas; el exacto de antes caía a
+        // Verde y el nombre viejo en minúscula
+        // no migraba. Los acentos mandan.
+        let favoritoCanonico = opcionValida(
+            favoritoGuardado,
+            en: MiiCharInfo.coloresFavoritos,
+            defecto: "")
+        let viejoCanonico = opcionValida(
+            favoritoGuardado,
+            en: ["Ámbar", "Violeta", "Turquesa",
+                 "Óxido"],
+            defecto: "")
+        colorFavorito = !favoritoCanonico.isEmpty
+            ? favoritoCanonico
             : ["Ámbar": "Naranja", "Violeta": "Morado",
                "Turquesa": "Azul claro",
-               "Óxido": "Rojo"][favoritoGuardado] ?? "Verde"
+               "Óxido": "Rojo"][viejoCanonico] ?? "Verde"
         origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Creado aquí"
         createID = textoAcotado(
             c.decodeTolerante(String.self, forKey: .createID)
@@ -1066,8 +1154,17 @@ struct CopiaPartida: Codable, Equatable, Identifiable {
         // gemelo de fechaAnadido).
         // Futura tampoco: ganaba siempre como la más
         // reciente a restaurar (r74).
-        fecha = fechaAcotada(c.decodeTolerante(
-            Date.self, forKey: .fecha)) ?? .distantPast
+        // r262 (06-1): el centinela sobrevive al
+        // guardado, como fechaAnadido (r220-07.3):
+        // distantPast codificado volvía del suelo
+        // de 1970 de fechaAcotada como fecha real
+        // de 1970 en la fila. Epoch o antes es
+        // «sin fecha», no 1970.
+        fecha = c.decodeTolerante(
+            Date.self, forKey: .fecha)
+            .flatMap { $0.timeIntervalSince1970 > 0
+                ? fechaAcotada($0) : nil }
+            ?? .distantPast
         nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Copia"
         origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Importada"
         nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
@@ -1075,10 +1172,20 @@ struct CopiaPartida: Codable, Equatable, Identifiable {
         // MiB no resuelve y viajaba entero en cada guardado.
         bookmark = bookmarkAcotado(
             c.decodeTolerante(Data.self, forKey: .bookmark))
+        // r256 (06-1): un tamaño negativo guardado
+        // es desconocido, no cero: max(0) lo volvía
+        // «0 bytes» en la fila y un 0 que la
+        // deduplicación de previas comparaba como
+        // tamaño real. El 0 explícito sí se queda.
         tamanoBytes = c.decodeTolerante(Int.self, forKey: .tamanoBytes)
-            .map { max(0, $0) }
-        restauradaEl = fechaAcotada(
-            c.decodeTolerante(Date.self, forKey: .restauradaEl))
+            .flatMap { $0 >= 0 ? $0 : nil }
+        // r262 (06-1): idem restauradaEl: epoch o
+        // antes salía «Restaurada el 1 ene 1970»
+        // en vez de no haber restauración fechada.
+        restauradaEl = c.decodeTolerante(
+            Date.self, forKey: .restauradaEl)
+            .flatMap { $0.timeIntervalSince1970 > 0
+                ? fechaAcotada($0) : nil }
     }
 }
 
@@ -1242,7 +1349,8 @@ struct EstadoSuperficie: Codable, Equatable {
     }
     var fotosRemapeadas: [RemapeoFoto] = []
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey,
+        CaseIterable { // r262 (06-4)
         case disposicionGlobal, disposicionesPorJuego
         case usuarios, usuarioActivoID, usuarioPorJuego
         case preguntarQuienJuega, miis, amiibos
@@ -1385,6 +1493,24 @@ struct EstadoSuperficie: Codable, Equatable {
     // Tolerante a campos nuevos, como el resto del estado guardado.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // r262 (06-4): superficie presente pero
+        // sin ninguna clave conocida ({}) no es
+        // una superficie vieja —la vieja omite la
+        // clave entera—: decodificaba a defectos
+        // (Jugador 1, sin mods/copias) y el
+        // principal ganaba al .bak bueno. Lanza,
+        // y EstadoGuardado lo manda al .bak.
+        guard CodingKeys.allCases.contains(where: {
+            c.contains($0)
+                && !((try? c.decodeNil(forKey: $0))
+                     ?? false)
+        }) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription:
+                        "superficie sin claves"))
+        }
         disposicionGlobal = c.decodeTolerante(DisposicionTactil.self, forKey: .disposicionGlobal) ?? DisposicionTactil()
         // Por valor: una disposición rota de un juego
         // vaciaba las disposiciones de todos los juegos.
@@ -1431,9 +1557,13 @@ struct EstadoSuperficie: Codable, Equatable {
         usuarios = usuariosGuardados.isEmpty
             ? [Usuario(nombre: "Jugador 1")]
             : Array(usuariosGuardados.prefix(8))
+        // r256 (06-1): «» es sin activo, como
+        // ausente; quedaba guardado y remapear lo
+        // conservaba tal cual en cada guardado.
         usuarioActivoID = textoAcotado(
             c.decodeTolerante(String.self, forKey: .usuarioActivoID),
             maximo: 128)
+            .flatMap { $0.isEmpty ? nil : $0 }
         usuarioPorJuego = Self.acotadoIDs(
             c.decodeDiccionarioTolerante(
                 forKey: .usuarioPorJuego))
@@ -1627,6 +1757,16 @@ struct EstadoSuperficie: Codable, Equatable {
         usuarioPorJuego = usuarioPorJuego.filter {
             idsUsuarios.contains($0.value)
         }
+        // r262 (06-3): el activo en blanco o de un
+        // usuario que ya no está era la única
+        // referencia sin filtrar (por juego, miiID
+        // y amiibo sí): caía al primero al usarlo
+        // pero quedaba guardado tal cual en cada
+        // guardado, como el «» de r256 (06-1).
+        if let activo = usuarioActivoID,
+           !idsUsuarios.contains(activo) {
+            usuarioActivoID = nil
+        }
         var createIDs: Set<String> = []
         for i in miis.indices {
             // Nombre como lo lee el CharInfo: uno guardado
@@ -1656,8 +1796,16 @@ struct EstadoSuperficie: Codable, Equatable {
             let create = miis[i].createID.utf8
                     .prefix(129).count <= 128
                 ? miis[i].createID.lowercased() : ""
+            // r266 (06-1): el create ID a cero
+            // no es un Mii (asegurarCharInfo lo
+            // rechaza y deriva otro en cada
+            // copia); el saneado lo conservaba
+            // y el estado guardaba un cero que
+            // el motor nunca veia. Como el UID
+            // de usuario a cero de arriba.
             if create.count == 32,
                create.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+               create != String(repeating: "0", count: 32),
                createIDs.insert(create).inserted {
                 miis[i].createID = create
             } else {
@@ -1723,6 +1871,15 @@ struct EstadoSuperficie: Codable, Equatable {
             amiibos[i].uid = hexValido(amiibos[i].uid, 14)
             amiibos[i].areaAccess = hexValido(
                 amiibos[i].areaAccess, 8)
+            // r266 (06-2): access a cero es sin
+            // area (leerVolcado lo descarta);
+            // el saneado lo conservaba y la
+            // descripcion emitia area=00000000
+            // con su areaHex. Al caer a nil, el
+            // areaHex cae con el, abajo.
+            if amiibos[i].areaAccess == "00000000" {
+                amiibos[i].areaAccess = nil
+            }
             amiibos[i].areaHex = hexValido(
                 amiibos[i].areaHex, 0xD8 * 2)
             if amiibos[i].areaAccess == nil {
@@ -1788,8 +1945,43 @@ struct EstadoSuperficie: Codable, Equatable {
                                  _ maximo: Int) -> String? {
             texto.map { cortoSeguro($0, maximo) }
         }
+        // r260 (05-2/06-1): «en blanco» no es «vacío»:
+        // cortoSeguro vuelve invisible en « » y los
+        // campos máquina (corto) conservan el ZWSP, así
+        // que el isEmpty de r256/r227 dejaba nombre/
+        // origen en blanco y kitPort de solo invisibles
+        // contando como con kit, gemelo del companion
+        // de r256 (05-1) que sí recorta blancos.
+        func enBlanco(_ texto: String) -> Bool {
+            // r265 (05-3): U+2800/U+FFFC se
+            // pintan en blanco sin ser blanco
+            // (KitsPnk r120) y nombreVisibleSeguro
+            // no los vuelve espacio: un nombre/
+            // valor de solo eso salia en blanco
+            // igual que el de solo invisibles.
+            texto.unicodeScalars.allSatisfy({
+                CharacterSet.whitespaces.contains($0)
+                    || $0.value == 0x2800
+                    || $0.value == 0xFFFC
+            })
+        }
+        func opcionalNoBlanco(_ texto: String?,
+                              _ maximo: Int) -> String? {
+            cortoOpcional(texto, maximo).flatMap {
+                enBlanco(cortoSeguro($0, maximo))
+                    ? nil : $0
+            }
+        }
         func marcadorValido(_ datos: Data?) -> Data? {
-            guard let datos, datos.count <= 64 * 1024
+            // r262 (05-2): marcador vacío no es
+            // marcador: contaba como presente (el
+            // mod no decía «sin archivo» y al
+            // escenificar moría con «ya no
+            // resuelve» en vez del aviso de la
+            // lista vieja; copia/amiibo igual).
+            // Vacío es ausente, como r256.
+            guard let datos, !datos.isEmpty,
+                  datos.count <= 64 * 1024
             else { return nil }
             return datos
         }
@@ -1803,7 +1995,14 @@ struct EstadoSuperficie: Codable, Equatable {
             miis[i].boca = corto(miis[i].boca, 32)
             miis[i].gafas = corto(miis[i].gafas, 32)
             miis[i].barba = corto(miis[i].barba, 32)
-            miis[i].origen = cortoSeguro(miis[i].origen, 32)
+            // r269 (07-1): origen es lista cerrada,
+            // como el resto de opciones guardadas;
+            // un valor restaurado en otro idioma o
+            // inventado se enseñaba crudo.
+            miis[i].origen = opcionValida(
+                cortoSeguro(miis[i].origen, 32),
+                en: ["Creado aquí", "Importado"],
+                defecto: "Creado aquí")
         }
         for i in amiibos.indices {
             // Vacío es el defecto de al decodificar
@@ -1812,17 +2011,26 @@ struct EstadoSuperficie: Codable, Equatable {
             // origen «» abría el detalle con « · » y
             // nombreArchivo «» lo cerraba igual.
             amiibos[i].nombre = cortoSeguro(amiibos[i].nombre, 64)
-            if amiibos[i].nombre.isEmpty {
+            if enBlanco(amiibos[i].nombre) { // r260 (06-1)
                 amiibos[i].nombre = "amiibo"
             }
             amiibos[i].serie = cortoSeguro(amiibos[i].serie, 64)
-            amiibos[i].origen = cortoSeguro(amiibos[i].origen, 64)
-            if amiibos[i].origen.isEmpty {
-                amiibos[i].origen = "Por nombre"
+            if enBlanco(amiibos[i].serie) {
+                amiibos[i].serie = "" // r260 (06-1): sin serie
             }
-            amiibos[i].nombreArchivo = cortoOpcional(
-                amiibos[i].nombreArchivo, 256)
-                .flatMap { $0.isEmpty ? nil : $0 }
+            // r269 (07-1): idem; una variante de
+            // «De la lista» no casaba con la
+            // comparación exacta y duplicaba el
+            // amiibo en vez de reutilizarlo.
+            amiibos[i].origen = opcionValida(
+                cortoSeguro(amiibos[i].origen, 64),
+                en: ["Por nombre", "De la lista",
+                     "Importado",
+                     "Importado (con sus datos de juego)",
+                     "Importado (los datos de la figura quedan en tu archivo)"],
+                defecto: "Por nombre")
+            amiibos[i].nombreArchivo = opcionalNoBlanco(
+                amiibos[i].nombreArchivo, 256) // r260 (06-1)
             amiibos[i].bookmark = marcadorValido(
                 amiibos[i].bookmark)
         }
@@ -1835,39 +2043,117 @@ struct EstadoSuperficie: Codable, Equatable {
             copiasPartida[i].juegoID =
                 Self.claveJuegoCanonica(
                     copiasPartida[i].juegoID)
+            // r256 (06-1): vacío es el defecto de al
+            // decodificar, como en amiibo (r227):
+            // nombre «» salía fila en blanco, origen
+            // «» cerraba el detalle con « · » y
+            // nombreArchivo «» casaba como archivo
+            // compartido con cualquier otra copia
+            // «» al borrar (clave vacía igual),
+            // dejando el archivo huérfano.
             copiasPartida[i].nombre = cortoSeguro(
                 copiasPartida[i].nombre, 128)
-            copiasPartida[i].origen = cortoSeguro(
-                copiasPartida[i].origen, 64)
-            copiasPartida[i].nombreArchivo = cortoOpcional(
-                copiasPartida[i].nombreArchivo, 256)
+            if enBlanco(copiasPartida[i].nombre) { // r260 (06-1)
+                copiasPartida[i].nombre = "Copia"
+            }
+            // r269 (08-2): idem; una variante de
+            // «Automática antes de restaurar» no
+            // casaba con esCopiaPropia ni con la
+            // candidata previa.
+            copiasPartida[i].origen = opcionValida(
+                cortoSeguro(copiasPartida[i].origen, 64),
+                en: ["Importada", "Copia manual",
+                     "Copia de seguridad",
+                     "Automática antes de restaurar",
+                     "Copiada de otro usuario",
+                     "Copiada de otro usuario (copia de seguridad)"],
+                defecto: "Importada")
+            copiasPartida[i].nombreArchivo =
+                opcionalNoBlanco(
+                    copiasPartida[i].nombreArchivo,
+                    256) // r260 (06-1)
             copiasPartida[i].bookmark = marcadorValido(
                 copiasPartida[i].bookmark)
         }
         for i in mods.indices {
             mods[i].juegoID = Self.claveJuegoCanonica(
                 mods[i].juegoID)
+            // r256 (05-2): vacío es ausente/defecto,
+            // como en amiibo (r227): kitPort «» no
+            // es nil y el mod contaba como con kit
+            // (nota de receta y puerta de contenido
+            // conKit) sin traer ninguno; nombre/
+            // tipo «» salían en blanco y el resto
+            // cerraba el detalle con « · ».
             mods[i].nombre = cortoSeguro(mods[i].nombre, 128)
-            mods[i].tipo = corto(mods[i].tipo, 32)
-            mods[i].nombreArchivo = cortoOpcional(
-                mods[i].nombreArchivo, 256)
+            if enBlanco(mods[i].nombre) { // r260 (05-2)
+                mods[i].nombre = "Mod"
+            }
+            // r269 (08-3): tipo es lista cerrada;
+            // «EXEFS» restaurado no contaba como
+            // toca código y se enseñaba crudo.
+            mods[i].tipo = opcionValida(
+                corto(mods[i].tipo, 32),
+                en: ["romfs", "exefs", ".pchtxt", "IPS",
+                     "Trucos", ".mncf", "zip", "Carpeta"],
+                defecto: "Carpeta")
+            mods[i].nombreArchivo = opcionalNoBlanco(
+                mods[i].nombreArchivo, 256) // r260 (05-2)
             mods[i].bookmark = marcadorValido(mods[i].bookmark)
             mods[i].disposicion = cortoSeguroOpcional(
                 mods[i].disposicion, 128)
-            mods[i].kitPort = cortoOpcional(mods[i].kitPort, 32)
+                .flatMap { enBlanco($0) ? nil : $0 } // r260 (05-2)
+            mods[i].kitPort = opcionalNoBlanco(
+                mods[i].kitPort, 32) // r260 (05-2)
             mods[i].kitVersion = cortoSeguroOpcional(
                 mods[i].kitVersion, 32)
-            mods[i].catalogoID = cortoOpcional(
-                mods[i].catalogoID, 64)
+                .flatMap { enBlanco($0) ? nil : $0 } // r260 (05-2)
+            mods[i].catalogoID = opcionalNoBlanco(
+                mods[i].catalogoID, 64) // r260 (05-2)
         }
         for i in trucos.indices {
             trucos[i].juegoID = Self.claveJuegoCanonica(
                 trucos[i].juegoID)
+            // r256 (05-2): idem trucos: nombre «»
+            // fila en blanco y nombreArchivo «»
+            // dejaba su línea de archivo en blanco.
             trucos[i].nombre = cortoSeguro(trucos[i].nombre, 128)
+            if enBlanco(trucos[i].nombre) { // r260 (05-2)
+                trucos[i].nombre = "Truco"
+            }
             trucos[i].valorNumerico = corto(
                 trucos[i].valorNumerico, 128)
-            trucos[i].nombreArchivo = cortoOpcional(
-                trucos[i].nombreArchivo, 256)
+            // r262 (05-3): valor/código de solo
+            // blancos no son valor ni código: el
+            // valor salía como línea de prosa en
+            // blanco al exportar y el código en
+            // blanco no entra en fusión igual que
+            // ausente. Un {master} solo no es
+            // blanco y se conserva (esMaster).
+            if enBlanco(cortoSeguro(
+                trucos[i].valorNumerico, 128)) {
+                trucos[i].valorNumerico = ""
+            }
+            // Entero, no un prefijo: blancos delante
+            // de código de verdad no lo pierden.
+            if let codigo = trucos[i].codigo,
+               codigo.utf8.prefix(256 * 1024 + 1)
+                   .count <= 256 * 1024,
+               codigo.unicodeScalars.allSatisfy({
+                   CharacterSet.whitespacesAndNewlines
+                       .contains($0)
+                       || CharacterSet.controlCharacters
+                           .contains($0)
+                       || ModsYTrucosAplicados
+                           .esInvisible($0)
+                       // r265 (05-3): idem enBlanco.
+                       || $0.value == 0x2800
+                       || $0.value == 0xFFFC
+               }) {
+                trucos[i].codigo = nil
+            }
+            trucos[i].nombreArchivo = opcionalNoBlanco(
+                trucos[i].nombreArchivo, 256) // r260 (05-2)
             if (trucos[i].codigo?.utf8
                         .prefix(256 * 1024 + 1).count ?? 0)
                         > 256 * 1024 {
@@ -1875,9 +2161,21 @@ struct EstadoSuperficie: Codable, Equatable {
             }
         }
         local.nombreSala = cortoSeguro(local.nombreSala, 64)
+        if enBlanco(local.nombreSala) {
+            local.nombreSala = "Sala de Peanuts" // r260 (05-2)
+        }
         local.idJugador = corto(local.idJugador, 64)
+        if enBlanco(cortoSeguro(local.idJugador, 64)) {
+            local.idJugador = "" // r260 (05-2)
+        }
         local.codigoUnion = corto(local.codigoUnion, 64)
+        if enBlanco(cortoSeguro(local.codigoUnion, 64)) {
+            local.codigoUnion = "" // r260 (05-2)
+        }
         local.endpointUnion = corto(local.endpointUnion, 64)
+        if enBlanco(cortoSeguro(local.endpointUnion, 64)) {
+            local.endpointUnion = "" // r260 (05-2)
+        }
         if local.rol != "unirse" { local.rol = "anfitrion" }
         // Un miiID a un Mii que ya no está: la foto del
         // usuario caía a la de por defecto sin decirlo y

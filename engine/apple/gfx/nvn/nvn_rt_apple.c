@@ -15,7 +15,7 @@ __attribute__((format(printf, 1, 2))) void dm_log(const char *fmt, ...);
 #define LOG(fmt, ...) dm_log(fmt, ##__VA_ARGS__)
 uint64_t dm_nvn_frame_count(void);   // nvn_present.c
 extern int thread_selfcounts(int type, void *buf, size_t nbytes);   // This thread's cumulative {instructions, cycles} (libSystem private interface, present on both Mac and iOS; declared in hle_nvn.c upstream, tanda 33 CI #79)
-static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   /* r267 (02-2): uptime como el timer dispatch; el continuo contaba la suspension como atasco y retiraba al volver */
 static void thr_counts(uint64_t *instr, uint64_t *cyc) { uint64_t c[2] = {0, 0}; if (!instr || !cyc) return; thread_selfcounts(1, c, sizeof c); *instr = c[0]; *cyc = c[1]; }   /* r92 */
 static double g_rt_comp_ms;   // The computation the acquire thread declares (ms; 0 = not declared)
 /* Atómicos: acquire y encode pueden llamar a la vez la primera vez y
@@ -77,7 +77,7 @@ typedef struct {
     nvn_rt r; uint64_t cyc;   // the thread's cycles at its last sample
     _Atomic uint64_t period_ns, comp_us;   // the period and computation declared (0: none), read by the thread policy line
     unsigned ndecl; int retired;   // retired: an acquire thread that stopped acquiring, put back on the standard policy (rt_retire); the slot may go to the next acquire thread
-    _Atomic uint64_t seen_ns;   // an acquire thread's last acquire (now_ns), which rt_stall_check reads: wall time, as the frame count stands still while the only acquire thread is away
+    _Atomic uint64_t seen_ns;   // an acquire thread's last acquire (now_ns, awake time), which rt_stall_check reads, as the frame count stands still while the only acquire thread is away
     _Atomic int ready, pri, base, pol;   // the thread's priority, base priority and policy at its last sample (thread_info)
     _Atomic uint64_t frames, demoted, cpu_ns, cycles;   // since the last thread policy line: frames sampled, of them declared but below real-time priority (the kernel's fail-safe demotes
                                                         // a real-time thread that runs about 1.5 s without blocking), and the thread's CPU time and cycles
@@ -193,7 +193,7 @@ static void rt_retire(const rt_thr *self, int force) {
         o->retired = 1; atomic_store(&o->period_ns, 0); atomic_store(&o->comp_us, 0);
     }
 }
-// An acquire thread that stops acquiring for RT_STALL_NS of wall time (and 8 of its periods) goes back to the standard policy, whether or not another thread acquires.
+// An acquire thread that stops acquiring for RT_STALL_NS of awake time (and 8 of its periods) goes back to the standard policy, whether or not another thread acquires.
 // rt_retire counts presented frames and runs on another acquire thread, so it never acts for the only acquire thread: when the game's main thread leaves the frame loop
 // for one long piece of CPU work (Mario Kart World at the end of a race, GitHub issue #1859), no frame is presented and the policy stayed. The kernel's fail-safe demotes a
 // time-constraint thread that computes about 0.9 s without blocking to priority 0 until it blocks, which puts the rest of the work on the efficiency cores. Measured on an M2 Max
@@ -264,16 +264,26 @@ static void rt_acquire(uint64_t period_ns) {
     if (atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed) != period_ns) atomic_store_explicit(&g_rt_frame_ns, period_ns, memory_order_relaxed);   /* r162 (02-10): store por acquire aunque el periodo no cambiara */
     pthread_mutex_lock(&g_rt_mu);
     int slot_new = 0;   /* r163 (02-9) */
+    int reactivar = 0;   /* r262 (02-3): ver el resume de abajo */
     if (t && t->tid != tid) t = NULL;   // its slot went to another acquire thread after it stopped acquiring
     if (!t) { slot_new = 1;   // this thread's first acquire, or its first since its slot was reused: a retired slot, else a new one
         int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
         for (int i = 0; i < nt && !t; i++) if (atomic_load(&g_rtt[i].ready) && g_rtt[i].acq && g_rtt[i].retired) { t = &g_rtt[i]; rt_init(t, "acquire thread", 1, tid); }
         if (!t && !(t = rt_register("acquire thread", 1)) && !full) { full = 1; LOG("[nvn] [RED] no time-constraint slot is left for another acquire thread (%d slots)", RT_THREADS); }
-    } else if (t->retired) { t->r.frame = 0; t->retired = 0; }   // acquiring again: the computation it had, declared at once, and a new baseline, so the time away is no sample. The window stays: a thread away once in every 120 frames would never finish one
+    } else if (t->retired) { t->r.frame = 0; t->retired = 0; reactivar = 1; }   // acquiring again: the computation it had, declared at once, and a new baseline, so the time away is no sample. The window stays: a thread away once in every 120 frames would never finish one
+    /* r262 (02-3): rt_stall_resume tomaba g_rt_mu en cada
+     * acquire para comprobar que el timer ya corria. Solo
+     * puede estar suspendido si ningun slot estaba activo
+     * (rt_stall_tick, bajo el mismo cerrojo): un slot que
+     * ya venia activo (ready/acq/periodo/seen, sin retirar)
+     * impedia la suspension y no hay nada que reanudar.
+     * Slot nuevo/reutilizado, retirado o aun sin periodo
+     * o seen si reanuda, como antes. */
+    if (slot_new || !t || !atomic_load(&t->period_ns) || !atomic_load(&t->seen_ns)) reactivar = 1;
     if (t) { atomic_store(&t->seen_ns, now_ns()); rt_tick(t, period_ns); rt_retire(t, slot_new); }   /* r163 (02-9) */
     pthread_mutex_unlock(&g_rt_mu);
 #ifndef RT_STALL_NO_TIMER
-    if (rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); rt_stall_resume(); }   /* r240 (02-1): seen/retired ya puestos bajo g_rt_mu arriba: o el tick ve el slot activo o este resume deshace su suspension */
+    if (reactivar && rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); rt_stall_resume(); }   /* r240 (02-1): seen/retired ya puestos bajo g_rt_mu arriba: o el tick ve el slot activo o este resume deshace su suspension; r262 (02-3) */
 #endif
 }
 void *nvn_rt_join(const char *name) { return rt_register(name ? name : "frame thread", 0); }   /* r92: %s de NULL en el log de declare */

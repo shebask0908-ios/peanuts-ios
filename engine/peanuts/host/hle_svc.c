@@ -109,7 +109,12 @@ static void *regions_thread(void *arg);
 // The map limit (map_limit.h): its mode and the pool it counts against, the larger of the profile's app_pool and the Switch's 3285 MiB (iOS: the profile's), set in mem_init_once
 static int g_ml; static uint64_t g_ml_pool;   // (0 before mem_init_once: every SVC runs it first)
 static void mem_init_once(void) {
-    size_t pg = (size_t)getpagesize();
+    /* r260 (10-1): gemelos de r258 (10-3): heap, alias,
+     * guest_release, MapMemory y MapPhysicalMemory sacaban
+     * la pagina de getpagesize crudo (<=0 o no potencia de
+     * dos torcia toda mascara pg-1); plat_page_size en todo
+     * el archivo, como ya hacian las vias JIT. */
+    size_t pg = (size_t)plat_page_size();
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
@@ -160,7 +165,11 @@ static void mem_init_once(void) {
     const char *aw = getenv("DM_ALIAS_WINDOWS");
     int64_t aw_mb = svc_env_u64(aw, 4096);
     if (!svc_env_blank(aw) && (aw_mb <= 0 || (aw_mb & (aw_mb - 1)))) LOG("[RED] DM_ALIAS_WINDOWS: a power-of-two window in MB (1..4096) is needed, off");   /* r146 (04-8) */
-    else if (aw_mb > 0) { pthread_t th; if (!pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)aw_mb)) pthread_detach(th); }
+    else if (aw_mb > 0) { pthread_t th; int e = pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)aw_mb);
+        /* r261 (04-4): create/detach sin comprobar: el diagnostico
+         * pedido no arrancaba y nada lo decia. */
+        if (e) LOG("[RED] DM_ALIAS_WINDOWS: cannot start the alias windows thread (error %d)", e);
+        else if ((e = pthread_detach(th))) LOG("[RED] DM_ALIAS_WINDOWS: the alias windows thread could not be detached (error %d); it runs", e); }
     /* r154 (04-2): DM_REGIONS sin recortar: " ruta\r\n" escribia en
      * otro fichero, solo-espacios creaba el hilo sobre " ", y el hilo
      * recibia el puntero de getenv. Copia estatica recortada. */
@@ -168,7 +177,9 @@ static void mem_init_once(void) {
       if (rf) { while (*rf == ' ' || *rf == '\t' || *rf == '\r' || *rf == '\n') rf++; size_t rn = strlen(rf);
         while (rn && (rf[rn - 1] == ' ' || rf[rn - 1] == '\t' || rf[rn - 1] == '\r' || rf[rn - 1] == '\n')) rn--;
         if (rn && rn < sizeof rf_buf) { memcpy(rf_buf, rf, rn); rf_buf[rn] = 0;
-            pthread_t th; if (!pthread_create(&th, NULL, regions_thread, rf_buf)) pthread_detach(th); }
+            pthread_t th; int e = pthread_create(&th, NULL, regions_thread, rf_buf);   /* r261 (04-4): idem DM_REGIONS */
+            if (e) LOG("[RED] DM_REGIONS: cannot start the regions thread (error %d); no regions table", e);
+            else if ((e = pthread_detach(th))) LOG("[RED] DM_REGIONS: the regions thread could not be detached (error %d); it runs", e); }
         else if (rn) LOG("[RED] DM_REGIONS: path too long; no regions table"); } }
 }
 static void mem_init(void) {
@@ -351,7 +362,13 @@ static int guest_page_mapped(uintptr_t p) {   // p: a guest address (page aligne
 uint64_t dm_guest_unmapped(uintptr_t a, size_t n) {
     uint64_t c = 0; if (!n) return 0;
     if (n > UINTPTR_MAX - a) n = UINTPTR_MAX - a;   // r40: a+n wrapped and the range read as empty
-    for (uintptr_t p = a & ~(uintptr_t)0xFFF; p < a + n; p += 0x1000) c += !guest_page_mapped(p);
+    /* r268 (04-1): con a + n == UINTPTR_MAX en la ultima pagina,
+     * p += 0x1000 envolvia a 0 y el bucle no terminaba en el
+     * rango. Contar paginas y avanzar por indice: la ultima
+     * pagina tocada es la de a + n - 1, sin envolver. */
+    uintptr_t first = a & ~(uintptr_t)0xFFF;
+    uint64_t pages = (uint64_t)(((a + n - 1) >> 12) - (a >> 12)) + 1;
+    for (uint64_t i = 0; i < pages; i++) c += !guest_page_mapped(first + (uintptr_t)(i << 12));
     return c;
 }
 // Copy n bytes of our own memory that may become inaccessible meanwhile: the bytes copied before the first inaccessible one (a system call reads them, so an inaccessible page
@@ -387,14 +404,23 @@ static size_t guest_copy(void *d, const void *s, size_t n) {
 uint64_t dm_guest_read_mapped(void *dst, uintptr_t a, size_t n) {
     uint64_t c = 0; uint8_t *d = dst;
     if (n > UINTPTR_MAX - a) { memset(d, 0, n); return 1; }   // r40: a+n wrapped, dst left uninitialised
-    for (uintptr_t p = a; p < a + n; ) {
-        uintptr_t e = (p & ~(uintptr_t)0xFFF) + 0x1000; if (e > a + n) e = a + n;
+    /* r268 (04-1): con a + n == UINTPTR_MAX en la ultima pagina,
+     * alinear p hacia arriba envolvia el fin de tramo a 0 y
+     * e - p / f - (p + got) salian enormes (memset/copia fuera
+     * de dst). El fin de tramo es p + min(resto de pagina,
+     * resto del rango), que nunca pasa de a + n. */
+    uintptr_t end = a + n;
+    for (uintptr_t p = a; p < end; ) {
+        size_t chunk = 0x1000 - (size_t)(p & 0xFFF); if (chunk > (size_t)(end - p)) chunk = (size_t)(end - p);
+        uintptr_t e = p + chunk;
         if (!guest_page_mapped(p & ~(uintptr_t)0xFFF)) { memset(d + (p - a), 0, e - p); c++; p = e; continue; }
-        while (e < a + n && guest_page_mapped(e)) e = e + 0x1000 < a + n ? e + 0x1000 : a + n;   // a run of mapped pages: one copy
+        while (e < end && guest_page_mapped(e)) e += (size_t)(end - e) < 0x1000 ? (size_t)(end - e) : 0x1000;   // a run of mapped pages: one copy
         size_t got = guest_copy(d + (p - a), (const void *)p, e - p);
         if (got == e - p) { p = e; continue; }
         // unmapped during the copy: the readable prefix stays, the page it stopped in reads as zeros, and the rest of the run is looked at again
-        uintptr_t f = ((p + got) & ~(uintptr_t)0xFFF) + 0x1000; if (f > a + n) f = a + n;
+        uintptr_t q = p + got;
+        size_t fchunk = 0x1000 - (size_t)(q & 0xFFF); if (fchunk > (size_t)(end - q)) fchunk = (size_t)(end - q);
+        uintptr_t f = q + fchunk;
         memset(d + (p + got - a), 0, f - (p + got)); c++; p = f;
     }
     return c;
@@ -442,7 +468,7 @@ static int guest_release(uintptr_t lo, uintptr_t hi) {
        alineado a página host da EINVAL y el mprotect de reserva mataba el proceso.
        Se libera solo el interior en páginas host completas; bordes parciales quedan
        (return 0: no son páginas cero, el llamante limpia como en el fallo de mmap) */
-    uintptr_t pg = (uintptr_t)getpagesize(), olo = lo, ohi = hi;
+    uintptr_t pg = (uintptr_t)plat_page_size(), olo = lo, ohi = hi;
     lo = (lo + pg - 1) & ~(pg - 1); hi &= ~(pg - 1);
     if (hi <= lo) return 0;
     if (dm_gfx_guest_release(lo, hi)) return lo == olo && hi == ohi;
@@ -465,7 +491,7 @@ static int guest_release(uintptr_t lo, uintptr_t hi) {
 // Initialize holes using the OLD commit bitmap. Fresh anonymous host pages stay
 // lazy; after any exposure, even an untouched 4 KiB sibling may hold stale bytes.
 static void alias_initialize(uint64_t off, size_t size) {
-    size_t pg = (size_t)getpagesize(), ratio = pg >> 12;
+    size_t pg = (size_t)plat_page_size(), ratio = pg >> 12;
     uint64_t end = (off + size) >> 12;
     for (uint64_t p = off >> 12; p < end;) {
         int mapped = (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63)) & 1;
@@ -600,6 +626,7 @@ static void *alias_windows_thread(void *arg) {
 // A region of 256 MB or more is logged when made; DM_REGIONS=<file> writes the live table every 2 s (the NSP script's heap check reads it, with a Switch-sized DM_ALIAS_SIZE)
 typedef struct { uint64_t off, size, via; char who[40]; } region_t;   // via: the outermost sdk return address on the way (the SDK API the request came through)
 static region_t *g_rgn; static int g_nrgn, g_rgn_cap; static pthread_mutex_t g_rgn_lock = PTHREAD_MUTEX_INITIALIZER;   // grows as needed: Unity 6 takes all its memory as regions
+static uint64_t g_rgn_reach;   /* r263 (10-2): alcance de las regiones que la tabla no pudo guardar */
 static _Thread_local uint64_t t_rgn_size, t_rgn_via; static _Thread_local char t_rgn_who[40];
 static _Thread_local int t_rgn_pending;    // set by region_ask, cleared by region_got (the success store); still set at the next ask = that request was refused
 static _Atomic uint64_t g_rgn_refused;     // refused requests inferred so far, all threads
@@ -639,6 +666,7 @@ static void region_got(uint64_t *r, int param) {
         if (t) { g_rgn = t; g_rgn_cap = g_rgn_cap ? 2 * g_rgn_cap : 256; }
     }
     int kept = g_nrgn < g_rgn_cap;
+    if (!kept) { uint64_t off = a - ab, reach = t_rgn_size >= g_alias_cap - off ? g_alias_cap : off + t_rgn_size; if (reach > g_rgn_reach) g_rgn_reach = reach; }   /* r263 (10-2) */
     if (kept) { g_rgn[g_nrgn].off = a - ab; g_rgn[g_nrgn].size = t_rgn_size; g_rgn[g_nrgn].via = t_rgn_via; memcpy(g_rgn[g_nrgn].who, t_rgn_who, sizeof t_rgn_who); g_nrgn++; }
     pthread_mutex_unlock(&g_rgn_lock);
     if (!kept) { static _Atomic int once; if (!atomic_exchange(&once, 1))   /* r171 (04-4) */ LOG("[RED] address region table: out of memory at %d regions, later ones are not in it", g_nrgn); }
@@ -665,6 +693,7 @@ static uint64_t alias_room(void) {
     uint64_t reach = 0x3e00000;   // the node area with the SDK-wide cut (sdk_patches.py); a build without it keeps 1 GB, and a 12 GB request fails there as before
     pthread_mutex_lock(&g_rgn_lock);
     for (int i = 0; i < g_nrgn; i++) if (g_rgn[i].off + g_rgn[i].size > reach) reach = g_rgn[i].off + g_rgn[i].size;
+    if (g_rgn_reach > reach) reach = g_rgn_reach;   /* r263 (10-2): sin esto, una region no guardada por falta de memoria dejaba el hueco sobreestimado y la reserva siguiente podia fallar */
     pthread_mutex_unlock(&g_rgn_lock);
     return g_alias_cap > reach + STDALLOC_LATER ? (g_alias_cap - reach - STDALLOC_LATER) & ~0x1ffffffull : 0;
 }
@@ -723,7 +752,7 @@ static void *regions_thread(void *arg) {
      * malloc fallido renombraba una tabla solo-cabecera sobre la buena:
      * con disco lleno la tabla quedaba truncada/vieja en silencio. */
     if (snprintf(tmp, sizeof tmp, "%s.partial", path) >= (int)sizeof tmp) { LOG("[RED] DM_REGIONS: path too long; no regions table"); return NULL; }
-    uint64_t hpg = (uint64_t)getpagesize(); int said = 0;
+    uint64_t hpg = (uint64_t)plat_page_size(); int said = 0;
     for (;;) {
         unlink(tmp); FILE *f = fopen(tmp, "wx"); /* r83: un symlink plantado en el .partial truncaba su destino cada 2 s */
         if (f) {
@@ -787,7 +816,7 @@ static int view_hits_live(uint64_t dst, uint64_t size) {
     return 0;
 }
 static uint32_t process_view(int num, uint64_t *regs) {
-    uint64_t dst = regs[0], src = regs[2], size = regs[3], pg = (uint64_t)getpagesize();
+    uint64_t dst = regs[0], src = regs[2], size = regs[3], pg = (uint64_t)plat_page_size();   /* r258 (10-3) */
     if ((uint32_t)regs[1] != 0xFFFF8001) return 0xE401;   // InvalidHandle: the host is one process (GetInfo 65001 hands out the pseudo handle)
     if ((dst | src) & 0xfff) return 0xCC01;
     if (!size || (size & 0xfff)) return 0xCA01;
@@ -867,7 +896,7 @@ void svc_hook_views_check(void) {
 // only inside that module (module_t.hook, set by the loader) and never writable and executable at once. Main's and the game's other modules are refused: exlaunch writes main only
 // through a view (process_view), where the hook guard sees it
 static uint32_t process_perm(uint64_t *regs) {
-    uint64_t addr = regs[1], size = regs[2], perm = regs[3], pg = (uint64_t)getpagesize();
+    uint64_t addr = regs[1], size = regs[2], perm = regs[3], pg = (uint64_t)plat_page_size();   /* r258 (10-3) */
     if ((uint32_t)regs[0] != 0xFFFF8001) return 0xE401;
     if (addr & 0xfff) return 0xCC01;
     if (!size || (size & 0xfff)) return 0xCA01;
@@ -891,6 +920,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     switch (num) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
         size_t size = regs[1];
+        /* r258 (10-2): un tamano no multiplo de pagina guest
+         * (4 KiB) se aceptaba y g_heap_cur quedaba desalineado:
+         * QueryMemory daba un heap y un span libre desalineados
+         * y encoger soltaba desde un borde parcial. Horizon
+         * responde InvalidSize (0xCA01), como map_arguments y
+         * MapPhysicalMemory con el mismo tamano. */
+        if (size & 0xfff) { regs[0] = 0xCA01; return 0; }
         // Larger than the heap region: ResultOutOfMemory (0xD001), as Horizon's KPageTable::SetHeapSize returns. nn::os::SetMemoryHeapSize turns only that, 103 and LimitReached into
         // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back
         if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD001; return 0; }
@@ -912,7 +948,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         int rc = 0;
         if (size > g_heap_cur) {   /* r81: crecer alineado a 4 KiB daba EINVAL en host 16 KiB; abrir páginas host completas (como MapMemory) */
-            uintptr_t pg = (uintptr_t)getpagesize(), lo = ((uintptr_t)g_heap + g_heap_cur) & ~(pg - 1), hi = ((uintptr_t)g_heap + size + pg - 1) & ~(pg - 1);
+            uintptr_t pg = (uintptr_t)plat_page_size(), lo = ((uintptr_t)g_heap + g_heap_cur) & ~(pg - 1), hi = ((uintptr_t)g_heap + size + pg - 1) & ~(pg - 1);
             dm_gfx_guest_open((void *)lo, hi - lo); rc = mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE); }
         else if (size < g_heap_cur) {   // the open size goes first: a host reader that finds a page inside it (dm_guest_unmapped) must not find it inaccessible
             size_t was = g_heap_cur; g_heap_cur = size;
@@ -951,7 +987,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         else if (g_nmap == MAX_MAP) { result = 0xCE01; snprintf(why, sizeof why, "%d mappings already", MAX_MAP); }
         if (result) { pthread_mutex_unlock(&g_map_lock); regs[0] = result; LOG("[RED] MapMemory refused (%#x): %#llx <- %#llx +%#llx: %s", result, (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size, why); return 0; }
         // Apple pages are 16K, Horizon pages 4K: the accessible region is extended to a 16K boundary (the extra pages opened are unused pages of the same region, semantics unaffected)
-        uint64_t mask = (size_t)getpagesize() - 1;
+        uint64_t mask = (size_t)plat_page_size() - 1;
         uint64_t lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
         /* r145 (04-3): como SetHeapSize, mprotect rechazado es error
          * del SVC (0xD401, el de los demas rechazos de MapMemory),
@@ -1092,7 +1128,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         // Host pages are 16 KB, Horizon pages 4 KB: a map is rounded out to host pages (the extra neighboring 4K pages are inside the alias region and merely become writable early, harmless);
         // An edge host page is reclaimed only when no live logical neighbor remains.
-        uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)a, hi = (uintptr_t)a + size;
+        uintptr_t pg = (uintptr_t)plat_page_size(), lo = (uintptr_t)a, hi = (uintptr_t)a + size;
         uintptr_t mlo = lo & ~(pg - 1), mhi = (hi + pg - 1) & ~(pg - 1);
         int commit = num == 0x2C;
         int64_t changed = commit ? need : (int64_t)size - need;

@@ -483,6 +483,16 @@ HLE_FORCE_BIG("_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", 
 // bg=1 / bg=0: the whole "to background / back to foreground" sequence, in the same order as the scene lifecycle in front_ios.m (resign active -> enter background; enter foreground -> become active), minus the audio session reset iOS does on returning.
 // Used to reproduce "after going to the background and back" problems on the Mac (audio take-over and resume, guest clock freeze, graphics suspend); to imitate the process being suspended as well, send dmhost SIGSTOP / SIGCONT between the two items
 static void script_bg(int on) {
+    /* r300 (04-1): sin nivel propio, «bg=1@10,bg=1@20,bg=0@30»
+     * sumaba dos veces al contador de dm_gfx_suspend (varios
+     * duenos, nvn_present.c) y el unico bg=0 dejaba la puerta
+     * grafica cerrada para siempre; y un bg=0 sin bg=1 previo
+     * restaba el suspend del fondo real y abria la puerta en
+     * fondo. Gemelo del fallo que el front ya guarda con su
+     * focus_bg: solo la transicion de este guion toca la
+     * secuencia. Audio/freeze/foco ya eran por nivel/motivo. */
+    static _Atomic int nivel;
+    if (atomic_exchange(&nivel, on) == on) return;
     if (on) { dm_focus_set(2); dm_focus_set(3); dm_audio_suspend(1); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); }
     else { dm_gfx_suspend(0); guest_clock_freeze_for(1, 0); dm_audio_suspend(0); dm_focus_set(2); dm_focus_set(1); }
 }
@@ -549,8 +559,8 @@ static void oe_script_start(void) {
      * como una entrada invalida. */
     size_t strnlen(const char *, size_t);
     if (strnlen(e, 8192 + 257) > 8192 + 256) { LOG("[RED] DM_OE_SCRIPT: too long; script abandoned"); return; }
-    char *copy = strdup(e); if (!copy) return;   /* r145 (04-6): diagnostico sin memoria/hilo = sin guion, no die() */
-    pthread_t th; if (pthread_create(&th, NULL, oe_script, copy)) { free(copy); return; }
+    char *copy = strdup(e); if (!copy) { LOG("[RED] DM_OE_SCRIPT: no memory; script abandoned"); return; }   /* r145 (04-6): diagnostico sin memoria/hilo = sin guion, no die(); r264 (04-3): pero no en silencio, el guion pedido no corria y nada lo decia */
+    pthread_t th; int oe_err = pthread_create(&th, NULL, oe_script, copy); if (oe_err) { LOG("[RED] DM_OE_SCRIPT: cannot start its thread (error %d); script abandoned", oe_err); free(copy); return; }
     pthread_detach(th);
 }
 static pthread_once_t g_oe_once = PTHREAD_ONCE_INIT;
@@ -622,6 +632,13 @@ static int dm_lang_code(const char *tag, char out[8]) {
         int alnum = len > 0;
         for (size_t i = 0; i < len; i++) if (!((p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9'))) alnum = 0;
         if (!alnum) { lang[0] = 0; break; }
+        /* r279 (04-1): tras el singleton de extension BCP-47
+         * («es-u-nu-latn», «fr-u-ca-gregory» de una linea manual)
+         * ya no hay escritura ni region: su valor de dos letras
+         * («nu»/«ca») se tomaba por region y mandaba el espanol
+         * a Latinoamerica y el frances a Canada, como ya cortan
+         * el telefono y su emision en Interruptores (r252/r255). */
+        if (part > 0 && len == 1) break;
         int letters = 0, digits = 0;
         for (size_t i = 0; i < len; i++) if (p[i] >= 'a' && p[i] <= 'z') letters++; else digits++;
         if (part == 0) { if (len < 2 || len > 3 || digits) { lang[0] = 0; break; } memcpy(lang, p, len); }
@@ -708,6 +725,7 @@ static int dm_region_from_tag(void) {   // -1: la etiqueta no dice region conoci
     for (char *p = t; *p; p++) {
         if (*p == '_' || *p == '-') {
             char *q = p + 1; size_t len = strcspn(q, "-_");
+            if (len == 1) break;   /* r279 (04-1): extension BCP-47, su valor no es region */
             if ((len == 2 || len == 3) && !region[0]) {
                 int ok = 1;
                 for (size_t i = 0; i < len; i++) { char c = (char)tolower((unsigned char)q[i]); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) ok = 0; region[i] = c; }
@@ -721,9 +739,9 @@ static int dm_region_from_tag(void) {   // -1: la etiqueta no dice region conoci
     if (!strcmp(region, "au") || !strcmp(region, "nz")) return 3;
     if (!strcmp(region, "cn")) return 5;
     if (!strcmp(region, "kr") || !strcmp(region, "tw") || !strcmp(region, "hk") || !strcmp(region, "mo")) return 4;
-    static const char *const americas[] = {"us", "ca", "mx", "br", "ar", "cl", "co", "pe", "ve", "uy", "py", "bo", "ec", "gt", "cu", "do", "hn", "sv", "ni", "cr", "pa", "pr", "419"};
+    static const char *const americas[] = {"us", "ca", "mx", "br", "ar", "cl", "co", "pe", "ve", "uy", "py", "bo", "ec", "gt", "cu", "do", "hn", "sv", "ni", "cr", "pa", "pr", "419", "bs", "jm", "tt", "bb", "bz", "gy", "sr", "ht", "ag", "lc", "vc", "gd", "dm", "kn", "aw", "cw", "sx", "bq", "gl", "fk", "gf", "mq", "gp", "bl", "mf", "pm", "vi"};   /* r279 (04-2): Caribe/Guyanas/Groenlandia inequivocos; en-JM y fr-HT caian a Europa por la deduccion del idioma */
     for (size_t i = 0; i < sizeof americas / sizeof *americas; i++) if (!strcmp(region, americas[i])) return 1;
-    static const char *const europa[] = {"gb", "ie", "es", "fr", "de", "it", "nl", "pt", "ru", "pl", "be", "ch", "at", "se", "no", "dk", "fi", "cz", "sk", "hu", "gr", "tr", "ua", "ro", "bg", "hr", "si", "lt", "lv", "ee", "lu", "mt", "cy", "is", "al", "rs", "ba", "me", "mk", "md", "by", "ge", "am", "az", "kz"};
+    static const char *const europa[] = {"gb", "ie", "es", "fr", "de", "it", "nl", "pt", "ru", "pl", "be", "ch", "at", "se", "no", "dk", "fi", "cz", "sk", "hu", "gr", "tr", "ua", "ro", "bg", "hr", "si", "lt", "lv", "ee", "lu", "mt", "cy", "is", "al", "rs", "ba", "me", "mk", "md", "by", "ge", "am", "az", "kz", "ad", "li", "sm", "va", "mc", "gi", "fo", "gg", "je", "im", "ax", "sj"};   /* r279 (04-2): microestados/dependencias europeas; es-AD y es-MC caian a America */
     for (size_t i = 0; i < sizeof europa / sizeof *europa; i++) if (!strcmp(region, europa[i])) return 2;
     return -1;
 }

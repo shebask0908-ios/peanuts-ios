@@ -193,7 +193,7 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
     for (int i = 0; i < n; i++) if (g_probe[i].at == pc) {
         if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); PLAT_UC_PC(uc) = (uint64_t)g_probe[i].slot;
             if (g_probe[i].once) {   // the original instruction back in place (this hit still resumes through the slot)
-                uint32_t *w = (uint32_t *)(uintptr_t)g_probe[i].at; uint64_t ps = (uint64_t)getpagesize(), pg = g_probe[i].at & ~(ps - 1);
+                uint32_t *w = (uint32_t *)(uintptr_t)g_probe[i].at; uint64_t ps = (uint64_t)plat_page_size(), pg = g_probe[i].at & ~(ps - 1);   /* r261 (10-2): pagina cruda <=0/no potencia de dos torcia mascara y mprotect del slot/restaurar/watch */
                 if (!mprotect((void *)pg, ps, PROT_READ | PROT_WRITE)) { *w = g_probe[i].slot[0]; if (mprotect((void *)pg, ps, PROT_READ | PROT_EXEC)) LOG("[RED] probe: code page not made executable again (r242 10-5)"); plat_icache_invalidate(w, 4); }
                 else LOG("[RED] probe: code page not made writable to restore the original instruction; the brk stays and the next hit traps unhandled (r245 10-2)");
                 g_probe[i].at = 0;
@@ -269,7 +269,7 @@ static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
     g_probe[k].at = at; g_probe[k].slot = sl; g_probe[k].dump = dump; g_probe[k].fn = fn; g_probe[k].freg = -1; g_probe[k].hreg = -1;
     snprintf(g_probe[k].name, sizeof g_probe[0].name, "%s+%#llx", m->name, off);
     __atomic_store_n(&g_nprobe, k + 1, __ATOMIC_RELEASE);
-    uint64_t ps = (uint64_t)getpagesize(), pg = at & ~(ps - 1);   // the host's page (4 KB on Android): a 16 KB block could take a data page next to the code read-only
+    uint64_t ps = (uint64_t)plat_page_size(), pg = at & ~(ps - 1);   /* r261 (10-2) */   // the host's page (4 KB on Android): a 16 KB block could take a data page next to the code read-only
     int px = g_slots_sealed ? PROT_EXEC : 0;   // while the game runs the page stays executable: other threads may be running code on it
     if (mprotect((void *)pg, ps, PROT_READ | PROT_WRITE | px)) die("probe mprotect");
     __atomic_store_n(w, 0xD43E0000u, __ATOMIC_RELEASE);   // brk #0xf000
@@ -502,7 +502,7 @@ static void watch_start(void) {   // DM_PROBE_WATCH at start, or later through t
     const char *p = e; uint64_t want = 0, wlen = 8;
     int ok = probe_u64(&p, 16, UINT64_MAX, &want);
     if (ok && *p == '+') { p++; ok = probe_u64(&p, 16, UINT64_MAX, &wlen); }
-    uint64_t psz = g_wpsz ? g_wpsz : (uint64_t)getpagesize();
+    uint64_t psz = g_wpsz ? g_wpsz : (uint64_t)plat_page_size();   /* r261 (10-2) */
     uint64_t pg = want & ~(psz - 1);
     ok = ok && !*p && want && wlen && wlen <= psz && want - pg <= psz - wlen;
     if (g_wat) {   // a new address through the live control: the old page writable again, the arming thread takes the new one
@@ -516,9 +516,18 @@ static void watch_start(void) {   // DM_PROBE_WATCH at start, or later through t
     if (!ok) die("DM_PROBE_WATCH format: <address>[+<length>] (hex), the watched bytes in one host page");
     g_wat = want; g_wlen = wlen;
     g_wpsz = psz; g_wpg = pg;
-    dm_fault_hook_register(watch_fault);
+    /* r300 (04-2): si pthread_create fallaba, g_wat quedaba
+     * puesto sin hilo de armado: el reintento en vivo con la
+     * misma direccion volvia por «ya es esa» y con otra
+     * «movia» el watch, pero nadie lo armaba nunca y tras el
+     * primer [RED] era silencio. Sin hilo no hay watch: se
+     * deshace el estado (el hook, registrado una sola vez,
+     * con g_wpg/g_wpsz a cero no casa ninguna pagina) y el
+     * siguiente aviso en vivo lo intenta entero otra vez. */
+    static int hook_puesto;
+    if (!hook_puesto) { dm_fault_hook_register(watch_fault); hook_puesto = 1; }
     pthread_t t;
-    if (pthread_create(&t, NULL, watch_arm, NULL)) { LOG("[RED] DM_PROBE_WATCH: cannot start the arming thread; the watch is not armed"); return; }   /* r200 (04-2) */
+    if (pthread_create(&t, NULL, watch_arm, NULL)) { g_wat = 0; g_wlen = 0; g_wpg = 0; g_wpsz = 0; LOG("[RED] DM_PROBE_WATCH: cannot start the arming thread; the watch is not armed"); return; }   /* r200 (04-2) */
     pthread_detach(t);
     LOG("write watch on %#llx + %#llx (host page %#llx)", (unsigned long long)g_wat, (unsigned long long)g_wlen, (unsigned long long)g_wpg);
 }

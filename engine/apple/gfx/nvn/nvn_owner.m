@@ -8,6 +8,7 @@
 #include <mach/mach.h>
 #include <os/lock.h>
 #include <sched.h>   /* r204 (03-1): sched_yield esperando un pin moribundo */
+#include <time.h>   /* r251 (02-3): nanosleep tras los primeros giros */
 
 #define ODIE(...) do { dm_log("[dm] [nvn-mtl] FATAL " __VA_ARGS__); abort(); } while (0)
 /* r148 (02-2/02-3/02-4): degradacion OOM registrada una vez por
@@ -1509,8 +1510,14 @@ void own_prog_pin(uint64_t serial) {
     if (!serial) return;   /* r123 (03-1): un pin del serial 0 nunca se soltaba */
     os_unfair_lock_lock(&g_prog_pin_lk);
     prog_pin *pin = nvn_hm_get(&g_prog_pins, &serial);
-    while (pin && pin->dying && !pthread_equal(pin->dying_tid, pthread_self())) {   /* r204 (03-1): ver mtl_prog_unpin */
-        os_unfair_lock_unlock(&g_prog_pin_lk); sched_yield();
+    /* r251 (02-3): el giro era sched_yield sin cota; si el hilo
+     * que borra esta desalojo bajo presion termica, cada lector
+     * quemaba un nucleo agravandola. Tras unos giros, dormir
+     * 50 us entre miradas (misma respuesta, mismo pin). */
+    for (unsigned spin = 0; pin && pin->dying && !pthread_equal(pin->dying_tid, pthread_self()); spin++) {   /* r204 (03-1): ver mtl_prog_unpin */
+        os_unfair_lock_unlock(&g_prog_pin_lk);
+        if (spin < 64) sched_yield();
+        else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
         os_unfair_lock_lock(&g_prog_pin_lk); pin = nvn_hm_get(&g_prog_pins, &serial);
     }
     if (pin && pin->dying) pin->dying = 0;   /* r204 (03-1): reentrada del hilo que borra: el pin resucita, el serial se reconstruye al usarlo */

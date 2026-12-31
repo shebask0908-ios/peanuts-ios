@@ -130,13 +130,20 @@ static int nsp_kid_cmp(const void *a, const void *b) {
     return c ? c : (x->nl > y->nl) - (x->nl < y->nl);
 }
 
-typedef struct { int fd; uint64_t fsize, base; const uint8_t *dt, *ft; uint64_t ds, fs, data, size, dleft, fleft; nsp_b *b; char *why; size_t wn; } nsp_rfs;
+typedef struct { int fd; uint64_t fsize, base; const uint8_t *dt, *ft; uint64_t ds, fs, data, size, dleft, fleft; uint8_t *dseen, *fseen; nsp_b *b; char *why; size_t wn; } nsp_rfs;   /* r249 (04-3): registros visitados */
 
 // The RomFS directory at table offset d as a TOC directory: its id in *id. Children are sorted by name bytes (the tables' order is not: the format does not say)
 static int nsp_walk(nsp_rfs *r, uint32_t d, uint32_t nlen, const uint8_t *nm, int depth, uint32_t *id) {
     if (!r || !r->b || !id || (nlen && !nm)) return 0;
     nsp_b *b = r->b;
     if (depth > 255) { snprintf(r->why, r->wn, "RomFS nested too deep"); return 0; }
+    /* r249 (04-3): un mismo registro de directorio alcanzado
+     * desde dos padres (o de si mismo) se caminaba entero otra
+     * vez: subarbol duplicado en el TOC y, compartido por niveles,
+     * amplificacion acotada solo por dleft. Un arbol RomFS visita
+     * cada registro una vez; repetido es ciclico/compartido. */
+    if (d + 0x18ull > r->ds || (r->dseen[d >> 3] >> (d & 7) & 1)) { snprintf(r->why, r->wn, "bad or cyclic RomFS directory"); return 0; }
+    r->dseen[d >> 3] |= (uint8_t)(1u << (d & 7));
     if (b->nd >= 0x80000000ull || b->nf >= 0x80000000ull) { snprintf(r->why, r->wn, "RomFS has too many entries"); return 0; }   // r30: file ids carry the top bit
     uint32_t me = (uint32_t)b->nd, no; if (!nsp_grow((void **)&b->d, &b->cd, b->nd + 1, sizeof *b->d) || !nsp_name(b, nm, nlen, &no)) goto oom;
     b->d[b->nd++] = (nsp_bdir){no, nlen, 0, 0};
@@ -152,7 +159,8 @@ static int nsp_walk(nsp_rfs *r, uint32_t d, uint32_t nlen, const uint8_t *nm, in
         c = sib;
     }
     for (uint32_t c = first_f; c != 0xFFFFFFFFu;) {
-        if (r->fleft-- == 0 || c + 0x20ull > r->fs) { snprintf(r->why, r->wn, "bad or cyclic RomFS file"); free(kids); return 0; }
+        if (r->fleft-- == 0 || c + 0x20ull > r->fs || (r->fseen[c >> 3] >> (c & 7) & 1)) { snprintf(r->why, r->wn, "bad or cyclic RomFS file"); free(kids); return 0; }   /* r249 (04-3): idem, registro de archivo compartido */
+        r->fseen[c >> 3] |= (uint8_t)(1u << (c & 7));
         uint64_t fo = nsp_u64(r->ft + c + 8), sz = nsp_u64(r->ft + c + 16); uint32_t sib = nsp_u32(r->ft + c + 4), nl = nsp_u32(r->ft + c + 28);
         if (nl > r->fs - c - 0x20 || !nsp_plain_name(r->ft + c + 0x20, nl) || fo > r->size - r->data || sz > r->size - r->data - fo) { snprintf(r->why, r->wn, "RomFS file out of bounds"); free(kids); return 0; }
         uint32_t fno;
@@ -185,11 +193,12 @@ static int nsp_romfs(int fd, uint64_t fsize, nsp_b *b, uint64_t off, uint64_t si
     if (dt < 0x50 || ft < 0x50 || data < 0x50 || dt > size || ds > size - dt || ft > size || fs > size - ft || data > size || ds < 0x18 || ds + fs > (256ull << 20) ||
         (dt < ft + fs && ft < dt + ds) || (data < dt + ds && dt < size) || (data < ft + fs && ft < size)) { snprintf(why, wn, "RomFS tables out of bounds"); return 0; }   /* r193 (04-8): data solapando las tablas leia extents sobre la propia tabla */
     uint8_t *tab = malloc((size_t)(ds + fs + 1));
-    if (!tab) { snprintf(why, wn, "out of memory"); return 0; }
-    if (!nsp_rd(fd, fsize, tab, ds, off + dt) || !nsp_rd(fd, fsize, tab + ds, fs, off + ft)) { free(tab); snprintf(why, wn, "cannot read the RomFS tables"); return 0; }
-    nsp_rfs r = {fd, fsize, off, tab, tab + ds, ds, fs, data, size, ds / 0x18 + 1, fs / 0x20 + 1, b, why, wn};
+    uint8_t *dseen = calloc((size_t)(ds / 8 + 1), 1), *fseen = calloc((size_t)(fs / 8 + 1), 1);   /* r249 (04-3) */
+    if (!tab || !dseen || !fseen) { free(tab); free(dseen); free(fseen); snprintf(why, wn, "out of memory"); return 0; }
+    if (!nsp_rd(fd, fsize, tab, ds, off + dt) || !nsp_rd(fd, fsize, tab + ds, fs, off + ft)) { free(tab); free(dseen); free(fseen); snprintf(why, wn, "cannot read the RomFS tables"); return 0; }
+    nsp_rfs r = {fd, fsize, off, tab, tab + ds, ds, fs, data, size, ds / 0x18 + 1, fs / 0x20 + 1, dseen, fseen, b, why, wn};
     int ok = nsp_walk(&r, 0, 0, tab, 0, romfs);
-    free(tab); return ok;
+    free(tab); free(dseen); free(fseen); return ok;
 }
 
 // Builds the TOC (malloc'd, *toc_size bytes) and the package count. 0 with why on a failure

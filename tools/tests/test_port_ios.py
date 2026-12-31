@@ -2227,7 +2227,7 @@ class PruebasIOS(unittest.TestCase):
         # 77 desde r108-08: +3 símbolos pnk (candidata
         # y cerrojo de confianza) en raices.
         self.assertEqual(_pares, 78)  # r205: +pn_arranque_ruta_registro
-        self.assertEqual(_cuentas["debiles"], 9)
+        self.assertEqual(_cuentas["debiles"], 14)  # r294: +5 weak_import sin -U
         for _marca in (f"10 + 2 * {_pares}",
                        f"len(set(raices)) != {_pares}",
                        f'(r"-Wl,-u,_", {_pares})',
@@ -2927,7 +2927,7 @@ class PruebasIOS(unittest.TestCase):
             r'"([A-Za-z0-9_]+)"',
             _re.search(r"debiles = \[(.*?)\]\n", _gen,
                        _re.S).group(1)))
-        self.assertEqual(len(_deb124), 9)
+        self.assertEqual(len(_deb124), 14)  # r294
         self.assertEqual(
             set(_re.findall(r"-Wl,-U,_([A-Za-z0-9_]+)",
                             _ld124)), _deb124)
@@ -3653,9 +3653,13 @@ class PruebasIOS(unittest.TestCase):
             {"DM_NETWORK", "DM_ROTATION"})
         # r126-18: getenv DM_ de todo front/host/plat
         # (r125-11 eran 5 archivos): fuera de conLector
-        # solo las 16 exactas que pone la app/front y
+        # solo las 15 exactas que pone la app/front y
         # no el catalogo; una nueva fuera saldria
         # «sin efecto» en la app teniendolo.
+        # r255 reconciliado (01-4): DM_PAD_LETTERS ya no
+        # se lee con getenv pelado sino con copia acotada
+        # pn_ctl_env_get bajo g_ctl_mu (fragmento unico
+        # verificado abajo); sale del conjunto getenv.
         _fhp126 = ""
         for _d in ("engine/apple/host",
                    "engine/apple/front",
@@ -3674,10 +3678,15 @@ class PruebasIOS(unittest.TestCase):
             "DM_AUDIO_DEVICE", "DM_EXEC_OUT",
             "DM_LAN_PEERS", "DM_METAL_HUD",
             "DM_MIC_GAIN", "DM_NETWORK",
-            "DM_PAD_LETTERS", "DM_PROGRAMS",
+            "DM_PROGRAMS",
             "DM_ROTATION", "DM_SHOW_FPS",
             "DM_VIEWPORT_CUSTOM", "DM_VIEWPORT_SCALE",
             "DM_VIEWPORT_X", "DM_VIEWPORT_Y"})
+        # r255 (01-4): la clave sigue leida, una sola vez
+        # y por la copia acotada, no por getenv.
+        self.assertEqual(_fhp126.count(
+            'pn_ctl_env_get("DM_PAD_LETTERS", letras, '
+            'sizeof letras)'), 1)
         # r126-19: JIT W^X: ninguna proteccion
         # PROT_WRITE|PROT_EXEC en apple/puente y
         # PROT_EXEC en apple solo en memstat (lectura),
@@ -4153,8 +4162,10 @@ class PruebasIOS(unittest.TestCase):
         self.assertIsNone(_re.search(
             r'addObserver\w*:?\s*(?:self|@")'
             r'[^\n]*name:@"', _todo127))
+        # r270 reconciliado: +2 en web_apple.m
+        # (02-1, baja de observadores del poll).
         self.assertEqual(_todo127.count("removeObserver"),
-                         1)
+                         3)
         self.assertIn(
             "[NSNotificationCenter.defaultCenter "
             "removeObserver:self];", _dm127)
@@ -4230,9 +4241,11 @@ class PruebasIOS(unittest.TestCase):
         self.assertFalse(set(_vis127) & _buscados)
         self.assertEqual(_re.findall(
             r"__attribute__\(\(used[^\n]*", _todo127),
-            ['__attribute__((used, section("__DATA," sect), '
+            ['__attribute__((used)) static Class dm_tv_delegate_class(void) { return '
+             '[DmTVSceneDelegate class]; }',
+             '__attribute__((used, section("__DATA," sect), '
              'aligned(_Alignof(type)), '
-             'no_sanitize("address"))) \\'])
+             'no_sanitize("address"))) \\'])  # r247 reconciliado: referencia retenida TV
         self.assertEqual(
             _todo127.count("attribute__((constructor"), 0)
         # r127-16: sincronizacion de controles conjunto.
@@ -4279,7 +4292,7 @@ class PruebasIOS(unittest.TestCase):
             _dm127)
         self.assertEqual(len(_re.findall(
             r"(?:accelerometer|deviceMotion|gyro)"
-            r"UpdateInterval =", _dm127)), 6)  # r206: pausa/reanuda sensores
+            r"UpdateInterval =", _dm127)), 8)  # r206: pausa/reanuda sensores; r265 (01-5): siembra shake/gyro en retorno anticipado +2
         self.assertIs(
             _plist_src["CADisableMinimumFrameDurationOnPhone"],
             True)
@@ -4354,12 +4367,15 @@ class PruebasIOS(unittest.TestCase):
             "front_ios.m", "hle.h"})  # r182 reconciliado: +front_ios.m (01-8)
         self.assertEqual(
             sum(len(_v) for _v in _assert127.values()),
-            4)  # r182 reconciliado: 3->4 (01-8)
+            6)  # r182 reconciliado: 3->4 (01-8); r261: 4->5 (01-4 offsets esp_texdesc, fragmento unico verificado); r264 reconciliado: 5->6 (01-2 layout dm_mod_vp_adjust_t, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20)
         self.assertIn(
             "DM_LIVE_AUDIO_MUTE + 1 == sizeof dm_live_keys",
             _assert127["front_ios.m"][0])
         self.assertIn("sizeof(esp_texdesc) == 40",
                       _assert127["front_adaptador.m"][0])
+        self.assertIn(  # r261 (01-4): offsets, no solo tamano
+            "__builtin_offsetof(esp_texdesc, target) == 0",
+            _assert127["front_adaptador.m"][1])
         self.assertIn("sizeof(aout_buf) == 40",
                       _assert127["hle.h"][0])
         self.assertIn("offsetof(aout_buf, offset) == 0x20",
@@ -4720,7 +4736,11 @@ class PruebasIOS(unittest.TestCase):
             "DISPATCH_TIME_FOREVER)", _dm127)
         # r143-01-10: retirada front_ios_espera_alerta
         # muerta (un wait menos, sin balancear entrada).
-        self.assertEqual(_sem128(_front127), (5, 3, 12))
+        # r301 reconciliado: la caja del juego se
+        # re-presenta si el texto no llega al minimo
+        # del applet, con semaforo nuevo por intento
+        # (un create mas, mismos wait/signal).
+        self.assertEqual(_sem128(_front127), (6, 3, 12))
         self.assertEqual(_re.findall(
             r"dispatch_semaphore_wait\(\w+, "
             r"dispatch_time\(DISPATCH_TIME_NOW, "
@@ -4760,9 +4780,9 @@ class PruebasIOS(unittest.TestCase):
         self.assertIn("[_timer invalidate]; "
                       "_timer = nil;", _web128)
         # r206: DmGamepad invalida tambien al pausar el poll
-        self.assertEqual(_dm127.count("invalidate]"), 2)
-        for _txt in (_front127, _web128):
-            self.assertEqual(_txt.count("invalidate]"), 1)
+        self.assertEqual(_dm127.count("invalidate]"), 3)
+        self.assertEqual(_front127.count("invalidate]"), 2)  # r257 reconciliado: front_ios.m invalidate] 1->2 (01-4, fragmento unico solo paraba el ultimo)
+        self.assertEqual(_web128.count("invalidate]"), 4)  # r270 reconciliado: web_apple.m invalidate] 2->4 (02-1 poll, sitios 1122/1140/1150/1156 verificados; r266 era 1->2)
         # r128-14: gesture recognizers conjunto: 1 pan
         # dragMenu:, estados y guarda exactos, 0 otros.
         self.assertEqual(
@@ -4791,12 +4811,12 @@ class PruebasIOS(unittest.TestCase):
                         r"\b(atomic_\w+)\(", _txt))),
                     dict(_Counter127(_re.findall(
                         r"memory_order_(\w+)", _txt))))
-        self.assertEqual(_atom128(_dm127), ({'atomic_load': 46, 'atomic_fetch_add': 10, 'atomic_compare_exchange_weak': 1, 'atomic_exchange': 17, 'atomic_store': 34, 'atomic_load_explicit': 5, 'atomic_fetch_add_explicit': 5}, {'relaxed': 10}))  # r149 reconciliado: DmGamepad coalescido 01-4/01-6; r152 reconciliado: atomic_fetch_add_explicit 0->3, relaxed 0->3 (01-4, topes de log); r153 reconciliado: 3->5 (01-4, tope press-to-join); r160 reconciliado: atomic_load_explicit 0->2, relaxed 5->7; r161 reconciliado: carga previa antes de fetch_add/exchange en contadores de aviso (01-02)
+        self.assertEqual(_atom128(_dm127), ({'atomic_load': 59, 'atomic_fetch_add': 15, 'atomic_compare_exchange_weak': 1, 'atomic_exchange': 19, 'atomic_store': 42, 'atomic_load_explicit': 5, 'atomic_fetch_add_explicit': 5}, {'relaxed': 10}))  # r149 reconciliado: DmGamepad coalescido 01-4/01-6; r152 reconciliado: atomic_fetch_add_explicit 0->3, relaxed 0->3 (01-4, topes de log); r153 reconciliado: 3->5 (01-4, tope press-to-join); r160 reconciliado: atomic_load_explicit 0->2, relaxed 5->7; r161 reconciliado: carga previa antes de fetch_add/exchange en contadores de aviso (01-02); r252 reconciliado: generaciones g_joy_gen/g_act_gen 01-1/01-5; r255 reconciliado: atomic_load 48->51, atomic_fetch_add 14->15, atomic_store 35->36 (01-1, g_parada_gen/g_reset_para_gen, fragmento unico atomic_fetch_add(&g_parada_gen, 1)); r263 reconciliado: DmGamepad.m atomic_load 51->53, atomic_store 36->39 (01-2 nivel g_pad_inactivo, fragmento unico static _Atomic int g_pad_inactivo;); r265 reconciliado: DmGamepad.m atomic_load 53->55, atomic_store 39->40 (01-5 siembra retorno anticipado, fragmento unico atomic_store(&g_shake_activo, activo);); r266 reconciliado: DmGamepad.m atomic_load 55->57 (01-2 gyro y 01-3 poll Joy-Con, fragmento unico verificado deviceMotionUpdateInterval segun nivel); r268 reconciliado: DmGamepad.m atomic_load 57->59, atomic_store 40->42 (01-1 orden de secuencia real y reencolado, fragmento unico verificado dm_pad_custom_reset_enqueue(pending, want_seq, atomic_load(want_seq)))
         self.assertEqual(_atom128(_hap127), (
             {"atomic_load": 9, "atomic_store": 2}, {}))
         # r130-01-9: cache escena g_disp_w/h atomica
         # (+2 load_explicit, +2 store_explicit relaxed).
-        self.assertEqual(_atom128(_front127), ({'atomic_store_explicit': 5, 'atomic_load_explicit': 13, 'atomic_fetch_add_explicit': 2, 'atomic_load': 51, 'atomic_store': 52, 'atomic_exchange': 17, 'atomic_compare_exchange_weak': 1, 'atomic_fetch_add': 3}, {'release': 2, 'acquire': 5, 'relaxed': 13}))  # r161 reconciliado: carga previa contadores aviso; r157 reconciliado coordinador  # r155  # r148 reconciliado: front_ios.m atomic_exchange 10->11, atomic_store 22->23 (01-1/01-2); r150 reconciliado: atomic_exchange 12->13, atomic_load 13->14, atomic_store 26->27 (01-8, avisado por 09-10); r151 reconciliado: atomic_store 27->32, atomic_load 14->18 (coordinador, correcciones 01-02); r152 reconciliado: atomic_store 32->37, atomic_load 18->21 (01-1/01-2)
+        self.assertEqual(_atom128(_front127), ({'atomic_store_explicit': 4, 'atomic_load_explicit': 11, 'atomic_fetch_add_explicit': 2, 'atomic_load': 61, 'atomic_store': 52, 'atomic_exchange': 17, 'atomic_compare_exchange_weak': 1, 'atomic_fetch_add': 7}, {'release': 2, 'acquire': 5, 'relaxed': 10}))  # r161 reconciliado: carga previa contadores aviso; r157 reconciliado coordinador  # r155  # r148 reconciliado: front_ios.m atomic_exchange 10->11, atomic_store 22->23 (01-1/01-2); r150 reconciliado: atomic_exchange 12->13, atomic_load 13->14, atomic_store 26->27 (01-8, avisado por 09-10); r151 reconciliado: atomic_store 27->32, atomic_load 14->18 (coordinador, correcciones 01-02); r152 reconciliado: atomic_store 32->37, atomic_load 18->21 (01-1/01-2); r252 reconciliado: atomic_store 52->54 secuencias foco 01-2; r253 reconciliado: atomic_load 51->52 (01-2, g_save_alert_up); r256 reconciliado: atomic_load 52->56, atomic_store 54->52 (02-3, thermal_store/dm_thermal_since_ns, fragmento unico atomic_load(&g_power_watch_on) ? atomic_load(&g_thermal_since_ns)) ; r258 reconciliado: front_ios.m atomic_load 56->58 (01-3, fragmento unico x2 atomic_load(&g_save_alert_gen)) ; r258 reconciliado: atomic_fetch_add 3->4 (01-3, fragmento unico atomic_fetch_add(&g_save_alert_gen, 1)); r259 reconciliado: front_ios.m atomic_load 58->61, atomic_fetch_add 4->7 (01-4, fragmento unico atomic_load(&g_gpu_lost_alert_state) == 0 && atomic_load(&g_gpu_lost_alert_gen) == gen, x3 atomic_fetch_add(&g_gpu_lost_alert_gen, 1)); r259 reconciliado: atomic_load_explicit 13->11, atomic_store_explicit 5->4, relaxed 13->10 (01-2, fragmento unico atomic_store_explicit(&g_disp_px, px, memory_order_relaxed))
         self.assertEqual(_atom128(_plat127), (
             {"atomic_load": 1,
              "atomic_compare_exchange_strong": 1,
@@ -4813,7 +4833,7 @@ class PruebasIOS(unittest.TestCase):
             return dict(_Counter127(_re.findall(
                 r"dispatch_async\(([^,]+),", _txt)))
         self.assertEqual(_colas128(_dm127),
-                         {"dispatch_get_main_queue()": 18})  # r190 reconciliado: DmGamepad dispatch (01); r163 reconciliado: coalescencia setters 01-02
+                         {"dispatch_get_main_queue()": 17})  # r190 reconciliado: DmGamepad dispatch (01); r163 reconciliado: coalescencia setters 01-02; r261 reconciliado: 18->17 (01-1, fuera dm_pad_set_en_main sin llamante, fragmento unico verificado)
         self.assertEqual(_colas128(_front127), {'dispatch_get_main_queue()': 20, 'dispatch_get_global_queue(QOS_CLASS_USER_INITIATED': 2, 'dispatch_get_global_queue(QOS_CLASS_UTILITY': 1})
         self.assertEqual(_colas128(_hap127),
                          {"queue": 4, "io->q": 2})
@@ -4898,13 +4918,13 @@ class PruebasIOS(unittest.TestCase):
                  "set_event_handler": 1,
                  "set_timer": 1}, 1, ["TIMER"]),
             "pad_switch2_apple.m": (
-                {"cancel": 4, "create": 1,
+                {"cancel": 5, "create": 1,
                  "set_timer": 1,
                  "set_event_handler": 1}, 1, ["TIMER"]),
             "plat_apple.c": (
                 {"create": 1,
                  "set_event_handler_f": 1},
-                1, ["SIGNAL"])})
+                1, ["SIGNAL"])})  # r266 reconciliado: pad_switch2_apple.m dispatch_source cancel 4->5 (02-2, fragmento unico verificado if (!pendiente) dispatch_source_cancel(g_rumble_timer))
         _pad128 = _fhp127["pad_switch2_apple.m"]
         self.assertIn(
             "dispatch_source_set_timer(t, "
@@ -5056,8 +5076,10 @@ class PruebasIOS(unittest.TestCase):
             "UISupportedInterfaceOrientations",
             "UISupportedInterfaceOrientations~ipad"])
         # r129-11: pthread create/join/detach por archivo
-        # (audio 6/5/1, movie 2/3/0, memstat 2/0/2); un
+        # (audio 6/5/1, movie 2/4/0, memstat 2/0/2); un
         # hilo nuevo sin join/detach no se veia.
+        # r292 reconciliado: movie join 3->4 (04-1,
+        # deshacer sin publicar para tambien wk).
         self.assertEqual({
             _n: dict(_Counter127(_re.findall(
                 r"pthread_(create|join|detach)\(", _t)))
@@ -5065,7 +5087,7 @@ class PruebasIOS(unittest.TestCase):
             if "pthread_create(" in _t}, {
             "hle_audio.c": {"create": 6, "join": 5,
                             "detach": 1},
-            "hle_movie.c": {"create": 2, "join": 3},
+            "hle_movie.c": {"create": 2, "join": 4},
             "memstat.m": {"create": 2, "detach": 2}})
         # r129-12: once inventario: dispatch_once Dm x1
         # + haptics x2 + front_ios x2 (r147-01-5
@@ -5122,7 +5144,7 @@ class PruebasIOS(unittest.TestCase):
         self.assertEqual({
             _n: _re.findall(r"clock_gettime\((\w+)", _t)
             for _n, _t in _fhp127.items()
-            if "clock_gettime(" in _t}, {'audio_input.c': ['CLOCK_MONOTONIC'], 'haptics_apple.m': ['CLOCK_MONOTONIC'], 'hle_ssl_apple.m': ['CLOCK_MONOTONIC'], 'lan_discovery.m': ['CLOCK_MONOTONIC'], 'plat_apple.c': ['c']})
+            if "clock_gettime(" in _t}, {'audio_input.c': ['CLOCK_MONOTONIC'], 'haptics_apple.m': ['CLOCK_MONOTONIC'], 'hle_ssl_apple.m': ['CLOCK_MONOTONIC'], 'lan_discovery.m': ['CLOCK_MONOTONIC'], 'pad_switch2_apple.m': ['CLOCK_MONOTONIC'], 'plat_apple.c': ['c'], 'save_sync_apple.m': ['CLOCK_MONOTONIC']})
         self.assertEqual({
             _n: _t.count("mach_absolute_time()")
             for _n, _t in _fhp127.items()
@@ -5137,7 +5159,7 @@ class PruebasIOS(unittest.TestCase):
             _n: _re.findall(r"usleep\(([^)]*)\)", _t)
             for _n, _t in _fhp127.items()
             if "usleep(" in _t}, {'hle_audio.c':  # r206: front sin usleep (espera por señal)
-              ['(useconds_t', 'WD_TICK_MS * 1000'], 'save_sync_apple.m': ['150 * 1000']})
+              ['(useconds_t', '(useconds_t'], 'save_sync_apple.m': ['150 * 1000']})  # r276 reconciliado: watchdog duerme dormir_ms (04-1)
         self.assertEqual({
             _n: _re.findall(r"nanosleep\(([^)]*)\)", _t)
             for _n, _t in _fhp127.items()
@@ -5166,7 +5188,7 @@ class PruebasIOS(unittest.TestCase):
             "lan_discovery.m": {"dispatch_source_t": 1},
             "pad_switch2_apple.m": {"S2Session": 10,
                                     "CBCentralManager": 2},
-            "web_apple.m": {"DmWebBox": 1}})
+            "web_apple.m": {"DmWebBox": 2}})  # r270 reconciliado: 1->2 (02-1 poll, __weak me en 1117/1135)
         # r129-19: colas propias creadas: 4 seriales con
         # nombre exacto (rumble.hid/rumble/lan/peanuts);
         # dispatch_group solo haptics 1/2/2/1.
@@ -5414,12 +5436,12 @@ class PruebasIOS(unittest.TestCase):
                 r"destroy|trylock)\(", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"pthread_mutex_(lock|unlock|"
-                          r"init|destroy|trylock)\(", _t)}, {'DmGamepad.m': {'lock': 35, 'unlock': 41}, 'front_adaptador.m': {'lock': 5, 'unlock': 7}, 'audio_input.c': {'lock': 11, 'unlock': 18, 'init': 2, 'destroy': 3}, 'haptics_apple.m': {'lock': 5, 'unlock': 7}, 'hle_audio.c': {'lock': 38, 'unlock': 46, 'destroy': 12, 'init': 4}, 'hle_movie.c': {'lock': 20, 'unlock': 58, 'init': 4, 'destroy': 8}, 'hle_ssl_apple.m': {'init': 2, 'destroy': 2, 'unlock': 51, 'trylock': 1}, 'lan_discovery.m': {'lock': 7, 'unlock': 7}, 'plat_apple.c': {'init': 1, 'lock': 3, 'unlock': 4}})
+                          r"init|destroy|trylock)\(", _t)}, { 'front_ios.m': {'lock': 2, 'unlock': 2}, 'DmGamepad.m': {'lock': 37, 'unlock': 43}, 'front_adaptador.m': {'lock': 5, 'unlock': 7}, 'audio_input.c': {'lock': 11, 'unlock': 18, 'init': 2, 'destroy': 3}, 'haptics_apple.m': {'lock': 5, 'unlock': 7}, 'hle_audio.c': {'lock': 38, 'unlock': 46, 'destroy': 12, 'init': 4}, 'hle_movie.c': {'lock': 20, 'unlock': 61, 'init': 4, 'destroy': 8}, 'hle_ssl_apple.m': {'init': 2, 'destroy': 2, 'unlock': 52, 'trylock': 1}, 'lan_discovery.m': {'lock': 7, 'unlock': 7}, 'plat_apple.c': {'init': 1, 'lock': 3, 'unlock': 4}})  # r256 reconciliado: hle_movie.c unlock 58->60 (04-3, buffers perezosos, fragmento unico if (size > 0 && !d->in[i])); r259 reconciliado: front_ios.m pthread lock/unlock 0->3/3 (01-1, fragmento unico static pthread_mutex_t g_thermal_mu, x3 pthread_mutex_lock(&g_thermal_mu)); r262 reconciliado: front_ios.m pthread lock/unlock 3/3->2/2 (02-4, dm_thermal_now atomico sin cerrojo, fragmento unico int dm_thermal_now(void)); r266 reconciliado: hle_ssl_apple.m pthread unlock 51->52 (04-3 cuota agregada, fragmento unico verificado agregado > (32u << 20)); r292 reconciliado: hle_movie.c unlock 60->61 (04-1, deshacer sin publicar)
         self.assertEqual({
             _n: _t.count("dm_host_mutex_lock(")
             for _n, _t in _fhp127.items()
             if "dm_host_mutex_lock(" in _t},
-            {"hle_movie.c": 18, "hle_ssl_apple.m": 31})
+            {"hle_movie.c": 19, "hle_ssl_apple.m": 31})  # r256 reconciliado: dm_host_mutex_lock 18->19 (04-3, fragmento unico dm_host_mutex_lock(&d->mu); r256 asignacion perezosa)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall(
                 r"pthread_cond_(wait|timedwait|signal|"
@@ -5465,7 +5487,7 @@ class PruebasIOS(unittest.TestCase):
             "hle_movie_av1.c": {"CFRelease": 11},
             "hle_movie_vt.h": {"CFRelease": 1,
                                "CFRetain": 1},
-            "hle_ssl_apple.m": {"CFRelease": 9,
+            "hle_ssl_apple.m": {"CFRelease": 11,  # r262 reconciliado 9->11 (04-2 cuota bytes anchors, fragmento unico r262 (04-2))
                                 "CFBridgingRelease": 4},
             "lan_discovery.m": {"CFRelease": 1}})
         # r130-13: @property atributos por archivo
@@ -5486,9 +5508,9 @@ class PruebasIOS(unittest.TestCase):
                                     "nonatomic, copy": 2,
                                     "nonatomic, strong": 1},
             "web_apple.m": {"nonatomic": 6,
-                            "nonatomic, strong": 3,
-                            "nonatomic, copy": 1,
-                            "nonatomic, weak": 1}})
+                            "nonatomic, strong": 4,  # r270 reconciliado: 3->4 (02-1 obsActiva/obsInactiva strong)
+                            "nonatomic, copy": 2,
+                            "nonatomic, weak": 2}})
         # r130-14: #pragma clang diagnostic emparejado
         # push/ignored/pop en 3 archivos, warnings
         # exactos (-Weverything solo movie,
@@ -5527,7 +5549,7 @@ class PruebasIOS(unittest.TestCase):
             "memstat.m": {"TARGET_OS_IPHONE": 4},
             "pad_switch2_apple.m": {"TARGET_OS_OSX": 3},
             "save_sync_apple.m": {"!TARGET_OS_OSX": 1},
-            "web_apple.m": {"TARGET_OS_IPHONE": 7,
+            "web_apple.m": {"TARGET_OS_IPHONE": 12,  # r270 reconciliado: 8->12 (02-1 poll iOS, #if verificados)
                             "!TARGET_OS_IPHONE": 2}})
         self.assertEqual({
             _n: _re.findall(r"__has_include\(<([^>]+)>\)",
@@ -5554,7 +5576,7 @@ class PruebasIOS(unittest.TestCase):
             or "dispatch_get_global_queue(" in _t}, {
             "DmGamepad.m": {"dispatch_after": 2,  # r206 vigilante prompt
                             "dispatch_sync": 2},
-            "front_ios.m": {"dispatch_after": 6,
+            "front_ios.m": {"dispatch_after": 7,  # r252 6->7 reintento alerta sin presentador 01-3
                             "dispatch_sync": 1,
                             "dispatch_get_global_queue": 4},
             "haptics_apple.m": {"dispatch_after": 6,
@@ -6001,7 +6023,8 @@ class PruebasIOS(unittest.TestCase):
             if "NSOperationQueue" in _t},
             {'DmGamepad.m': {'NSOperationQueue': 4,
                  'maxConcurrentOperationCount': 2},
- 'front_ios.m': {'NSOperationQueue': 5}})
+ 'front_ios.m': {'NSOperationQueue': 5},
+ 'web_apple.m': {'NSOperationQueue': 2}})  # r270 reconciliado: web mainQueue x2 (02-1 observadores poll)
         self.assertEqual(_dm127.count(
             "maxConcurrentOperationCount = 1"), 2)
         # r131-16: handlers GameController exactos:
@@ -6262,8 +6285,8 @@ class PruebasIOS(unittest.TestCase):
                  'rotationRate': 1,
                  'startAccelerometerUpdatesToQueue': 1,
                  'startDeviceMotionUpdatesToQueue': 1,
-                 'stopAccelerometerUpdates': 1,
-                 'stopDeviceMotionUpdates': 2,
+                 'stopAccelerometerUpdates': 2,
+                 'stopDeviceMotionUpdates': 3,
                  'userAcceleration': 1},  # r173-01-1: vectores una vez
  'switch2_proto.h': {'gravity': 2}})
         # r132-13: NSFileManager formas exactas por
@@ -6304,7 +6327,7 @@ class PruebasIOS(unittest.TestCase):
                  'AudioObjectPropertyAddress': 9,
                  'AudioObjectPropertySelector': 1,
                  'AudioObjectRemovePropertyListener': 1,
-                 'AudioUnit': 38,
+                 'AudioUnit': 42,  # r270 reconciliado: 41->42 (frente 03-04 audio, conteo verificado; r261 era 38->41)
                  'AudioUnitAddPropertyListener': 1,
                  'AudioUnitElement': 1,
                  'AudioUnitGetProperty': 5,
@@ -6385,7 +6408,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(strcmp|strncmp|strlen|strcpy|strcat|strncpy)\s*\(", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(strcmp|strncmp|strlen|strcpy|strcat|strncpy)\s*\(", _t)},
-            {'CloudSaves.m': {'strlen': 2}, 'DmGamepad.m': {'strlen': 1, 'strncmp': 1, 'strcmp': 1}, 'front_adaptador.m': {'strlen': 2, 'strncmp': 1}, 'front_ios.m': {'strlen': 10, 'strcmp': 10}, 'audio_input.c': {'strlen': 1, 'strncmp': 4}, 'ctrl_prompt.h': {'strlen': 2}, 'front_mac_present.h': {'strlen': 3, 'strncmp': 1}, 'haptics_apple.m': {'strlen': 1, 'strcmp': 5}, 'hle_audio.c': {'strcmp': 8, 'strcpy': 1}, 'hle_movie.c': {'strcmp': 1, 'strlen': 1, 'strncmp': 4}, 'hle_movie_av1.c': {'strlen': 2, 'strncmp': 1}, 'hle_ssl_apple.m': {'strlen': 3}, 'input_map.h': {'strlen': 3}, 'lan_discovery.m': {'strlen': 10, 'strncmp': 3, 'strcmp': 10}, 'memstat.m': {'strlen': 6}, 'pad_slots.h': {'strlen': 1}, 'pad_switch2_apple.m': {'strcmp': 6, 'strlen': 2}, 'programs_tsv.h': {'strlen': 2, 'strncmp': 1}, 'save_sync_apple.m': {'strlen': 3}, 'stick_deadzone.h': {'strncmp': 1}, 'web_apple.m': {'strlen': 2}, 'plat_apple.c': {'strlen': 2}})  # r150 reconciliado: front_adaptador.m strcmp 2->3 (01-7); r152 reconciliado: front_ios.m strcmp 23->24 (01-6, texto FPS); r153 reconciliado: DmGamepad.m strcmp 0->1, front_ios.m strcmp 24->27/strlen 12->13/strncmp 0->1 (01-02); r154 reconciliado: front_adaptador.m strlen 2->3, front_ios.m strncmp 1->0 (front 01-02); r163 reconciliado: front_adaptador.m strcmp 3->0/strncmp 3->4 (01-7, DM_CTL memcmp/strncmp acotado), front_ios.m strlen 13->12 (01-2, longitud total guardada DM_NETWORK/DM_USER); r164 reconciliado: front_ios.m strcmp 31->28/strlen 12->11 (01-7 trio auto/landscape/portrait una vez y longitud guardada; 01-8 longitud acotada reutilizada en picture_number/front_env_01), save_sync_apple.m strlen 0->1 (06-10, path_len una vez en fsync_parent); r165 reconciliado: front_adaptador.m strlen 3->2 (01-10, apodo medido una vez); r167 reconciliado: front_adaptador.m strncmp 4->2, front_ios.m strlen 11->12 (frentes 01-02); r178 reconciliado: DmLayout.h strncmp 2->0 (01-9 memcmp), front_adaptador.m strncpy 1->0 (01-5); r179 reconciliado: front_ios.m strcmp 28->17/strlen 12->11 (01-3 despacho memcmp); r182 reconciliado: front_ios.m strlen 11->10 (01-9, strlcpy sin strlen en front_text_input); r183 reconciliado: front_ios.m strcmp 11->10 (01-02 mascara rotacion una pasada); r192 reconciliado (01/04); r194 reconciliado: stick_deadzone.h strlen 1->0 (04-5, strnlen acotado)  # r196 reconciliado (coordinador); r197 reconciliado: ctrl_prompt.h strlen 3->2 (04-8, linea enorme acotada); r227 reconciliado: audio_input.c strcmp 6->0/strlen 0->1/strncmp 0->4, lan_discovery.m strcmp 13->10/strlen 11->10/strncmp 2->3 (03-04 env acotado sin eco crudo)
+            {'CloudSaves.m': {'strlen': 2}, 'DmGamepad.m': {'strlen': 1, 'strncmp': 1, 'strcmp': 1}, 'front_adaptador.m': {'strlen': 2, 'strncmp': 1}, 'front_ios.m': {'strlen': 10, 'strcmp': 10}, 'audio_input.c': {'strlen': 1, 'strncmp': 4}, 'ctrl_prompt.h': {'strlen': 2}, 'front_mac_present.h': {'strlen': 3, 'strncmp': 1}, 'haptics_apple.m': {'strcmp': 5}, 'hle_audio.c': {'strcmp': 8, 'strcpy': 1}, 'hle_movie.c': {'strcmp': 1, 'strlen': 1, 'strncmp': 4}, 'hle_movie_av1.c': {'strlen': 2, 'strncmp': 1}, 'hle_ssl_apple.m': {'strlen': 3}, 'input_map.h': {'strlen': 3}, 'lan_discovery.m': {'strlen': 10, 'strncmp': 3, 'strcmp': 10}, 'memstat.m': {'strlen': 6}, 'pad_slots.h': {'strlen': 1}, 'pad_switch2_apple.m': {'strcmp': 6, 'strlen': 2}, 'programs_tsv.h': {'strlen': 2, 'strncmp': 1}, 'save_sync_apple.m': {'strlen': 3}, 'stick_deadzone.h': {'strncmp': 1}, 'web_apple.m': {'strlen': 2}, 'plat_apple.c': {'strlen': 2}})  # r150 reconciliado: front_adaptador.m strcmp 2->3 (01-7); r152 reconciliado: front_ios.m strcmp 23->24 (01-6, texto FPS); r153 reconciliado: DmGamepad.m strcmp 0->1, front_ios.m strcmp 24->27/strlen 12->13/strncmp 0->1 (01-02); r154 reconciliado: front_adaptador.m strlen 2->3, front_ios.m strncmp 1->0 (front 01-02); r163 reconciliado: front_adaptador.m strcmp 3->0/strncmp 3->4 (01-7, DM_CTL memcmp/strncmp acotado), front_ios.m strlen 13->12 (01-2, longitud total guardada DM_NETWORK/DM_USER); r164 reconciliado: front_ios.m strcmp 31->28/strlen 12->11 (01-7 trio auto/landscape/portrait una vez y longitud guardada; 01-8 longitud acotada reutilizada en picture_number/front_env_01), save_sync_apple.m strlen 0->1 (06-10, path_len una vez en fsync_parent); r165 reconciliado: front_adaptador.m strlen 3->2 (01-10, apodo medido una vez); r167 reconciliado: front_adaptador.m strncmp 4->2, front_ios.m strlen 11->12 (frentes 01-02); r178 reconciliado: DmLayout.h strncmp 2->0 (01-9 memcmp), front_adaptador.m strncpy 1->0 (01-5); r179 reconciliado: front_ios.m strcmp 28->17/strlen 12->11 (01-3 despacho memcmp); r182 reconciliado: front_ios.m strlen 11->10 (01-9, strlcpy sin strlen en front_text_input); r183 reconciliado: front_ios.m strcmp 11->10 (01-02 mascara rotacion una pasada); r192 reconciliado (01/04); r194 reconciliado: stick_deadzone.h strlen 1->0 (04-5, strnlen acotado)  # r196 reconciliado (coordinador); r197 reconciliado: ctrl_prompt.h strlen 3->2 (04-8, linea enorme acotada); r227 reconciliado: audio_input.c strcmp 6->0/strlen 0->1/strncmp 0->4, lan_discovery.m strcmp 13->10/strlen 11->10/strncmp 2->3 (03-04 env acotado sin eco crudo)  # r277 reconciliado: pad_switch2_apple.m strlen 2->3 (10-2 forma exacta direccion Mac); r301 reconciliado: haptics_apple.m strlen 1->0, pad_switch2_apple.m strlen 3->2 (10-1/10-2 recorte env con escaneo acotado a 256)
         # r132-17: snprintf/vsnprintf por archivo, sin
         # sprintf/vsprintf: un formateo nuevo sin
         # cota desborda el buffer de log/estado.
@@ -6632,7 +6655,7 @@ class PruebasIOS(unittest.TestCase):
             if _re.search(r"\b(socket|bind|listen|accept|connect|send|recv|sendto|recvfrom|setsockopt|getsockopt|getaddrinfo|freeaddrinfo|htons|ntohs|htonl|ntohl|inet_\w+)\s*\(", _t)},
             {'haptics_apple.m': {'accept': 1},
              'hle_ssl_apple.m': {'getsockopt': 1,
-                                 'inet_pton': 2,
+                                 'inet_pton': 2, 'ntohs': 2,
                                  'recv': 1,
                                  'send': 1,
                                  'setsockopt': 1,
@@ -6660,7 +6683,7 @@ class PruebasIOS(unittest.TestCase):
              'haptics_apple.m': {'strtof': 1},
              'lan_discovery.m': {'strtoull': 1},
              'memstat.m': {'strtol': 3},
-             'pad_switch2_apple.m': {'sscanf': 1, 'strtod': 1, 'strtoul': 1},
+             'pad_switch2_apple.m': {'strtod': 1, 'strtoul': 2},  # r277 reconciliado: sscanf 1->0, strtoul 1->2 (10-2)
              'programs_tsv.h': {'strtol': 1},
              'stick_deadzone.h': {'strtol': 1},
              'switch2_proto.h': {'strtol': 1}})
@@ -6672,7 +6695,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(fabs|fabsf|fmin|fminf|fmax|fmaxf|floor|floorf|ceil|ceilf|round|roundf|sqrt|sqrtf|pow|powf|sinf|cosf|tanf|atan2f|hypotf|fmodf|lrintf|truncf)\s*\(", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(fabs|fabsf|fmin|fminf|fmax|fmaxf|floor|floorf|ceil|ceilf|round|roundf|sqrt|sqrtf|pow|powf|sinf|cosf|tanf|atan2f|hypotf|fmodf|lrintf|truncf)\s*\(", _t)},
-            {'DmGamepad.m': {'sqrt': 1, 'fmax': 3, 'fabs': 2, 'fmin': 3, 'fmaxf': 2, 'fminf': 2}, 'DmLayout.h': {'floor': 4, 'fmin': 9, 'fmax': 9}, 'front_ios.m': {'fmin': 18, 'fmax': 16, 'floor': 5, 'fminf': 1, 'fmaxf': 1}, 'audio_input.c': {'fabs': 2, 'fabsf': 1, 'sqrt': 1}, 'haptics_apple.m': {'fmaxf': 1, 'fminf': 1, 'lrintf': 4}, 'hle_audio.c': {'ceil': 1}, 'hle_ssl_apple.m': {'floor': 1}, 'stick_deadzone.h': {'fminf': 3, 'fmaxf': 2, 'fmax': 2, 'fmin': 2, 'lrintf': 2}, 'switch2_proto.h': {'lrintf': 6, 'sqrtf': 1, 'fmaxf': 1, 'fabsf': 6}, 'web_apple.m': {'floor': 2}})  # r191 reconciliado: front_ios.m floor 4->5 (01-10 comentario showHint NaN)
+            {'DmGamepad.m': {'sqrt': 1, 'fmax': 3, 'fabs': 2, 'fmin': 3, 'fmaxf': 2, 'fminf': 2}, 'DmLayout.h': {'floor': 4, 'fmin': 9, 'fmax': 9}, 'front_ios.m': {'fmin': 18, 'fmax': 16, 'floor': 5, 'fminf': 1, 'fmaxf': 1}, 'audio_input.c': {'fabs': 2, 'fabsf': 1, 'sqrt': 1}, 'haptics_apple.m': {'fmaxf': 1, 'fminf': 1, 'lrintf': 4}, 'hle_audio.c': {'ceil': 1}, 'hle_ssl_apple.m': {'floor': 1}, 'stick_deadzone.h': {'fminf': 3, 'fmaxf': 2, 'fmax': 2, 'fmin': 2, 'lrintf': 2}, 'switch2_proto.h': {'fabsf': 6, 'fmax': 1, 'lrintf': 6, 'sqrt': 1}, 'web_apple.m': {'floor': 2}})  # r191 reconciliado: front_ios.m floor 4->5 (01-10 comentario showHint NaN)
         # r133-14: fd POSIX open/read/write/close/stat/
         # unlink/rename por archivo (save_sync concentra
         # el disco): un open nuevo toca rutas no
@@ -6692,7 +6715,8 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(NSString|NSMutableString|NSData|NSMutableData|NSDictionary|NSMutableDictionary|NSArray|NSMutableArray|NSNumber|NSError|NSURL|NSDate)\b", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(NSString|NSMutableString|NSData|NSMutableData|NSDictionary|NSMutableDictionary|NSArray|NSMutableArray|NSNumber|NSError|NSURL|NSDate)\b", _t)},
-            {'CloudSaves.m': {'NSString': 19, 'NSURL': 14, 'NSData': 5, 'NSNumber': 1, 'NSError': 2}, 'DmGamepad.m': {'NSString': 53, 'NSDictionary': 8, 'NSMutableString': 2, 'NSMutableArray': 14, 'NSError': 2, 'NSNumber': 8, 'NSArray': 5, 'NSMutableDictionary': 4}, 'front_ios.m': {'NSString': 132, 'NSMutableArray': 4, 'NSArray': 7, 'NSError': 7, 'NSMutableDictionary': 4, 'NSDictionary': 4, 'NSNumber': 1, 'NSURL': 1}, 'ctrl_prompt.h': {'NSString': 1}, 'haptics_apple.m': {'NSError': 19, 'NSString': 15, 'NSMutableArray': 4, 'NSArray': 4, 'NSNumber': 4}, 'hle_ssl_apple.m': {'NSMutableDictionary': 6, 'NSNumber': 1, 'NSArray': 10, 'NSString': 17, 'NSMutableData': 6, 'NSData': 12, 'NSMutableArray': 8, 'NSDictionary': 3}, 'lan_discovery.m': {'NSData': 11, 'NSDictionary': 3, 'NSString': 15, 'NSArray': 2, 'NSMutableData': 5, 'NSNumber': 1}, 'pad_apple.h': {'NSString': 1}, 'pad_switch2_apple.m': {'NSData': 43, 'NSMutableDictionary': 4, 'NSMutableArray': 2, 'NSString': 8, 'NSArray': 3, 'NSNumber': 4, 'NSDictionary': 4, 'NSError': 6, 'NSDate': 2}, 'save_sync_apple.m': {'NSString': 5, 'NSURL': 8, 'NSDate': 4, 'NSError': 6}, 'web_apple.m': {'NSString': 80, 'NSMutableArray': 2, 'NSError': 7, 'NSData': 5, 'NSDictionary': 4, 'NSURL': 3, 'NSMutableDictionary': 2, 'NSArray': 2, 'NSNumber': 1}})  # r185 reconciliado: DmGamepad.m NSString 51->52 (01-02); r148 reconciliado: DmGamepad.m NSString 31->32 (01-4/01-5/01-8); front_ios.m NSDictionary 1->2, NSMutableDictionary 2->4, NSString 108->115 (01-1/01-2); r163 reconciliado: CloudSaves.m NSString 18->19 (01-1, comparacion por rango), DmGamepad.m NSString 45->51 (01-10, cache corto Joy-Con), front_ios.m NSString 122->118 (01-9, dedup sin formatear); r164 reconciliado: CloudSaves.m NSString 19->21 (01-9, locales desc/urlPath leidos una vez); r171 reconciliado: front_ios.m NSString 118->119 (01-7 curText local); r175 reconciliado: DmGamepad.m NSMutableArray 12->14 (01-10), NSNumber 6->7 (01-2); r181 reconciliado: CloudSaves.m NSString 20->19 (01-8, prefijo/valor por separado); r181 reconciliado: front_ios.m NSString 119->121 (01-5 route_port, 01-6 png_id), NSArray 5->6 (01-5 cur_outputs); r182 reconciliado: front_ios.m NSString 121->122 (01-8, campo clave NSString de la tabla dm_live_keys); r183 reconciliado: front_ios.m NSString 122->123 (01-02); r188 reconciliado: DmGamepad.m NSString 52->53 (01-3 name local); r189 reconciliado: front_ios.m NSString 123->125 (frente @synchronized NSString); r209 reconciliado: save_sync_apple.m NSError 5->6 (06-2 id intermedia getResourceValue)
+            {'CloudSaves.m': {'NSString': 19, 'NSURL': 14, 'NSData': 5, 'NSNumber': 1, 'NSError': 2}, 'DmGamepad.m': {'NSString': 53, 'NSDictionary': 8, 'NSMutableString': 2, 'NSMutableArray': 14, 'NSError': 2, 'NSNumber': 9, 'NSArray': 5, 'NSMutableDictionary': 6}, 'front_ios.m': {'NSString': 137,  # r301 reconciliado 132->137 (01-2 re-presentacion por minimo: init/m actuales, nota y base)
+ 'NSMutableArray': 4, 'NSArray': 7, 'NSError': 7, 'NSMutableDictionary': 4, 'NSDictionary': 4, 'NSNumber': 1, 'NSURL': 1}, 'ctrl_prompt.h': {'NSString': 1}, 'haptics_apple.m': {'NSError': 20, 'NSString': 15, 'NSMutableArray': 4, 'NSArray': 4, 'NSNumber': 4}, 'hle_ssl_apple.m': {'NSMutableDictionary': 8, 'NSNumber': 3, 'NSArray': 11, 'NSString': 16, 'NSMutableData': 6, 'NSData': 12, 'NSMutableArray': 8, 'NSDictionary': 3, 'NSMutableString': 2}, 'lan_discovery.m': {'NSData': 11, 'NSDictionary': 3, 'NSString': 16, 'NSArray': 3, 'NSMutableData': 5, 'NSNumber': 1}, 'pad_apple.h': {'NSString': 1}, 'pad_switch2_apple.m': {'NSData': 43, 'NSMutableDictionary': 4, 'NSMutableArray': 2, 'NSString': 8, 'NSArray': 3, 'NSNumber': 6, 'NSDictionary': 4, 'NSError': 6, 'NSDate': 1}, 'save_sync_apple.m': {'NSString': 5, 'NSURL': 8, 'NSDate': 1, 'NSError': 6}, 'web_apple.m': {'NSString': 80, 'NSMutableArray': 2, 'NSError': 7, 'NSData': 5, 'NSDictionary': 4, 'NSURL': 3, 'NSMutableDictionary': 2, 'NSArray': 2, 'NSNumber': 1}})  # r185 reconciliado: DmGamepad.m NSString 51->52 (01-02); r148 reconciliado: DmGamepad.m NSString 31->32 (01-4/01-5/01-8); front_ios.m NSDictionary 1->2, NSMutableDictionary 2->4, NSString 108->115 (01-1/01-2); r163 reconciliado: CloudSaves.m NSString 18->19 (01-1, comparacion por rango), DmGamepad.m NSString 45->51 (01-10, cache corto Joy-Con), front_ios.m NSString 122->118 (01-9, dedup sin formatear); r164 reconciliado: CloudSaves.m NSString 19->21 (01-9, locales desc/urlPath leidos una vez); r171 reconciliado: front_ios.m NSString 118->119 (01-7 curText local); r175 reconciliado: DmGamepad.m NSMutableArray 12->14 (01-10), NSNumber 6->7 (01-2); r181 reconciliado: CloudSaves.m NSString 20->19 (01-8, prefijo/valor por separado); r181 reconciliado: front_ios.m NSString 119->121 (01-5 route_port, 01-6 png_id), NSArray 5->6 (01-5 cur_outputs); r182 reconciliado: front_ios.m NSString 121->122 (01-8, campo clave NSString de la tabla dm_live_keys); r183 reconciliado: front_ios.m NSString 122->123 (01-02); r188 reconciliado: DmGamepad.m NSString 52->53 (01-3 name local); r189 reconciliado: front_ios.m NSString 123->125 (frente @synchronized NSString); r209 reconciliado: save_sync_apple.m NSError 5->6 (06-2 id intermedia getResourceValue); r257 reconciliado: lan_discovery.m NSString 15->16, NSArray 2->3 (04-2, fragmento unico caps containsObject); r260 reconciliado: DmGamepad.m NSMutableDictionary 4->6, NSNumber 8->9 (01-3, fragmento unico static NSMutableDictionary<NSValue *, NSNumber *> *joy_pending;); r261 reconciliado: haptics_apple.m NSError 19->20 (04-1, fragmento unico NSError *zero_error = nil); r262 reconciliado: hle_ssl_apple.m NSArray 10->11 (04-2, fragmento unico r262 (04-2)); r266 reconciliado: hle_ssl_apple.m NSMutableDictionary 6->8, NSNumber 1->3 (04-3 anchorSizes, fragmento unico verificado _anchorSizes = [NSMutableDictionary new]); r270 reconciliado: lan_discovery.m NSString 16->15, NSArray 3->2 (frente 03-04, conteo verificado)  # r271 reconciliado: lan_discovery.m NSArray=3, NSString=16
         # r133-16: clases UIKit por archivo (UIView/
         # UIButton/UILabel/UIColor/UIFont/alertas en
         # DmGamepad/front/web): una vista nueva cambia
@@ -6702,7 +6726,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(UIView|UIButton|UILabel|UIColor|UIFont|UIImage|UIImageView|UIWindow|UIViewController|UISlider|UISwitch|UIStackView|UIScrollView|UITextField|UIAlertController|UIAlertAction)\b", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(UIView|UIButton|UILabel|UIColor|UIFont|UIImage|UIImageView|UIWindow|UIViewController|UISlider|UISwitch|UIStackView|UIScrollView|UITextField|UIAlertController|UIAlertAction)\b", _t)},
-            {'DmGamepad.m': {'UIView': 13, 'UIButton': 6, 'UITextField': 1, 'UIColor': 20, 'UIImage': 2, 'UIWindow': 4, 'UILabel': 6, 'UIFont': 1, 'UIStackView': 4}, 'DmLayout.h': {'UIView': 2}, 'front_ios.m': {'UILabel': 16, 'UIView': 44, 'UIColor': 16, 'UIViewController': 10, 'UIAlertController': 41, 'UIAlertAction': 20, 'UIWindow': 8, 'UIFont': 8, 'UITextField': 2, 'UIImage': 3, 'UIImageView': 2, 'UIStackView': 2}, 'web_apple.m': {'UIView': 2, 'UIColor': 3, 'UIViewController': 8, 'UIWindow': 1, 'UIAlertController': 6, 'UIAlertAction': 10, 'UITextField': 1}})  # r153 reconciliado: DmGamepad.m UILabel 4->5 (01-02); r148 reconciliado: DmGamepad.m UIImage 1->2 (01-4/01-5/01-8); r165 reconciliado: front_ios.m UIView 32->33 (01-8, rootViewController.view una vez)  # r168 reconciliado (frentes 01-02); r171 reconciliado: front_ios.m UIView 35->37 (01-8/01-9 locales); r175 reconciliado: front_ios.m UIView 37->39, UILabel 15->16 (01-9); r182 reconciliado: front_ios.m UIView 41->42 (01-5, __weak UIView *layout_box); r183 reconciliado: front_ios.m UIColor 15->16 (01-02 toast); r187 reconciliado: front_ios.m UIView 43->44 (01-10 handoff local)
+            {'DmGamepad.m': {'UIView': 13, 'UIButton': 6, 'UITextField': 1, 'UIColor': 20, 'UIImage': 2, 'UIWindow': 4, 'UILabel': 6, 'UIFont': 1, 'UIStackView': 4}, 'DmLayout.h': {'UIView': 2}, 'front_ios.m': {'UILabel': 16, 'UIView': 44, 'UIColor': 16, 'UIViewController': 10, 'UIAlertController': 41, 'UIAlertAction': 20, 'UIWindow': 8, 'UIFont': 9, 'UITextField': 2, 'UIImage': 3, 'UIImageView': 2, 'UIStackView': 2}, 'web_apple.m': {'UIView': 2, 'UIColor': 3, 'UIViewController': 10, 'UIWindow': 1, 'UIAlertController': 8, 'UIAlertAction': 10, 'UITextField': 1}})  # r153 reconciliado: DmGamepad.m UILabel 4->5 (01-02); r148 reconciliado: DmGamepad.m UIImage 1->2 (01-4/01-5/01-8); r165 reconciliado: front_ios.m UIView 32->33 (01-8, rootViewController.view una vez)  # r168 reconciliado (frentes 01-02); r171 reconciliado: front_ios.m UIView 35->37 (01-8/01-9 locales); r175 reconciliado: front_ios.m UIView 37->39, UILabel 15->16 (01-9); r182 reconciliado: front_ios.m UIView 41->42 (01-5, __weak UIView *layout_box); r183 reconciliado: front_ios.m UIColor 15->16 (01-02 toast); r187 reconciliado: front_ios.m UIView 43->44 (01-10 handoff local); r275 reconciliado: front_ios.m UIFont 8->9 (01-4 fuente escalada showHint)
         # r133-17: mach_port/task_threads/thread_info
         # exactos, sin dlopen/dlsym: es el censo de hilos
         # de memstat/plat; cargar codigo nuevo por dlopen
@@ -6980,9 +7004,9 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(Sec\w+|kSec\w+)\b", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(Sec\w+|kSec\w+)\b", _t)},
-            {'hle_ssl_apple.m': {'SecCertificateCopyData': 1,
+            {'hle_ssl_apple.m': {'SecCertificateCopyData': 3,  # r262 reconciliado 1->3 (04-2)
                                  'SecCertificateCreateWithData': 2,
-                                 'SecCertificateRef': 3,
+                                 'SecCertificateRef': 5,  # r262 reconciliado 3->5 (04-2)
                                  'SecPKCS12Import': 1,
                                  'SecPolicy': 1,
                                  'SecPolicyCreateSSL': 1,
@@ -7044,7 +7068,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(isalpha|isdigit|isalnum|isspace|isxdigit|tolower|toupper|isprint|iscntrl|setjmp|longjmp)\s*\(", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(isalpha|isdigit|isalnum|isspace|isxdigit|tolower|toupper|isprint|iscntrl|setjmp|longjmp)\s*\(", _t)},
-            {'pad_switch2_apple.m': {'isspace': 1, 'isxdigit': 2}, 'save_sync_apple.m': {'isalnum': 1}})
+            {'pad_switch2_apple.m': {'isspace': 1, 'isxdigit': 4}, 'save_sync_apple.m': {'isalnum': 1}})  # r277 reconciliado: isxdigit 2->4 (10-2)
         # r134-18: resto Foundation por archivo (NSBundle/
         # NSThread/NSValue/NSJSONSerialization/
         # NSUUID/NSSet, fuera de r133-15): una
@@ -7054,7 +7078,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(NSBundle|NSProcessInfo|NSRunLoop|NSThread|NSLock|NSCondition|NSJSONSerialization|NSRegularExpression|NSDateFormatter|NSNumberFormatter|NSKeyedArchiver|NSKeyedUnarchiver|NSURLSession|NSURLConnection|NSCharacterSet|NSLocale|NSTimeZone|NSCalendar|NSUUID|NSValue|NSSet|NSMutableSet|NSEnumerator|NSIndexSet)\b", _t)))
             for _n, _t in _fhp127.items()
             if _re.search(r"\b(NSBundle|NSProcessInfo|NSRunLoop|NSThread|NSLock|NSCondition|NSJSONSerialization|NSRegularExpression|NSDateFormatter|NSNumberFormatter|NSKeyedArchiver|NSKeyedUnarchiver|NSURLSession|NSURLConnection|NSCharacterSet|NSLocale|NSTimeZone|NSCalendar|NSUUID|NSValue|NSSet|NSMutableSet|NSEnumerator|NSIndexSet)\b", _t)},
-            {'DmGamepad.m': {'NSSet': 5, 'NSThread': 16, 'NSValue': 27, 'NSMutableSet': 6}, 'front_ios.m': {'NSBundle': 4, 'NSThread': 7, 'NSProcessInfo': 7, 'NSRunLoop': 1, 'NSNumberFormatter': 3, 'NSLocale': 2, 'NSDateFormatter': 1, 'NSUUID': 3}, 'haptics_apple.m': {'NSSet': 1}, 'hle_ssl_apple.m': {'NSValue': 4}, 'lan_discovery.m': {'NSJSONSerialization': 2, 'NSCharacterSet': 1}, 'pad_switch2_apple.m': {'NSUUID': 4, 'NSMutableSet': 2, 'NSBundle': 1}, 'web_apple.m': {'NSCharacterSet': 4, 'NSJSONSerialization': 1, 'NSRunLoop': 1}})
+            {'DmGamepad.m': {'NSSet': 5, 'NSThread': 15, 'NSValue': 27, 'NSMutableSet': 4, 'NSRunLoop': 1}, 'front_ios.m': {'NSBundle': 4, 'NSThread': 7, 'NSProcessInfo': 7, 'NSRunLoop': 1, 'NSNumberFormatter': 3, 'NSLocale': 2, 'NSDateFormatter': 1, 'NSUUID': 3}, 'haptics_apple.m': {'NSSet': 1}, 'hle_ssl_apple.m': {'NSValue': 4}, 'lan_discovery.m': {'NSJSONSerialization': 2, 'NSCharacterSet': 1}, 'pad_switch2_apple.m': {'NSUUID': 4, 'NSMutableSet': 2, 'NSBundle': 1}, 'web_apple.m': {'NSCharacterSet': 4, 'NSJSONSerialization': 1, 'NSRunLoop': 1}})  # r257 reconciliado: DmGamepad.m NSRunLoop 0->1 (01-1, fragmento unico addTimer:g_joy_timer forMode); r260 reconciliado: DmGamepad.m NSMutableSet 6->4 (01-3, fragmento unico joy_pending[key] = @(joy_gen);); r261 reconciliado: DmGamepad.m NSThread 16->15 (01-1, fuera dm_pad_set_en_main, fragmento unico verificado)
         # r134-19: flags fd O_*/S_*/SEEK_*/F_* por archivo
         # (O_NOFOLLOW/O_NONBLOCK en memstat y
         # save_sync, F_GETPATH en plat; fd en
@@ -7504,7 +7528,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(__block|__unsafe_unretained)\b", _t)))
             for _n, _t in _fhp135.items()
             if _re.search(r"\b(__block|__unsafe_unretained)\b", _t)},
-            {'front/DmGamepad.m': {'__block': 8}, 'front/front_ios.m': {'__block': 17}, 'host/hle_ssl_apple.m': {'__unsafe_unretained': 1}, 'host/lan_discovery.m': {'__block': 7}, 'host/save_sync_apple.m': {'__block': 4}, 'host/web_apple.m': {'__block': 1}})
+            {'front/DmGamepad.m': {'__block': 8}, 'front/front_ios.m': {'__block': 17}, 'host/hle_ssl_apple.m': {'__unsafe_unretained': 1}, 'host/lan_discovery.m': {'__block': 7}, 'host/save_sync_apple.m': {'__block': 4}, 'host/web_apple.m': {'__block': 2}})
         # r135-14: goto/switch/do{ por archivo: goto solo
         # programs_tsv x2 y switch2_proto x1; un goto
         # nuevo salta la limpieza afirmada del parseo.
@@ -7542,6 +7566,8 @@ class PruebasIOS(unittest.TestCase):
              'host/hle_ssl_apple.m': {'timespec': 1},
              'host/lan_discovery.m': {'timespec': 1},
              'host/memstat.m': {'timespec': 1},
+             'host/pad_switch2_apple.m': {'timespec': 1},
+             'host/save_sync_apple.m': {'timespec': 1},
              'plat/plat_apple.c': {'gettimeofday': 1,
                                    'timespec': 3,
                                    'timeval': 1}})
@@ -7563,7 +7589,7 @@ class PruebasIOS(unittest.TestCase):
                 r"\b(__builtin_\w+)\b", _t)))
             for _n, _t in _fhp135.items()
             if _re.search(r"\b(__builtin_\w+)\b", _t)},
-            {'host/hle_audio.c': {'__builtin_return_address': 19},
+            {'front/front_adaptador.m': {'__builtin_offsetof': 15}, 'host/hle_audio.c': {'__builtin_return_address': 19},  # r261 reconciliado: front_adaptador.m __builtin_offsetof 0->10 (01-4, fragmento unico __builtin_offsetof(esp_texdesc, target) == 0); r264 reconciliado: front_adaptador.m __builtin_offsetof 10->15 (01-2, fragmento unico verificado __builtin_offsetof(dm_mod_vp_adjust_t, ky) == 16)
              'host/lan_discovery.m': {'__builtin_popcount': 1},
              'host/memstat.m': {'__builtin_ctz': 2}})
         # r135-19: bloques ^( por archivo (101): un bloque
@@ -7573,7 +7599,7 @@ class PruebasIOS(unittest.TestCase):
             _n: len(_re.findall(r"\^\s*\(", _t))
             for _n, _t in _fhp135.items()
             if _re.search(r"\^\s*\(", _t)},
-            {'front/DmGamepad.m': 16, 'front/front_ios.m': 33, 'host/haptics_apple.m': 13, 'host/lan_discovery.m': 13, 'host/pad_switch2_apple.m': 20, 'host/save_sync_apple.m': 2, 'host/web_apple.m': 13})  # r190 reconciliado: DmGamepad.m bloques ^( 13->16 (01); r163 reconciliado: DmGamepad.m bloques ^( 10->13 (01-3, bloques apply de setters bool coalescidos)
+            {'front/DmGamepad.m': 16, 'front/front_ios.m': 33, 'host/haptics_apple.m': 13, 'host/lan_discovery.m': 13, 'host/pad_switch2_apple.m': 20, 'host/save_sync_apple.m': 2, 'host/web_apple.m': 16})  # r270 reconciliado: web_apple.m bloques ^( 14->16 (02-1 observadores poll); r190 reconciliado: DmGamepad.m bloques ^( 13->16 (01); r163 reconciliado: DmGamepad.m bloques ^( 10->13 (01-3, bloques apply de setters bool coalescidos)
         # r135-20: sizeof por archivo (403 en 23;
         # r182 reconciliado: 400->403, 01-8): un
         # sizeof de puntero nuevo donde se afirmaba el
@@ -7582,7 +7608,7 @@ class PruebasIOS(unittest.TestCase):
             _n: len(_re.findall(r"\bsizeof\b", _t))
             for _n, _t in _fhp135.items()
             if _re.search(r"\bsizeof\b", _t)},
-            {'front/CloudSaves.m': 10, 'front/DmGamepad.m': 30, 'front/front_adaptador.m': 7, 'front/front_ios.m': 23, 'host/audio_input.c': 9, 'host/haptics_apple.m': 11, 'host/hle.h': 1, 'host/hle_audio.c': 97, 'host/hle_movie.c': 49, 'host/hle_movie_av1.c': 4, 'host/hle_movie_vt.h': 2, 'host/hle_ssl_apple.m': 19, 'host/input_map.h': 4, 'host/lan_discovery.m': 37, 'host/memstat.m': 25, 'host/pad_slots.h': 5, 'host/pad_switch2_apple.m': 29, 'host/profile_programs.h': 4, 'host/programs_tsv.h': 2, 'host/save_sync_apple.m': 22, 'host/switch2_proto.h': 6, 'host/web_apple.m': 3, 'plat/plat_apple.c': 16})  # r148 reconciliado: DmGamepad.m sizeof 26->27 (01-4/01-5/01-8); front_ios.m sizeof 9->10 (01-1/01-2); r152 reconciliado: front_ios.m sizeof 10->13 (01-6, texto FPS); r153 reconciliado: DmGamepad sizeof 27->30, front_ios sizeof 13->19 (01-02); r154 reconciliado: front_ios.m sizeof 19->20 (front 01-02); r164 reconciliado: front_ios.m sizeof 24->23 (01-8, sin snprintf(buf,sizeof buf) en picture_number), save_sync_apple.m sizeof 15->13 (06-10, sin los 2 snprintf(dir,sizeof dir) de fsync_parent); r178 reconciliado: front_adaptador.m sizeof 9->7 (01-4/01-5); r182 reconciliado: front_ios.m sizeof 23->26 (01-8, sizeof en macro DM_LIVE_KEY y 2 en el _Static_assert de dm_live_keys); r183 reconciliado: front_ios.m sizeof 26->23 (01-02 sin snprintf)  # r195 reconciliado (coordinador, correcciones r195)
+            {'front/CloudSaves.m': 10, 'front/DmGamepad.m': 30, 'front/front_adaptador.m': 11, 'front/front_ios.m': 23, 'host/audio_input.c': 9, 'host/haptics_apple.m': 11, 'host/hle.h': 1, 'host/hle_audio.c': 97, 'host/hle_movie.c': 49, 'host/hle_movie_av1.c': 4, 'host/hle_movie_vt.h': 2, 'host/hle_ssl_apple.m': 20, 'host/input_map.h': 4, 'host/lan_discovery.m': 37, 'host/memstat.m': 25, 'host/pad_slots.h': 5, 'host/pad_switch2_apple.m': 29, 'host/profile_programs.h': 4, 'host/programs_tsv.h': 2, 'host/save_sync_apple.m': 22, 'host/switch2_proto.h': 6, 'host/web_apple.m': 3, 'plat/plat_apple.c': 16})  # r148 reconciliado: DmGamepad.m sizeof 26->27 (01-4/01-5/01-8); front_ios.m sizeof 9->10 (01-1/01-2); r152 reconciliado: front_ios.m sizeof 10->13 (01-6, texto FPS); r153 reconciliado: DmGamepad sizeof 27->30, front_ios sizeof 13->19 (01-02); r154 reconciliado: front_ios.m sizeof 19->20 (front 01-02); r164 reconciliado: front_ios.m sizeof 24->23 (01-8, sin snprintf(buf,sizeof buf) en picture_number), save_sync_apple.m sizeof 15->13 (06-10, sin los 2 snprintf(dir,sizeof dir) de fsync_parent); r178 reconciliado: front_adaptador.m sizeof 9->7 (01-4/01-5); r182 reconciliado: front_ios.m sizeof 23->26 (01-8, sizeof en macro DM_LIVE_KEY y 2 en el _Static_assert de dm_live_keys); r183 reconciliado: front_ios.m sizeof 26->23 (01-02 sin snprintf)  # r195 reconciliado (coordinador, correcciones r195); r253 reconciliado: front_adaptador.m sizeof 7->8 (01-1, sizeof copia); r255 reconciliado: front_adaptador.m sizeof 8->10 (01-4, sizeof letras/labelled); r264 reconciliado: front_adaptador.m sizeof 10->11 (01-2, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20)
         # r136 frente 09-10: inventarios nuevos, sin
         # repetir 102-135 ni tocar workflow/engine.
         # r136-1: echo exacto (361; /bin/echo 95, builtin
@@ -7669,7 +7695,7 @@ class PruebasIOS(unittest.TestCase):
              'host/hle_audio.c': {'CFRelease': 2, 'CFString': 1, 'CFStringGetCString': 2, 'CFStringRef': 4},
              'host/hle_movie_av1.c': {'CFDataCreate': 1, 'CFDataRef': 1, 'CFDictionaryCreate': 3, 'CFDictionaryRef': 3, 'CFEqual': 2, 'CFIndex': 1, 'CFNumberCreate': 1, 'CFNumberRef': 1, 'CFRelease': 11, 'CFSTR': 1, 'CFStringRef': 1},
              'host/hle_movie_vt.h': {'CFDictionaryRef': 1, 'CFRelease': 1, 'CFRetain': 1},
-             'host/hle_ssl_apple.m': {'CFArrayGetCount': 1, 'CFArrayGetValueAtIndex': 1, 'CFArrayRef': 4, 'CFBridgingRelease': 4, 'CFDataCreate': 1, 'CFDataRef': 4, 'CFDictionaryRef': 1, 'CFErrorRef': 1, 'CFIndex': 2, 'CFRelease': 9, 'CFStringRef': 1},
+             'host/hle_ssl_apple.m': {'CFArrayGetCount': 1, 'CFArrayGetValueAtIndex': 1, 'CFArrayRef': 4, 'CFBridgingRelease': 4, 'CFDataCreate': 1, 'CFDataGetLength': 2, 'CFDataRef': 6, 'CFDictionaryRef': 1, 'CFErrorRef': 1, 'CFIndex': 2, 'CFRelease': 11, 'CFStringRef': 1},  # r262 reconciliado CFDataGetLength 0->2 CFDataRef 4->6 CFRelease 9->11 (04-2)
              'host/lan_discovery.m': {'CFBooleanGetTypeID': 1, 'CFBundleGetIdentifier': 1, 'CFBundleGetMainBundle': 1, 'CFBundleRef': 1, 'CFGetTypeID': 2, 'CFPreferencesAppSynchronize': 1, 'CFPreferencesCopyAppValue': 1, 'CFPropertyListRef': 1, 'CFRelease': 1, 'CFSTR': 1, 'CFStringGetCString': 1, 'CFStringGetTypeID': 1, 'CFStringRef': 2, 'CFTypeRef': 1},
              'plat/plat_apple.c': {'CFDictionary': 1}})  # r148 reconciliado: DmGamepad.m CFAbsoluteTimeGetCurrent 0->2 (01-4/01-5/01-8)
         # r136-12: directivas @interface/@implementation/
@@ -7698,7 +7724,7 @@ class PruebasIOS(unittest.TestCase):
                 '(?m)^\\s*#\\s*(ifdef|ifndef|if|elif|else|endif|undef|error|warning|include|import)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(?m)^\\s*#\\s*(ifdef|ifndef|if|elif|else|endif|undef|error|warning|include|import)\\b', _t)},
-            {'front/CloudSaves.m': {'import': 2, 'include': 6}, 'front/DmGamepad.m': {'import': 6, 'include': 15, 'if': 2, 'endif': 2, 'undef': 2}, 'front/DmLayout.h': {'include': 4, 'import': 1}, 'front/dm_input.h': {'include': 2}, 'front/front.h': {'include': 4}, 'front/front_adaptador.m': {'include': 14, 'undef': 3, 'import': 1}, 'front/front_ios.m': {'import': 14, 'include': 15, 'if': 7, 'endif': 7, 'undef': 4}, 'front/front_peanuts.m': {'import': 4, 'include': 1}, 'front/save_sync.h': {'include': 1}, 'host/audio_input.c': {'include': 9}, 'host/ctrl_prompt.h': {'include': 4, 'if': 1, 'endif': 1}, 'host/dm.h': {'include': 3}, 'host/dm_input.h': {'include': 4}, 'host/front.h': {'include': 3}, 'host/front_hdr_apple.h': {'import': 3, 'include': 1}, 'host/front_mac_present.h': {'include': 4, 'if': 1, 'endif': 1}, 'host/haptics_apple.m': {'import': 9, 'if': 12, 'else': 2, 'include': 7, 'endif': 12}, 'host/hle.h': {'include': 7}, 'host/hle_audio.c': {'include': 8, 'if': 9, 'endif': 9, 'else': 2}, 'host/hle_movie.c': {'include': 13, 'undef': 6, 'if': 1, 'endif': 1}, 'host/hle_movie_av1.c': {'include': 6}, 'host/hle_movie_vt.h': {'include': 3}, 'host/hle_ssl_apple.m': {'import': 3, 'include': 12}, 'host/input_map.h': {'include': 6, 'if': 1, 'endif': 1, 'undef': 1}, 'host/lan_discovery.m': {'import': 2, 'include': 12, 'if': 2, 'endif': 3, 'ifdef': 1, 'else': 1}, 'host/memstat.m': {'import': 2, 'include': 13, 'if': 4, 'endif': 4}, 'host/pad_apple.h': {'import': 1, 'include': 2}, 'host/pad_slots.h': {'include': 1}, 'host/pad_switch2_apple.m': {'import': 4, 'if': 3, 'endif': 3, 'include': 8, 'else': 1}, 'host/profile_programs.h': {'include': 3}, 'host/programs_tsv.h': {'ifndef': 2, 'endif': 2, 'include': 8}, 'host/romfs_image.h': {'include': 1}, 'host/save_sync.h': {'include': 1}, 'host/save_sync_apple.m': {'ifndef': 1, 'endif': 2, 'import': 1, 'include': 14, 'if': 1, 'else': 1}, 'host/stick_deadzone.h': {'include': 6, 'if': 1, 'endif': 1}, 'host/switch2_proto.h': {'include': 7, 'undef': 1}, 'host/web_apple.m': {'include': 5, 'if': 9, 'import': 3, 'else': 7, 'endif': 9}, 'plat/plat_apple.c': {'include': 29, 'if': 1, 'endif': 1}})  # r148 reconciliado: front_ios.m endif 6->7, if 6->7, undef 0->3 (01-1/01-2); r164 reconciliado: front_adaptador.m undef 2->3 (01-10, #undef PAD_LOG tras la macro nueva); r182 reconciliado: front_ios.m undef 3->4 (01-8, #undef DM_LIVE_KEY tras la tabla dm_live_keys); r191 reconciliado: front_ios.m include 14->15 (01-8 stdint.h); r192 reconciliado (01/04); r194 reconciliado: host/stick_deadzone.h if 0->1, endif 0->1 (04-5, guarda de la declaracion strnlen)  # r196 reconciliado (coordinador)
+            {'front/CloudSaves.m': {'import': 2, 'include': 6}, 'front/DmGamepad.m': {'import': 6, 'include': 15, 'if': 2, 'endif': 2, 'undef': 2}, 'front/DmLayout.h': {'include': 4, 'import': 1, 'ifdef': 2, 'endif': 2}, 'front/dm_input.h': {'include': 2}, 'front/front.h': {'include': 4, 'ifdef': 2, 'endif': 2}, 'front/front_adaptador.m': {'include': 14, 'undef': 3, 'import': 1}, 'front/front_ios.m': {'import': 14, 'include': 16, 'if': 7, 'endif': 7, 'undef': 4}, 'front/front_peanuts.m': {'import': 4, 'include': 1}, 'front/save_sync.h': {'include': 1}, 'host/audio_input.c': {'include': 9}, 'host/ctrl_prompt.h': {'include': 4, 'if': 1, 'endif': 1}, 'host/dm.h': {'include': 3}, 'host/dm_input.h': {'include': 4}, 'host/front.h': {'ifdef': 2, 'endif': 2, 'include': 3}, 'host/front_hdr_apple.h': {'import': 3, 'include': 1}, 'host/front_mac_present.h': {'include': 4, 'if': 1, 'endif': 1}, 'host/haptics_apple.m': {'import': 9, 'if': 12, 'else': 2, 'include': 7, 'endif': 12}, 'host/hle.h': {'include': 7}, 'host/hle_audio.c': {'include': 8, 'if': 9, 'endif': 9, 'else': 2}, 'host/hle_movie.c': {'include': 13, 'undef': 6, 'if': 1, 'endif': 1}, 'host/hle_movie_av1.c': {'include': 6}, 'host/hle_movie_vt.h': {'include': 3}, 'host/hle_ssl_apple.m': {'import': 3, 'include': 12}, 'host/input_map.h': {'include': 6, 'if': 1, 'endif': 1, 'undef': 1}, 'host/lan_discovery.m': {'import': 2, 'include': 12, 'if': 2, 'endif': 3, 'ifdef': 1, 'else': 1}, 'host/memstat.m': {'import': 2, 'include': 13, 'if': 4, 'endif': 4}, 'host/pad_apple.h': {'import': 1, 'include': 2}, 'host/pad_slots.h': {'include': 1}, 'host/pad_switch2_apple.m': {'import': 4, 'if': 3, 'endif': 3, 'include': 9, 'else': 1}, 'host/profile_programs.h': {'include': 3}, 'host/programs_tsv.h': {'ifndef': 2, 'endif': 2, 'include': 8}, 'host/romfs_image.h': {'include': 1}, 'host/save_sync.h': {'include': 1}, 'host/save_sync_apple.m': {'ifndef': 1, 'endif': 2, 'import': 1, 'include': 14, 'if': 1, 'else': 1}, 'host/stick_deadzone.h': {'include': 6, 'if': 1, 'endif': 1}, 'host/switch2_proto.h': {'include': 7, 'undef': 1}, 'host/web_apple.m': {'include': 5, 'if': 14, 'import': 3, 'else': 7, 'endif': 14}, 'plat/plat_apple.c': {'include': 29, 'if': 1, 'endif': 1}})  # r148 reconciliado: front_ios.m endif 6->7, if 6->7, undef 0->3 (01-1/01-2); r164 reconciliado: front_adaptador.m undef 2->3 (01-10, #undef PAD_LOG tras la macro nueva); r182 reconciliado: front_ios.m undef 3->4 (01-8, #undef DM_LIVE_KEY tras la tabla dm_live_keys); r191 reconciliado: front_ios.m include 14->15 (01-8 stdint.h); r192 reconciliado (01/04); r194 reconciliado: host/stick_deadzone.h if 0->1, endif 0->1 (04-5, guarda de la declaracion strnlen)  # r196 reconciliado (coordinador)  # r259 reconciliado: front_ios.m include 15->16 (01-1, fragmento unico #include <pthread.h>); r264 reconciliado: front/front.h ifdef 0->2, endif 0->2 (01-1 guarda extern C, fragmento unico verificado extern "C" {); r265 reconciliado: front/DmLayout.h ifdef 0->2, endif 0->2 (01-4 guarda extern C, fragmento unico verificado); r270 reconciliado: host/web_apple.m if/endif 10->14 (02-1 poll TARGET_OS_IPHONE)  # r271 reconciliado: host/front.h ifdef=2, endif=2
         # r136-14: NULL/nil/YES/NO/true/false por ruta
         # (1300 en 29; r182 reconciliado: 1297->1299;
         # r232 reconciliado: 1299->1300, 01-1 nil en el
@@ -7710,9 +7736,9 @@ class PruebasIOS(unittest.TestCase):
                 '\\b(NULL|nil|Nil|NSNull|YES|NO|true|false|TRUE|FALSE)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(NULL|nil|Nil|NSNull|YES|NO|true|false|TRUE|FALSE)\\b', _t)},
-            {'front/CloudSaves.m': {'nil': 29, 'NO': 13, 'YES': 11}, 'front/DmGamepad.m': {'NULL': 36, 'NO': 76, 'YES': 60, 'nil': 91, 'false': 2}, 'front/DmLayout.h': {'NO': 7, 'YES': 2, 'NULL': 2}, 'front/front.h': {'NULL': 8}, 'front/front_adaptador.m': {'NULL': 11, 'nil': 4, 'false': 2}, 'front/front_ios.m': {'NULL': 26, 'false': 12, 'NO': 13, 'YES': 21, 'nil': 74, 'true': 25}, 'host/audio_input.c': {'NULL': 14, 'true': 3, 'false': 2}, 'host/ctrl_prompt.h': {'NULL': 2, 'nil': 2}, 'host/dm_input.h': {'NULL': 1}, 'host/front_hdr_apple.h': {'NO': 3, 'YES': 3, 'NULL': 3}, 'host/front_mac_present.h': {'NO': 1}, 'host/haptics_apple.m': {'nil': 39, 'NULL': 11, 'NO': 41, 'YES': 33}, 'host/hle.h': {'NULL': 2}, 'host/hle_audio.c': {'NULL': 100, 'false': 12, 'true': 3}, 'host/hle_movie.c': {'NULL': 55, 'false': 3, 'true': 2}, 'host/hle_movie_av1.c': {'false': 1, 'NULL': 34}, 'host/hle_movie_vt.h': {'NULL': 6}, 'host/hle_ssl_apple.m': {'NULL': 16, 'false': 8, 'true': 6, 'nil': 15, 'YES': 8, 'NO': 1}, 'host/input_map.h': {'NULL': 3, 'NO': 1}, 'host/lan_discovery.m': {'NULL': 21, 'nil': 37, 'false': 3, 'true': 8}, 'host/memstat.m': {'NULL': 14}, 'host/pad_slots.h': {'NULL': 1}, 'host/pad_switch2_apple.m': {'NULL': 12, 'nil': 21, 'YES': 13, 'NO': 6}, 'host/profile_programs.h': {'NULL': 2}, 'host/programs_tsv.h': {'NULL': 9}, 'host/save_sync_apple.m': {'NULL': 2, 'nil': 11, 'YES': 2}, 'host/switch2_proto.h': {'NULL': 6, 'true': 1}, 'host/web_apple.m': {'true': 35, 'false': 22, 'nil': 42, 'YES': 28, 'NO': 22, 'NULL': 5}, 'plat/plat_apple.c': {'NULL': 47, 'FALSE': 5}})  # r147 reconciliado: front_ios NULL 20->21, nil 60->59 (01-3/01-5); r148 reconciliado: DmGamepad.m NO 67->68, NULL 24->25, YES 55->56 (01-4/01-5/01-8); front_ios.m YES 19->20, true 21->22 (01-1/01-2); r149 reconciliado: DmGamepad.m NO 68->69, YES 56->57, nil 70->72 (01-4/01-6); r150 reconciliado: DmGamepad.m YES 57->58 (01-2); r152 reconciliado: DmGamepad.m NULL 25->26, nil 72->73 (01-4); r153 reconciliado: DmGamepad.m NO 69->70 (01-02); r154 reconciliado: DmGamepad.m NO 70->71, YES 58->59, nil 73->74 (front 01-02); r163 reconciliado: DmGamepad.m nil 76->77 (01-10, cat_corta perezosa a nil); r164 reconciliado: DmGamepad.m NULL 28->30/NO 73->74 (01-2/01-3 envoltorios distance:NULL y radius:NULL; 01-4 portraitControls con retorno NO temprano), front_ios.m NULL 22->23 (01-8, cm=NULL en la pasada punto/coma); r165 reconciliado: front_ios.m nil 66->68 (01-02); r170 reconciliado: front_ios.m nil 68->71 (01-02); r176 reconciliado: DmGamepad.m YES 59->60 (01-3, libre=YES en el barrido); r178 reconciliado: DmGamepad.m NULL 31->33 (01-3 rs), front_adaptador.m NULL 8->9 (01-10 palabra); r178 reconciliado: DmGamepad.m NULL 31->33 (01-3 rs), front_adaptador.m NULL 8->9 (01-10 palabra); r181 reconciliado: DmGamepad.m NO 74->75/YES 60->61 (01-1 anyGame), nil 83->85 (01-9 _faceCacheTouch=nil), front_ios.m nil 71->73 (01-5 route_port nil); r182 reconciliado: DmGamepad.m NO 75->76/YES 61->62 (01-6, huecoLibre en endTouches), front_ios.m false 12->13/nil 73->72 (01-8, return false si idx<0 y tabla dm_live_keys sin centinela nil); r188 reconciliado: DmGamepad.m nil 85->86 (01-7/01-8 stick/knob locales); r189 reconciliado: DmGamepad.m NULL 33->34, nil 86->87 (frente DmGamepad atomic/mutex)  # r190 reconciliado: front_adaptador.m NULL 9->11 (01); r191 reconciliado: front_ios.m NULL 23->24 (01); r192 reconciliado (01/04); r194 reconciliado: host/front_hdr_apple.h NULL 4->3 (04-10, retorno temprano si !cs)  # r195 reconciliado (coordinador, correcciones r195)  # r232 reconciliado: DmGamepad.m nil 90->91 (01-1, nil en comentario last_count_label)
+            {'front/CloudSaves.m': {'nil': 29, 'NO': 13, 'YES': 11}, 'front/DmGamepad.m': {'NULL': 36, 'NO': 76, 'YES': 61, 'nil': 92, 'false': 2}, 'front/DmLayout.h': {'NO': 7, 'YES': 2, 'NULL': 2}, 'front/front.h': {'NULL': 8}, 'front/front_adaptador.m': {'NULL': 13, 'nil': 4, 'false': 2}, 'front/front_ios.m': {'NULL': 26, 'false': 12, 'NO': 15, 'YES': 23, 'nil': 76, 'true': 25}, 'host/audio_input.c': {'NULL': 14, 'true': 3, 'false': 2}, 'host/ctrl_prompt.h': {'NULL': 2, 'nil': 2}, 'host/dm_input.h': {'NULL': 1}, 'host/front_hdr_apple.h': {'NO': 3, 'YES': 3, 'NULL': 3}, 'host/front_mac_present.h': {'NO': 1}, 'host/haptics_apple.m': {'nil': 38, 'NULL': 10, 'NO': 41, 'YES': 33}, 'host/hle.h': {'NULL': 2}, 'host/hle_audio.c': {'NULL': 100, 'false': 12, 'true': 3}, 'host/hle_movie.c': {'NULL': 55, 'false': 3, 'true': 2}, 'host/hle_movie_av1.c': {'false': 1, 'NULL': 34}, 'host/hle_movie_vt.h': {'NULL': 6}, 'host/hle_ssl_apple.m': {'NULL': 16, 'false': 8, 'true': 6, 'nil': 15, 'YES': 8, 'NO': 1}, 'host/input_map.h': {'NULL': 3, 'NO': 1}, 'host/lan_discovery.m': {'NULL': 21, 'nil': 37, 'false': 3, 'true': 8}, 'host/memstat.m': {'NULL': 14}, 'host/pad_slots.h': {'NULL': 1}, 'host/pad_switch2_apple.m': {'NULL': 13, 'nil': 22, 'YES': 14, 'NO': 9}, 'host/profile_programs.h': {'NULL': 2}, 'host/programs_tsv.h': {'NULL': 9}, 'host/save_sync_apple.m': {'NULL': 2, 'nil': 11, 'YES': 2}, 'host/switch2_proto.h': {'NULL': 6, 'true': 1}, 'host/web_apple.m': {'true': 35, 'false': 22, 'nil': 53, 'YES': 28, 'NO': 23, 'NULL': 5}, 'plat/plat_apple.c': {'NULL': 48, 'FALSE': 5}})  # r147 reconciliado: front_ios NULL 20->21, nil 60->59 (01-3/01-5); r148 reconciliado: DmGamepad.m NO 67->68, NULL 24->25, YES 55->56 (01-4/01-5/01-8); front_ios.m YES 19->20, true 21->22 (01-1/01-2); r149 reconciliado: DmGamepad.m NO 68->69, YES 56->57, nil 70->72 (01-4/01-6); r150 reconciliado: DmGamepad.m YES 57->58 (01-2); r152 reconciliado: DmGamepad.m NULL 25->26, nil 72->73 (01-4); r153 reconciliado: DmGamepad.m NO 69->70 (01-02); r154 reconciliado: DmGamepad.m NO 70->71, YES 58->59, nil 73->74 (front 01-02); r163 reconciliado: DmGamepad.m nil 76->77 (01-10, cat_corta perezosa a nil); r164 reconciliado: DmGamepad.m NULL 28->30/NO 73->74 (01-2/01-3 envoltorios distance:NULL y radius:NULL; 01-4 portraitControls con retorno NO temprano), front_ios.m NULL 22->23 (01-8, cm=NULL en la pasada punto/coma); r165 reconciliado: front_ios.m nil 66->68 (01-02); r170 reconciliado: front_ios.m nil 68->71 (01-02); r176 reconciliado: DmGamepad.m YES 59->60 (01-3, libre=YES en el barrido); r178 reconciliado: DmGamepad.m NULL 31->33 (01-3 rs), front_adaptador.m NULL 8->9 (01-10 palabra); r178 reconciliado: DmGamepad.m NULL 31->33 (01-3 rs), front_adaptador.m NULL 8->9 (01-10 palabra); r181 reconciliado: DmGamepad.m NO 74->75/YES 60->61 (01-1 anyGame), nil 83->85 (01-9 _faceCacheTouch=nil), front_ios.m nil 71->73 (01-5 route_port nil); r182 reconciliado: DmGamepad.m NO 75->76/YES 61->62 (01-6, huecoLibre en endTouches), front_ios.m false 12->13/nil 73->72 (01-8, return false si idx<0 y tabla dm_live_keys sin centinela nil); r188 reconciliado: DmGamepad.m nil 85->86 (01-7/01-8 stick/knob locales); r189 reconciliado: DmGamepad.m NULL 33->34, nil 86->87 (frente DmGamepad atomic/mutex)  # r190 reconciliado: front_adaptador.m NULL 9->11 (01); r191 reconciliado: front_ios.m NULL 23->24 (01); r192 reconciliado (01/04); r194 reconciliado: host/front_hdr_apple.h NULL 4->3 (04-10, retorno temprano si !cs)  # r195 reconciliado (coordinador, correcciones r195)  # r232 reconciliado: DmGamepad.m nil 90->91 (01-1, nil en comentario last_count_label); r255 reconciliado: front_adaptador.m NULL 11->13 (01-4, ? letras/labelled : NULL)  # r257 reconciliado: front_ios.m nil 74->75 (01-4, fragmento unico solo paraba el ultimo); NO de comentario no inflado  # r259 reconciliado: front_ios.m nil 75->76 (01-4, fragmento unico g_gpu_lost_alert = nil; atomic_store(&g_gpu_lost_alert_state, 0); atomic_store(&g_gpu_lost_alert_up, 0) en desvanecida); r260 reconciliado: plat/plat_apple.c NULL 47->48 (04-1, fragmento unico plat_zone_pressure_relief; NULL de comentario no inflado); r261 reconciliado: DmGamepad.m nil 93->92 (01-1, fuera dm_pad_set_en_main, fragmento unico verificado); r261 reconciliado: haptics_apple.m nil 39->38 (04-1, error:&zero_error x2 y NSError *zero_error = nil x1, fragmentos unicos verificados); r266 reconciliado: host/pad_switch2_apple.m nil 21->22, YES 13->14, NO 6->7 (02-2, fragmento unico verificado pendiente = YES); r270 reconciliado: host/web_apple.m nil 47->53 (02-1 poll observadores/timer); r275 reconciliado: DmGamepad.m YES 60->61 (10-2 modal), front_ios.m YES 21->23, NO 14->15 (01-3 modal/foco)
         # r136-15: tipos enteros de ancho fijo por ruta
-        # (2082 en 33; r191 reconciliado front_ios uint64 33->35/int64 4->5, 01-8):
+        # (2083 en 33; r191 reconciliado front_ios uint64 33->35/int64 4->5, 01-8):
         # estrechar un uint64_t a uint32_t
         # trunca offsets del invitado en silencio.
         self.assertEqual({
@@ -7720,8 +7746,11 @@ class PruebasIOS(unittest.TestCase):
                 '\\b(u?int(?:8|16|32|64)_t|size_t|ssize_t|off_t|pid_t|uintptr_t|intptr_t|ptrdiff_t)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(u?int(?:8|16|32|64)_t|size_t|ssize_t|off_t|pid_t|uintptr_t|intptr_t|ptrdiff_t)\\b', _t)},
-            {'front/CloudSaves.m': {'size_t': 6}, 'front/DmGamepad.m': {'size_t': 25, 'uint64_t': 74, 'int32_t': 34, 'int64_t': 26, 'uint32_t': 5}, 'front/DmLayout.h': {'size_t': 3, 'uint64_t': 1, 'int32_t': 4}, 'front/front.h': {'uint32_t': 3, 'size_t': 2}, 'front/front_adaptador.m': {'size_t': 29, 'uint32_t': 20, 'uint8_t': 2, 'uint64_t': 31, 'int32_t': 8, 'uintptr_t': 1}, 'front/front_ios.m': {'size_t': 35, 'uint64_t': 35, 'uint32_t': 6, 'int64_t': 5, 'uintptr_t': 2}, 'host/audio_input.c': {'int16_t': 5, 'uint32_t': 42, 'uint64_t': 25, 'size_t': 2, 'int32_t': 1}, 'host/ctrl_prompt.h': {'uintptr_t': 9, 'size_t': 19}, 'host/dm.h': {'uint64_t': 4}, 'host/dm_input.h': {'uint8_t': 2, 'uint64_t': 9, 'uint32_t': 4, 'int32_t': 9}, 'host/front.h': {'uint32_t': 3, 'size_t': 2}, 'host/front_hdr_apple.h': {'size_t': 1}, 'host/front_mac_present.h': {'size_t': 5, 'uint32_t': 6, 'uint64_t': 2}, 'host/haptics_apple.m': {'uint64_t': 35, 'size_t': 16, 'int64_t': 7, 'uint8_t': 24, 'uint32_t': 5, 'uint16_t': 17}, 'host/hle.h': {'off_t': 1, 'size_t': 4, 'uint8_t': 1, 'uint32_t': 19, 'uint64_t': 1}, 'host/hle_audio.c': {'uint32_t': 47, 'uint64_t': 67, 'size_t': 47, 'uintptr_t': 5, 'uint8_t': 39, 'int16_t': 29, 'int64_t': 14, 'intptr_t': 2, 'uint16_t': 6, 'int32_t': 10}, 'host/hle_movie.c': {'uint8_t': 61, 'uint64_t': 42, 'int64_t': 21, 'uint32_t': 50, 'size_t': 76, 'int16_t': 4, 'uintptr_t': 12, 'int32_t': 2}, 'host/hle_movie_av1.c': {'uint8_t': 31, 'size_t': 43, 'int64_t': 5, 'uint32_t': 2, 'uint64_t': 6, 'int32_t': 1, 'uint16_t': 4, 'ptrdiff_t': 3}, 'host/hle_movie_vt.h': {'size_t': 6}, 'host/hle_ssl_apple.m': {'uint64_t': 32, 'size_t': 19, 'uintptr_t': 2, 'uint32_t': 58, 'ssize_t': 1, 'uint8_t': 4}, 'host/input_map.h': {'size_t': 23, 'int8_t': 6, 'uint8_t': 3, 'uint32_t': 5, 'uint64_t': 8, 'int32_t': 5}, 'host/lan_discovery.m': {'uint32_t': 35, 'uint16_t': 4, 'int64_t': 14, 'uint64_t': 8, 'size_t': 22, 'uint8_t': 5}, 'host/memstat.m': {'uint8_t': 3, 'size_t': 21, 'uint64_t': 53, 'uint32_t': 19, 'int64_t': 2}, 'host/pad_apple.h': {'uint64_t': 1}, 'host/pad_slots.h': {'size_t': 4}, 'host/pad_switch2_apple.m': {'int8_t': 2, 'uint8_t': 35, 'size_t': 14, 'uint64_t': 10, 'int64_t': 1, 'uint16_t': 7, 'uint32_t': 8, 'int16_t': 1, 'int32_t': 2}, 'host/profile_programs.h': {'uint8_t': 13, 'uint32_t': 6, 'uint64_t': 4, 'size_t': 14}, 'host/programs_tsv.h': {'size_t': 16}, 'host/save_sync_apple.m': {'size_t': 13, 'ssize_t': 4}, 'host/stick_deadzone.h': {'size_t': 3, 'int32_t': 4}, 'host/switch2_proto.h': {'uint16_t': 31, 'uint8_t': 53, 'uint32_t': 48, 'int16_t': 14, 'size_t': 26, 'int32_t': 8, 'uint64_t': 38, 'int8_t': 9, 'int64_t': 12}, 'host/web_apple.m': {'uint64_t': 3, 'int32_t': 3, 'uint32_t': 2, 'size_t': 7}, 'plat/plat_apple.c': {'uint8_t': 5, 'uint64_t': 26, 'int64_t': 18, 'size_t': 51, 'uintptr_t': 4, 'ssize_t': 1}})  # r148 reconciliado: DmGamepad.m int64_t 25->26 (01-4/01-5/01-8); front_ios.m uint64_t 22->28 (01-1/01-2); r149 reconciliado: DmGamepad.m uint64_t 37->39 (01-4); front_adaptador.m uint32_t 19->20 (01-7); r151 reconciliado: front_ios.m uint64_t 28->33, uint32_t 2->6; r152 reconciliado: front_ios.m size_t 19->22 (01-2, cache de titulo); r153 reconciliado: DmGamepad.m int32_t 25->31, uint64_t 39->42 (01-02); r154 reconciliado: DmGamepad.m uint64_t 42->43, front_adaptador.m size_t 19->20, front_ios.m size_t 22->24 (front 01-02); r163 reconciliado: front_adaptador.m size_t 22->24 (01-6 last_en, 01-7 ci DM_CTL); r164 reconciliado: front_ios.m size_t 24->28 (01-7/01-8 longitudes guardadas total/vlen/etotal/el), save_sync_apple.m size_t 4->6 (06-10, path_len y cast del prefijo en fsync_parent); r165 reconciliado: DmGamepad.m size_t 20->22, front_adaptador.m size_t 24->25 (01-02)  # r167 reconciliado (frentes 01-02); r174 reconciliado: DmGamepad.m uint64_t 45->47 (01-4 all, 01-5 idx); r176 reconciliado: DmGamepad.m uint64_t 48->49 (01-6, idx local); r178 reconciliado: front_adaptador.m size_t 27->28 (01-5/01-8/01-10 locales); r181 reconciliado: DmGamepad.m uint32_t 3->4 (01-1 clearGame), uint64_t 49->52 (01-9 _faceCacheVal/fv/cur), front_ios.m size_t 30->29 (01-6 w/h solo en logs); r182 reconciliado: front_ios.m size_t 29->35 (01-8 campo largo de dm_live_keys; 01-9 copied/len y casts a size_t de out_cap en front_text_input); r188 reconciliado: DmGamepad.m uint64_t 52->55 (01-2 btn, 01-7 old_*); r189 reconciliado: front_adaptador.m size_t 28->29 (frente front_adaptador)  # r190 reconciliado: DmGamepad.m uint64_t 55->67 (01); r192 reconciliado (01/04); r194 reconciliado: front/CloudSaves.m size_t 4->6 (01-7, j/want UTF-8), host/stick_deadzone.h size_t 1->3 (04-5, declaracion strnlen)  # r195 reconciliado (coordinador, correcciones r195)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m uint64_t 67->71 (01-1/01-2 generaciones sensores/custom)
-        # r136-16: if/else/for/while por ruta (5316 en
+            {'front/CloudSaves.m': {'size_t': 6}, 'front/DmGamepad.m': {'size_t': 25, 'uint64_t': 79, 'int32_t': 34, 'int64_t': 26, 'uint32_t': 5}, 'front/DmLayout.h': {'size_t': 3, 'uint64_t': 1, 'int32_t': 4}, 'front/front.h': {'uint32_t': 3, 'size_t': 2}, 'front/front_adaptador.m': {'size_t': 30, 'uint32_t': 20, 'uint8_t': 2, 'uint64_t': 31, 'int32_t': 8, 'uintptr_t': 1}, 'front/front_ios.m': {'size_t': 35, 'uint64_t': 42, 'uint32_t': 8, 'int64_t': 5, 'uintptr_t': 2}, 'host/audio_input.c': {'int16_t': 5, 'uint32_t': 42, 'uint64_t': 25, 'size_t': 2, 'int32_t': 1}, 'host/ctrl_prompt.h': {'uintptr_t': 9, 'size_t': 19}, 'host/dm.h': {'uint64_t': 4}, 'host/dm_input.h': {'uint8_t': 2, 'uint64_t': 9, 'uint32_t': 4, 'int32_t': 9}, 'host/front.h': {'uint32_t': 3, 'size_t': 2}, 'host/front_hdr_apple.h': {'size_t': 1}, 'host/front_mac_present.h': {'size_t': 5, 'uint32_t': 6, 'uint64_t': 2}, 'host/haptics_apple.m': {'uint64_t': 35, 'size_t': 16, 'int64_t': 7, 'uint8_t': 24, 'uint32_t': 5, 'uint16_t': 17}, 'host/hle.h': {'off_t': 1, 'size_t': 4, 'uint8_t': 1, 'uint32_t': 19, 'uint64_t': 1}, 'host/hle_audio.c': {'uint32_t': 47, 'uint64_t': 69, 'size_t': 47, 'uintptr_t': 5, 'uint8_t': 39, 'int16_t': 29, 'int64_t': 14, 'intptr_t': 2, 'uint16_t': 6, 'int32_t': 10}, 'host/hle_movie.c': {'uint8_t': 63, 'uint64_t': 42, 'int64_t': 21, 'uint32_t': 50, 'size_t': 76, 'int16_t': 4, 'uintptr_t': 12, 'int32_t': 2}, 'host/hle_movie_av1.c': {'uint8_t': 31, 'size_t': 43, 'int64_t': 5, 'uint32_t': 2, 'uint64_t': 6, 'int32_t': 1, 'uint16_t': 4, 'ptrdiff_t': 3}, 'host/hle_movie_vt.h': {'size_t': 7}, 'host/hle_ssl_apple.m': {'uint64_t': 36, 'size_t': 19, 'uintptr_t': 2, 'uint32_t': 58, 'ssize_t': 1, 'uint8_t': 4}, 'host/input_map.h': {'size_t': 23, 'int8_t': 6, 'uint8_t': 3, 'uint32_t': 5, 'uint64_t': 8, 'int32_t': 5}, 'host/lan_discovery.m': {'uint32_t': 35, 'uint16_t': 4, 'int64_t': 14, 'uint64_t': 8, 'size_t': 22, 'uint8_t': 5}, 'host/memstat.m': {'uint8_t': 3, 'size_t': 21, 'uint64_t': 53, 'uint32_t': 19, 'int64_t': 2}, 'host/pad_apple.h': {'uint64_t': 1}, 'host/pad_slots.h': {'size_t': 4}, 'host/pad_switch2_apple.m': {'int8_t': 2, 'uint8_t': 39, 'size_t': 14, 'uint64_t': 10, 'int64_t': 1, 'uint16_t': 7, 'uint32_t': 8, 'int16_t': 1, 'int32_t': 2}, 'host/profile_programs.h': {'uint8_t': 13, 'uint32_t': 6, 'uint64_t': 4, 'size_t': 14}, 'host/programs_tsv.h': {'size_t': 16}, 'host/save_sync_apple.m': {'size_t': 13, 'ssize_t': 4}, 'host/stick_deadzone.h': {'size_t': 3, 'int32_t': 4}, 'host/switch2_proto.h': {'uint16_t': 31, 'uint8_t': 53, 'uint32_t': 48, 'int16_t': 14, 'size_t': 26, 'int32_t': 8, 'uint64_t': 38, 'int8_t': 9, 'int64_t': 12}, 'host/web_apple.m': {'uint64_t': 3, 'int32_t': 3, 'uint32_t': 2, 'size_t': 7}, 'plat/plat_apple.c': {'uint8_t': 5, 'uint64_t': 26, 'int64_t': 18, 'size_t': 51, 'uintptr_t': 4, 'ssize_t': 1}})  # r148 reconciliado: DmGamepad.m int64_t 25->26 (01-4/01-5/01-8); front_ios.m uint64_t 22->28 (01-1/01-2); r149 reconciliado: DmGamepad.m uint64_t 37->39 (01-4); front_adaptador.m uint32_t 19->20 (01-7); r151 reconciliado: front_ios.m uint64_t 28->33, uint32_t 2->6; r152 reconciliado: front_ios.m size_t 19->22 (01-2, cache de titulo); r153 reconciliado: DmGamepad.m int32_t 25->31, uint64_t 39->42 (01-02); r154 reconciliado: DmGamepad.m uint64_t 42->43, front_adaptador.m size_t 19->20, front_ios.m size_t 22->24 (front 01-02); r163 reconciliado: front_adaptador.m size_t 22->24 (01-6 last_en, 01-7 ci DM_CTL); r164 reconciliado: front_ios.m size_t 24->28 (01-7/01-8 longitudes guardadas total/vlen/etotal/el), save_sync_apple.m size_t 4->6 (06-10, path_len y cast del prefijo en fsync_parent); r165 reconciliado: DmGamepad.m size_t 20->22, front_adaptador.m size_t 24->25 (01-02)  # r167 reconciliado (frentes 01-02); r174 reconciliado: DmGamepad.m uint64_t 45->47 (01-4 all, 01-5 idx); r176 reconciliado: DmGamepad.m uint64_t 48->49 (01-6, idx local); r178 reconciliado: front_adaptador.m size_t 27->28 (01-5/01-8/01-10 locales); r181 reconciliado: DmGamepad.m uint32_t 3->4 (01-1 clearGame), uint64_t 49->52 (01-9 _faceCacheVal/fv/cur), front_ios.m size_t 30->29 (01-6 w/h solo en logs); r182 reconciliado: front_ios.m size_t 29->35 (01-8 campo largo de dm_live_keys; 01-9 copied/len y casts a size_t de out_cap en front_text_input); r188 reconciliado: DmGamepad.m uint64_t 52->55 (01-2 btn, 01-7 old_*); r189 reconciliado: front_adaptador.m size_t 28->29 (frente front_adaptador)  # r190 reconciliado: DmGamepad.m uint64_t 55->67 (01); r192 reconciliado (01/04); r194 reconciliado: front/CloudSaves.m size_t 4->6 (01-7, j/want UTF-8), host/stick_deadzone.h size_t 1->3 (04-5, declaracion strnlen)  # r195 reconciliado (coordinador, correcciones r195)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m uint64_t 67->71 (01-1/01-2 generaciones sensores/custom); r252 reconciliado: DmGamepad.m uint64_t 74->76 (01-1 g_joy_gen + joy_gen local)  # r255 reconciliado: DmGamepad.m uint64_t 76->78 (01-1, g_parada_gen/g_reset_para_gen); front_adaptador.m size_t 29->30 (01-4, declaracion pn_ctl_env_get); r256 reconciliado: front_ios.m uint64_t 35->37 (02-3, fragmento unico static _Atomic uint64_t g_thermal_since_ns), hle_movie.c uint8_t 61->63 (04-3, fragmento unico uint8_t *in = d->in[i])  # r257 reconciliado: pad_switch2_apple.m uint8_t 35->39 (04-1, fragmento unico b[15] == (uint8_t)(addr >> 24))  # r259 reconciliado: front_ios.m uint64_t 37->42, uint32_t 6->8 (01-1/01-2, fragmento unico uint64_t px = ((uint64_t)(uint32_t)nbW << 32) | (uint32_t)nbH; static _Atomic uint64_t g_disp_px; uint64_t since = atomic_load(&g_thermal_since_ns)); r262 reconciliado: hle_movie_vt.h size_t 6->7 (04-3, fragmento unico verificado size_t sample_bytes = CMSampleBufferGetTotalSampleSize(sample);); r266 reconciliado: host/hle_ssl_apple.m uint64_t 32->36 (04-3, fragmento unico verificado static _Atomic uint64_t g_anchor_bytes); r268 reconciliado: DmGamepad.m uint64_t 78->79 (01-1 orden de secuencia real, fragmento unico verificado static int g_custom_pending;)
+        # r136-16: if/else/for/while por ruta (5315 en
+        # r292 reconciliado: hle_movie if 379->380 (04-1);
+        # r301 reconciliado: front_ios if/for +1 (01-2), haptics if +2/while +3 (10-1), pad_switch2 if/while +3/else +2 (10-2), audio_input if +3/for/while/else +1 (04-1);
+        # r302 reconciliado: DmGamepad if 635->636 (01-1 relectura al conectar teclado);
         # 32; r238 reconciliado: 5315->5316, front_ios.m if +1 (02-6); r191 reconciliado Cloud/DmGamepad/DmLayout/front_ios if/else, 01;
         # goto/switch/do en r135-14): un bucle nuevo
         # en el hilo de controles congela el poll.
@@ -7730,9 +7759,10 @@ class PruebasIOS(unittest.TestCase):
                 '\\b(if|else|for|while)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(if|else|for|while)\\b', _t)},
-            {'front/CloudSaves.m': {'if': 62, 'for': 6, 'while': 5, 'else': 7}, 'front/DmGamepad.m': {'while': 25, 'for': 94, 'if': 630, 'else': 54}, 'front/DmLayout.h': {'for': 3, 'if': 31, 'while': 3, 'else': 3}, 'front/front.h': {'if': 11, 'while': 5, 'else': 3, 'for': 10}, 'front/front_adaptador.m': {'if': 86, 'else': 12, 'while': 10, 'for': 11}, 'front/front_ios.m': {'if': 425, 'for': 65, 'while': 41, 'else': 33}, 'front/front_peanuts.m': {'if': 2}, 'host/audio_input.c': {'if': 83, 'for': 11, 'while': 11, 'else': 1}, 'host/ctrl_prompt.h': {'for': 6, 'if': 37, 'else': 3, 'while': 2}, 'host/dm_input.h': {'for': 6, 'while': 2}, 'host/front_hdr_apple.h': {'if': 7, 'else': 1}, 'host/front_mac_present.h': {'while': 5, 'for': 7, 'if': 43, 'else': 1}, 'host/haptics_apple.m': {'if': 175, 'else': 20, 'for': 47, 'while': 12}, 'host/hle.h': {'if': 2}, 'host/hle_audio.c': {'for': 79, 'if': 410, 'while': 32, 'else': 29}, 'host/hle_movie.c': {'if': 375, 'else': 41, 'for': 110, 'while': 23}, 'host/hle_movie_av1.c': {'for': 25, 'if': 136, 'while': 8, 'else': 10}, 'host/hle_movie_vt.h': {'if': 18, 'for': 3}, 'host/hle_ssl_apple.m': {'if': 245, 'while': 4, 'for': 17, 'else': 17}, 'host/input_map.h': {'for': 16, 'while': 8, 'if': 56, 'else': 2}, 'host/lan_discovery.m': {'for': 58, 'if': 248, 'while': 11, 'else': 22}, 'host/memstat.m': {'while': 10, 'for': 35, 'if': 123, 'else': 15}, 'host/pad_apple.h': {'for': 3, 'if': 5, 'else': 1}, 'host/pad_slots.h': {'if': 6, 'for': 2, 'while': 1}, 'host/pad_switch2_apple.m': {'for': 31, 'if': 197, 'while': 8, 'else': 34}, 'host/profile_programs.h': {'for': 8, 'if': 26, 'else': 1}, 'host/programs_tsv.h': {'for': 6, 'if': 48, 'while': 9, 'else': 2}, 'host/save_sync_apple.m': {'for': 10, 'if': 82, 'while': 5, 'else': 8}, 'host/stick_deadzone.h': {'for': 5, 'if': 14, 'while': 3}, 'host/switch2_proto.h': {'while': 6, 'if': 178, 'for': 50, 'else': 10}, 'host/web_apple.m': {'else': 39, 'while': 14, 'if': 199, 'for': 33}, 'plat/plat_apple.c': {'if': 114, 'else': 6, 'while': 7, 'for': 8}})  # r147 reconciliado: DmGamepad if 465->467 (01-1/01-2/01-4), front_ios if 311->310 (01-3/01-5); r148 reconciliado: DmGamepad.m for 81->82, if 467->476 (01-4/01-5/01-8); front_ios.m for 53->55, if 310->315, while 37->40 (01-1/01-2); r149 reconciliado: DmGamepad.m if 476->484 (01-4/01-6); front_adaptador.m if 68->69 (01-7); front_ios.m if 315->321, while 40->41 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m for 82->83, if 484->486 (01-1/01-2); front_adaptador.m if 69->70 (01-7); front_ios.m if 321->337 (01-3/01-4/01-5/01-6/01-8); r151 reconciliado: DmGamepad.m if 486->488; front_adaptador.m if 70->74; front_ios.m else 25->27, for 55->56, if 337->347; r152 reconciliado: DmGamepad.m for 83->84, if 488->496; front_ios.m else 27->29, for 56->57, if 347->356 (01-1 a 01-9); r153 reconciliado: DmGamepad for 84->86/if 496->508, front_ios if 356->363 (01-02); r154 reconciliado: DmGamepad.m for 86->89/if 508->518, front_adaptador.m if 74->77 (front 01-02); r163 reconciliado: DmGamepad.m for 90->91/if 563->573 (01-3/01-4/01-5 coalescencia, 01-10 cache corto); r164 reconciliado: DmGamepad.m if 573->577/else 52->53 (01-2/01-3 if de parametro de salida, 01-4 u/portraitControls), front_adaptador.m while 9->10 (01-10, do-while de PAD_LOG), front_ios.m for 59->60/else 30->31 (01-8, pasada punto/coma)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m if 394->395 (01-02); r173 reconciliado: DmGamepad.m if 578->580 (01-3/01-10); r176 reconciliado: DmGamepad.m else 53->54 (01-7, rama arrastrando); r178 reconciliado: DmGamepad.m if 591->592, DmLayout.h if 22->23, front_adaptador.m if 78->81/else 9->11 (01); r178 reconciliado: DmGamepad.m if 591->592, DmLayout.h if 22->23, front_adaptador.m if 78->81/else 9->11 (01); r178 reconciliado: DmGamepad.m if 591->592, DmLayout.h if 22->23, front_adaptador.m if 78->81/else 9->11 (01); r181 reconciliado: DmGamepad.m if 593->595 (01-1 endTouches una pasada), front_ios.m if 395->396 (01-3 simbolo toast solo si hay imagen); r182 reconciliado: DmGamepad.m for 93->94/if 595->597 (01-6, bucle huecoLibre e if (huecoLibre) en endTouches); r183 reconciliado: front_ios.m if 396->399/for 62->63/else 31->30 (01-02); r188 reconciliado: DmGamepad.m if 596->595/else 54->52 (01, locales/ternarios r188); r189 reconciliado: DmGamepad.m if 595->600 (frente DmGamepad atomic/mutex/isfinite), front_adaptador.m if 82->83/else 11->12 (frente front_adaptador)  # r190 reconciliado: DmGamepad.m if 600->608/else 52->53, front_adaptador.m if 83->84, front_ios.m if 399->400 (01); r192 reconciliado (01/04); r193 reconciliado: front_adaptador.m if 84->85 (01-3), front_ios.m if 404->407 (01-1/01-2), ctrl_prompt.h if 30->31 (04-9), hle_movie_vt.h if 16->17 (04-5), profile_programs.h if 19->20 (04-3); r194 reconciliado: front/CloudSaves.m if 57->60/while 4->5/else 5->6 (01-7), front/front_ios.m else 30->31 (01-6), host/programs_tsv.h if 46->48 (04-2), host/stick_deadzone.h if 11->13 (04-5, #if e if de cota)  # r195 reconciliado (coordinador, correcciones r195)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m if 620->627, front_ios.m if 413->414/while 40->41 (01-1/01-2/01-3)
+            {'front/CloudSaves.m': {'if': 62, 'for': 6, 'while': 5, 'else': 7}, 'front/DmGamepad.m': {'while': 25, 'for': 94, 'if': 636, 'else': 53}, 'front/DmLayout.h': {'for': 3, 'if': 31, 'while': 3, 'else': 3}, 'front/front.h': {'if': 11, 'while': 5, 'else': 3, 'for': 10}, 'front/front_adaptador.m': {'if': 86, 'else': 12, 'while': 10, 'for': 11}, 'front/front_ios.m': {'if': 438, 'for': 66, 'while': 42, 'else': 36}, 'front/front_peanuts.m': {'if': 2}, 'host/audio_input.c': {'if': 88, 'for': 12, 'while': 12, 'else': 2}, 'host/ctrl_prompt.h': {'for': 6, 'if': 37, 'else': 3, 'while': 2}, 'host/dm_input.h': {'for': 6, 'while': 2}, 'host/front_hdr_apple.h': {'if': 7, 'else': 1}, 'host/front_mac_present.h': {'while': 5, 'for': 7, 'if': 43, 'else': 1}, 'host/haptics_apple.m': {'if': 179, 'else': 20, 'for': 47, 'while': 15}, 'host/hle.h': {'if': 2}, 'host/hle_audio.c': {'for': 79, 'if': 418, 'while': 32, 'else': 31}, 'host/hle_movie.c': {'if': 380, 'else': 41, 'for': 110, 'while': 23}, 'host/hle_movie_av1.c': {'for': 25, 'if': 136, 'while': 8, 'else': 10}, 'host/hle_movie_vt.h': {'if': 19, 'for': 3}, 'host/hle_ssl_apple.m': {'if': 255, 'while': 4, 'for': 22, 'else': 20}, 'host/input_map.h': {'for': 16, 'while': 8, 'if': 56, 'else': 2}, 'host/lan_discovery.m': {'for': 59, 'if': 250, 'while': 11, 'else': 22}, 'host/memstat.m': {'while': 10, 'for': 35, 'if': 123, 'else': 15}, 'host/pad_apple.h': {'for': 3, 'if': 5, 'else': 1}, 'host/pad_slots.h': {'if': 6, 'for': 2, 'while': 1}, 'host/pad_switch2_apple.m': {'for': 33, 'if': 207, 'while': 11, 'else': 37}, 'host/profile_programs.h': {'for': 8, 'if': 26, 'else': 1}, 'host/programs_tsv.h': {'for': 6, 'if': 48, 'while': 9, 'else': 2}, 'host/save_sync_apple.m': {'for': 10, 'if': 82, 'while': 5, 'else': 8}, 'host/stick_deadzone.h': {'for': 5, 'if': 14, 'while': 3}, 'host/switch2_proto.h': {'while': 6, 'if': 178, 'for': 50, 'else': 10}, 'host/web_apple.m': {'else': 39, 'while': 14, 'if': 214, 'for': 33}, 'plat/plat_apple.c': {'if': 114, 'else': 6, 'while': 7, 'for': 8}})  # r147 reconciliado: DmGamepad if 465->467 (01-1/01-2/01-4), front_ios if 311->310 (01-3/01-5); r148 reconciliado: DmGamepad.m for 81->82, if 467->476 (01-4/01-5/01-8); front_ios.m for 53->55, if 310->315, while 37->40 (01-1/01-2); r149 reconciliado: DmGamepad.m if 476->484 (01-4/01-6); front_adaptador.m if 68->69 (01-7); front_ios.m if 315->321, while 40->41 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m for 82->83, if 484->486 (01-1/01-2); front_adaptador.m if 69->70 (01-7); front_ios.m if 321->337 (01-3/01-4/01-5/01-6/01-8); r151 reconciliado: DmGamepad.m if 486->488; front_adaptador.m if 70->74; front_ios.m else 25->27, for 55->56, if 337->347; r152 reconciliado: DmGamepad.m for 83->84, if 488->496; front_ios.m else 27->29, for 56->57, if 347->356 (01-1 a 01-9); r153 reconciliado: DmGamepad for 84->86/if 496->508, front_ios if 356->363 (01-02); r154 reconciliado: DmGamepad.m for 86->89/if 508->518, front_adaptador.m if 74->77 (front 01-02); r163 reconciliado: DmGamepad.m for 90->91/if 563->573 (01-3/01-4/01-5 coalescencia, 01-10 cache corto); r164 reconciliado: DmGamepad.m if 573->577/else 52->53 (01-2/01-3 if de parametro de salida, 01-4 u/portraitControls), front_adaptador.m while 9->10 (01-10, do-while de PAD_LOG), front_ios.m for 59->60/else 30->31 (01-8, pasada punto/coma)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m if 394->395 (01-02); r173 reconciliado: DmGamepad.m if 578->580 (01-3/01-10); r176 reconciliado: DmGamepad.m else 53->54 (01-7, rama arrastrando); r178 reconciliado: DmGamepad.m if 591->592, DmLayout.h if 22->23, front_adaptador.m if 78->81/else 9->11 (01); r178 reconciliado: DmGamepad.m if 591->592, DmLayout.h if 22->23, front_adaptador.m if 78->81/else 9->11 (01); r178 reconciliado: DmGamepad.m if 591->592, DmLayout.h if 22->23, front_adaptador.m if 78->81/else 9->11 (01); r181 reconciliado: DmGamepad.m if 593->595 (01-1 endTouches una pasada), front_ios.m if 395->396 (01-3 simbolo toast solo si hay imagen); r182 reconciliado: DmGamepad.m for 93->94/if 595->597 (01-6, bucle huecoLibre e if (huecoLibre) en endTouches); r183 reconciliado: front_ios.m if 396->399/for 62->63/else 31->30 (01-02); r188 reconciliado: DmGamepad.m if 596->595/else 54->52 (01, locales/ternarios r188); r189 reconciliado: DmGamepad.m if 595->600 (frente DmGamepad atomic/mutex/isfinite), front_adaptador.m if 82->83/else 11->12 (frente front_adaptador)  # r190 reconciliado: DmGamepad.m if 600->608/else 52->53, front_adaptador.m if 83->84, front_ios.m if 399->400 (01); r192 reconciliado (01/04); r193 reconciliado: front_adaptador.m if 84->85 (01-3), front_ios.m if 404->407 (01-1/01-2), ctrl_prompt.h if 30->31 (04-9), hle_movie_vt.h if 16->17 (04-5), profile_programs.h if 19->20 (04-3); r194 reconciliado: front/CloudSaves.m if 57->60/while 4->5/else 5->6 (01-7), front/front_ios.m else 30->31 (01-6), host/programs_tsv.h if 46->48 (04-2), host/stick_deadzone.h if 11->13 (04-5, #if e if de cota)  # r195 reconciliado (coordinador, correcciones r195)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m if 620->627, front_ios.m if 413->414/while 40->41 (01-1/01-2/01-3); r252 reconciliado: DmGamepad.m if 632->633 (01-1 guarda joy_gen), front_ios.m if 425->431 (01-2 secuencias foco +5, 01-3 alerta sin presentador +1)  # r255 reconciliado: DmGamepad.m if 633->634 (01-1, guarda g_reset_para_gen); r256 reconciliado: front_ios.m if 431->432 (02-3 thermal_store, fragmento unico if (atomic_load(&g_thermal_cache) != th), hle_movie.c if 375->378 (04-3, fragmento unico if (!d->in[i]) d->in[i] = md_alloc_in())  # r257 reconciliado: lan_discovery.m for 58->59, if 248->250 (04-2, fragmento unico if (caps_ok) for (id c in caps)) ; r258 reconciliado: front_ios.m if 432->433, else 33->35, while 41->42 (01-3, fragmento unico else if (atomic_load(&g_save_alert_gen) == gen) y LOG 1 more save failure while)  # r259 reconciliado: front_ios.m if 433->435, else 35->36 (01-1/01-2/01-4, fragmento unico else if (atomic_load(&g_gpu_lost_alert_state) == 0; if (!atomic_load(&g_power_watch_on)) return 0; pthread_mutex_lock(&g_thermal_mu)); r260 reconciliado: front/DmGamepad.m if 634->635 (01-3, fragmento unico if (joy_pending[key].unsignedLongLongValue == joy_gen) [joy_pending removeObjectForKey:key];); r261 reconciliado: DmGamepad.m if 635->634, else 54->53 (01-1, fragmento unico verificado); r261 reconciliado: haptics_apple.m if 175->177 (04-1, fragmentos unicos if (!silenced) report y send parameters (previous)); r261 reconciliado: hle_audio.c if 410->413, else 29->30 (04-2/04-3, if (stop_st) x2 y watchdog, fragmentos unicos verificados); r262 reconciliado: hle_movie_vt.h if 18->19 (04-3, fragmento unico verificado size_t sample_bytes = CMSampleBufferGetTotalSampleSize(sample);); r262 reconciliado: hle_ssl_apple.m if 249->251, for 18->21 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;)  # r263 reconciliado: DmGamepad.m if 634->635 (01-2, fragmento unico if (!atomic_load(&g_pad_inactivo))), front_ios.m if 435->436 (01-3, fragmento unico if (first_bg) save_sync_background();), pad_switch2_apple.m if 197->198 (10-1, fragmento unico if (!p) { static int said; if (!said++)); r264 reconciliado: host/hle_movie.c if 378->379 (04-2, fragmento unico verificado if (nvn_host_write_texture(tex, src, w, h)  # r265 reconciliado: front/DmGamepad.m if 635->636 (01-5 guarda g_motion del gyro, fragmento unico verificado); host/hle_ssl_apple.m else 18->20 (04, fragmento unico verificado); r266 reconciliado: DmGamepad.m if 636->637 (01-3), hle_ssl_apple.m if 251->255 y for 21->22 (04-3), pad_switch2_apple.m if 198->202 y for 31->32 (02-2), fragmentos unicos verificados if (atomic_load(&g_pad_inactivo) / agregado / pendiente = YES; r268 reconciliado: DmGamepad.m if 637->635 (01-1 retirada la marca global aplicada, fragmento unico verificado static int g_custom_pending;); r270 reconciliado: host/audio_input.c if 83->85 (frente 03-04, conteo verificado); r270 reconciliado: host/lan_discovery.m for 59->58, if 250->248 (frente 03-04, conteo verificado); r270 reconciliado: host/web_apple.m if 204->213 (02-1 poll)  # r271 reconciliado: host/lan_discovery.m for=59, if=250; r275 reconciliado: front_ios.m if 436->437 (01-3 foco progreso), web_apple.m if 213->214 (04-1 foco web)
         # r136-17: break/continue/case/default por ruta
-        # (385 en 26; r182 reconciliado: 384->385, 01-6):
+        # (386 en 26; r182 reconciliado: 384->385, 01-6;
+        # r301 reconciliado: 385->386, front_ios break +1 del minimo 01-2):
         # un break nuevo sale del switch
         # de botones sin soltar el estado.
         self.assertEqual({
@@ -7740,7 +7770,7 @@ class PruebasIOS(unittest.TestCase):
                 '\\b(break|continue|case|default)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(break|continue|case|default)\\b', _t)},
-            {'front/CloudSaves.m': {'break': 1, 'case': 3}, 'front/DmGamepad.m': {'default': 14, 'continue': 20, 'break': 17, 'case': 3}, 'front/DmLayout.h': {'default': 1}, 'front/front.h': {'default': 7}, 'front/front_adaptador.m': {'break': 8, 'continue': 2, 'default': 4, 'case': 4}, 'front/front_ios.m': {'continue': 7, 'break': 14, 'default': 6, 'case': 4}, 'host/audio_input.c': {'break': 3, 'continue': 4}, 'host/ctrl_prompt.h': {'default': 1, 'break': 6, 'case': 3, 'continue': 1}, 'host/dm_input.h': {'default': 1}, 'host/front_hdr_apple.h': {'default': 1}, 'host/front_mac_present.h': {'default': 2, 'case': 1, 'break': 1}, 'host/haptics_apple.m': {'continue': 4, 'break': 3, 'default': 6, 'case': 1}, 'host/hle_audio.c': {'break': 13, 'default': 27, 'continue': 8, 'case': 9}, 'host/hle_movie.c': {'default': 3, 'continue': 4, 'break': 16, 'case': 6}, 'host/hle_movie_av1.c': {'break': 4, 'continue': 1, 'default': 1, 'case': 5}, 'host/hle_ssl_apple.m': {'continue': 5, 'break': 22, 'case': 8, 'default': 2}, 'host/input_map.h': {'default': 6, 'case': 6, 'continue': 1}, 'host/lan_discovery.m': {'continue': 10, 'break': 2}, 'host/memstat.m': {'default': 3, 'continue': 5, 'break': 11, 'case': 13}, 'host/pad_switch2_apple.m': {'continue': 3, 'break': 2, 'default': 3}, 'host/programs_tsv.h': {'break': 3, 'continue': 4}, 'host/save_sync_apple.m': {'default': 5, 'continue': 4, 'break': 3}, 'host/stick_deadzone.h': {'default': 6}, 'host/switch2_proto.h': {'break': 2, 'continue': 2, 'default': 1}, 'host/web_apple.m': {'default': 5, 'continue': 5, 'break': 2}, 'plat/plat_apple.c': {'continue': 1, 'break': 2}})  # r148 reconciliado: DmGamepad.m break 10->11 (01-4/01-5/01-8); r153 reconciliado: break 11->13, continue 18->19 (01-02); r154 reconciliado: DmGamepad.m break 13->14 (front 01-02); r164 reconciliado: DmGamepad.m break 14->15 (01-2, btnAt:distance: unifica la salida del primer hit no separado en break para devolver la distancia)  # r168 reconciliado (frentes 01-02)  # r181 reconciliado: DmGamepad.m break 16->15 (01-1 endTouches una pasada, sin break del pre-barrido); r182 reconciliado: DmGamepad.m break 15->16 (01-6, break del bucle huecoLibre en endTouches); r183 reconciliado: front_ios.m continue 6->7/break 11->12 (01-02)
+            {'front/CloudSaves.m': {'break': 1, 'case': 3}, 'front/DmGamepad.m': {'default': 14, 'continue': 20, 'break': 17, 'case': 3}, 'front/DmLayout.h': {'default': 1}, 'front/front.h': {'default': 7}, 'front/front_adaptador.m': {'break': 8, 'continue': 2, 'default': 4, 'case': 4}, 'front/front_ios.m': {'continue': 7, 'break': 17, 'default': 6, 'case': 4}, 'host/audio_input.c': {'break': 3, 'continue': 4}, 'host/ctrl_prompt.h': {'default': 1, 'break': 6, 'case': 3, 'continue': 1}, 'host/dm_input.h': {'default': 1}, 'host/front_hdr_apple.h': {'default': 1}, 'host/front_mac_present.h': {'default': 2, 'case': 1, 'break': 1}, 'host/haptics_apple.m': {'continue': 4, 'break': 3, 'default': 6, 'case': 1}, 'host/hle_audio.c': {'break': 13, 'default': 27, 'continue': 9, 'case': 9}, 'host/hle_movie.c': {'default': 3, 'continue': 4, 'break': 16, 'case': 7}, 'host/hle_movie_av1.c': {'break': 4, 'continue': 1, 'default': 1, 'case': 5}, 'host/hle_ssl_apple.m': {'continue': 5, 'break': 23, 'case': 8, 'default': 2}, 'host/input_map.h': {'default': 6, 'case': 6, 'continue': 1}, 'host/lan_discovery.m': {'continue': 10, 'break': 3}, 'host/memstat.m': {'default': 3, 'continue': 5, 'break': 11, 'case': 13}, 'host/pad_switch2_apple.m': {'continue': 3, 'break': 3, 'default': 3}, 'host/programs_tsv.h': {'break': 3, 'continue': 4}, 'host/save_sync_apple.m': {'default': 5, 'continue': 4, 'break': 3}, 'host/stick_deadzone.h': {'default': 6}, 'host/switch2_proto.h': {'break': 2, 'continue': 2, 'default': 1}, 'host/web_apple.m': {'default': 5, 'continue': 5, 'break': 2}, 'plat/plat_apple.c': {'continue': 1, 'break': 2}})  # r148 reconciliado: DmGamepad.m break 10->11 (01-4/01-5/01-8); r153 reconciliado: break 11->13, continue 18->19 (01-02); r154 reconciliado: DmGamepad.m break 13->14 (front 01-02); r164 reconciliado: DmGamepad.m break 14->15 (01-2, btnAt:distance: unifica la salida del primer hit no separado en break para devolver la distancia)  # r168 reconciliado (frentes 01-02)  # r181 reconciliado: DmGamepad.m break 16->15 (01-1 endTouches una pasada, sin break del pre-barrido); r182 reconciliado: DmGamepad.m break 15->16 (01-6, break del bucle huecoLibre en endTouches); r183 reconciliado: front_ios.m continue 6->7/break 11->12 (01-02); r252 reconciliado: front_ios.m break 14->16 (01-2 caso 0 con fondo y caso 2 sin fondo); r256 reconciliado: hle_movie.c case 6->7 (04-3, first case en LOG, fragmento unico packet sent on an input buffer never handed out)  # r257 reconciliado: lan_discovery.m break 2->3 (04-2, fragmento unico caps_ok = 0; break); r266 reconciliado: hle_ssl_apple.m break 22->23 (04-3 CAS agregado), pad_switch2_apple.m break 2->3 (02-2 pendiente), fragmentos unicos verificados; r270 reconciliado: lan_discovery.m break 3->2 (frente 03-04, conteo verificado)  # r271 reconciliado: host/lan_discovery.m break=3
         # r136-18: typedef/struct/union/enum por ruta
         # (244 en 28, sin union; r182 reconciliado:
         # 241->244, 01-8): un struct nuevo puede
@@ -7750,7 +7780,7 @@ class PruebasIOS(unittest.TestCase):
                 '\\b(typedef|struct|union|enum)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(typedef|struct|union|enum)\\b', _t)},
-            {'front/DmGamepad.m': {'enum': 3, 'typedef': 3, 'struct': 4, 'union': 1}, 'front/DmLayout.h': {'typedef': 1, 'struct': 1}, 'front/front.h': {'typedef': 3, 'struct': 3, 'enum': 1}, 'front/front_adaptador.m': {'struct': 5, 'typedef': 4, 'enum': 1}, 'front/front_ios.m': {'enum': 2, 'struct': 4}, 'host/audio_input.c': {'enum': 1, 'struct': 3, 'typedef': 1}, 'host/ctrl_prompt.h': {'typedef': 2, 'enum': 2, 'struct': 1}, 'host/dm.h': {'typedef': 1, 'struct': 1}, 'host/dm_input.h': {'enum': 2}, 'host/front.h': {'struct': 2, 'typedef': 1}, 'host/front_mac_present.h': {'enum': 4, 'typedef': 1, 'struct': 1}, 'host/haptics_apple.m': {'struct': 6, 'typedef': 5, 'enum': 1}, 'host/hle.h': {'struct': 3, 'enum': 2, 'typedef': 2}, 'host/hle_audio.c': {'struct': 14, 'enum': 13, 'typedef': 10}, 'host/hle_movie.c': {'typedef': 2, 'struct': 10, 'enum': 1}, 'host/hle_movie_av1.c': {'struct': 2, 'typedef': 1}, 'host/hle_movie_vt.h': {'typedef': 2, 'struct': 2, 'enum': 1}, 'host/hle_ssl_apple.m': {'struct': 9}, 'host/input_map.h': {'enum': 2, 'typedef': 3, 'struct': 4}, 'host/lan_discovery.m': {'enum': 1, 'typedef': 3, 'struct': 21}, 'host/memstat.m': {'struct': 8, 'enum': 2, 'typedef': 3}, 'host/pad_slots.h': {'struct': 1}, 'host/pad_switch2_apple.m': {'struct': 1}, 'host/profile_programs.h': {'typedef': 1, 'struct': 1}, 'host/programs_tsv.h': {'struct': 1}, 'host/save_sync_apple.m': {'struct': 7}, 'host/switch2_proto.h': {'enum': 9, 'typedef': 12, 'struct': 12}, 'host/web_apple.m': {'typedef': 2}, 'plat/plat_apple.c': {'struct': 10}})  # r192 reconciliado (01/04)
+            {'front/DmGamepad.m': {'enum': 3, 'typedef': 3, 'struct': 4, 'union': 1}, 'front/DmLayout.h': {'typedef': 1, 'struct': 1}, 'front/front.h': {'typedef': 3, 'struct': 3, 'enum': 1}, 'front/front_adaptador.m': {'struct': 5, 'typedef': 4, 'enum': 1}, 'front/front_ios.m': {'enum': 2, 'struct': 4}, 'host/audio_input.c': {'enum': 1, 'struct': 3, 'typedef': 1}, 'host/ctrl_prompt.h': {'typedef': 2, 'enum': 2, 'struct': 1}, 'host/dm.h': {'typedef': 1, 'struct': 1}, 'host/dm_input.h': {'enum': 2}, 'host/front.h': {'struct': 2, 'typedef': 1}, 'host/front_mac_present.h': {'enum': 4, 'typedef': 1, 'struct': 1}, 'host/haptics_apple.m': {'struct': 6, 'typedef': 5, 'enum': 1}, 'host/hle.h': {'struct': 3, 'enum': 2, 'typedef': 2}, 'host/hle_audio.c': {'struct': 14, 'enum': 13, 'typedef': 10}, 'host/hle_movie.c': {'typedef': 2, 'struct': 10, 'enum': 1}, 'host/hle_movie_av1.c': {'struct': 2, 'typedef': 1}, 'host/hle_movie_vt.h': {'typedef': 2, 'struct': 2, 'enum': 1}, 'host/hle_ssl_apple.m': {'struct': 13}, 'host/input_map.h': {'enum': 2, 'typedef': 3, 'struct': 4}, 'host/lan_discovery.m': {'enum': 1, 'typedef': 3, 'struct': 21}, 'host/memstat.m': {'struct': 8, 'enum': 2, 'typedef': 3}, 'host/pad_slots.h': {'struct': 1}, 'host/pad_switch2_apple.m': {'struct': 2}, 'host/profile_programs.h': {'typedef': 1, 'struct': 1}, 'host/programs_tsv.h': {'struct': 1}, 'host/save_sync_apple.m': {'struct': 8}, 'host/switch2_proto.h': {'enum': 9, 'typedef': 12, 'struct': 12}, 'host/web_apple.m': {'typedef': 2}, 'plat/plat_apple.c': {'struct': 10}})  # r192 reconciliado (01/04)
         # r136-19: AVFoundation AV* por ruta (39 en 4;
         # sesion de audio r131-14): un AVAudioSession
         # nuevo puede robar la ruta de salida.
@@ -7800,7 +7830,7 @@ class PruebasIOS(unittest.TestCase):
         # 137; hex en r136-10): un numero nuevo cambia
         # un limite, timeout o tamano afirmado.
         self.assertEqual(_Counter127(_re.findall('\\b\\d+(?:\\.\\d+)?\\b', wf)),
-                         _Counter127({'8': 148, '365': 1, '19': 7, '26': 22, '26.0': 21, '15': 15, '16.4': 1, '4': 39, '460': 1, '275': 1, '180': 4, '60': 5, '30': 51, '150': 1, '2026': 2, '09': 3, '0.1': 8, '10': 33, '29': 40, '1': 692, '8589934592': 2, '0': 176, '2': 211, '9': 28, '14': 22, '100644': 2, '100755': 2, '32': 14, '127': 2, '39': 4, '5': 23, '11': 5, '100': 6, '50': 4, '3': 38, '2.3': 1, '66': 1, '262144': 60, '34': 1, '1000': 4, '1024': 5, '40': 8, '250': 2, '600': 2, '700': 1, '6': 25, '7': 17, '20': 26, '5.0': 2, '12': 12, '78': 6, '88': 2, '64': 10, '08': 2, '23': 8, '1.100': 7, '2024': 1, '1.85': 1, '3.0': 3, '0.22': 3, '2.0': 4, '1.8': 1, '0.10': 4, '1.0': 20, '0.9': 2, '0.2': 9, '17': 10, '1.5': 1, '4.1': 1, '0.7': 3, '2.2': 3, '0.14': 1, '0.17': 1, '0.4': 2, '2.15': 1, '191': 1, '2.8': 2, '0.8': 2, '107': 1, '47': 1, '0.6': 3, '28': 7, '228': 3, '157': 1, '2.6': 1, '119': 1, '27': 2, '1.20': 1, '0.11': 1, '1.9': 1, '55': 1, '59': 1, '256': 2, '500000': 3, '16': 39, '3.14': 2, '2000000': 1, '50000': 2, '13': 5, '1000000': 3, '100000000': 1, '37': 2, '38': 2, '81': 2, '500': 3, '314': 1, '170000000': 3, '18': 3, '21': 7, '400': 5, '86': 1, '24': 13, '72': 9, '16384': 3, '56': 2, '68': 4, '80': 11, '200': 7, '22': 3, '25': 2, '900': 1, '48': 2, '85': 1, '6.0': 3, '21000': 1, '123': 1, '120000000': 3, '1073741824': 4, '190': 1, '210': 1, '6442450944': 2, '1.2': 1, '10.0': 10, '405': 3, '104': 1, '106': 1, '108': 1}))
+                         _Counter127({'8': 148, '365': 1, '19': 7, '26': 22, '26.0': 21, '15': 15, '16.4': 1, '4': 39, '460': 1, '275': 1, '180': 4, '60': 5, '30': 51, '150': 1, '2026': 2, '09': 3, '0.1': 8, '10': 33, '29': 40, '1': 692, '8589934592': 2, '0': 176, '2': 211, '9': 24, '14': 26, '100644': 2, '100755': 2, '32': 14, '127': 2, '39': 4, '5': 23, '11': 5, '100': 6, '50': 4, '3': 38, '2.3': 1, '66': 1, '262144': 60, '34': 1, '1000': 4, '1024': 5, '40': 8, '250': 2, '600': 2, '700': 1, '6': 25, '7': 17, '20': 26, '5.0': 2, '12': 12, '78': 6, '88': 2, '64': 10, '08': 2, '23': 8, '1.100': 7, '2024': 1, '1.85': 1, '3.0': 3, '0.22': 3, '2.0': 4, '1.8': 1, '0.10': 4, '1.0': 20, '0.9': 2, '0.2': 9, '17': 10, '1.5': 1, '4.1': 1, '0.7': 3, '2.2': 3, '0.14': 1, '0.17': 1, '0.4': 2, '2.15': 1, '191': 1, '2.8': 2, '0.8': 2, '107': 1, '47': 1, '0.6': 3, '28': 7, '228': 3, '157': 1, '2.6': 1, '119': 1, '27': 2, '1.20': 1, '0.11': 1, '1.9': 1, '55': 1, '59': 1, '256': 2, '500000': 3, '16': 39, '3.14': 2, '2000000': 1, '50000': 2, '13': 5, '1000000': 3, '100000000': 1, '37': 2, '38': 2, '81': 2, '500': 3, '314': 1, '170000000': 3, '18': 3, '21': 7, '400': 5, '86': 1, '24': 13, '72': 9, '16384': 3, '56': 2, '68': 4, '80': 11, '200': 7, '22': 3, '25': 2, '900': 1, '48': 2, '85': 1, '6.0': 3, '21000': 1, '123': 1, '120000000': 3, '1073741824': 4, '190': 1, '210': 1, '6442450944': 2, '1.2': 1, '10.0': 10, '405': 3, '104': 1, '106': 1, '108': 1}))
         # r137-6: comodines exactos (** 330, * 456,
         # ? 164): un glob nuevo puede arrastrar al
         # artefacto archivos que nadie reviso.
@@ -7837,15 +7867,16 @@ class PruebasIOS(unittest.TestCase):
             for _n, _t in _fhp135.items()
             if _re.search('\\b((?:VT|CV)[A-Z]\\w*)\\b', _t)},
             {'host/hle_movie_av1.c': {'CVBufferCopyAttachment': 1, 'CVImageBufferRef': 1, 'CVPixelBufferGetBaseAddressOfPlane': 4, 'CVPixelBufferGetBytesPerRowOfPlane': 4, 'CVPixelBufferGetHeightOfPlane': 2, 'CVPixelBufferGetPlaneCount': 1, 'CVPixelBufferGetWidthOfPlane': 2, 'CVPixelBufferLockBaseAddress': 1, 'CVPixelBufferRef': 2, 'CVPixelBufferRelease': 5, 'CVPixelBufferRetain': 1, 'CVPixelBufferUnlockBaseAddress': 2, 'CVReturn': 1, 'VTDecodeInfoFlags': 1, 'VTDecompressionOutputCallbackRecord': 1, 'VTDecompressionSessionInvalidate': 1, 'VTDecompressionSessionRef': 1, 'VTDecompressionSessionWaitForAsynchronousFrames': 1, 'VTIsHardwareDecodeSupported': 1}, 'host/hle_movie_vt.h': {'VTDecompressionOutputCallbackRecord': 1, 'VTDecompressionSessionCreate': 1, 'VTDecompressionSessionDecodeFrame': 1, 'VTDecompressionSessionRef': 3}})
-        # r137-12: dispatch_* completo por ruta (337 en 8; r191 front_ios dispatch_time 9->10 comentario 01-8;
+        # r137-12: dispatch_* completo por ruta (338 en 8; r301 reconciliado: 337->338, front_ios semaphore_create +1 del minimo 01-2; r191 front_ios dispatch_time 9->10 comentario 01-8;
         # async/colas/semafaros r128 son subconjuntos):
         # un dispatch nuevo mueve trabajo de hilo.
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(dispatch_\\w+)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(dispatch_\\w+)\\b', _t)},
-            {'front/DmGamepad.m': {'dispatch_async': 18, 'dispatch_get_main_queue': 23, 'dispatch_after': 5, 'dispatch_once_t': 1, 'dispatch_once': 1, 'dispatch_time': 2, 'dispatch_sync': 3, 'dispatch_semaphore_t': 4, 'dispatch_semaphore_signal': 2, 'dispatch_semaphore_create': 1, 'dispatch_semaphore_wait': 1}, 'front/front_ios.m': {'dispatch_sync': 2, 'dispatch_get_main_queue': 26, 'dispatch_once_t': 2, 'dispatch_once': 6, 'dispatch_async': 23, 'dispatch_semaphore_t': 6, 'dispatch_semaphore_create': 5, 'dispatch_semaphore_signal': 12, 'dispatch_semaphore_wait': 3, 'dispatch_time': 10, 'dispatch_after': 6, 'dispatch_get_global_queue': 4}, 'host/haptics_apple.m': {'dispatch_queue_t': 2, 'dispatch_after': 9, 'dispatch_time': 6, 'dispatch_async': 6, 'dispatch_group_t': 4, 'dispatch_once_t': 2, 'dispatch_once': 2, 'dispatch_group_create': 1, 'dispatch_group_enter': 2, 'dispatch_group_leave': 2, 'dispatch_queue_create': 2, 'dispatch_sync': 5, 'dispatch_get_specific': 3, 'dispatch_group_wait': 1, 'dispatch_walltime': 1, 'dispatch_queue_set_specific': 1}, 'host/hle_audio.c': {'dispatch_semaphore_t': 4, 'dispatch_semaphore_signal': 11, 'dispatch_semaphore_wait': 4, 'dispatch_async_f': 4, 'dispatch_get_global_queue': 4, 'dispatch_release': 8, 'dispatch_semaphore_create': 4, 'dispatch_time': 1}, 'host/lan_discovery.m': {'dispatch_queue_t': 9, 'dispatch_source_t': 3, 'dispatch_get_specific': 1, 'dispatch_queue_create': 1, 'dispatch_queue_set_specific': 1, 'dispatch_sync': 1, 'dispatch_data_t': 7, 'dispatch_data_create': 3, 'dispatch_data_apply': 2, 'dispatch_source_cancel': 1, 'dispatch_source_create': 1, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_set_timer': 1, 'dispatch_time': 1}, 'host/pad_switch2_apple.m': {'dispatch_source_t': 4, 'dispatch_block_t': 1, 'dispatch_source_create': 1, 'dispatch_get_main_queue': 5, 'dispatch_release': 1, 'dispatch_source_set_timer': 1, 'dispatch_time': 4, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_cancel': 4, 'dispatch_after': 3, 'dispatch_async': 2, 'dispatch_get_global_queue': 1}, 'host/web_apple.m': {'dispatch_async': 7, 'dispatch_get_main_queue': 8, 'dispatch_after': 1, 'dispatch_time': 1}, 'plat/plat_apple.c': {'dispatch_semaphore': 1, 'dispatch_semaphore_t': 1, 'dispatch_semaphore_create': 2, 'dispatch_semaphore_signal': 1, 'dispatch_time': 4, 'dispatch_time_t': 1, 'dispatch_semaphore_wait': 1, 'dispatch_release': 2, 'dispatch_queue_t': 1, 'dispatch_queue_create': 1, 'dispatch_async_f': 1, 'dispatch_sync': 1, 'dispatch_get_current_queue': 2, 'dispatch_sync_f': 1, 'dispatch_function_t': 1, 'dispatch_after_f': 1, 'dispatch_get_global_queue': 2, 'dispatch_source_t': 1, 'dispatch_source_create': 1, 'dispatch_source_set_event_handler_f': 1, 'dispatch_set_context': 1, 'dispatch_resume': 1}})  # r147 reconciliado: front_ios dispatch_once 0->1 y dispatch_once_t 0->1 (01-5, cache plist_orientations); r148 reconciliado: DmGamepad.m dispatch_after 1->3 (01-4/01-5/01-8); r149 reconciliado: front_ios.m dispatch_async 20->21, dispatch_get_main_queue 23->24 (01-5); r163 reconciliado: DmGamepad.m dispatch_async 16->19/dispatch_get_main_queue 20->23 (01-3/01-4/01-5 coalescencia a main)  # r181 reconciliado: front_ios.m dispatch_once 4->6, dispatch_once_t 1->2 (01-6 png_once)  # r190 reconciliado: DmGamepad.m dispatch_async 19->18/dispatch_get_main_queue 23->22 (01)
-        # r137-13: palabras clave C por ruta (7967 en 35;
+            {'front/DmGamepad.m': {'dispatch_async': 17, 'dispatch_get_main_queue': 22, 'dispatch_after': 5, 'dispatch_once_t': 1, 'dispatch_once': 1, 'dispatch_time': 2, 'dispatch_sync': 3, 'dispatch_semaphore_t': 4, 'dispatch_semaphore_signal': 2, 'dispatch_semaphore_create': 1, 'dispatch_semaphore_wait': 1}, 'front/front_ios.m': {'dispatch_sync': 2, 'dispatch_get_main_queue': 27, 'dispatch_once_t': 2, 'dispatch_once': 6, 'dispatch_async': 23, 'dispatch_semaphore_t': 6, 'dispatch_semaphore_create': 6, 'dispatch_semaphore_signal': 12, 'dispatch_semaphore_wait': 3, 'dispatch_time': 11, 'dispatch_after': 7, 'dispatch_get_global_queue': 4}, 'host/haptics_apple.m': {'dispatch_queue_t': 2, 'dispatch_after': 9, 'dispatch_time': 7, 'dispatch_async': 6, 'dispatch_group_t': 4, 'dispatch_once_t': 2, 'dispatch_once': 2, 'dispatch_group_create': 1, 'dispatch_group_enter': 2, 'dispatch_group_leave': 2, 'dispatch_queue_create': 2, 'dispatch_sync': 5, 'dispatch_get_specific': 3, 'dispatch_group_wait': 1, 'dispatch_walltime': 1, 'dispatch_queue_set_specific': 1}, 'host/hle_audio.c': {'dispatch_semaphore_t': 4, 'dispatch_semaphore_signal': 11, 'dispatch_semaphore_wait': 4, 'dispatch_async_f': 4, 'dispatch_get_global_queue': 4, 'dispatch_release': 8, 'dispatch_semaphore_create': 4, 'dispatch_time': 1}, 'host/lan_discovery.m': {'dispatch_queue_t': 9, 'dispatch_source_t': 3, 'dispatch_get_specific': 1, 'dispatch_queue_create': 1, 'dispatch_queue_set_specific': 1, 'dispatch_sync': 1, 'dispatch_data_t': 7, 'dispatch_data_create': 3, 'dispatch_data_apply': 2, 'dispatch_source_cancel': 1, 'dispatch_source_create': 1, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_set_timer': 1, 'dispatch_time': 1}, 'host/pad_switch2_apple.m': {'dispatch_source_t': 4, 'dispatch_block_t': 1, 'dispatch_source_create': 1, 'dispatch_get_main_queue': 5, 'dispatch_release': 1, 'dispatch_source_set_timer': 1, 'dispatch_time': 4, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_cancel': 5, 'dispatch_after': 3, 'dispatch_async': 2, 'dispatch_get_global_queue': 1}, 'host/web_apple.m': {'dispatch_async': 7, 'dispatch_get_main_queue': 8, 'dispatch_after': 1, 'dispatch_time': 1}, 'plat/plat_apple.c': {'dispatch_semaphore': 1, 'dispatch_semaphore_t': 1, 'dispatch_semaphore_create': 2, 'dispatch_semaphore_signal': 1, 'dispatch_time': 4, 'dispatch_time_t': 1, 'dispatch_semaphore_wait': 1, 'dispatch_release': 2, 'dispatch_queue_t': 1, 'dispatch_queue_create': 1, 'dispatch_async_f': 1, 'dispatch_sync': 1, 'dispatch_get_current_queue': 2, 'dispatch_sync_f': 1, 'dispatch_function_t': 1, 'dispatch_after_f': 1, 'dispatch_get_global_queue': 2, 'dispatch_source_t': 1, 'dispatch_source_create': 1, 'dispatch_source_set_event_handler_f': 1, 'dispatch_set_context': 1, 'dispatch_resume': 1}})  # r147 reconciliado: front_ios dispatch_once 0->1 y dispatch_once_t 0->1 (01-5, cache plist_orientations); r148 reconciliado: DmGamepad.m dispatch_after 1->3 (01-4/01-5/01-8); r149 reconciliado: front_ios.m dispatch_async 20->21, dispatch_get_main_queue 23->24 (01-5); r163 reconciliado: DmGamepad.m dispatch_async 16->19/dispatch_get_main_queue 20->23 (01-3/01-4/01-5 coalescencia a main)  # r181 reconciliado: front_ios.m dispatch_once 4->6, dispatch_once_t 1->2 (01-6 png_once)  # r190 reconciliado: DmGamepad.m dispatch_async 19->18/dispatch_get_main_queue 23->22 (01); r252 reconciliado: front_ios.m dispatch_after 6->7/dispatch_time 10->11/dispatch_get_main_queue 26->27 (01-3 reintento alerta sin presentador); r261 reconciliado: DmGamepad.m dispatch_async 18->17, dispatch_get_main_queue 23->22 (01-1, fragmento unico verificado); r266 reconciliado: host/pad_switch2_apple.m dispatch_source_cancel 4->5 (02-2, fragmento unico verificado pendiente)
+        # r137-13: palabras clave C por ruta (7989 en 35; r301 reconciliado: front_ios extern 0->1/int +2 (01-2), haptics/pad int +2 (10-1/10-2), audio int +3/char +1 (04-1);
+        # r292 reconciliado: hle_movie static/void/unsigned +1/+1/+2 (04-1);
         # r191 reconciliado CloudSaves static 16->17, 01-3;
         # ancho fijo r136-15): quitar un const/static
         # expone o muta estado de controles.
@@ -7853,8 +7884,9 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(const|static|extern|inline|volatile|restrict|register|auto|signed|unsigned|long|short|char|int|float|double|void|bool)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(const|static|extern|inline|volatile|restrict|register|auto|signed|unsigned|long|short|char|int|float|double|void|bool)\\b', _t)},
-            {'front/CloudSaves.m': {'static': 17, 'const': 9, 'char': 25, 'unsigned': 5, 'void': 6, 'signed': 1, 'int': 1}, 'front/DmGamepad.m': {'const': 71, 'char': 70, 'static': 247, 'unsigned': 24, 'int': 263, 'auto': 11, 'void': 189, 'float': 28, 'double': 24, 'short': 4, 'bool': 19, 'long': 3}, 'front/DmLayout.h': {'auto': 4, 'static': 10, 'inline': 10, 'const': 2, 'char': 2, 'signed': 1, 'restrict': 1, 'void': 16, 'int': 1, 'bool': 3, 'double': 2, 'short': 1}, 'front/front.h': {'static': 2, 'inline': 2, 'int': 44, 'void': 44, 'const': 24, 'char': 22, 'long': 4, 'extern': 1, 'short': 2, 'signed': 1, 'float': 1}, 'front/front_adaptador.m': {'static': 23, 'inline': 1, 'int': 103, 'void': 134, 'const': 46, 'char': 54, 'unsigned': 18, 'float': 5, 'bool': 2, 'volatile': 1, 'long': 8, 'double': 1}, 'front/front_ios.m': {'void': 221, 'int': 167, 'const': 64, 'char': 88, 'bool': 6, 'static': 198, 'long': 48, 'unsigned': 11, 'double': 24, 'auto': 21, 'float': 9, 'inline': 1, 'short': 1}, 'front/front_peanuts.m': {'static': 1, 'void': 18, 'int': 10, 'const': 8, 'char': 6}, 'front/save_sync.h': {'int': 1}, 'host/audio_input.c': {'int': 65, 'unsigned': 8, 'void': 29, 'static': 34, 'double': 14, 'float': 29, 'const': 10, 'char': 5, 'long': 12}, 'host/ctrl_prompt.h': {'const': 11, 'char': 23, 'int': 24, 'static': 7, 'inline': 5, 'void': 2, 'unsigned': 16}, 'host/dm.h': {'void': 14, 'const': 3, 'char': 2, 'int': 5}, 'host/dm_input.h': {'static': 2, 'inline': 2, 'int': 23, 'void': 18, 'const': 3, 'float': 2, 'auto': 1, 'extern': 1}, 'host/front.h': {'void': 14, 'int': 6, 'const': 9, 'char': 8}, 'host/front_hdr_apple.h': {'static': 2, 'inline': 2, 'int': 1, 'const': 1, 'char': 2}, 'host/front_mac_present.h': {'const': 20, 'char': 23, 'static': 15, 'inline': 15, 'int': 43, 'bool': 1, 'double': 7, 'auto': 4, 'unsigned': 8}, 'host/haptics_apple.m': {'void': 92, 'int': 61, 'unsigned': 20, 'static': 74, 'float': 16, 'double': 6, 'const': 47, 'char': 37, 'long': 8, 'short': 1}, 'host/hle.h': {'void': 55, 'const': 5, 'char': 3, 'static': 9, 'inline': 8, 'int': 14, 'extern': 1}, 'host/hle_audio.c': {'int': 238, 'void': 309, 'static': 139, 'const': 126, 'char': 76, 'bool': 18, 'float': 21, 'unsigned': 24, 'long': 12, 'inline': 1, 'short': 2, 'double': 1, 'auto': 2}, 'host/hle_movie.c': {'int': 384, 'void': 211, 'const': 94, 'char': 26, 'static': 114, 'long': 16, 'unsigned': 16, 'double': 6, 'short': 3, 'float': 2, 'register': 1}, 'host/hle_movie_av1.c': {'int': 60, 'void': 25, 'static': 20, 'const': 30, 'char': 4, 'unsigned': 14}, 'host/hle_movie_vt.h': {'int': 5, 'void': 5, 'static': 5, 'const': 1}, 'host/hle_ssl_apple.m': {'int': 45, 'void': 79, 'const': 21, 'static': 31, 'unsigned': 59, 'bool': 10, 'short': 3, 'char': 16}, 'host/input_map.h': {'const': 24, 'char': 32, 'static': 24, 'inline': 22, 'int': 41, 'unsigned': 25, 'long': 1, 'void': 8, 'double': 1}, 'host/lan_discovery.m': {'long': 14, 'int': 87, 'char': 59, 'static': 108, 'const': 48, 'void': 100, 'unsigned': 12, 'short': 2, 'bool': 10}, 'host/memstat.m': {'double': 10, 'void': 21, 'static': 28, 'int': 59, 'const': 25, 'char': 61, 'unsigned': 41, 'long': 25}, 'host/pad_apple.h': {'static': 3, 'inline': 3, 'int': 5}, 'host/pad_slots.h': {'static': 1, 'int': 3, 'const': 3, 'void': 1, 'char': 9, 'unsigned': 6}, 'host/pad_switch2_apple.m': {'static': 38, 'int': 51, 'float': 8, 'const': 27, 'char': 35, 'void': 86, 'unsigned': 22, 'double': 3, 'long': 9, 'short': 1}, 'host/profile_programs.h': {'static': 10, 'inline': 8, 'const': 11, 'int': 11, 'void': 2, 'char': 2}, 'host/programs_tsv.h': {'static': 6, 'int': 20, 'const': 11, 'char': 19, 'long': 1, 'void': 5}, 'host/save_sync_apple.m': {'static': 8, 'const': 18, 'char': 40, 'unsigned': 12, 'int': 42, 'long': 13, 'void': 3, 'inline': 1}, 'host/stick_deadzone.h': {'const': 2, 'char': 3, 'static': 8, 'inline': 7, 'int': 12, 'long': 1, 'void': 5, 'float': 13, 'double': 4}, 'host/switch2_proto.h': {'static': 75, 'inline': 67, 'const': 74, 'int': 83, 'void': 18, 'char': 3, 'short': 6, 'float': 69, 'unsigned': 11, 'long': 3, 'signed': 2, 'double': 1}, 'host/web_apple.m': {'void': 96, 'int': 19, 'static': 12, 'const': 13, 'inline': 2, 'auto': 1, 'char': 21, 'unsigned': 13, 'double': 3, 'long': 22}, 'plat/plat_apple.c': {'extern': 1, 'const': 40, 'void': 109, 'char': 36, 'unsigned': 21, 'long': 4, 'static': 6, 'int': 30, 'volatile': 2}})  # r147 reconciliado: DmGamepad long 2->3 (01-4), front_ios static 127->129 (01-5); r148 reconciliado: DmGamepad.m double 13->16, int 162->165, static 163->168, unsigned 22->21, void 176->177 (01-4/01-5/01-8); front_ios.m double 10->12, int 90->91, static 129->133 (01-1/01-2); r149 reconciliado: DmGamepad.m int 165->168, static 168->172 (01-4/01-6); front_ios.m int 91->92, static 133->137 (01-1/01-3/01-5); r150 reconciliado: DmGamepad.m int 168->170, unsigned 21->23 (01-2); front_ios.m float 6->7, int 92->94, static 137->139 (01-5/01-8); r151 reconciliado: DmGamepad.m const 58->59, static 172->173, void 177->178; front_adaptador.m int 94->98, static 14->18; front_ios.m int 94->100, long 24->25, static 139->146; r152 reconciliado: DmGamepad.m const 59->61, int 170->175, static 173->183, void 178->180; front_ios.m char 70->73, float 7->9, int 100->111, static 146->155 (01-1 a 01-9); r153 reconciliado: DmGamepad char/int/static/void y front_ios char/const/double/int/long/static (01-02); r154 reconciliado: DmGamepad.m int 185->188/static 198->201, front_adaptador.m char 50->52/const 41->42/int 98->101/static 18->21 (front 01-02); r163 reconciliado: DmGamepad.m bool 14->20/int 215->224/static 220->228/void 182->184 (01-3/01-4/01-5/01-10); r163 reconciliado: front_adaptador.m static 21->22/const 42->41/char 52->51 (01-6 cache vsync last_en); r163 reconciliado: front_ios.m int 135->139/const 56->58/char 84->85/static 182->186/long 36->39 (01-8/01-9 dedup audio); r164 reconciliado: CloudSaves.m const 5->7/char 16->18 (01-9, locales du/folder_fs), DmGamepad.m int 224->227 (01-1 int bb en faceAt; 01-2/01-3 firmas btnAt/knobOffset con parametro de salida), save_sync_apple.m const 13->14/int 39->38 (06-10, const slash y sin cast (int)sizeof del snprintf retirado); r165 reconciliado: DmGamepad.m auto 10->11/char 60->66/const 62->68/double 21->22/int 227->228/static 228->229 (01-02); r166 reconciliado: CloudSaves.m char 18->20/const 7->9 (01-02), DmGamepad.m int 228->229 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_adaptador.m const 43->44/char 55->56, front_ios.m const 63->64/unsigned 16->12 (01-02)  # r174 reconciliado: DmGamepad.m int 231->232 (01-1 opmode); r178 reconciliado: DmGamepad.m double 22->24 (01-2), front_adaptador.m char 56->54/const 44->46/int 103->102/unsigned 22->18 (01); r178 reconciliado: DmGamepad.m double 22->24 (01-2), front_adaptador.m char 56->54/const 44->46/int 103->102/unsigned 22->18 (01)  # r181 reconciliado: DmGamepad.m int 231->232 (01-1 bucle clearGame), front_ios.m double 20->21 (01-4 rate/buf), static 187->189 (01-6 png_id/png_once); r182 reconciliado: DmGamepad.m int 232->233 (01-6, for (int i) de huecoLibre), front_ios.m int 141->151/char 90->89/const 65->63/unsigned 12->11 (01-1 pend, 01-2 want, 01-4 thermal/lpm locales y 01-8 tabla dm_live_keys sin las listas const/char/unsigned anteriores); r187 reconciliado: DmGamepad.m int 238->240 (01, locales r187); r188 reconciliado: DmGamepad.m int 240->242 (01-1 kbd/ext locales); r189 reconciliado: DmGamepad.m int 242->245/static 229->230 (frente DmGamepad atomic/mutex), front_ios.m int 157->154/static 190->189 (frente front_ios @synchronized)  # r190 reconciliado: DmGamepad.m static 230->239/int 245->254/void 186->188/bool 20->19, front_ios.m double 22->24/long 43->45 (01); r192 reconciliado (01/04); r193 reconciliado: front/front.h int 38->41/void 45->44 (01-2 front_hud_env devuelve int, hud_rc x2), front_ios.m auto 20->21 (01-1 "auto" en el log de setenv); r194 reconciliado: front/CloudSaves.m char 21->25/unsigned 1->5 (01-7, unsigned char x4), host/stick_deadzone.h const 1->2/char 2->3 (04-5, declaracion strnlen)  # r195 reconciliado (coordinador, correcciones r195)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m static 240->245/int 255->262 (01-1/01-2 mutex y generaciones)
-        # r137-14: return por ruta (2484 en 32; r238 reconciliado: 2483->2484, front_ios.m 192->193 (02-6);
+            {'front/CloudSaves.m': {'static': 17, 'const': 9, 'char': 25, 'unsigned': 5, 'void': 6, 'signed': 1, 'int': 1}, 'front/DmGamepad.m': {'const': 71, 'char': 70, 'static': 253, 'unsigned': 24, 'int': 267, 'auto': 11, 'void': 193, 'float': 28, 'double': 24, 'short': 4, 'bool': 19, 'long': 3}, 'front/DmLayout.h': {'auto': 4, 'static': 10, 'inline': 10, 'const': 2, 'char': 2, 'signed': 1, 'restrict': 1, 'void': 16, 'int': 1, 'bool': 3, 'double': 2, 'short': 1, 'extern': 1}, 'front/front.h': {'static': 2, 'inline': 2, 'int': 44, 'void': 44, 'const': 24, 'char': 22, 'long': 4, 'extern': 2, 'short': 2, 'signed': 1, 'float': 1}, 'front/front_adaptador.m': {'static': 24, 'inline': 1, 'int': 104, 'void': 134, 'const': 47, 'char': 58, 'unsigned': 18, 'float': 5, 'bool': 2, 'volatile': 1, 'long': 8, 'double': 1}, 'front/front_ios.m': {'void': 220, 'int': 169, 'extern': 1, 'const': 64, 'char': 88, 'bool': 6, 'static': 206, 'long': 48, 'unsigned': 15, 'double': 24, 'auto': 21, 'float': 9, 'inline': 1, 'short': 1}, 'front/front_peanuts.m': {'static': 1, 'void': 18, 'int': 10, 'const': 8, 'char': 6}, 'front/save_sync.h': {'int': 1}, 'host/audio_input.c': {'int': 68, 'unsigned': 8, 'void': 29, 'static': 34, 'double': 14, 'float': 29, 'const': 11, 'char': 8, 'long': 12}, 'host/ctrl_prompt.h': {'const': 11, 'char': 23, 'int': 24, 'static': 7, 'inline': 5, 'void': 2, 'unsigned': 16}, 'host/dm.h': {'void': 14, 'const': 3, 'char': 2, 'int': 5}, 'host/dm_input.h': {'static': 2, 'inline': 2, 'int': 23, 'void': 18, 'const': 3, 'float': 2, 'auto': 1, 'extern': 1}, 'host/front.h': {'extern': 1, 'void': 14, 'int': 6, 'const': 9, 'char': 8}, 'host/front_hdr_apple.h': {'static': 2, 'inline': 2, 'int': 1, 'const': 1, 'char': 2}, 'host/front_mac_present.h': {'const': 20, 'char': 23, 'static': 15, 'inline': 15, 'int': 43, 'bool': 1, 'double': 7, 'auto': 4, 'unsigned': 8}, 'host/haptics_apple.m': {'void': 92, 'int': 63, 'unsigned': 20, 'static': 74, 'float': 16, 'double': 6, 'const': 47, 'char': 37, 'long': 8, 'short': 1}, 'host/hle.h': {'void': 55, 'const': 5, 'char': 3, 'static': 9, 'inline': 8, 'int': 14, 'extern': 1}, 'host/hle_audio.c': {'int': 241, 'void': 309, 'static': 139, 'const': 126, 'char': 76, 'bool': 18, 'float': 21, 'unsigned': 24, 'long': 12, 'inline': 1, 'short': 2, 'double': 1, 'auto': 2}, 'host/hle_movie.c': {'int': 384, 'void': 212, 'const': 94, 'char': 26, 'static': 115, 'long': 16, 'unsigned': 18, 'double': 6, 'short': 3, 'float': 2, 'register': 1}, 'host/hle_movie_av1.c': {'int': 60, 'void': 25, 'static': 20, 'const': 30, 'char': 4, 'unsigned': 14}, 'host/hle_movie_vt.h': {'int': 5, 'void': 5, 'static': 5, 'const': 1}, 'host/hle_ssl_apple.m': {'int': 46, 'void': 79, 'const': 21, 'static': 32, 'unsigned': 62, 'bool': 10, 'short': 3, 'char': 16, 'long': 2}, 'host/input_map.h': {'const': 24, 'char': 32, 'static': 24, 'inline': 22, 'int': 41, 'unsigned': 25, 'long': 1, 'void': 8, 'double': 1}, 'host/lan_discovery.m': {'long': 14, 'int': 88, 'char': 59, 'static': 108, 'const': 48, 'void': 100, 'unsigned': 12, 'short': 2, 'bool': 10}, 'host/memstat.m': {'double': 10, 'void': 21, 'static': 28, 'int': 59, 'const': 25, 'char': 61, 'unsigned': 41, 'long': 25}, 'host/pad_apple.h': {'static': 3, 'inline': 3, 'int': 5}, 'host/pad_slots.h': {'static': 1, 'int': 3, 'const': 3, 'void': 1, 'char': 9, 'unsigned': 6}, 'host/pad_switch2_apple.m': {'static': 39, 'int': 55, 'float': 8, 'const': 28, 'char': 40, 'void': 86, 'unsigned': 25, 'double': 6, 'long': 9, 'short': 1}, 'host/profile_programs.h': {'static': 10, 'inline': 8, 'const': 11, 'int': 11, 'void': 2, 'char': 2}, 'host/programs_tsv.h': {'static': 6, 'int': 20, 'const': 11, 'char': 19, 'long': 1, 'void': 5}, 'host/save_sync_apple.m': {'static': 9, 'const': 18, 'char': 40, 'unsigned': 12, 'int': 42, 'long': 13, 'void': 4, 'inline': 1, 'double': 5}, 'host/stick_deadzone.h': {'const': 2, 'char': 3, 'static': 8, 'inline': 7, 'int': 12, 'long': 1, 'void': 5, 'float': 13, 'double': 4}, 'host/switch2_proto.h': {'static': 75, 'inline': 67, 'const': 74, 'int': 83, 'void': 18, 'char': 3, 'short': 6, 'float': 71, 'unsigned': 11, 'long': 3, 'signed': 2, 'double': 6}, 'host/web_apple.m': {'void': 122, 'int': 21, 'static': 12, 'const': 13, 'inline': 2, 'auto': 1, 'char': 21, 'unsigned': 13, 'double': 3, 'long': 22}, 'plat/plat_apple.c': {'extern': 1, 'const': 40, 'void': 110, 'char': 36, 'unsigned': 21, 'long': 4, 'static': 6, 'int': 30, 'volatile': 2}})  # r147 reconciliado: DmGamepad long 2->3 (01-4), front_ios static 127->129 (01-5); r148 reconciliado: DmGamepad.m double 13->16, int 162->165, static 163->168, unsigned 22->21, void 176->177 (01-4/01-5/01-8); front_ios.m double 10->12, int 90->91, static 129->133 (01-1/01-2); r149 reconciliado: DmGamepad.m int 165->168, static 168->172 (01-4/01-6); front_ios.m int 91->92, static 133->137 (01-1/01-3/01-5); r150 reconciliado: DmGamepad.m int 168->170, unsigned 21->23 (01-2); front_ios.m float 6->7, int 92->94, static 137->139 (01-5/01-8); r151 reconciliado: DmGamepad.m const 58->59, static 172->173, void 177->178; front_adaptador.m int 94->98, static 14->18; front_ios.m int 94->100, long 24->25, static 139->146; r152 reconciliado: DmGamepad.m const 59->61, int 170->175, static 173->183, void 178->180; front_ios.m char 70->73, float 7->9, int 100->111, static 146->155 (01-1 a 01-9); r153 reconciliado: DmGamepad char/int/static/void y front_ios char/const/double/int/long/static (01-02); r154 reconciliado: DmGamepad.m int 185->188/static 198->201, front_adaptador.m char 50->52/const 41->42/int 98->101/static 18->21 (front 01-02); r163 reconciliado: DmGamepad.m bool 14->20/int 215->224/static 220->228/void 182->184 (01-3/01-4/01-5/01-10); r163 reconciliado: front_adaptador.m static 21->22/const 42->41/char 52->51 (01-6 cache vsync last_en); r163 reconciliado: front_ios.m int 135->139/const 56->58/char 84->85/static 182->186/long 36->39 (01-8/01-9 dedup audio); r164 reconciliado: CloudSaves.m const 5->7/char 16->18 (01-9, locales du/folder_fs), DmGamepad.m int 224->227 (01-1 int bb en faceAt; 01-2/01-3 firmas btnAt/knobOffset con parametro de salida), save_sync_apple.m const 13->14/int 39->38 (06-10, const slash y sin cast (int)sizeof del snprintf retirado); r165 reconciliado: DmGamepad.m auto 10->11/char 60->66/const 62->68/double 21->22/int 227->228/static 228->229 (01-02); r166 reconciliado: CloudSaves.m char 18->20/const 7->9 (01-02), DmGamepad.m int 228->229 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_adaptador.m const 43->44/char 55->56, front_ios.m const 63->64/unsigned 16->12 (01-02)  # r174 reconciliado: DmGamepad.m int 231->232 (01-1 opmode); r178 reconciliado: DmGamepad.m double 22->24 (01-2), front_adaptador.m char 56->54/const 44->46/int 103->102/unsigned 22->18 (01); r178 reconciliado: DmGamepad.m double 22->24 (01-2), front_adaptador.m char 56->54/const 44->46/int 103->102/unsigned 22->18 (01)  # r181 reconciliado: DmGamepad.m int 231->232 (01-1 bucle clearGame), front_ios.m double 20->21 (01-4 rate/buf), static 187->189 (01-6 png_id/png_once); r182 reconciliado: DmGamepad.m int 232->233 (01-6, for (int i) de huecoLibre), front_ios.m int 141->151/char 90->89/const 65->63/unsigned 12->11 (01-1 pend, 01-2 want, 01-4 thermal/lpm locales y 01-8 tabla dm_live_keys sin las listas const/char/unsigned anteriores); r187 reconciliado: DmGamepad.m int 238->240 (01, locales r187); r188 reconciliado: DmGamepad.m int 240->242 (01-1 kbd/ext locales); r189 reconciliado: DmGamepad.m int 242->245/static 229->230 (frente DmGamepad atomic/mutex), front_ios.m int 157->154/static 190->189 (frente front_ios @synchronized)  # r190 reconciliado: DmGamepad.m static 230->239/int 245->254/void 186->188/bool 20->19, front_ios.m double 22->24/long 43->45 (01); r192 reconciliado (01/04); r193 reconciliado: front/front.h int 38->41/void 45->44 (01-2 front_hud_env devuelve int, hud_rc x2), front_ios.m auto 20->21 (01-1 "auto" en el log de setenv); r194 reconciliado: front/CloudSaves.m char 21->25/unsigned 1->5 (01-7, unsigned char x4), host/stick_deadzone.h const 1->2/char 2->3 (04-5, declaracion strnlen)  # r195 reconciliado (coordinador, correcciones r195)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m static 240->245/int 255->262 (01-1/01-2 mutex y generaciones); r252 reconciliado: DmGamepad.m static 249->250 (01-1 g_joy_gen), front_ios.m static 199->200/int 167->168 (01-2 focus_inactive); r253 reconciliado: front_adaptador.m char 54->55 (01-1, char copia[34])  # r255 reconciliado: DmGamepad.m static 250->252 (01-1, g_parada_gen/g_reset_para_gen); r255 reconciliado: front_adaptador.m char 55->58/const 46->47/int 103->104/static 23->24 (01-4, declaracion pn_ctl_env_get + char letras/labelled); r256 reconciliado: front_ios.m void 222->224/int 168->169/static 200->202 (02-3, fragmento unico static void thermal_store(int th))  # r257 reconciliado: lan_discovery.m int 87->88 (04-2, fragmento unico int caps_ok =) ; r258 reconciliado: front_ios.m static 202->203, unsigned 11->13 (01-3, fragmento unico static _Atomic unsigned g_save_alert_gen y unsigned gen = atomic_load(&g_save_alert_gen))  # r259 reconciliado: front_ios.m int 169->167, static 203->205, unsigned 13->15 (01-1/01-2/01-4, fragmento unico static _Atomic unsigned g_gpu_lost_alert_gen; static pthread_mutex_t g_thermal_mu); r260 reconciliado: plat/plat_apple.c void 109->110 (04-1, fragmento unico void plat_zone_pressure_relief(plat_zone_t *z)); r261 reconciliado: DmGamepad.m static 252->250, void 193->190 (01-1, dos estaticos sin llamante fuera, fragmentos unicos verificados); r261 reconciliado: front_ios.m void 224->220 (01-3, declaracion a mano duplicada fuera, fragmento unico verificado); r261 reconciliado: hle_audio.c int 238->240 (04-2/04-3, fragmentos unicos int e = pthread_create y (int)stop_st)  # r263 reconciliado: DmGamepad.m static 250->251, int 263->264 (01-2, fragmento unico static _Atomic int g_pad_inactivo;); pad_switch2_apple.m static 38->39, int 51->52 (10-1, fragmento unico static int said;); r264 reconciliado: front/front.h extern 1->2 (01-1, fragmento unico verificado extern "C" {)  # r265 reconciliado: DmGamepad.m int 264->265 (01-5 int activo), DmLayout.h extern 0->1 (01-4 guarda extern C), hle_ssl_apple.m int 45->46 (04-2 int sin_medir), fragmentos unicos verificados; r266 reconciliado: DmGamepad.m int 265->266 (01-2, fragmento unico verificado deviceMotionUpdateInterval segun nivel), hle_ssl_apple.m static 31->32 (04-3 g_anchor_bytes); r268 reconciliado: DmGamepad.m int 266->267, static 251->253, void 190->193 (01-1 tres ayudantes de encolado y g_custom_pending, fragmento unico verificado static int g_custom_pending;); r270 reconciliado: audio_input.c char 5->7, const 10->11; lan_discovery.m int 88->87; web_apple.m void 119->122 (frentes 01-04, conteos verificados)  # r271 reconciliado: host/front.h extern=1
+        # r137-14: return por ruta (2483 en 32;
+        # r292 reconciliado: hle_movie 212->211 (04-1, rama unica); r301 reconciliado: haptics return 107->108 (10-1 solo-espacios = defecto); r238 reconciliado: 2483->2484, front_ios.m 192->193 (02-6);
         # r191 reconciliado DmGamepad 356->357/front_ios 188->189, 01): un
         # return temprano nuevo salta la limpieza
         # de memoria/controles afirmada.
@@ -7862,15 +7894,15 @@ class PruebasIOS(unittest.TestCase):
             _n: len(_re.findall(r'\breturn\b', _t))
             for _n, _t in _fhp135.items()
             if _re.search(r'\breturn\b', _t)},
-            {'front/CloudSaves.m': 25, 'front/DmGamepad.m': 362, 'front/DmLayout.h': 25, 'front/front.h': 11, 'front/front_adaptador.m': 70, 'front/front_ios.m': 197, 'front/front_peanuts.m': 4, 'host/audio_input.c': 64, 'host/ctrl_prompt.h': 10, 'host/dm_input.h': 1, 'host/front_hdr_apple.h': 5, 'host/front_mac_present.h': 50, 'host/haptics_apple.m': 106, 'host/hle.h': 8, 'host/hle_audio.c': 282, 'host/hle_movie.c': 209, 'host/hle_movie_av1.c': 72, 'host/hle_movie_vt.h': 16, 'host/hle_ssl_apple.m': 212, 'host/input_map.h': 57, 'host/lan_discovery.m': 131, 'host/memstat.m': 55, 'host/pad_apple.h': 4, 'host/pad_slots.h': 4, 'host/pad_switch2_apple.m': 90, 'host/profile_programs.h': 19, 'host/programs_tsv.h': 22, 'host/save_sync_apple.m': 46, 'host/stick_deadzone.h': 13, 'host/switch2_proto.h': 122, 'host/web_apple.m': 123, 'plat/plat_apple.c': 118})  # r147 reconciliado: DmGamepad return 306->307 (01-1/01-2/01-4); r148 reconciliado: DmGamepad.m return 307->309 (01-4/01-5/01-8); front_ios.m return 169->170 (01-1/01-2); r149 reconciliado: DmGamepad.m return 309->312 (01-4/01-6); front_adaptador.m 67->68 (01-7); front_ios.m 170->171 (01-5); r150 reconciliado: DmGamepad.m return 312->313 (01-2); front_adaptador.m 68->69 (01-7); r151 reconciliado: front_ios.m return 171->174; r152 reconciliado: DmGamepad.m return 313->318, front_ios.m return 174->177 (01-1 a 01-9); r153 reconciliado: DmGamepad return 318->321, front_ios 177->179 (01-02); r154 reconciliado: DmGamepad.m return 321->325, front_adaptador.m return 69->68 (front 01-02); r163 reconciliado: DmGamepad.m return 339->346 (01-3/01-4/01-5 guardas main, 01-10 bloque corto); r163 reconciliado: front_ios.m return 184->185 (01-9 dedup audio_err); r164 reconciliado: DmGamepad.m return 346->348 (01-2/01-3, envoltorios btnAt:/knobOffset: sin parametro de salida); r165 reconciliado: DmGamepad.m return 348->349 (01-02)  # r167 reconciliado (frentes 01-02); r178 reconciliado: DmLayout.h return 24->25 (01-7 guarda temprana); r182 reconciliado: front_ios.m return 185->187 (01-5 atajo de prog_layout y 01-8 return false si idx<0)  # r190 reconciliado: return DmGamepad.m 353->356, front_ios.m 187->188 (01); r192 reconciliado (01/04); r193 reconciliado: front/front.h 10->11 (01-2 return hud_rc), ctrl_prompt.h 7->8 (04-9), hle_movie_vt.h 15->16 (04-5), profile_programs.h 17->18 (04-3); r194 reconciliado: host/front_hdr_apple.h return 3->4 (04-10), host/stick_deadzone.h return 12->13 (04-5, cota n>64)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m return 358->360 (01-2 guardas de generacion)
+            {'front/CloudSaves.m': 25, 'front/DmGamepad.m': 362, 'front/DmLayout.h': 25, 'front/front.h': 11, 'front/front_adaptador.m': 70, 'front/front_ios.m': 202, 'front/front_peanuts.m': 4, 'host/audio_input.c': 64, 'host/ctrl_prompt.h': 10, 'host/dm_input.h': 1, 'host/front_hdr_apple.h': 5, 'host/front_mac_present.h': 50, 'host/haptics_apple.m': 108, 'host/hle.h': 8, 'host/hle_audio.c': 282, 'host/hle_movie.c': 211, 'host/hle_movie_av1.c': 72, 'host/hle_movie_vt.h': 17, 'host/hle_ssl_apple.m': 213, 'host/input_map.h': 57, 'host/lan_discovery.m': 131, 'host/memstat.m': 55, 'host/pad_apple.h': 4, 'host/pad_slots.h': 4, 'host/pad_switch2_apple.m': 92, 'host/profile_programs.h': 19, 'host/programs_tsv.h': 22, 'host/save_sync_apple.m': 47, 'host/stick_deadzone.h': 13, 'host/switch2_proto.h': 122, 'host/web_apple.m': 127, 'plat/plat_apple.c': 118})  # r147 reconciliado: DmGamepad return 306->307 (01-1/01-2/01-4); r148 reconciliado: DmGamepad.m return 307->309 (01-4/01-5/01-8); front_ios.m return 169->170 (01-1/01-2); r149 reconciliado: DmGamepad.m return 309->312 (01-4/01-6); front_adaptador.m 67->68 (01-7); front_ios.m 170->171 (01-5); r150 reconciliado: DmGamepad.m return 312->313 (01-2); front_adaptador.m 68->69 (01-7); r151 reconciliado: front_ios.m return 171->174; r152 reconciliado: DmGamepad.m return 313->318, front_ios.m return 174->177 (01-1 a 01-9); r153 reconciliado: DmGamepad return 318->321, front_ios 177->179 (01-02); r154 reconciliado: DmGamepad.m return 321->325, front_adaptador.m return 69->68 (front 01-02); r163 reconciliado: DmGamepad.m return 339->346 (01-3/01-4/01-5 guardas main, 01-10 bloque corto); r163 reconciliado: front_ios.m return 184->185 (01-9 dedup audio_err); r164 reconciliado: DmGamepad.m return 346->348 (01-2/01-3, envoltorios btnAt:/knobOffset: sin parametro de salida); r165 reconciliado: DmGamepad.m return 348->349 (01-02)  # r167 reconciliado (frentes 01-02); r178 reconciliado: DmLayout.h return 24->25 (01-7 guarda temprana); r182 reconciliado: front_ios.m return 185->187 (01-5 atajo de prog_layout y 01-8 return false si idx<0)  # r190 reconciliado: return DmGamepad.m 353->356, front_ios.m 187->188 (01); r192 reconciliado (01/04); r193 reconciliado: front/front.h 10->11 (01-2 return hud_rc), ctrl_prompt.h 7->8 (04-9), hle_movie_vt.h 15->16 (04-5), profile_programs.h 17->18 (04-3); r194 reconciliado: host/front_hdr_apple.h return 3->4 (04-10), host/stick_deadzone.h return 12->13 (04-5, cota n>64)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m return 358->360 (01-2 guardas de generacion); r252 reconciliado: front_ios.m return 198->199 (01-3 reintento alerta sin presentador); r256 reconciliado: front_ios.m return 199->200 (02-3, fragmento unico uint64_t dm_thermal_since_ns(void) { return), hle_movie.c return 209->211 (04-3, fragmento unico input buffer allocation failed)  # r259 reconciliado: front_ios.m return 200->202 (01-1, fragmento unico pthread_mutex_unlock(&g_thermal_mu); return since;); r261 reconciliado: DmGamepad.m return 362->361 (01-1, fragmento unico verificado); r261 reconciliado: haptics_apple.m return 106->107 (04-1, fragmento unico send parameters (previous)); r262 reconciliado: hle_movie_vt.h return 16->17 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r264 reconciliado: host/hle_movie.c return 211->212 (04-2, fragmento unico verificado the frame was not written); r266 reconciliado: return DmGamepad.m 361->362 (01-3), hle_ssl_apple.m 212->213 (04-3), pad_switch2_apple.m 90->92 (02-2), fragmentos unicos verificados ; r270 reconciliado: web_apple.m return 125->127 (02-1 poll)
         # r137-15: operadores de asignacion/desplazamiento por
-        # ruta (1586 en 28; r182 reconciliado: 1585->1586, 01-6): un |= nuevo enciende un
+        # ruta (1600 en 28; r182 reconciliado: 1585->1586, 01-6; r301 reconciliado: haptics/pad ++/-- +2 (10-1/10-2), audio ++ +2 (04-1)): un |= nuevo enciende un
         # bit de mascara de memoria/controles.
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('(\\+\\+|--|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|<<=|>>=|<<|>>)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(\\+\\+|--|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|<<=|>>=|<<|>>)', _t)},
-            {'front/CloudSaves.m': {'--': 10, '++': 2}, 'front/DmGamepad.m': {'<<': 24, '++': 66, '--': 36, '+=': 7, '*=': 6, '^=': 1, '-=': 1, '|=': 24, '>>': 8}, 'front/DmLayout.h': {'++': 1, '+=': 1, '--': 1, '*=': 4}, 'front/front.h': {'++': 4}, 'front/front_adaptador.m': {'++': 18, '+=': 2, '--': 4, '<<': 5}, 'front/front_ios.m': {'^=': 1, '++': 31, '<<': 8, '+=': 1, '--': 17, '|=': 4, '>>': 3}, 'host/audio_input.c': {'++': 19, '--': 6, '+=': 4, '<<=': 1, '/=': 1}, 'host/ctrl_prompt.h': {'++': 8, '-=': 1, '--': 2, '+=': 2, '<<': 5}, 'host/dm_input.h': {'<<': 9, '--': 1, '>>': 1}, 'host/front_mac_present.h': {'++': 9, '|=': 1, '--': 1}, 'host/haptics_apple.m': {'++': 48, '--': 4, '<<': 9, '^=': 1, '>>': 7, '|=': 2}, 'host/hle_audio.c': {'++': 52, '+=': 14, '-=': 6, '>>': 2, '|=': 1, '<<': 3, '--': 22}, 'host/hle_movie.c': {'++': 94, '--': 50, '<<': 21, '+=': 20, '>>': 20, '&=': 1, '-=': 1}, 'host/hle_movie_av1.c': {'++': 26, '--': 10, '<<': 9, '>>': 8, '|=': 1, '+=': 2}, 'host/hle_movie_vt.h': {'++': 3}, 'host/hle_ssl_apple.m': {'+=': 5, '++': 10, '--': 9, '&=': 1, '|=': 5, '<<': 2}, 'host/input_map.h': {'++': 17, '--': 6, '>>': 6, '|=': 7, '<<': 12, '+=': 1}, 'host/lan_discovery.m': {'++': 47, '--': 228, '>>': 3, '-=': 1, '+=': 8, '|=': 1, '<<': 1}, 'host/memstat.m': {'++': 45, '<<': 17, '+=': 14, '>>': 6, '--': 12, '^=': 2}, 'host/pad_slots.h': {'++': 2, '--': 1}, 'host/pad_switch2_apple.m': {'++': 24, '<<': 5, '--': 9, '|=': 1, '+=': 2}, 'host/profile_programs.h': {'<<': 4, '++': 5, '--': 2, '>>': 1}, 'host/programs_tsv.h': {'<<': 1, '--': 3, '++': 8}, 'host/save_sync_apple.m': {'<<': 1, '--': 10, '++': 4, '+=': 2}, 'host/stick_deadzone.h': {'++': 2, '--': 2}, 'host/switch2_proto.h': {'<<': 25, '>>': 15, '++': 33, '&=': 2, '--': 5, '|=': 48, '*=': 2, '+=': 3}, 'host/web_apple.m': {'++': 31, '>>': 5, '|=': 3, '<<': 9, '--': 2, '-=': 1, '&=': 3}, 'plat/plat_apple.c': {'--': 39, '+=': 4, '-=': 2, '++': 15, '<<': 5, '<<=': 1, '>>': 4, '^=': 3, '*=': 2}})  # r148 reconciliado: DmGamepad.m ++ 48->49 (01-4/01-5/01-8); r149 reconciliado: DmGamepad.m >> 6->7 (01-4); r150 reconciliado: DmGamepad.m ++ 49->50, << 22->23, |= 22->23 (01-2); r151 reconciliado: DmGamepad.m ++ 50->51; front_ios.m ++ 24->26, << 7->8, >> 1->2; r152 reconciliado: DmGamepad.m ++ 51->52; front_ios.m ++ 26->27, -- 13->14, >> 2->3 (01-1 a 01-9); r153 reconciliado: DmGamepad ++ 52->54 (01-02); r154 reconciliado: DmGamepad.m ++ 54->55 (front 01-02); r163 reconciliado: DmGamepad.m ++ 59->60 (01-10 bucle cache corto); r164 reconciliado: front_ios.m ++ 28->29/-- 14->17 (01-8 i++ de la pasada punto/coma; 01-7/01-8 total--/etotal-- al recortar cabeza con longitud guardada); r165 reconciliado: DmGamepad.m += 4->6 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m += 0->1 (01-02); r173 reconciliado: DmGamepad.m *= 4->6 (01-10 dx/dy)  # r181 reconciliado: DmGamepad.m ++ 62->63/<< 23->24/>> 7->8/|= 24->25 (01-1 mascara clearGame); r182 reconciliado: DmGamepad.m ++ 63->64 (01-6, i++ del bucle huecoLibre); r188 reconciliado: DmGamepad.m &= 2->0/|= 25->24 (01-2 btn local sin aplicar con &=/|=); r189 reconciliado: front_adaptador.m ++ 19->18/+= 1->2 (frente front_adaptador); r192 reconciliado (01/04); r194 reconciliado: front/CloudSaves.m -- 8->10 (01-7, j--/i--)
+            {'front/CloudSaves.m': {'--': 10, '++': 2}, 'front/DmGamepad.m': {'<<': 24, '++': 68, '--': 38, '+=': 7, '*=': 6, '^=': 1, '-=': 1, '|=': 24, '>>': 8}, 'front/DmLayout.h': {'++': 1, '+=': 1, '--': 1, '*=': 4}, 'front/front.h': {'++': 4}, 'front/front_adaptador.m': {'++': 18, '+=': 2, '--': 4, '<<': 5}, 'front/front_ios.m': {'^=': 1, '++': 31, '<<': 9, '+=': 1, '--': 17, '|=': 4, '>>': 4}, 'host/audio_input.c': {'++': 22, '--': 6, '+=': 4, '<<=': 1, '/=': 1}, 'host/ctrl_prompt.h': {'++': 8, '-=': 1, '--': 2, '+=': 2, '<<': 5}, 'host/dm_input.h': {'<<': 9, '--': 1, '>>': 1}, 'host/front_mac_present.h': {'++': 9, '|=': 1, '--': 1}, 'host/haptics_apple.m': {'++': 50, '--': 6, '<<': 9, '^=': 1, '>>': 7, '|=': 2}, 'host/hle_audio.c': {'++': 52, '+=': 14, '-=': 6, '>>': 2, '|=': 1, '<<': 3, '--': 22}, 'host/hle_movie.c': {'++': 95, '--': 50, '<<': 21, '+=': 20, '>>': 20, '&=': 1, '-=': 1}, 'host/hle_movie_av1.c': {'++': 26, '--': 10, '<<': 9, '>>': 8, '|=': 1, '+=': 2}, 'host/hle_movie_vt.h': {'++': 3, '+=': 1, '<<': 2}, 'host/hle_ssl_apple.m': {'+=': 9, '++': 10, '--': 9, '<<': 5, '-=': 1, '&=': 1, '|=': 5}, 'host/input_map.h': {'++': 17, '--': 6, '>>': 6, '|=': 7, '<<': 12, '+=': 1}, 'host/lan_discovery.m': {'++': 47, '--': 228, '>>': 3, '-=': 1, '+=': 8, '|=': 1, '<<': 1}, 'host/memstat.m': {'++': 45, '<<': 17, '+=': 14, '>>': 6, '--': 12, '^=': 2}, 'host/pad_slots.h': {'++': 2, '--': 1}, 'host/pad_switch2_apple.m': {'++': 28, '<<': 5, '--': 11, '|=': 1, '+=': 2, '>>': 3}, 'host/profile_programs.h': {'<<': 4, '++': 5, '--': 2, '>>': 1}, 'host/programs_tsv.h': {'<<': 1, '--': 3, '++': 8}, 'host/save_sync_apple.m': {'<<': 1, '--': 10, '++': 4, '+=': 2}, 'host/stick_deadzone.h': {'++': 2, '--': 2}, 'host/switch2_proto.h': {'<<': 25, '>>': 15, '++': 33, '&=': 2, '--': 5, '|=': 48, '*=': 2, '+=': 4}, 'host/web_apple.m': {'++': 31, '>>': 5, '|=': 3, '<<': 9, '--': 2, '-=': 1, '&=': 3}, 'plat/plat_apple.c': {'--': 39, '+=': 4, '-=': 2, '++': 15, '<<': 5, '<<=': 1, '>>': 4, '^=': 3, '*=': 2}})  # r148 reconciliado: DmGamepad.m ++ 48->49 (01-4/01-5/01-8); r149 reconciliado: DmGamepad.m >> 6->7 (01-4); r150 reconciliado: DmGamepad.m ++ 49->50, << 22->23, |= 22->23 (01-2); r151 reconciliado: DmGamepad.m ++ 50->51; front_ios.m ++ 24->26, << 7->8, >> 1->2; r152 reconciliado: DmGamepad.m ++ 51->52; front_ios.m ++ 26->27, -- 13->14, >> 2->3 (01-1 a 01-9); r153 reconciliado: DmGamepad ++ 52->54 (01-02); r154 reconciliado: DmGamepad.m ++ 54->55 (front 01-02); r163 reconciliado: DmGamepad.m ++ 59->60 (01-10 bucle cache corto); r164 reconciliado: front_ios.m ++ 28->29/-- 14->17 (01-8 i++ de la pasada punto/coma; 01-7/01-8 total--/etotal-- al recortar cabeza con longitud guardada); r165 reconciliado: DmGamepad.m += 4->6 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m += 0->1 (01-02); r173 reconciliado: DmGamepad.m *= 4->6 (01-10 dx/dy)  # r181 reconciliado: DmGamepad.m ++ 62->63/<< 23->24/>> 7->8/|= 24->25 (01-1 mascara clearGame); r182 reconciliado: DmGamepad.m ++ 63->64 (01-6, i++ del bucle huecoLibre); r188 reconciliado: DmGamepad.m &= 2->0/|= 25->24 (01-2 btn local sin aplicar con &=/|=); r189 reconciliado: front_adaptador.m ++ 19->18/+= 1->2 (frente front_adaptador); r192 reconciliado (01/04); r194 reconciliado: front/CloudSaves.m -- 8->10 (01-7, j--/i--); r256 reconciliado: hle_movie.c ++ 94->95 (04-3 red_dec++, fragmento unico packet sent on an input buffer never handed out)  # r257 reconciliado: pad_switch2_apple.m >> 0->3 (04-1, fragmento unico (addr >> 24))  # r259 reconciliado: front_ios.m << 8->9, >> 3->4 (01-2, fragmento unico ((uint64_t)(uint32_t)nbW << 32); (px >> 32)); r262 reconciliado: hle_movie_vt.h += 0->1, << 0->2 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r262 reconciliado: hle_ssl_apple.m += 5->7, << 2->3 (04-2, fragmento unico verificado bytes_total > (8u << 20))  # r263 reconciliado: pad_switch2_apple.m ++ 24->25 (10-1, fragmento unico if (!said++)); r266 reconciliado: hle_ssl_apple.m += 7->9, << 3->5, -= 0->1 (04-3, fragmento unico verificado c.anchorBytes += bytes_new); r268 reconciliado: DmGamepad.m ++ 66->68, -- 36->38 (01-1 g_custom_pending en los dos encolados, fragmento unico verificado static int g_custom_pending;) ; r270 reconciliado: audio_input.c ++ 19->20 (frente 03-04)
         # r137-16: @try/@catch/@encode por ruta (8 en 3, sin
         # @finally/@throw/@protocol/@class): un @try
         # nuevo traga la excepcion afirmada.
@@ -7879,15 +7911,17 @@ class PruebasIOS(unittest.TestCase):
             for _n, _t in _fhp135.items()
             if _re.search('@(try|catch|finally|throw|protocol|class|encode|synthesize|dynamic)\\b', _t)},
             {'front/DmGamepad.m': {'encode': 2}, 'host/haptics_apple.m': {'catch': 2, 'try': 2}, 'host/web_apple.m': {'catch': 1, 'try': 1}})
-        # r137-17: self/super/id/instancetype por ruta (921 en; r191 DmGamepad self 274->275, 01-9;
+        # r137-17: self/super/id/instancetype por ruta (919 en;
+        # r292 reconciliado: hle_movie self 93->91 (04-1, rama unica); r191 DmGamepad self 274->275, 01-9; r302 reconciliado: DmGamepad self 275->276 (01-1);
         # 16): un super nuevo salta la logica de
         # controles que se afirma.
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(self|super|SEL|Class|instancetype|id)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(self|super|SEL|Class|instancetype|id)\\b', _t)},
-            {'front/CloudSaves.m': {'id': 3}, 'front/DmGamepad.m': {'id': 25, 'self': 275, 'super': 7, 'instancetype': 1, 'SEL': 1}, 'front/front.h': {'id': 2}, 'front/front_adaptador.m': {'id': 3}, 'front/front_ios.m': {'Class': 1, 'instancetype': 1, 'self': 95, 'super': 9, 'id': 10}, 'host/dm.h': {'id': 3}, 'host/dm_input.h': {'id': 3}, 'host/haptics_apple.m': {'id': 33, 'self': 135}, 'host/hle_audio.c': {'id': 34}, 'host/hle_movie.c': {'self': 93}, 'host/hle_ssl_apple.m': {'id': 6, 'instancetype': 2, 'self': 6, 'super': 2}, 'host/lan_discovery.m': {'id': 25}, 'host/memstat.m': {'id': 6}, 'host/pad_switch2_apple.m': {'id': 9, 'self': 55, 'instancetype': 1, 'super': 1}, 'host/switch2_proto.h': {'id': 6}, 'host/web_apple.m': {'id': 7, 'instancetype': 1, 'self': 42, 'super': 5}, 'host/save_sync_apple.m': {'id': 2}})  # r209 reconciliado: CloudSaves.m id 1->3, save_sync_apple.m id 0->2 (06-2); r148 reconciliado: DmGamepad.m self 288->293 (01-4/01-5/01-8); front_ios.m self 107->110 (01-1/01-2); r150 reconciliado: DmGamepad.m self 293->300 (01-2); front_ios.m self 110->113 (01-3); r153 reconciliado: DmGamepad self 300->302 (01-02); r154 reconciliado: DmGamepad.m self 302->303 (front 01-02); r164 reconciliado: DmGamepad.m self 304->301 (01-4, bounds/safe una vez por getter), front_ios.m self 119->112 (01-5 frame/isActive/hinge/partiallyOpen locales; 01-6 bounds/maxPixelWidth/scale locales); r165 reconciliado: DmGamepad.m self 301->298 (01-02); r166 reconciliado: DmGamepad.m self 298->287 (01-02), front_ios.m self 112->101 (01-02)  # r168 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m self 99->97 (01-02)  # r173 reconciliado: DmGamepad.m self 286->269 (01-2..01-10 locales u/radios)  # r174 reconciliado: DmGamepad.m self 269->271 (01-5, locationInView:self en 3 ramas)  # r190 reconciliado: DmGamepad.m self 275->274 (01)
-        # r137-18: especificadores de formato por ruta (997 en
+            {'front/CloudSaves.m': {'id': 3}, 'front/DmGamepad.m': {'id': 25, 'self': 276, 'super': 7, 'instancetype': 1, 'SEL': 1}, 'front/front.h': {'id': 2}, 'front/front_adaptador.m': {'id': 3}, 'front/front_ios.m': {'Class': 2, 'instancetype': 1, 'self': 95, 'super': 9, 'id': 10}, 'host/dm.h': {'id': 3}, 'host/dm_input.h': {'id': 3}, 'host/haptics_apple.m': {'id': 33, 'self': 140}, 'host/hle_audio.c': {'id': 35}, 'host/hle_movie.c': {'self': 91}, 'host/hle_ssl_apple.m': {'id': 8, 'instancetype': 2, 'self': 6, 'super': 2}, 'host/lan_discovery.m': {'id': 26}, 'host/memstat.m': {'id': 6}, 'host/pad_switch2_apple.m': {'id': 9, 'self': 55, 'instancetype': 1, 'super': 1}, 'host/switch2_proto.h': {'id': 6}, 'host/web_apple.m': {'id': 8, 'instancetype': 1, 'self': 61, 'super': 5}, 'host/save_sync_apple.m': {'id': 2}})  # r209 reconciliado: CloudSaves.m id 1->3, save_sync_apple.m id 0->2 (06-2); r148 reconciliado: DmGamepad.m self 288->293 (01-4/01-5/01-8); front_ios.m self 107->110 (01-1/01-2); r150 reconciliado: DmGamepad.m self 293->300 (01-2); front_ios.m self 110->113 (01-3); r153 reconciliado: DmGamepad self 300->302 (01-02); r154 reconciliado: DmGamepad.m self 302->303 (front 01-02); r164 reconciliado: DmGamepad.m self 304->301 (01-4, bounds/safe una vez por getter), front_ios.m self 119->112 (01-5 frame/isActive/hinge/partiallyOpen locales; 01-6 bounds/maxPixelWidth/scale locales); r165 reconciliado: DmGamepad.m self 301->298 (01-02); r166 reconciliado: DmGamepad.m self 298->287 (01-02), front_ios.m self 112->101 (01-02)  # r168 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m self 99->97 (01-02)  # r173 reconciliado: DmGamepad.m self 286->269 (01-2..01-10 locales u/radios)  # r174 reconciliado: DmGamepad.m self 269->271 (01-5, locationInView:self en 3 ramas)  # r190 reconciliado: DmGamepad.m self 275->274 (01)  # r257 reconciliado: lan_discovery.m id 25->26 (04-2, fragmento unico for (id c in caps)); r261 reconciliado: haptics_apple.m self 135->140 (04-1, fragmentos unicos if (!silenced) report y send parameters (previous)); r261 reconciliado: hle_audio.c id 34->35 (04-3, fragmento unico a->id, (int)stop_st); r262 reconciliado: hle_ssl_apple.m id 6->8 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;) ; r270 reconciliado: lan_discovery.m id 26->25; web_apple.m id 7->8, self 57->59 (02-1/03-04)  # r271 reconciliado: host/lan_discovery.m id=26
+        # r137-18: especificadores de formato por ruta (996 en
+        # r292 reconciliado: hle_movie %p 20->19 (04-1, rama unica); r301 reconciliado: front_ios %d +1/%@ +2 (01-2 nota minimo), haptics/pad %s -1 (%.*s del recorte 10-1/10-2);
         # r182 reconciliado: 996->995, 01-9;
         # 24; snprintf r132-17): un %s/%@ nuevo puede
         # leer un puntero que no es cadena.
@@ -7895,7 +7929,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('%[-+ #0]*\\d*(?:\\.\\d+)?(?:hh|h|ll|l|z|j|t)?[diouxXeEfFgGaAcspn%@]', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('%[-+ #0]*\\d*(?:\\.\\d+)?(?:hh|h|ll|l|z|j|t)?[diouxXeEfFgGaAcspn%@]', _t)},
-            {'front/CloudSaves.m': {'%s': 10, '%d': 4}, 'front/DmGamepad.m': {'% a': 2, '%s': 56, '%.2f': 2, '%.1f': 1, '% i': 3, '% u': 1, '%lf': 3, '%c': 1, '%d': 18, '%@': 5, '%u': 1, '%.200s': 1, '%%': 2, '%p': 1, '%ld': 1}, 'front/DmLayout.h': {'% a': 1}, 'front/front_adaptador.m': {'%s': 8, '%llu': 1, '%d': 2}, 'front/front_ios.m': {'%s': 59, '%g': 4, '%.2f': 4, '%d': 24, '%@': 26, '%ld': 7, '%.3f': 1, '%.0f': 9, '%lld': 1, '%zu': 4, '%.1f': 1, '%lu': 3}, 'front/front_peanuts.m': {'%d': 1}, 'host/audio_input.c': {'%s': 2, '%.0f': 1, '%d': 1, '%llu': 6, '%.2f': 2, '%.1f': 4, '%.6f': 1}, 'host/ctrl_prompt.h': {'%d': 1}, 'host/haptics_apple.m': {'%s': 37, '%g': 4, '%ld': 3, '%d': 11, '%x': 4, '%u': 5, '%.3f': 12, '%.1f': 1, '%04x': 1, '%lu': 1}, 'host/hle_audio.c': {'%s': 43, '%p': 1, '%#llx': 1, '%d': 66, '%u': 7, '%.0f': 2, '%llu': 4, '%.1f': 2}, 'host/hle_movie.c': {'%s': 30, '%p': 20, '%d': 76, '%.2f': 5, '%llu': 2, '% 1000000000u': 1, '%#x': 6, '%u': 2, '%lu': 2, '%lld': 2, '%zu': 6}, 'host/hle_movie_av1.c': {'%zu': 1, '%d': 17, '%s': 3}, 'host/hle_ssl_apple.m': {'%llu': 2, '%@': 1, '%04x': 1, '%s': 1}, 'host/input_map.h': {'%s': 1}, 'host/lan_discovery.m': {'%s': 32, '%016llX': 1, '%08x': 2, '%d': 7, '%@': 1, '%lu': 1, '%u': 1}, 'host/memstat.m': {'%#lx': 1, '%.2f': 24, '%s': 25, '%u': 6, '%#x': 1, '%d': 3, '%.1f': 4, '%llu': 7, '%#llx': 5, '%c': 6, '%.0f': 4, '% a': 1, '%%': 1}, 'host/pad_switch2_apple.m': {'%s': 57, '%d': 16, '%02x': 16, '%.1f': 11, '%%': 1, '%04x': 2, '%06x': 5, '%u': 10, '% s': 1, '%llu': 4, '%08x': 1, '%zu': 1, '%@': 3, '%x': 7}, 'host/programs_tsv.h': {'%u': 1, '%d': 3}, 'host/save_sync_apple.m': {'%s': 16, '%d': 1, '%@': 1, '%.0f': 1, '%.1f': 1}, 'host/stick_deadzone.h': {'% f': 4}, 'host/switch2_proto.h': {'% o': 4, '% a': 1}, 'host/web_apple.m': {'%s': 22, '%d': 5, '%u': 2, '%lld': 5, '%@': 6, '%llu': 1}, 'plat/plat_apple.c': {'%s': 1}})  # r151 reconciliado: front_ios.m %@ 27->28, %d 24->25; r153 reconciliado: front_ios %s 58->56, %d 25->22, %ld 8->7 (01-02); r163 reconciliado: front_ios.m %s 55->56/%@ 28->25 (01-9 dedup sin formatear, desc.UTF8String); r164 reconciliado: save_sync_apple.m %s 12->11 (06-10, sin el "%s" del snprintf de fsync_parent)  # r181 reconciliado: front_ios.m %@ 25->24 (01-7 front_text_input sin %@ del salto); r182 reconciliado: front_ios.m %s 56->55 (01-9, strlcpy sin el "%s" del snprintf en front_text_input); r193 reconciliado: front_ios.m %s 55->57 (01-1 log de setenv DM_ROTATION); r194 reconciliado: front/front_ios.m %d 23->24 (01-6, log de slot guardado)  # r195 reconciliado (coordinador, correcciones r195)
+            {'front/CloudSaves.m': {'%s': 10, '%d': 4}, 'front/DmGamepad.m': {'% a': 2, '%s': 56, '%.2f': 2, '%.1f': 1, '% i': 3, '% u': 1, '%lf': 3, '%c': 1, '%d': 18, '%@': 5, '%u': 1, '%.200s': 1, '%%': 2, '%p': 1, '%ld': 1}, 'front/DmLayout.h': {'% a': 1}, 'front/front_adaptador.m': {'%s': 8, '%llu': 1, '%d': 2}, 'front/front_ios.m': {'%s': 59, '%g': 4, '%.2f': 4, '%d': 25, '%@': 28, '%ld': 7, '%.3f': 1, '%.0f': 9, '%lld': 1, '%zu': 4, '%.1f': 1, '%lu': 3}, 'front/front_peanuts.m': {'%d': 1}, 'host/audio_input.c': {'%s': 2, '%.0f': 1, '%d': 1, '%llu': 6, '%.2f': 2, '%.1f': 4, '%.6f': 1}, 'host/ctrl_prompt.h': {'%d': 1}, 'host/haptics_apple.m': {'%s': 36, '%g': 4, '%ld': 3, '%d': 11, '%x': 4, '%u': 5, '%.3f': 12, '%.1f': 1, '%04x': 1, '%lu': 1}, 'host/hle_audio.c': {'%s': 43, '%p': 1, '%#llx': 1, '%d': 70, '%u': 7, '%.0f': 2, '%llu': 4, '%.1f': 2}, 'host/hle_movie.c': {'%s': 30, '%p': 19, '%d': 76, '%.2f': 5, '%llu': 2, '% 1000000000u': 1, '%#x': 6, '%u': 2, '%lu': 2, '%lld': 2, '%zu': 6}, 'host/hle_movie_av1.c': {'%zu': 1, '%d': 17, '%s': 3}, 'host/hle_ssl_apple.m': {'%llu': 2, '%@': 2, '%04x': 1, '%s': 1, '%lu': 2, '%u': 2}, 'host/input_map.h': {'%s': 1}, 'host/lan_discovery.m': {'%s': 32, '%016llX': 1, '%08x': 2, '%d': 7, '%@': 1, '%lu': 1, '%u': 1}, 'host/memstat.m': {'%#lx': 1, '%.2f': 24, '%s': 25, '%u': 6, '%#x': 1, '%d': 3, '%.1f': 4, '%llu': 7, '%#llx': 5, '%c': 6, '%.0f': 4, '% a': 1, '%%': 1}, 'host/pad_switch2_apple.m': {'%s': 57, '%d': 16, '%02x': 16, '%.1f': 11, '%%': 1, '%04x': 2, '%06x': 5, '%u': 10, '% s': 1, '%llu': 4, '%08x': 1, '%zu': 1, '%@': 3, '%x': 1}, 'host/programs_tsv.h': {'%u': 1, '%d': 3}, 'host/save_sync_apple.m': {'%s': 16, '%d': 1, '%@': 1, '%.0f': 1, '%.1f': 1}, 'host/stick_deadzone.h': {'% f': 4}, 'host/switch2_proto.h': {'% o': 4, '% a': 1}, 'host/web_apple.m': {'%s': 22, '%d': 5, '%u': 2, '%lld': 5, '%@': 6, '%llu': 1}, 'plat/plat_apple.c': {'%s': 1}})  # r151 reconciliado: front_ios.m %@ 27->28, %d 24->25; r153 reconciliado: front_ios %s 58->56, %d 25->22, %ld 8->7 (01-02); r163 reconciliado: front_ios.m %s 55->56/%@ 28->25 (01-9 dedup sin formatear, desc.UTF8String); r164 reconciliado: save_sync_apple.m %s 12->11 (06-10, sin el "%s" del snprintf de fsync_parent)  # r181 reconciliado: front_ios.m %@ 25->24 (01-7 front_text_input sin %@ del salto); r182 reconciliado: front_ios.m %s 56->55 (01-9, strlcpy sin el "%s" del snprintf en front_text_input); r193 reconciliado: front_ios.m %s 55->57 (01-1 log de setenv DM_ROTATION); r194 reconciliado: front/front_ios.m %d 23->24 (01-6, log de slot guardado)  # r195 reconciliado (coordinador, correcciones r195); r261 reconciliado: hle_audio.c %d 66->70 (04-2/04-3, fragmentos unicos verificados)  # r263 reconciliado: pad_switch2_apple.m %s 57->58 (10-1, fragmento unico out of memory, it stays in the pair)
         # r137-19: GameController GC* por ruta (213 en 4;
         # handlers r131-16 son subconjunto): un GC
         # nuevo captura otro mando/teclado.
@@ -7903,7 +7937,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(GC[A-Z]\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(GC[A-Z]\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'GCInputButtonName': 1, 'GCController': 48, 'GCControllerButtonInput': 7, 'GCControllerDidConnectNotification': 1, 'GCControllerDidDisconnectNotification': 2, 'GCControllerElement': 1, 'GCControllerDirectionPad': 2, 'GCControllerLiveInput': 3, 'GCControllerPlayerIndexUnset': 2, 'GCDeviceButtonInput': 1, 'GCDevicePhysicalInput': 2, 'GCExtendedGamepad': 4, 'GCInputButtonA': 1, 'GCInputButtonB': 1, 'GCInputButtonHome': 1, 'GCInputButtonMenu': 1, 'GCInputButtonOptions': 1, 'GCInputButtonShare': 2, 'GCInputButtonX': 1, 'GCInputButtonY': 1, 'GCInputDirectionPad': 1, 'GCInputLeftShoulder': 1, 'GCInputLeftThumbstick': 1, 'GCInputLeftThumbstickButton': 1, 'GCInputLeftTrigger': 1, 'GCInputRightShoulder': 1, 'GCInputRightThumbstick': 1, 'GCInputRightThumbstickButton': 1, 'GCInputRightTrigger': 1, 'GCKeyCode': 11, 'GCKeyCodeCloseBracket': 2, 'GCKeyCodeDownArrow': 4, 'GCKeyCodeEscape': 1, 'GCKeyCodeKeyA': 2, 'GCKeyCodeKeyC': 2, 'GCKeyCodeKeyD': 2, 'GCKeyCodeKeyE': 2, 'GCKeyCodeKeyF': 2, 'GCKeyCodeKeyG': 2, 'GCKeyCodeKeyI': 2, 'GCKeyCodeKeyJ': 3, 'GCKeyCodeKeyK': 3, 'GCKeyCodeKeyQ': 2, 'GCKeyCodeKeyS': 2, 'GCKeyCodeKeyU': 2, 'GCKeyCodeKeyW': 2, 'GCKeyCodeKeyZ': 2, 'GCKeyCodeLeftArrow': 4, 'GCKeyCodeLeftGUI': 3, 'GCKeyCodeLeftShift': 3, 'GCKeyCodeOpenBracket': 2, 'GCKeyCodeReturnOrEnter': 3, 'GCKeyCodeRightArrow': 4, 'GCKeyCodeRightGUI': 3, 'GCKeyCodeRightShift': 3, 'GCKeyCodeSpacebar': 2, 'GCKeyCodeTab': 2, 'GCKeyCodeUpArrow': 4, 'GCKeyboard': 7, 'GCKeyboardDidConnectNotification': 1, 'GCKeyboardDidDisconnectNotification': 2, 'GCKeyboardInput': 3, 'GCPhysicalInputElement': 2, 'GCPhysicalInputProfile': 2, 'GCSystemGestureStateDisabled': 4}, 'host/haptics_apple.m': {'GCController': 6, 'GCDeviceHaptics': 2, 'GCHapticsLocality': 7, 'GCHapticsLocalityDefault': 2, 'GCHapticsLocalityHandles': 2, 'GCHapticsLocalityLeftHandle': 2, 'GCHapticsLocalityRightHandle': 2, 'GCProductCategoryDualSense': 1, 'GCProductCategoryDualShock4': 1, 'GCSyntheticDeviceKeys': 1}, 'host/hle_audio.c': {'GCD': 1}, 'host/pad_apple.h': {'GCController': 2, 'GCControllerButtonInput': 3, 'GCControllerPlayerIndex': 1, 'GCControllerPlayerIndexUnset': 1, 'GCExtendedGamepad': 1}})  # r150 reconciliado: DmGamepad.m GCController 42->44 (01-1); r151 reconciliado: DmGamepad.m GCController 44->45; r153 reconciliado: GCController 45->46 (01-02)  # r174 reconciliado: DmGamepad.m GCControllerButtonInput 3->6, GCControllerDirectionPad 0->2 (01-10), GCKeyCode 9->11 (01-7 code, 01-8 flecha), GCKeyCodeLeftGUI/RightGUI 4->3 (01-8 isGui); r176 reconciliado: DmGamepad.m GCControllerButtonInput 6->7, GCInputButtonHome 2->1 (01-10, home local)
+            {'front/DmGamepad.m': {'GCInputButtonName': 1, 'GCController': 47, 'GCControllerButtonInput': 7, 'GCControllerDidConnectNotification': 1, 'GCControllerDidDisconnectNotification': 2, 'GCControllerElement': 1, 'GCControllerDirectionPad': 2, 'GCControllerLiveInput': 2, 'GCControllerPlayerIndexUnset': 2, 'GCDeviceButtonInput': 1, 'GCDevicePhysicalInput': 2, 'GCExtendedGamepad': 4, 'GCInputButtonA': 1, 'GCInputButtonB': 1, 'GCInputButtonHome': 1, 'GCInputButtonMenu': 1, 'GCInputButtonOptions': 1, 'GCInputButtonShare': 2, 'GCInputButtonX': 1, 'GCInputButtonY': 1, 'GCInputDirectionPad': 1, 'GCInputLeftShoulder': 1, 'GCInputLeftThumbstick': 1, 'GCInputLeftThumbstickButton': 1, 'GCInputLeftTrigger': 1, 'GCInputRightShoulder': 1, 'GCInputRightThumbstick': 1, 'GCInputRightThumbstickButton': 1, 'GCInputRightTrigger': 1, 'GCKeyCode': 11, 'GCKeyCodeCloseBracket': 2, 'GCKeyCodeDownArrow': 4, 'GCKeyCodeEscape': 1, 'GCKeyCodeKeyA': 2, 'GCKeyCodeKeyC': 2, 'GCKeyCodeKeyD': 2, 'GCKeyCodeKeyE': 2, 'GCKeyCodeKeyF': 2, 'GCKeyCodeKeyG': 2, 'GCKeyCodeKeyI': 2, 'GCKeyCodeKeyJ': 3, 'GCKeyCodeKeyK': 3, 'GCKeyCodeKeyQ': 2, 'GCKeyCodeKeyS': 2, 'GCKeyCodeKeyU': 2, 'GCKeyCodeKeyW': 2, 'GCKeyCodeKeyZ': 2, 'GCKeyCodeLeftArrow': 4, 'GCKeyCodeLeftGUI': 3, 'GCKeyCodeLeftShift': 3, 'GCKeyCodeOpenBracket': 2, 'GCKeyCodeReturnOrEnter': 3, 'GCKeyCodeRightArrow': 4, 'GCKeyCodeRightGUI': 3, 'GCKeyCodeRightShift': 3, 'GCKeyCodeSpacebar': 2, 'GCKeyCodeTab': 2, 'GCKeyCodeUpArrow': 4, 'GCKeyboard': 7, 'GCKeyboardDidConnectNotification': 1, 'GCKeyboardDidDisconnectNotification': 2, 'GCKeyboardInput': 3, 'GCPhysicalInputElement': 2, 'GCPhysicalInputProfile': 2, 'GCSystemGestureStateDisabled': 4}, 'host/haptics_apple.m': {'GCController': 6, 'GCDeviceHaptics': 2, 'GCHapticsLocality': 7, 'GCHapticsLocalityDefault': 2, 'GCHapticsLocalityHandles': 2, 'GCHapticsLocalityLeftHandle': 2, 'GCHapticsLocalityRightHandle': 2, 'GCProductCategoryDualSense': 1, 'GCProductCategoryDualShock4': 1, 'GCSyntheticDeviceKeys': 1}, 'host/hle_audio.c': {'GCD': 1}, 'host/pad_apple.h': {'GCController': 2, 'GCControllerButtonInput': 3, 'GCControllerPlayerIndex': 1, 'GCControllerPlayerIndexUnset': 1, 'GCExtendedGamepad': 1}})  # r150 reconciliado: DmGamepad.m GCController 42->44 (01-1); r151 reconciliado: DmGamepad.m GCController 44->45; r153 reconciliado: GCController 45->46 (01-02)  # r174 reconciliado: DmGamepad.m GCControllerButtonInput 3->6, GCControllerDirectionPad 0->2 (01-10), GCKeyCode 9->11 (01-7 code, 01-8 flecha), GCKeyCodeLeftGUI/RightGUI 4->3 (01-8 isGui); r176 reconciliado: DmGamepad.m GCControllerButtonInput 6->7, GCInputButtonHome 2->1 (01-10, home local); r261 reconciliado: DmGamepad.m GCController 48->47 (01-1, fragmento unico verificado); r261 reconciliado: DmGamepad.m GCControllerLiveInput 3->2 (01-1, fuera pad_live_input, fragmento unico verificado)
         # r137-20: PROT_*/MAP_* por ruta (7, solo plat, sin
         # MAP_JIT): un PROT_EXEC nuevo rompe el W^X
         # del JIT afirmado en r126-19.
@@ -7963,7 +7997,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(CM[A-Z]\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(CM[A-Z]\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'CMMotionManager': 3, 'CMAccelerometerData': 1, 'CMAcceleration': 2, 'CMRotationRate': 1, 'CMDeviceMotion': 1}, 'host/hle_movie_av1.c': {'CMVideoFormatDescriptionRef': 1, 'CMTime': 2, 'CMVideoFormatDescriptionCreate': 1, 'CMBlockBufferRef': 1, 'CMSampleBufferRef': 1, 'CMBlockBufferCreateWithMemoryBlock': 1, 'CMBlockBufferReplaceDataBytes': 1, 'CMSampleBufferCreateReady': 1}, 'host/hle_movie_vt.h': {'CMSampleBufferRef': 5, 'CMVideoFormatDescriptionRef': 1}})
+            {'front/DmGamepad.m': {'CMMotionManager': 3, 'CMAccelerometerData': 1, 'CMAcceleration': 2, 'CMRotationRate': 1, 'CMDeviceMotion': 1}, 'host/hle_movie_av1.c': {'CMVideoFormatDescriptionRef': 1, 'CMTime': 2, 'CMVideoFormatDescriptionCreate': 1, 'CMBlockBufferRef': 1, 'CMSampleBufferRef': 1, 'CMBlockBufferCreateWithMemoryBlock': 1, 'CMBlockBufferReplaceDataBytes': 1, 'CMSampleBufferCreateReady': 1}, 'host/hle_movie_vt.h': {'CMSampleBufferRef': 5, 'CMVideoFormatDescriptionRef': 1, 'CMSampleBufferGetTotalSampleSize': 1}})  # r262 reconciliado: hle_movie_vt.h CMSampleBufferGetTotalSampleSize 0->1 (04-3, fragmento unico verificado size_t sample_bytes = CMSampleBufferGetTotalSampleSize(sample);)
         # r138-12: os_* completo por ruta (73 en 4
         # archivos, 13 formas; un os_* nuevo toca reloj/lock/memoria)
         self.assertEqual({
@@ -7971,7 +8005,11 @@ class PruebasIOS(unittest.TestCase):
             for _n, _t in _fhp135.items()
             if _re.search('\\b(os_\\w+)\\b', _t)},
             {'front/CloudSaves.m': {'os_unfair_lock': 2, 'os_unfair_lock_lock': 5, 'os_unfair_lock_unlock': 7}, 'host/hle_audio.c': {'os_of': 3, 'os_rate_ok': 4, 'os_format': 13, 'os_guest': 11, 'os_reclaim': 9, 'os_open': 6, 'os_signal_if_room': 2, 'os_start_one': 3, 'os_stats': 5}, 'host/memstat.m': {'os_proc_available_memory': 2}, 'host/pad_switch2_apple.m': {'os_unfair_lock': 1, 'os_unfair_lock_lock': 2, 'os_unfair_lock_unlock': 2}})
-        # r138-13: operadores aritmeticos por ruta (31591 en 38
+        # r138-13: operadores aritmeticos por ruta (31668 en 38
+        # r292 reconciliado: hle_movie / +5, - +6, * +11, % -1 (04-1); r301 reconciliado: front_ios/haptics/pad/audio operadores de 01-1/01-2/10-1/10-2/04-1; r302 reconciliado: DmGamepad / +2, - +1, * +5 (01-1 comentario);
+        # r279 reconciliado: 31642->31647, front_adaptador.m / 461->463, * 622->624, - 251->252 (01-3, marcador en comentario; fragmento unico verificado Jugadores necesarios: {min});
+        # r268 reconciliado: 31597->31642, DmGamepad.m / 2112->2122, - 1118->1126, + 271->275, * 2354->2377 (01-1 ayudantes de encolado y cuatro marcadores r268 (01-1) en comentarios; fragmento unico verificado static int g_custom_pending;);
+        # r267 reconciliado: 31591->31597, front_ios.m / 1830->1832, - 999->1001, * 2353->2355 (02-1, dos marcadores r267 (02-1) en comentarios; el codigo clock_gettime_nsec_np(CLOCK_MONOTONIC) no aporta operadores);
         # r238 reconciliado: 31576->31591, front_ios.m * +8, - +2, / +5 (02-6 import/comentario);
         # r233 reconciliado: 31570->31576, switch2_proto.h / +2, - +1, * +3 (04-1 *buttons=0 y comentario);
         # r232 reconciliado: 31560->31570, DmGamepad.m / +3, - +1 y * +6 (01-1 comentario last_count_label);
@@ -7981,8 +8019,9 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(\\+|-|\\*|/|%)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(\\+|-|\\*|/|%)', _t)},
-            {'front/CloudSaves.m': {'/': 313, '-': 121, '*': 197, '+': 9, '%': 14}, 'front/DmGamepad.m': {'/': 2024, '-': 1071, '%': 105, '+': 271, '*': 2210}, 'front/DmLayout.h': {'/': 206, '*': 142, '-': 87, '+': 24, '%': 1}, 'front/dm_input.h': {'/': 8, '*': 4}, 'front/front.h': {'/': 213, '-': 43, '*': 84, '+': 8}, 'front/front_adaptador.m': {'/': 446, '*': 596, '-': 243, '+': 58, '%': 12}, 'front/front_ios.m': {'/': 1747, '+': 92, '-': 941, '*': 2183, '%': 150}, 'front/front_peanuts.m': {'/': 19, '*': 32, '-': 6, '%': 1}, 'front/save_sync.h': {'/': 6, '*': 7}, 'host/audio_input.c': {'*': 187, '/': 127, '-': 205, '+': 54, '%': 17}, 'host/ctrl_prompt.h': {'/': 97, '*': 72, '-': 78, '+': 34, '%': 1}, 'host/dm.h': {'/': 30, '*': 35, '-': 2}, 'host/dm_input.h': {'/': 80, '*': 25, '-': 35, '+': 3}, 'host/front.h': {'/': 18, '*': 23}, 'host/front_hdr_apple.h': {'/': 22, '-': 5, '*': 5}, 'host/front_mac_present.h': {'/': 114, '-': 72, '*': 62, '+': 23}, 'host/haptics_apple.m': {'/': 377, '*': 293, '-': 374, '+': 145, '%': 84}, 'host/hle.h': {'/': 51, '*': 88, '-': 4, '+': 5}, 'host/hle_audio.c': {'/': 786, '*': 828, '-': 1011, '+': 222, '%': 127}, 'host/hle_movie.c': {'/': 804, '-': 1230, '*': 567, '+': 356, '%': 153}, 'host/hle_movie_av1.c': {'/': 134, '+': 94, '-': 233, '*': 140, '%': 22}, 'host/hle_movie_vt.h': {'/': 45, '-': 52, '*': 33, '+': 6}, 'host/hle_ssl_apple.m': {'/': 157, '-': 216, '*': 316, '+': 50, '%': 5}, 'host/input_map.h': {'/': 162, '+': 52, '-': 142, '*': 118, '%': 1}, 'host/lan_discovery.m': {'/': 317, '-': 640, '*': 165, '+': 131, '%': 45}, 'host/memstat.m': {'/': 306, '-': 183, '+': 153, '%': 94, '*': 329}, 'host/pad_apple.h': {'/': 30, '-': 8, '+': 1, '*': 12}, 'host/pad_slots.h': {'/': 26, '*': 34, '-': 37, '+': 4}, 'host/pad_switch2_apple.m': {'/': 240, '*': 371, '-': 294, '%': 141, '+': 88}, 'host/profile_programs.h': {'/': 96, '-': 50, '*': 58, '+': 23, '%': 2}, 'host/programs_tsv.h': {'/': 89, '-': 50, '*': 103, '+': 22, '%': 4}, 'host/romfs_image.h': {'/': 8, '*': 2}, 'host/save_sync.h': {'/': 10, '*': 8}, 'host/save_sync_apple.m': {'/': 235, '-': 130, '+': 24, '*': 120, '%': 20}, 'host/stick_deadzone.h': {'/': 68, '-': 44, '%': 5, '*': 43, '+': 8}, 'host/switch2_proto.h': {'/': 486, '-': 542, '+': 159, '*': 202, '%': 10}, 'host/web_apple.m': {'/': 648, '*': 703, '-': 418, '+': 137, '%': 41}, 'plat/plat_apple.c': {'/': 221, '*': 454, '-': 321, '+': 64, '%': 4}})  # r147 reconciliado: DmGamepad * 922->939, - 585->592, / 1088->1099 (01-1/01-2/01-4); front_ios * 1130->1135, - 497->495 (01-3/01-5); r148 reconciliado: DmGamepad.m * 939->960, + 202->206, - 592->602, / 1099->1110 (01-4/01-5/01-8); front_ios.m * 1135->1156, - 495->498, / 974->979 (01-1/01-2); r149 reconciliado: DmGamepad.m * 960->982, - 602->608, / 1110->1123 (01-4/01-6); front_adaptador.m * 422->427, - 137->138, / 299->303 (01-7); front_ios.m * 1156->1186, - 498->502, / 979->991 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m * 982->996, + 206->208, - 608->611, / 1123->1131 (01-1/01-2); front_adaptador.m * 427->431, - 138->139, / 303->305 (01-7); front_ios.m * 1186->1217, - 502->516, / 991->1020 (01-3/01-4/01-5/01-6/01-8); r151 reconciliado: DmGamepad.m * 996->1013, + 208->210, - 611->616, / 1131->1141; front_adaptador.m * 431->439, - 139->143, / 305->313; front_ios.m % 142->144, * 1217->1256, + 77->81, - 516->535, / 1020->1045; r152 reconciliado: DmGamepad.m * 1013->1055, + 210->213, - 616->633, / 1141->1164; front_ios.m * 1256->1297, + 81->83, - 535->555, / 1045->1069 (01-1 a 01-9); r153 reconciliado: DmGamepad.m * 1055->1120, + 213->219, - 633->646, / 1164->1193; front_ios.m % 144->138, * 1297->1309, - 555->558, / 1069->1076 (01-02); r154 reconciliado: DmGamepad.m * 1120->1156/+ 219->222/- 646->656// 1193->1215, front_adaptador.m * 439->448/- 143->146// 313->317, front_ios.m * 1309->1314/+ 83->85/- 558->560// 1076->1079 (front 01-02); r163 reconciliado: CloudSaves.m / 256->260/- 78->80/* 116->123 (01-1/01-2); r163 reconciliado: DmGamepad.m / 1336->1354/- 725->736/+ 233->236/* 1373->1409 (01-3/01-4/01-5/01-10); r163 reconciliado: front_adaptador.m / 333->345/* 467->471/- 155->161 (01-6/01-7); r163 reconciliado: front_ios.m / 1178->1200/- 621->631/* 1471->1497/% 145->143 (01-2/01-8/01-9); r164 reconciliado: CloudSaves.m / 260->276/- 80->88/* 123->144 (01-9), DmGamepad.m / 1354->1375/- 736->747/+ 236->239/* 1409->1434 (01-1 a 01-4), front_adaptador.m / 345->351/* 471->479/- 161->164 (01-10), front_ios.m / 1200->1227/+ 89->92/- 631->648/* 1497->1525 (01-5 a 01-8), save_sync_apple.m / 210->219/- 107->111/* 87->86/% 15->14 (06-10, comentarios y sin "%s"); r165 reconciliado: DmGamepad.m * 1434->1474/+ 239->243/- 747->764// 1375->1412, front_adaptador.m * 479->485/- 164->169// 351->357, front_ios.m * 1525->1535/- 648->655// 1227->1235 (01-02); r166 reconciliado: CloudSaves.m / 276->287/- 88->93/* 144->156 (01-02), DmGamepad.m / 1412->1449/- 764->778/+ 243->245/* 1474->1511 (01-02), front_ios.m / 1235->1251/- 655->662/* 1535->1549 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: CloudSaves.m / 289->293/- 94->96/* 158->163, DmLayout.h / 157->178/* 83->101/- 63->70, front_adaptador.m / 377->383/* 506->512/- 177->185, front_ios.m / 1303->1318/+ 92->88/- 686->697/* 1607->1627 (01-02)  # r173 reconciliado: DmGamepad.m * 1567->1634/- 803->825// 1505->1559 (01-1..01-10 marcas y locales)  # r174 reconciliado: DmGamepad.m * 1634->1687, - 825->845, / 1559->1603 (20 comentarios r174 01-1..01-10 y punteros locales); r176 reconciliado: DmGamepad.m * 1723->1752/- 858->872// 1633->1661, front_ios.m * 1703->1717/- 738->745// 1387->1402 (01-1..01-10 marcas y locales); r178 reconciliado: DmGamepad.m */-// 1766->1785/884->890/1680->1689, DmLayout.h 103->111/74->76/184->190, front_adaptador.m 528->551/62->57/205->220/393->415 (01, comentarios incluidos); r178 reconciliado: DmGamepad.m */-// 1766->1785/884->890/1680->1689, DmLayout.h 103->111/74->76/184->190, front_adaptador.m 528->551/62->57/205->220/393->415 (01, comentarios incluidos); r178 reconciliado: DmGamepad.m */-// 1766->1785/884->890/1680->1689, DmLayout.h 103->111/74->76/184->190, front_adaptador.m 528->551/62->57/205->220/393->415 (01, comentarios incluidos)  # r181 reconciliado: CloudSaves/DmGamepad/front_ios +-*/% (01-1 a 01-9, comentarios y codigo r181); r182 reconciliado: DmGamepad.m * 1807->1812/+ 253->255/- 899->900// 1708->1710 (01-6) y front_ios.m % 142->141/* 1826->1865/+ 88->89/- 799->825// 1505->1536 (01-1 a 01-9, comentarios y codigo r182); r187 reconciliado: DmGamepad.m * 1910->1928/- 945->961// 1803->1823, front_ios.m * 1915->1918/- 853->855// 1583->1585 (01, comentarios y codigo r187); r188 reconciliado: DmGamepad.m * 1928->1959/- 961->984// 1823->1859 (01, comentarios y codigo r188); r189 reconciliado: DmGamepad.m * 1959->2001/- 984->1005// 1859->1897, front_adaptador.m * 568->570/- 233->235// 431->434, front_ios.m * 1918->1936/- 855->863// 1585->1600 (frentes DmGamepad/front_adaptador/front_ios, comentarios y codigo r189)  # r190 reconciliado: operadores aritmeticos DmGamepad.m/front_adaptador.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h - 79->80 (01-8), front/front.h / 205->209/- 37->40/* 73->77 (01-2), front_adaptador.m * 582->587/- 239->240// 436->440 (01-3), front_ios.m % 142->144/* 1983->1992/- 883->888// 1633->1640 (01-1/01-2), ctrl_prompt.h / 75->77/* 47->49/- 55->56 (04-9), hle_movie_vt.h / 36->38/- 47->49/* 24->26 (04-5), profile_programs.h / 82->84/- 44->45/* 36->38 (04-3); r194 reconciliado: operadores CloudSaves.m * 180->185/- 104->117// 304->307 (01-7), DmGamepad.m * 2051->2054/- 1020->1021// 1928->1930 (01-8), DmLayout.h * 126->130/- 80->82// 197->199 (01-1), front_ios.m % 144->145/* 1992->1998/- 888->890// 1640->1642 (01-6), front_hdr_apple.h * 3->5/- 3->4// 21->22 (04-10), input_map.h * 111->113/- 138->139// 154->157 (04-6), programs_tsv.h * 93->97/- 45->47// 78->83 (04-2), stick_deadzone.h * 34->39/- 37->40// 59->64 (04-5)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m * 2105->2150/+ 264->269/- 1038->1053// 1958->1988, front_ios.m * 2064->2071/- 915->916// 1690->1692 (01-1/01-2/01-3, comentarios incluidos)  # r232 reconciliado: DmGamepad.m '-' 1053->1054, '/' 1988->1991, '*' 2150->2156 (01-1)
-        # r138-14: operadores de comparacion por ruta (8114 en 35
+            {'front/CloudSaves.m': {'/': 313, '-': 121, '*': 197, '+': 9, '%': 14}, 'front/DmGamepad.m': {'/': 2130, '-': 1130, '%': 105, '+': 275, '*': 2396}, 'front/DmLayout.h': {'/': 210, '*': 146, '-': 90, '+': 24, '%': 1}, 'front/dm_input.h': {'/': 8, '*': 4}, 'front/front.h': {'/': 221, '-': 46, '*': 90, '+': 8}, 'front/front_adaptador.m': {'/': 463, '*': 624, '-': 252, '+': 58, '%': 12}, 'front/front_ios.m': {'/': 1854, '+': 93, '-': 1009, '*': 2403, '%': 153}, 'front/front_peanuts.m': {'/': 19, '*': 32, '-': 6, '%': 1}, 'front/save_sync.h': {'/': 6, '*': 7}, 'host/audio_input.c': {'*': 197, '/': 133, '-': 210, '+': 61, '%': 17}, 'host/ctrl_prompt.h': {'/': 97, '*': 72, '-': 78, '+': 34, '%': 1}, 'host/dm.h': {'/': 30, '*': 35, '-': 2}, 'host/dm_input.h': {'/': 80, '*': 25, '-': 35, '+': 3}, 'host/front.h': {'-': 3, '/': 25, '*': 27}, 'host/front_hdr_apple.h': {'/': 22, '-': 5, '*': 5}, 'host/front_mac_present.h': {'/': 114, '-': 72, '*': 62, '+': 23}, 'host/haptics_apple.m': {'/': 386, '*': 314, '-': 386, '+': 149, '%': 84}, 'host/hle.h': {'/': 51, '*': 88, '-': 4, '+': 5}, 'host/hle_audio.c': {'/': 795, '*': 848, '-': 1024, '+': 222, '%': 131}, 'host/hle_movie.c': {'/': 820, '-': 1248, '*': 596, '+': 358, '%': 152}, 'host/hle_movie_av1.c': {'/': 134, '+': 94, '-': 233, '*': 140, '%': 22}, 'host/hle_movie_vt.h': {'/': 53, '-': 60, '*': 43, '+': 7}, 'host/hle_ssl_apple.m': {'/': 177, '-': 232, '*': 361, '+': 56, '%': 10}, 'host/input_map.h': {'/': 162, '+': 52, '-': 142, '*': 118, '%': 1}, 'host/lan_discovery.m': {'/': 322, '-': 646, '*': 173, '+': 131, '%': 45}, 'host/memstat.m': {'/': 306, '-': 183, '+': 153, '%': 94, '*': 329}, 'host/pad_apple.h': {'/': 30, '-': 8, '+': 1, '*': 12}, 'host/pad_slots.h': {'/': 26, '*': 34, '-': 37, '+': 4}, 'host/pad_switch2_apple.m': {'/': 273, '*': 430, '-': 325, '%': 131, '+': 98}, 'host/profile_programs.h': {'/': 96, '-': 50, '*': 58, '+': 23, '%': 2}, 'host/programs_tsv.h': {'/': 89, '-': 50, '*': 103, '+': 22, '%': 4}, 'host/romfs_image.h': {'/': 8, '*': 2}, 'host/save_sync.h': {'/': 10, '*': 8}, 'host/save_sync_apple.m': {'/': 246, '-': 135, '+': 26, '*': 131, '%': 20}, 'host/stick_deadzone.h': {'/': 68, '-': 44, '%': 5, '*': 43, '+': 8}, 'host/switch2_proto.h': {'/': 488, '-': 541, '+': 160, '*': 208, '%': 10}, 'host/web_apple.m': {'/': 696, '*': 771, '-': 448, '+': 137, '%': 41}, 'plat/plat_apple.c': {'/': 226, '*': 464, '-': 326, '+': 64, '%': 4}})  # r147 reconciliado: DmGamepad * 922->939, - 585->592, / 1088->1099 (01-1/01-2/01-4); front_ios * 1130->1135, - 497->495 (01-3/01-5); r148 reconciliado: DmGamepad.m * 939->960, + 202->206, - 592->602, / 1099->1110 (01-4/01-5/01-8); front_ios.m * 1135->1156, - 495->498, / 974->979 (01-1/01-2); r149 reconciliado: DmGamepad.m * 960->982, - 602->608, / 1110->1123 (01-4/01-6); front_adaptador.m * 422->427, - 137->138, / 299->303 (01-7); front_ios.m * 1156->1186, - 498->502, / 979->991 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m * 982->996, + 206->208, - 608->611, / 1123->1131 (01-1/01-2); front_adaptador.m * 427->431, - 138->139, / 303->305 (01-7); front_ios.m * 1186->1217, - 502->516, / 991->1020 (01-3/01-4/01-5/01-6/01-8); r151 reconciliado: DmGamepad.m * 996->1013, + 208->210, - 611->616, / 1131->1141; front_adaptador.m * 431->439, - 139->143, / 305->313; front_ios.m % 142->144, * 1217->1256, + 77->81, - 516->535, / 1020->1045; r152 reconciliado: DmGamepad.m * 1013->1055, + 210->213, - 616->633, / 1141->1164; front_ios.m * 1256->1297, + 81->83, - 535->555, / 1045->1069 (01-1 a 01-9); r153 reconciliado: DmGamepad.m * 1055->1120, + 213->219, - 633->646, / 1164->1193; front_ios.m % 144->138, * 1297->1309, - 555->558, / 1069->1076 (01-02); r154 reconciliado: DmGamepad.m * 1120->1156/+ 219->222/- 646->656// 1193->1215, front_adaptador.m * 439->448/- 143->146// 313->317, front_ios.m * 1309->1314/+ 83->85/- 558->560// 1076->1079 (front 01-02); r163 reconciliado: CloudSaves.m / 256->260/- 78->80/* 116->123 (01-1/01-2); r163 reconciliado: DmGamepad.m / 1336->1354/- 725->736/+ 233->236/* 1373->1409 (01-3/01-4/01-5/01-10); r163 reconciliado: front_adaptador.m / 333->345/* 467->471/- 155->161 (01-6/01-7); r163 reconciliado: front_ios.m / 1178->1200/- 621->631/* 1471->1497/% 145->143 (01-2/01-8/01-9); r164 reconciliado: CloudSaves.m / 260->276/- 80->88/* 123->144 (01-9), DmGamepad.m / 1354->1375/- 736->747/+ 236->239/* 1409->1434 (01-1 a 01-4), front_adaptador.m / 345->351/* 471->479/- 161->164 (01-10), front_ios.m / 1200->1227/+ 89->92/- 631->648/* 1497->1525 (01-5 a 01-8), save_sync_apple.m / 210->219/- 107->111/* 87->86/% 15->14 (06-10, comentarios y sin "%s"); r165 reconciliado: DmGamepad.m * 1434->1474/+ 239->243/- 747->764// 1375->1412, front_adaptador.m * 479->485/- 164->169// 351->357, front_ios.m * 1525->1535/- 648->655// 1227->1235 (01-02); r166 reconciliado: CloudSaves.m / 276->287/- 88->93/* 144->156 (01-02), DmGamepad.m / 1412->1449/- 764->778/+ 243->245/* 1474->1511 (01-02), front_ios.m / 1235->1251/- 655->662/* 1535->1549 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: CloudSaves.m / 289->293/- 94->96/* 158->163, DmLayout.h / 157->178/* 83->101/- 63->70, front_adaptador.m / 377->383/* 506->512/- 177->185, front_ios.m / 1303->1318/+ 92->88/- 686->697/* 1607->1627 (01-02)  # r173 reconciliado: DmGamepad.m * 1567->1634/- 803->825// 1505->1559 (01-1..01-10 marcas y locales)  # r174 reconciliado: DmGamepad.m * 1634->1687, - 825->845, / 1559->1603 (20 comentarios r174 01-1..01-10 y punteros locales); r176 reconciliado: DmGamepad.m * 1723->1752/- 858->872// 1633->1661, front_ios.m * 1703->1717/- 738->745// 1387->1402 (01-1..01-10 marcas y locales); r178 reconciliado: DmGamepad.m */-// 1766->1785/884->890/1680->1689, DmLayout.h 103->111/74->76/184->190, front_adaptador.m 528->551/62->57/205->220/393->415 (01, comentarios incluidos); r178 reconciliado: DmGamepad.m */-// 1766->1785/884->890/1680->1689, DmLayout.h 103->111/74->76/184->190, front_adaptador.m 528->551/62->57/205->220/393->415 (01, comentarios incluidos); r178 reconciliado: DmGamepad.m */-// 1766->1785/884->890/1680->1689, DmLayout.h 103->111/74->76/184->190, front_adaptador.m 528->551/62->57/205->220/393->415 (01, comentarios incluidos)  # r181 reconciliado: CloudSaves/DmGamepad/front_ios +-*/% (01-1 a 01-9, comentarios y codigo r181); r182 reconciliado: DmGamepad.m * 1807->1812/+ 253->255/- 899->900// 1708->1710 (01-6) y front_ios.m % 142->141/* 1826->1865/+ 88->89/- 799->825// 1505->1536 (01-1 a 01-9, comentarios y codigo r182); r187 reconciliado: DmGamepad.m * 1910->1928/- 945->961// 1803->1823, front_ios.m * 1915->1918/- 853->855// 1583->1585 (01, comentarios y codigo r187); r188 reconciliado: DmGamepad.m * 1928->1959/- 961->984// 1823->1859 (01, comentarios y codigo r188); r189 reconciliado: DmGamepad.m * 1959->2001/- 984->1005// 1859->1897, front_adaptador.m * 568->570/- 233->235// 431->434, front_ios.m * 1918->1936/- 855->863// 1585->1600 (frentes DmGamepad/front_adaptador/front_ios, comentarios y codigo r189)  # r190 reconciliado: operadores aritmeticos DmGamepad.m/front_adaptador.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h - 79->80 (01-8), front/front.h / 205->209/- 37->40/* 73->77 (01-2), front_adaptador.m * 582->587/- 239->240// 436->440 (01-3), front_ios.m % 142->144/* 1983->1992/- 883->888// 1633->1640 (01-1/01-2), ctrl_prompt.h / 75->77/* 47->49/- 55->56 (04-9), hle_movie_vt.h / 36->38/- 47->49/* 24->26 (04-5), profile_programs.h / 82->84/- 44->45/* 36->38 (04-3); r194 reconciliado: operadores CloudSaves.m * 180->185/- 104->117// 304->307 (01-7), DmGamepad.m * 2051->2054/- 1020->1021// 1928->1930 (01-8), DmLayout.h * 126->130/- 80->82// 197->199 (01-1), front_ios.m % 144->145/* 1992->1998/- 888->890// 1640->1642 (01-6), front_hdr_apple.h * 3->5/- 3->4// 21->22 (04-10), input_map.h * 111->113/- 138->139// 154->157 (04-6), programs_tsv.h * 93->97/- 45->47// 78->83 (04-2), stick_deadzone.h * 34->39/- 37->40// 59->64 (04-5)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m * 2105->2150/+ 264->269/- 1038->1053// 1958->1988, front_ios.m * 2064->2071/- 915->916// 1690->1692 (01-1/01-2/01-3, comentarios incluidos)  # r232 reconciliado: DmGamepad.m '-' 1053->1054, '/' 1988->1991, '*' 2150->2156 (01-1); r252 reconciliado: DmGamepad.m '/' 2039->2053, '-' 1080->1089, '*' 2240->2264 (01-1/01-5, comentarios incluidos), front_ios.m '/' 1751->1766, '-' 943->953, '*' 2198->2237 (01-2/01-3, comentarios incluidos); r253 reconciliado: front_adaptador.m '/' 446->450, '-' 243->244, '*' 596->603 (01-1, comentario incluido), front_ios.m '/' 1766->1768, '-' 953->954, '*' 2237->2245 (01-2, comentario incluido)  # r255 reconciliado: DmGamepad.m / 2053->2061, - 1089->1094, * 2264->2277 (01-1); front_adaptador.m / 450->456, - 244->249, * 603->616 (01-4); r256 reconciliado: front_ios.m / 1768->1780, - 954->961, * 2245->2259 (02-3, fragmento unico g_thermal_since_ns); hle_movie.c / 804->813, - 1230->1240, * 567->581, + 356->358 (04-3, fragmento unico input buffer allocation failed)  # r257 reconciliado: DmGamepad.m / 2061->2064, - 1094->1095, * 2277->2282 (01-1, fragmento unico scroll/menu el); r257 reconciliado: front_ios.m / 1780->1782, - 961->962, * 2259->2264 (01-4, fragmento unico dos timers de 1 s); r257 reconciliado: lan_discovery.m / 317->325, - 640->644, * 165->171 (04-2, fragmento unico capabilities_body anuncia); r257 reconciliado: pad_switch2_apple.m / 245->249, * 376->383, - 297->298 (04-1, fragmento unico identidad/calibracion/) ; r258 reconciliado: front_ios.m * 2264->2288, - 962->967, / 1782->1790 (01-3, fragmento unico else if (atomic_load(&g_save_alert_gen) == gen)) ; r258 reconciliado: plat_apple.c * 454->458, - 321->324, / 221->224 (10-3, fragmento unico return ps > 0 && !(ps & (ps - 1)))  # r259 reconciliado: DmGamepad.m * 2282->2290, - 1095->1098, / 2064->2068 (01-5, fragmento unico uint64_t joy_gen = atomic_load(&g_joy_gen);)  # r259 reconciliado: front_ios.m * 2288->2329, - 967->988, / 1790->1816 (01-1..01-4, fragmento unico static _Atomic uint64_t g_disp_px;); r260 reconciliado: DmGamepad.m * 2290->2300, - 1098->1100, / 2068->2072, front_ios.m * 2329->2341, - 988->994, / 1816->1823, plat_apple.c * 458->464, - 324->326, / 224->226 como diff (01-1..01-3/04-1, fragmentos unicos unsigned gen = atomic_load(&g_save_alert_gen); joy_pending diccionario; plat_zone_pressure_relief); r261 reconciliado: DmGamepad.m operadores / 2072->2077, - 1100->1102, * 2300->2305 (01-1, fragmentos unicos verificados); r261 reconciliado: front.h operadores / 213->218, - 43->45, * 84->88 (01-2, includes arriba); r261 reconciliado: front_adaptador.m operadores / 456->459, * 616->620, - 249->250 (01-4, fragmento unico verificado); r261 reconciliado: front_ios.m operadores / 1823->1826, - 994->995, * 2341->2345 (01-3, fragmento unico verificado); r261 reconciliado: haptics_apple.m operadores / 379->381, * 295->305, - 375->377 (04-1, fragmentos unicos verificados); r261 reconciliado: hle_audio.c operadores / 786->791, * 828->838, - 1011->1015, % 127->131 (04-2/04-3, fragmentos unicos verificados); r262 reconciliado: DmGamepad.m operadores / 2077->2086, - 1102->1104, * 2305->2307 (10-2, fragmento unico verificado (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, lx)) * 1024)); r262 reconciliado: front_ios.m operadores / 1826->1828, + 92->93, - 995->998, * 2345->2347 (02-4 en comentario, fragmento unico verificado int dm_thermal_now(void) { if (!atomic_load(&g_power_watch_on))); r262 reconciliado: hle_movie_vt.h operadores / 45->53, - 52->60, * 33->43, + 6->7 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r262 reconciliado: hle_ssl_apple.m operadores / 161->163, - 221->222, * 336->341, + 51->53 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;)  # r263 reconciliado: DmGamepad.m / 2086->2100, - 1104->1110, * 2307->2329 (01-2, fragmento unico nivel de inactividad del mando), front_ios.m / 1828->1830, - 998->999, * 2347->2353 (01-3, fragmento unico un fondo repetido (onAppear ya), pad_switch2_apple.m / 249->251, * 383->388, - 298->300, % 141->142, + 89->91 (10-1, fragmento unico sin memoria para el pad nuevo); r264 reconciliado: front/front.h / 218->221, - 45->46, * 88->90 (01-1, fragmento unico verificado extern "C" {); r264 reconciliado: front_adaptador.m / 459->461, * 620->622, - 250->251 (01-2, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20); r264 reconciliado: host/hle_movie.c / 813->815, - 1240->1242, * 581->585 (04-2, fragmento unico verificado the frame was not written)  # r265 reconciliado: DmGamepad.m / 2100->2106, - 1110->1113, * 2329->2338 (01-5); DmLayout.h / 206->210, * 142->146, - 87->90 (01-4); hle_ssl_apple.m / 163->165, - 222->223, * 341->345 (04-2), fragmentos unicos verificados; r266 reconciliado: operadores aritmeticos DmGamepad.m / 2106->2112, - 1113->1118, * 2338->2354 (01-2/01-3); hle_ssl_apple.m / 165->177, - 223->232, * 345->361, + 53->56 (04-3); pad_switch2_apple.m / 251->260, * 388->405, - 300->306 (02-2); web_apple.m / 681->686, * 743->751, - 437->440 (02-3), fragmentos unicos verificados ; r270 reconciliado: operadores audio_input/lan_discovery/programs_tsv/web_apple (frentes 01-04, diff verificado)  # r271 reconciliado: host/front.h *=27, -=3, /=25; r280 reconciliado: pad_switch2_apple.m / 262->264, * 408->414, - 314->315 (10-2 marcador en comentario; fragmento unico verificado if (t == s &&)
+        # r138-14: operadores de comparacion por ruta (8117 en 35
+        # r292 reconciliado: hle_movie > 972->975 (04-1);
         # r238 reconciliado: 8112->8114, front_ios.m < +1, > +1 (02-6 import);
         # r232 reconciliado: 8111->8112, DmGamepad.m != +1 (01-1 nil != en comentario);
         # r191 reconciliado front 01-02;
@@ -7991,8 +8030,9 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(==|!=|<=|>=|<|>)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(==|!=|<=|>=|<|>)', _t)},
-            {'front/CloudSaves.m': {'<': 16, '>': 13, '==': 15, '>=': 4, '<=': 1, '!=': 3}, 'front/DmGamepad.m': {'==': 258, '<': 195, '>': 131, '>=': 33, '<=': 27, '!=': 92}, 'front/DmLayout.h': {'<': 18, '>': 23, '==': 10, '<=': 12, '>=': 6}, 'front/dm_input.h': {'<': 1, '>': 1}, 'front/front.h': {'<': 6, '>': 5, '==': 13, '<=': 1}, 'front/front_adaptador.m': {'>': 65, '<': 69, '>=': 19, '==': 62, '<=': 13, '!=': 3}, 'front/front_ios.m': {'<': 103, '>': 83, '<=': 22, '!=': 69, '==': 161, '>=': 25}, 'front/front_peanuts.m': {'<': 4, '>': 5}, 'host/audio_input.c': {'<': 27, '>': 154, '>=': 12, '==': 32, '!=': 8, '<=': 8}, 'host/ctrl_prompt.h': {'<': 42, '>': 49, '<=': 5, '!=': 1, '>=': 14, '==': 15}, 'host/dm.h': {'<': 2, '>': 3}, 'host/dm_input.h': {'>': 8, '<': 21}, 'host/front.h': {'<': 2, '>': 2}, 'host/front_hdr_apple.h': {'==': 1, '!=': 2, '<': 4, '>': 5}, 'host/front_mac_present.h': {'<': 14, '>': 16, '==': 29, '>=': 4, '<=': 5, '!=': 6}, 'host/haptics_apple.m': {'<': 75, '>': 280, '==': 48, '>=': 17, '<=': 11, '!=': 31}, 'host/hle.h': {'<': 7, '>': 8, '==': 5}, 'host/hle_audio.c': {'<': 83, '>': 773, '==': 111, '>=': 28, '!=': 53, '<=': 16}, 'host/hle_movie.c': {'<': 173, '>': 965, '==': 100, '>=': 41, '<=': 29, '!=': 31}, 'host/hle_movie_av1.c': {'<': 41, '>': 189, '==': 39, '>=': 2, '!=': 6}, 'host/hle_movie_vt.h': {'<': 7, '>': 52, '<=': 1, '>=': 1, '==': 1, '!=': 1}, 'host/hle_ssl_apple.m': {'<': 48, '>': 168, '>=': 16, '==': 35, '!=': 11, '<=': 3}, 'host/input_map.h': {'<': 71, '>=': 27, '>': 76, '==': 43, '<=': 5, '!=': 19}, 'host/lan_discovery.m': {'<': 75, '>': 148, '==': 95, '!=': 46, '>=': 10, '<=': 7}, 'host/memstat.m': {'<': 107, '>': 80, '!=': 23, '==': 42, '>=': 34, '<=': 11}, 'host/pad_apple.h': {'<': 4, '>': 2, '==': 2, '>=': 1}, 'host/pad_slots.h': {'>=': 3, '<': 6, '>': 18, '==': 3}, 'host/pad_switch2_apple.m': {'<': 60, '>': 170, '==': 53, '>=': 22, '<=': 5, '!=': 24}, 'host/profile_programs.h': {'<': 18, '>': 37, '>=': 3, '!=': 7, '==': 3}, 'host/programs_tsv.h': {'<': 29, '>': 16, '==': 22, '>=': 3, '<=': 1, '!=': 7}, 'host/save_sync_apple.m': {'<': 37, '>': 20, '==': 11, '>=': 9, '!=': 6, '<=': 1}, 'host/stick_deadzone.h': {'<': 6, '>': 10, '==': 12, '>=': 3, '<=': 3, '!=': 1}, 'host/switch2_proto.h': {'<': 130, '>': 409, '>=': 14, '==': 33, '!=': 18, '<=': 5}, 'host/web_apple.m': {'<': 83, '>': 67, '!=': 22, '==': 72, '>=': 18, '<=': 9}, 'plat/plat_apple.c': {'<': 64, '>': 197, '==': 18, '!=': 26, '>=': 13, '<=': 8}})  # r147 reconciliado: DmGamepad > 109->111 (01-1/01-4), front_ios > 64->63 (01-3/01-5); r148 reconciliado: DmGamepad.m != 45->46, < 154->155, == 177->178, > 111->115 (01-4/01-5/01-8); front_ios.m != 31->32, < 70->73, > 63->66 (01-1/01-2); r149 reconciliado: DmGamepad.m != 46->48, == 178->180, > 115->117 (01-4/01-6); front_adaptador.m > 42->46 (01-7); front_ios.m != 32->34 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m < 155->159, == 180->191, > 117->118 (01-1/01-2); front_adaptador.m != 4->5, < 55->56, == 67->68 (01-7); front_ios.m != 34->40 (01-5/01-6); r151 reconciliado: DmGamepad.m != 48->49, < 159->165, > 118->121; front_adaptador.m < 56->60; front_ios.m != 40->47, < 73->77, == 116->118, > 66->68; r152 reconciliado: DmGamepad.m < 165->169, == 191->193; front_ios.m != 47->50, < 77->78, == 118->125, > 68->71 (01-1 a 01-9); r153 reconciliado: DmGamepad.m != 49->52, < 169->173, == 193->204; front_ios.m != 50->56, < 78->79, == 125->126 (01-02); r154 reconciliado: DmGamepad.m != 52->56/< 173->174/== 204->208, front_adaptador.m < 60->61/<= 11->13/== 68->69, front_ios.m < 79->80 (front 01-02); r163 reconciliado: CloudSaves.m == 15->16 (01-1 comparacion por rango); r163 reconciliado: DmGamepad.m == 235->238/< 213->215/>= 30->31 (01-3/01-4/01-10); r163 reconciliado: front_adaptador.m < 66->67/!= 4->3 (01-7 DM_CTL memcmp/ci); r163 reconciliado: front_ios.m != 69->70/== 131->132 (01-9 dedup audio); r164 reconciliado: DmGamepad.m == 238->241 (01-1, bb==B_A/B_B/B_X en faceAt), front_ios.m < 87->88/== 132->134 (01-8, i<vlen y buf[i]=='.'/',' en la pasada); r166 reconciliado: DmGamepad.m == 241->244 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: DmLayout.h < 16->18/> 12->13/>= 1->2, front_adaptador.m > 46->51 (01-02)  # r173 reconciliado: DmGamepad.m == 247->253/> 123->124 (01-5/01-6/01-9/01-10)  # r174 reconciliado: DmGamepad.m == 253->251 (01-8 isGui, pareja GUI una vez); r176 reconciliado: DmGamepad.m == 251->249 (01-2/01-9/01-10); r178 reconciliado: DmGamepad.m != 78->80/> 125->127, front_adaptador.m == 58->63/> 60->63 (01); r178 reconciliado: DmGamepad.m != 78->80/> 125->127, front_adaptador.m == 58->63/> 60->63 (01)  # r181 reconciliado: CloudSaves == 16->14 (01-8), DmGamepad </==/> (01-1/01-9), front_ios </> 88/78->89/79 (01-5 genericos); r182 reconciliado: DmGamepad.m < 193->194 (01-6, i<16 de huecoLibre), front_ios.m < 89->93/== 151->155/!= 70->69 (01-5 atajo prog_layout y 01-8 despacho idx==DM_LIVE_* con idx<0); r189 reconciliado: DmGamepad.m < 194->196/>= 33->34 (frente DmGamepad), front_adaptador.m > 64->65 (frente front_adaptador), front_ios.m != 70->68 (frente front_ios)  # r190 reconciliado: operadores comparacion DmGamepad.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h >= 2->4 (01-8 width/height >=0), hle_movie_vt.h > 49->50 (04-5 h->control en el comentario); r194 reconciliado: CloudSaves.m < 14->16/== 14->15/>= 0->4 (01-7), DmGamepad.m <= 28->27/> 129->130 (01-8, valor_n>256), DmLayout.h >= 4->6 (01-1, bw/bh>=0), stick_deadzone.h > 8->9 (04-5, n>64)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m == 255->258/!= 87->89, front_ios.m != 68->70 (01-1/01-2/01-3)  # r232 reconciliado: DmGamepad.m '!=' 89->90 (01-1)
-        # r138-15: operadores logicos por ruta (5782 en 31
+            {'front/CloudSaves.m': {'<': 16, '>': 13, '==': 15, '>=': 4, '<=': 1, '!=': 3}, 'front/DmGamepad.m': {'==': 265, '<': 195, '>': 129, '>=': 33, '<=': 27, '!=': 95}, 'front/DmLayout.h': {'<': 18, '>': 23, '==': 10, '<=': 12, '>=': 6}, 'front/dm_input.h': {'<': 1, '>': 1}, 'front/front.h': {'<': 6, '>': 5, '==': 13, '<=': 1}, 'front/front_adaptador.m': {'>': 65, '<': 69, '>=': 19, '==': 78, '<=': 13, '!=': 4}, 'front/front_ios.m': {'<': 106, '>': 88, '<=': 23, '!=': 69, '==': 164, '>=': 26}, 'front/front_peanuts.m': {'<': 4, '>': 5}, 'host/audio_input.c': {'<': 29, '>': 154, '>=': 13, '==': 42, '!=': 8, '<=': 9}, 'host/ctrl_prompt.h': {'<': 42, '>': 49, '<=': 5, '!=': 1, '>=': 14, '==': 15}, 'host/dm.h': {'<': 2, '>': 3}, 'host/dm_input.h': {'>': 8, '<': 21}, 'host/front.h': {'<': 2, '>': 2}, 'host/front_hdr_apple.h': {'==': 1, '!=': 2, '<': 4, '>': 5}, 'host/front_mac_present.h': {'<': 14, '>': 16, '==': 29, '>=': 4, '<=': 5, '!=': 6}, 'host/haptics_apple.m': {'<': 75, '>': 280, '==': 56, '>=': 17, '<=': 13, '!=': 31}, 'host/hle.h': {'<': 7, '>': 8, '==': 5}, 'host/hle_audio.c': {'<': 85, '>': 783, '==': 115, '>=': 28, '!=': 53, '<=': 16}, 'host/hle_movie.c': {'<': 174, '>': 975, '==': 100, '>=': 41, '<=': 29, '!=': 31}, 'host/hle_movie_av1.c': {'<': 41, '>': 189, '==': 39, '>=': 2, '!=': 6}, 'host/hle_movie_vt.h': {'<': 11, '>': 57, '<=': 1, '>=': 1, '==': 1, '!=': 1}, 'host/hle_ssl_apple.m': {'<': 55, '>': 176, '>=': 16, '==': 37, '!=': 11, '<=': 3}, 'host/input_map.h': {'<': 71, '>=': 27, '>': 76, '==': 43, '<=': 5, '!=': 19}, 'host/lan_discovery.m': {'<': 75, '>': 148, '==': 95, '!=': 46, '>=': 10, '<=': 7}, 'host/memstat.m': {'<': 107, '>': 80, '!=': 23, '==': 42, '>=': 34, '<=': 11}, 'host/pad_apple.h': {'<': 4, '>': 2, '==': 2, '>=': 1}, 'host/pad_slots.h': {'>=': 3, '<': 6, '>': 18, '==': 3}, 'host/pad_switch2_apple.m': {'<': 63, '>': 178, '==': 68, '>=': 22, '<=': 7, '!=': 28}, 'host/profile_programs.h': {'<': 18, '>': 37, '>=': 3, '!=': 7, '==': 3}, 'host/programs_tsv.h': {'<': 29, '>': 16, '==': 22, '>=': 3, '<=': 1, '!=': 7}, 'host/save_sync_apple.m': {'<': 37, '>': 20, '==': 11, '>=': 10, '!=': 6}, 'host/stick_deadzone.h': {'<': 6, '>': 10, '==': 12, '>=': 3, '<=': 3, '!=': 1}, 'host/switch2_proto.h': {'<': 130, '>': 409, '>=': 14, '==': 33, '!=': 18, '<=': 5}, 'host/web_apple.m': {'<': 83, '>': 67, '!=': 23, '==': 72, '>=': 18, '<=': 9}, 'plat/plat_apple.c': {'<': 64, '>': 198, '==': 18, '!=': 26, '>=': 13, '<=': 8}})  # r147 reconciliado: DmGamepad > 109->111 (01-1/01-4), front_ios > 64->63 (01-3/01-5); r148 reconciliado: DmGamepad.m != 45->46, < 154->155, == 177->178, > 111->115 (01-4/01-5/01-8); front_ios.m != 31->32, < 70->73, > 63->66 (01-1/01-2); r149 reconciliado: DmGamepad.m != 46->48, == 178->180, > 115->117 (01-4/01-6); front_adaptador.m > 42->46 (01-7); front_ios.m != 32->34 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m < 155->159, == 180->191, > 117->118 (01-1/01-2); front_adaptador.m != 4->5, < 55->56, == 67->68 (01-7); front_ios.m != 34->40 (01-5/01-6); r151 reconciliado: DmGamepad.m != 48->49, < 159->165, > 118->121; front_adaptador.m < 56->60; front_ios.m != 40->47, < 73->77, == 116->118, > 66->68; r152 reconciliado: DmGamepad.m < 165->169, == 191->193; front_ios.m != 47->50, < 77->78, == 118->125, > 68->71 (01-1 a 01-9); r153 reconciliado: DmGamepad.m != 49->52, < 169->173, == 193->204; front_ios.m != 50->56, < 78->79, == 125->126 (01-02); r154 reconciliado: DmGamepad.m != 52->56/< 173->174/== 204->208, front_adaptador.m < 60->61/<= 11->13/== 68->69, front_ios.m < 79->80 (front 01-02); r163 reconciliado: CloudSaves.m == 15->16 (01-1 comparacion por rango); r163 reconciliado: DmGamepad.m == 235->238/< 213->215/>= 30->31 (01-3/01-4/01-10); r163 reconciliado: front_adaptador.m < 66->67/!= 4->3 (01-7 DM_CTL memcmp/ci); r163 reconciliado: front_ios.m != 69->70/== 131->132 (01-9 dedup audio); r164 reconciliado: DmGamepad.m == 238->241 (01-1, bb==B_A/B_B/B_X en faceAt), front_ios.m < 87->88/== 132->134 (01-8, i<vlen y buf[i]=='.'/',' en la pasada); r166 reconciliado: DmGamepad.m == 241->244 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: DmLayout.h < 16->18/> 12->13/>= 1->2, front_adaptador.m > 46->51 (01-02)  # r173 reconciliado: DmGamepad.m == 247->253/> 123->124 (01-5/01-6/01-9/01-10)  # r174 reconciliado: DmGamepad.m == 253->251 (01-8 isGui, pareja GUI una vez); r176 reconciliado: DmGamepad.m == 251->249 (01-2/01-9/01-10); r178 reconciliado: DmGamepad.m != 78->80/> 125->127, front_adaptador.m == 58->63/> 60->63 (01); r178 reconciliado: DmGamepad.m != 78->80/> 125->127, front_adaptador.m == 58->63/> 60->63 (01)  # r181 reconciliado: CloudSaves == 16->14 (01-8), DmGamepad </==/> (01-1/01-9), front_ios </> 88/78->89/79 (01-5 genericos); r182 reconciliado: DmGamepad.m < 193->194 (01-6, i<16 de huecoLibre), front_ios.m < 89->93/== 151->155/!= 70->69 (01-5 atajo prog_layout y 01-8 despacho idx==DM_LIVE_* con idx<0); r189 reconciliado: DmGamepad.m < 194->196/>= 33->34 (frente DmGamepad), front_adaptador.m > 64->65 (frente front_adaptador), front_ios.m != 70->68 (frente front_ios)  # r190 reconciliado: operadores comparacion DmGamepad.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h >= 2->4 (01-8 width/height >=0), hle_movie_vt.h > 49->50 (04-5 h->control en el comentario); r194 reconciliado: CloudSaves.m < 14->16/== 14->15/>= 0->4 (01-7), DmGamepad.m <= 28->27/> 129->130 (01-8, valor_n>256), DmLayout.h >= 4->6 (01-1, bw/bh>=0), stick_deadzone.h > 8->9 (04-5, n>64)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m == 255->258/!= 87->89, front_ios.m != 68->70 (01-1/01-2/01-3)  # r232 reconciliado: DmGamepad.m '!=' 89->90 (01-1); r252 reconciliado: DmGamepad.m '==' 258->259 (01-1 guarda joy_gen), front_ios.m '>' 83->85 (01-3 retries>0 y comentario 01-2)  # r255 reconciliado: DmGamepad.m == 259->260 (01-1, guarda g_reset_para_gen); r256 reconciliado: front_ios.m != 69->70 (02-3 thermal_store, fragmento unico atomic_load(&g_thermal_cache) != th), hle_movie.c > 965->972 (04-3 d->, fragmento unico input buffer allocation failed)  # r257 reconciliado: pad_switch2_apple.m > 171->177, == 53->58 (04-1, fragmento unico b[9] == 0x7E) ; r258 reconciliado: front_ios.m == 161->162 (01-3, fragmento unico atomic_load(&g_save_alert_gen) == gen)  # r259 reconciliado: front_ios.m != 70->69, < 103->106, == 162->164, > 85->88 (01-1/01-2/01-4, fragmento unico else if (atomic_load(&g_gpu_lost_alert_state) == 0 && atomic_load(&g_gpu_lost_alert_gen) == gen); #include <pthread.h>); r260 reconciliado: DmGamepad.m == 260->262, plat_apple.c > 197->198 (01-3/04-1, fragmentos unicos joy_pending[key].unsignedLongLongValue == joy_gen; z ? z->z : NULL); r261 reconciliado: front_adaptador.m == 62->72, != 3->4 (01-4, fragmento unico verificado); r261 reconciliado: hle_audio.c > 773->775 (04-2/04-3, fragmentos unicos verificados); r262 reconciliado: hle_movie_vt.h < 7->11, > 52->57 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r262 reconciliado: hle_ssl_apple.m < 48->50, > 171->172 (04-2, fragmento unico verificado bytes_total > (8u << 20))  # r264 reconciliado: front_adaptador.m == 72->78 (01-2, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20); r264 reconciliado: host/hle_movie.c < 173->174 (04-2, fragmento unico verificado the frame was not written)  # r265 reconciliado: DmGamepad.m == 262->264 (01-5 applicationState == Active x2, fragmento unico verificado); r266 reconciliado: comparacion DmGamepad.m == 264->265, != 92->93 (01-2/01-3); hle_ssl_apple.m < 50->55, > 172->176 (04-3); pad_switch2_apple.m > 177->178 (02-2), fragmentos unicos verificados; r268 reconciliado: DmGamepad.m != 93->95, > 131->129 (01-1 want_seq != seq en reencolado y retirada la marca global, fragmento unico verificado static int g_custom_pending;) ; r270 reconciliado: audio_input.c == 32->40; web_apple.m != 22->23  # r280 reconciliado: pad_switch2_apple.m == 59->60 (10-2 identidad de sesion)
+        # r138-15: operadores logicos por ruta (5787 en 31
+        # r292 reconciliado: hle_movie ! 240->239 (04-1, rama unica); r302 reconciliado: DmGamepad && 239->240 (01-1);
         # r238 reconciliado: 5781->5782, front_ios.m || +1 (02-6);
         # r232 reconciliado: 5780->5781, DmGamepad.m ! +1 (01-1 nil != en comentario);
         # r191 reconciliado front 01-02;
@@ -8001,31 +8041,34 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(&&|\\|\\||!)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(&&|\\|\\||!)', _t)},
-            {'front/CloudSaves.m': {'!': 26, '&&': 16, '||': 16}, 'front/DmGamepad.m': {'!': 382, '&&': 230, '||': 208}, 'front/DmLayout.h': {'!': 50, '||': 63, '&&': 26}, 'front/front.h': {'!': 3, '||': 12}, 'front/front_adaptador.m': {'!': 52, '&&': 51, '||': 52}, 'front/front_ios.m': {'!': 300, '||': 139, '&&': 142}, 'front/front_peanuts.m': {'&&': 1}, 'host/audio_input.c': {'&&': 25, '||': 37, '!': 66}, 'host/ctrl_prompt.h': {'||': 12, '!': 21, '&&': 27}, 'host/front_hdr_apple.h': {'!': 9, '||': 2}, 'host/front_mac_present.h': {'||': 40, '!': 38, '&&': 19}, 'host/haptics_apple.m': {'&&': 76, '||': 78, '!': 131}, 'host/hle.h': {'&&': 6}, 'host/hle_audio.c': {'!': 282, '&&': 109, '||': 90}, 'host/hle_movie.c': {'!': 237, '||': 91, '&&': 157}, 'host/hle_movie_av1.c': {'!': 90, '||': 37, '&&': 34}, 'host/hle_movie_vt.h': {'!': 19, '&&': 5, '||': 10}, 'host/hle_ssl_apple.m': {'&&': 74, '!': 228, '||': 82}, 'host/input_map.h': {'||': 33, '!': 54, '&&': 55}, 'host/lan_discovery.m': {'!': 181, '&&': 115, '||': 97}, 'host/memstat.m': {'!': 77, '&&': 56, '||': 41}, 'host/pad_apple.h': {'||': 1, '!': 2, '&&': 1}, 'host/pad_slots.h': {'!': 3, '||': 2, '&&': 3}, 'host/pad_switch2_apple.m': {'!': 144, '||': 55, '&&': 88}, 'host/profile_programs.h': {'!': 26, '||': 24, '&&': 5}, 'host/programs_tsv.h': {'!': 39, '||': 33, '&&': 17}, 'host/save_sync_apple.m': {'!': 53, '&&': 31, '||': 12}, 'host/stick_deadzone.h': {'||': 15, '!': 13, '&&': 5}, 'host/switch2_proto.h': {'!': 119, '||': 96, '&&': 60}, 'host/web_apple.m': {'||': 95, '!': 120, '&&': 151}, 'plat/plat_apple.c': {'!': 93, '&&': 32, '||': 39}})  # r147 reconciliado: DmGamepad && 155->156 (01-1/01-2/01-4); front_ios ! 199->198, && 95->94 (01-3/01-5); r148 reconciliado: DmGamepad.m ! 253->259, && 156->159, || 154->155 (01-4/01-5/01-8); front_ios.m ! 198->201, || 99->100 (01-1/01-2); r149 reconciliado: DmGamepad.m ! 259->265, && 159->162, || 155->157 (01-4/01-6); front_adaptador.m || 61->63 (01-7); front_ios.m ! 201->207, || 100->102 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m ! 265->266, && 162->179, || 157->158 (01-2); front_adaptador.m ! 44->46, && 36->38 (01-7); front_ios.m ! 207->225, && 94->95, || 102->103 (01-3/01-4/01-5/01-6/01-8); r151 reconciliado: DmGamepad.m ! 266->268, && 179->180; front_ios.m ! 225->235, && 95->97, || 103->105; r152 reconciliado: DmGamepad.m ! 268->271, && 180->185; front_ios.m ! 235->242, && 97->107 (01-1 a 01-9); r153 reconciliado: DmGamepad.m ! 271->276, && 185->194, || 158->168; front_ios.m ! 242->256, && 107->111, || 105->113 (01-02); r154 reconciliado: DmGamepad.m ! 276->282/&& 194->196, front_adaptador.m ! 46->47/&& 38->41 (front 01-02); r163 reconciliado: DmGamepad.m ! 322->330/&& 229->232/|| 172->173 (01-3/01-4/01-5/01-10); r163 reconciliado: front_adaptador.m && 49->50/|| 63->64 (01-6/01-7); r163 reconciliado: front_ios.m ! 285->286/|| 127->129/&& 123->124 (01-8/01-9); r164 reconciliado: DmGamepad.m ! 330->331/&& 232->231 (01-4, portraitControls/u), front_ios.m ! 286->284/|| 129->127/&& 124->126 (01-7 trio una vez; 01-8 pasada punto/coma), save_sync_apple.m ! 45->46 (06-10, rama !slash de fsync_parent)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m && 135->134 (01-02)  # r173 reconciliado: DmGamepad.m || 173->176 (01-5/01-6/01-9)  # r174 reconciliado: DmGamepad.m || 176->175 (01-8 isGui); r176 reconciliado: DmGamepad.m ! 339->340, && 233->231 (01-2/01-3); r178 reconciliado: DmGamepad.m ! 342->344/|| 181->187, DmLayout.h || 64->63, front_adaptador.m ! 48->47/&& 49->52/|| 57->54 (01); r178 reconciliado: DmGamepad.m ! 342->344/|| 181->187, DmLayout.h || 64->63, front_adaptador.m ! 48->47/&& 49->52/|| 57->54 (01); r178 reconciliado: DmGamepad.m ! 342->344/|| 181->187, DmLayout.h || 64->63, front_adaptador.m ! 48->47/&& 49->52/|| 57->54 (01)  # r181 reconciliado: CloudSaves && 12->11 (01-8), front_ios ! 293->295/&& 136->135 (01-3/01-7); r182 reconciliado: DmGamepad.m ! 346->347 (01-6, !_game[i] de huecoLibre), front_ios.m ! 295->281/&& 135->127 (01-8, despacho por indice sin las guardas !memcmp/&& por clave); r188 reconciliado: DmGamepad.m ! 345->346/&& 229->228/|| 187->183 (01-1/01-7/01-8 locales); r189 reconciliado: DmGamepad.m ! 346->349/&& 228->229/|| 183->185 (frente DmGamepad), front_adaptador.m && 49->48 (frente front_adaptador), front_ios.m && 128->129 (frente front_ios)  # r190 reconciliado: operadores logicos DmGamepad.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h && 22->24 (01-8), front/front.h || 7->9 (01-2 hud_rc), front_ios.m && 134->135 (01-1 value && setenv), ctrl_prompt.h || 11->10 (04-9 guarda partida), hle_movie_vt.h ! 17->19/|| 9->10 (04-5 !h || !session), profile_programs.h || 24->23 (04-3 guarda partida); r194 reconciliado: CloudSaves.m && 11->15 (01-7), DmGamepad.m && 228->227/|| 204->205 (01-8), DmLayout.h && 24->26 (01-1), front_ios.m ! 292->293 (01-6, !uid_ok), front_hdr_apple.h ! 8->9 (04-10, !cs), programs_tsv.h ! 38->39/&& 14->17 (04-2), stick_deadzone.h || 12->13 (04-5, #if defined)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m ! 378->379/&& 229->230/|| 207->208, front_ios.m ! 294->296 (01-1/01-2/01-3)  # r232 reconciliado: DmGamepad.m '!' 379->380 (01-1)
-        # r138-16: operadores bit a bit por ruta (3007 en 28
+            {'front/CloudSaves.m': {'!': 26, '&&': 16, '||': 16}, 'front/DmGamepad.m': {'!': 392, '&&': 240, '||': 209}, 'front/DmLayout.h': {'!': 50, '||': 63, '&&': 26}, 'front/front.h': {'!': 3, '||': 12}, 'front/front_adaptador.m': {'!': 52, '&&': 65, '||': 51}, 'front/front_ios.m': {'!': 309, '||': 142, '&&': 145}, 'front/front_peanuts.m': {'&&': 1}, 'host/audio_input.c': {'&&': 29, '||': 40, '!': 67}, 'host/ctrl_prompt.h': {'||': 12, '!': 21, '&&': 27}, 'host/front_hdr_apple.h': {'!': 9, '||': 2}, 'host/front_mac_present.h': {'||': 40, '!': 38, '&&': 19}, 'host/haptics_apple.m': {'&&': 82, '||': 86, '!': 136}, 'host/hle.h': {'&&': 6}, 'host/hle_audio.c': {'!': 281, '&&': 111, '||': 93}, 'host/hle_movie.c': {'!': 239, '||': 91, '&&': 158}, 'host/hle_movie_av1.c': {'!': 90, '||': 37, '&&': 34}, 'host/hle_movie_vt.h': {'!': 19, '&&': 5, '||': 11}, 'host/hle_ssl_apple.m': {'&&': 75, '!': 229, '||': 85}, 'host/input_map.h': {'||': 33, '!': 54, '&&': 55}, 'host/lan_discovery.m': {'!': 182, '&&': 117, '||': 97}, 'host/memstat.m': {'!': 77, '&&': 56, '||': 41}, 'host/pad_apple.h': {'||': 1, '!': 2, '&&': 1}, 'host/pad_slots.h': {'!': 3, '||': 2, '&&': 3}, 'host/pad_switch2_apple.m': {'!': 156, '||': 64, '&&': 104}, 'host/profile_programs.h': {'!': 26, '||': 24, '&&': 5}, 'host/programs_tsv.h': {'!': 39, '||': 33, '&&': 17}, 'host/save_sync_apple.m': {'!': 53, '&&': 31, '||': 12}, 'host/stick_deadzone.h': {'||': 15, '!': 13, '&&': 5}, 'host/switch2_proto.h': {'!': 119, '||': 96, '&&': 60}, 'host/web_apple.m': {'||': 95, '!': 124, '&&': 152}, 'plat/plat_apple.c': {'!': 94, '&&': 33, '||': 39}})  # r147 reconciliado: DmGamepad && 155->156 (01-1/01-2/01-4); front_ios ! 199->198, && 95->94 (01-3/01-5); r148 reconciliado: DmGamepad.m ! 253->259, && 156->159, || 154->155 (01-4/01-5/01-8); front_ios.m ! 198->201, || 99->100 (01-1/01-2); r149 reconciliado: DmGamepad.m ! 259->265, && 159->162, || 155->157 (01-4/01-6); front_adaptador.m || 61->63 (01-7); front_ios.m ! 201->207, || 100->102 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m ! 265->266, && 162->179, || 157->158 (01-2); front_adaptador.m ! 44->46, && 36->38 (01-7); front_ios.m ! 207->225, && 94->95, || 102->103 (01-3/01-4/01-5/01-6/01-8); r151 reconciliado: DmGamepad.m ! 266->268, && 179->180; front_ios.m ! 225->235, && 95->97, || 103->105; r152 reconciliado: DmGamepad.m ! 268->271, && 180->185; front_ios.m ! 235->242, && 97->107 (01-1 a 01-9); r153 reconciliado: DmGamepad.m ! 271->276, && 185->194, || 158->168; front_ios.m ! 242->256, && 107->111, || 105->113 (01-02); r154 reconciliado: DmGamepad.m ! 276->282/&& 194->196, front_adaptador.m ! 46->47/&& 38->41 (front 01-02); r163 reconciliado: DmGamepad.m ! 322->330/&& 229->232/|| 172->173 (01-3/01-4/01-5/01-10); r163 reconciliado: front_adaptador.m && 49->50/|| 63->64 (01-6/01-7); r163 reconciliado: front_ios.m ! 285->286/|| 127->129/&& 123->124 (01-8/01-9); r164 reconciliado: DmGamepad.m ! 330->331/&& 232->231 (01-4, portraitControls/u), front_ios.m ! 286->284/|| 129->127/&& 124->126 (01-7 trio una vez; 01-8 pasada punto/coma), save_sync_apple.m ! 45->46 (06-10, rama !slash de fsync_parent)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_ios.m && 135->134 (01-02)  # r173 reconciliado: DmGamepad.m || 173->176 (01-5/01-6/01-9)  # r174 reconciliado: DmGamepad.m || 176->175 (01-8 isGui); r176 reconciliado: DmGamepad.m ! 339->340, && 233->231 (01-2/01-3); r178 reconciliado: DmGamepad.m ! 342->344/|| 181->187, DmLayout.h || 64->63, front_adaptador.m ! 48->47/&& 49->52/|| 57->54 (01); r178 reconciliado: DmGamepad.m ! 342->344/|| 181->187, DmLayout.h || 64->63, front_adaptador.m ! 48->47/&& 49->52/|| 57->54 (01); r178 reconciliado: DmGamepad.m ! 342->344/|| 181->187, DmLayout.h || 64->63, front_adaptador.m ! 48->47/&& 49->52/|| 57->54 (01)  # r181 reconciliado: CloudSaves && 12->11 (01-8), front_ios ! 293->295/&& 136->135 (01-3/01-7); r182 reconciliado: DmGamepad.m ! 346->347 (01-6, !_game[i] de huecoLibre), front_ios.m ! 295->281/&& 135->127 (01-8, despacho por indice sin las guardas !memcmp/&& por clave); r188 reconciliado: DmGamepad.m ! 345->346/&& 229->228/|| 187->183 (01-1/01-7/01-8 locales); r189 reconciliado: DmGamepad.m ! 346->349/&& 228->229/|| 183->185 (frente DmGamepad), front_adaptador.m && 49->48 (frente front_adaptador), front_ios.m && 128->129 (frente front_ios)  # r190 reconciliado: operadores logicos DmGamepad.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h && 22->24 (01-8), front/front.h || 7->9 (01-2 hud_rc), front_ios.m && 134->135 (01-1 value && setenv), ctrl_prompt.h || 11->10 (04-9 guarda partida), hle_movie_vt.h ! 17->19/|| 9->10 (04-5 !h || !session), profile_programs.h || 24->23 (04-3 guarda partida); r194 reconciliado: CloudSaves.m && 11->15 (01-7), DmGamepad.m && 228->227/|| 204->205 (01-8), DmLayout.h && 24->26 (01-1), front_ios.m ! 292->293 (01-6, !uid_ok), front_hdr_apple.h ! 8->9 (04-10, !cs), programs_tsv.h ! 38->39/&& 14->17 (04-2), stick_deadzone.h || 12->13 (04-5, #if defined)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m ! 378->379/&& 229->230/|| 207->208, front_ios.m ! 294->296 (01-1/01-2/01-3)  # r232 reconciliado: DmGamepad.m '!' 379->380 (01-1); r252 reconciliado: front_ios.m '!' 300->305, '&&' 142->144 (01-2 guardas foco, 01-3 alerta sin presentador); r253 reconciliado: front_adaptador.m '!' 52->51, '||' 52->51 (01-1, sin guarda getenv), front_ios.m '||' 139->140 (01-2, g_save_alert_up); r256 reconciliado: front_ios.m ! 305->307, || 140->141 (02-3 thermal_store, fragmento unico g_thermal_since_ns), hle_movie.c ! 237->240, && 157->158 (04-3, fragmento unico input buffer allocation failed)  # r257 reconciliado: lan_discovery.m ! 181->182, && 115->117 (04-2, fragmento unico && caps_ok;); r257 reconciliado: pad_switch2_apple.m ! 144->146, && 88->95 (04-1, fragmento unico !b[10] && !b[11]) ; r258 reconciliado: plat_apple.c ! 93->94, && 32->33 (10-3, fragmento unico ps > 0 && !(ps & (ps - 1)))  # r259 reconciliado: front_ios.m ! 307->308, && 144->145 (01-1/01-4, fragmento unico atomic_load(&g_gpu_lost_alert_state) == 0 && atomic_load(&g_gpu_lost_alert_gen) == gen); r260 reconciliado: DmGamepad.m && 232->233 (01-3, fragmento unico joy_pending[key].unsignedLongLongValue == joy_gen && joy_pending[key]); r261 reconciliado: front_adaptador.m ! 51->52, && 51->60 (01-4, fragmento unico verificado); r261 reconciliado: haptics_apple.m && 76->79, || 78->80, ! 131->135 (04-1, fragmentos unicos verificados); r261 reconciliado: hle_audio.c ! 282->281 (04-2/04-3, fragmentos unicos verificados); r262 reconciliado: hle_movie_vt.h || 10->11 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r262 reconciliado: hle_ssl_apple.m || 82->83 (04-2, fragmento unico verificado bytes_total > (8u << 20))  # r263 reconciliado: DmGamepad.m ! 382->384, && 233->234 (01-2, fragmento unico && !atomic_load(&g_pad_inactivo)), pad_switch2_apple.m ! 146->147 (10-1, fragmento unico if (!said++))  # r264 reconciliado: front_adaptador.m && 60->65 (01-2, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20)  # r265 reconciliado: DmGamepad.m ! 384->386, && 234->236 (01-5); hle_ssl_apple.m || 83->84 (04-2 sin_medir), fragmentos unicos verificados; r266 reconciliado: logicos DmGamepad.m ! 386->388, && 236->237, || 208->209 (01-2/01-3); hle_ssl_apple.m || 84->85 (04-3); pad_switch2_apple.m ! 147->149, && 95->96 (02-2), fragmentos unicos verificados; r268 reconciliado: DmGamepad.m ! 388->392, && 237->239 (01-1 main solo sin pendientes, fragmento unico verificado static int g_custom_pending;) ; r270 reconciliado: logicos audio_input/lan_discovery/web_apple  # r271 reconciliado: host/lan_discovery.m !=182, &&=117
+        # r138-16: operadores bit a bit por ruta (3010 en 28
+        # r292 reconciliado: hle_movie & 295->297 (04-1);
         # r182 reconciliado: 3008->3007, 01-1;
         # archivos, 4 formas; un & nuevo enmascara otro bit de memoria)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('((?<!&)&(?!&)|(?<!\\|)\\|(?!\\|)|\\^|~)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('((?<!&)&(?!&)|(?<!\\|)\\|(?!\\|)|\\^|~)', _t)},
-            {'front/CloudSaves.m': {'&': 20}, 'front/DmGamepad.m': {'&': 320, '|': 53, '^': 64, '~': 8}, 'front/DmLayout.h': {'|': 1}, 'front/front_adaptador.m': {'&': 50, '|': 5, '^': 1}, 'front/front_ios.m': {'^': 100, '~': 2, '&': 176, '|': 19}, 'host/audio_input.c': {'&': 147, '^': 1}, 'host/ctrl_prompt.h': {'&': 10, '|': 5}, 'host/dm_input.h': {'&': 3, '~': 1, '|': 8}, 'host/front_mac_present.h': {'|': 2, '&': 2}, 'host/haptics_apple.m': {'^': 59, '&': 108, '|': 7, '~': 4}, 'host/hle.h': {'&': 1}, 'host/hle_audio.c': {'&': 358, '~': 2, '|': 3}, 'host/hle_movie.c': {'~': 4, '&': 292, '|': 13, '^': 4}, 'host/hle_movie_av1.c': {'&': 129, '|': 9}, 'host/hle_ssl_apple.m': {'&': 208, '~': 3, '|': 19}, 'host/input_map.h': {'&': 47, '|': 26, '~': 4}, 'host/lan_discovery.m': {'&': 52, '^': 27, '~': 6, '|': 6}, 'host/memstat.m': {'~': 5, '&': 80, '|': 18, '^': 4}, 'host/pad_apple.h': {'|': 3}, 'host/pad_slots.h': {'&': 2}, 'host/pad_switch2_apple.m': {'&': 69, '|': 25, '^': 54, '~': 1}, 'host/profile_programs.h': {'|': 4, '&': 8}, 'host/programs_tsv.h': {'&': 8, '|': 2}, 'host/save_sync_apple.m': {'&': 16, '|': 2, '^': 2}, 'host/stick_deadzone.h': {'&': 7}, 'host/switch2_proto.h': {'|': 85, '&': 105, '^': 1, '~': 2}, 'host/web_apple.m': {'^': 45, '|': 30, '&': 31, '~': 3}, 'plat/plat_apple.c': {'^': 7, '&': 77, '|': 11, '~': 9}})  # r147 reconciliado: front_ios & 73->74, ^ 93->94 (01-5 dispatch_once/01-3); r148 reconciliado: DmGamepad.m & 179->182 (01-4/01-5/01-8); front_ios.m & 74->78, ^ 94->95 (01-1/01-2); r149 reconciliado: DmGamepad.m & 182->191, ^ 52->53, ~ 8->9 (01-4/01-6); front_adaptador.m ^ 0->1 (01-7); front_ios.m & 78->84, ^ 95->96 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m | 50->51 (01-2); front_adaptador.m & 33->34 (01-7); front_ios.m & 84->87 (01-8); r151 reconciliado: front_adaptador.m & 34->38; front_ios.m & 87->96, | 22->23; r152 reconciliado: DmGamepad.m & 191->195; front_ios.m & 96->105 (01-1 a 01-9); r153 reconciliado: DmGamepad.m & 195->203; front_ios.m | 23->19 (01-02); r154 reconciliado: DmGamepad.m & 203->205, front_adaptador.m & 38->39 (front 01-02); r163 reconciliado: DmGamepad.m & 251->266/^ 53->57 (01-3/01-4/01-5 direcciones want/pending y bloques); r164 reconciliado: DmGamepad.m & 266->268/^ 57->58 (01-2/01-3 &hitDistance/&R; 01-1 bb=b^1 en faceAt); r165 reconciliado: DmGamepad.m & 268->270 (01-02); r166 reconciliado: DmGamepad.m ^ 58->59 (01-02); r170 reconciliado: front_adaptador.m & 46->47 (01-02); r176 reconciliado: DmGamepad.m & 268->269 (01-6, v & 0xff); r178 reconciliado: front_adaptador.m & 48->49 (01-8 ent)  # r181 reconciliado: DmGamepad | 52->53 (01-1 clearGame), front_ios & 155->156/^ 96->97 (01-6 dispatch_once png); r182 reconciliado: front_ios.m & 156->155 (01-1, un atomic_load(&pending) menos al cargar pend una vez); r188 reconciliado: DmGamepad.m & 267->266/~ 9->8 (01-2 btn local); r189 reconciliado: DmGamepad.m & 266->274 (frente DmGamepad atomic_store/mutex)  # r190 reconciliado: operadores bit DmGamepad.m/front_ios.m (01); r192 reconciliado (01/04); r194 reconciliado: CloudSaves.m & 19->20 (01-7, & 0xC0), input_map.h & 46->47/| 25->26/~ 3->4 (04-6, mascara GL/GR)  # r231 reconciliado: DmGamepad.m & 282->313, front_ios.m & 167->168 (01-1/01-2/01-3, &mutex/&gen)
-        # r138-17: ternario y flecha por ruta (4259 en 32
+            {'front/CloudSaves.m': {'&': 20}, 'front/DmGamepad.m': {'&': 348, '|': 53, '^': 64, '~': 10}, 'front/DmLayout.h': {'|': 1}, 'front/front_adaptador.m': {'&': 50, '|': 5, '^': 1}, 'front/front_ios.m': {'^': 101, '~': 2, '&': 192, '|': 20}, 'host/audio_input.c': {'&': 147, '^': 1}, 'host/ctrl_prompt.h': {'&': 10, '|': 5}, 'host/dm_input.h': {'&': 3, '~': 1, '|': 8}, 'host/front_mac_present.h': {'|': 2, '&': 2}, 'host/haptics_apple.m': {'^': 59, '&': 111, '|': 7, '~': 4}, 'host/hle.h': {'&': 1}, 'host/hle_audio.c': {'&': 358, '~': 2, '|': 3}, 'host/hle_movie.c': {'~': 4, '&': 297, '|': 13, '^': 4}, 'host/hle_movie_av1.c': {'&': 129, '|': 9}, 'host/hle_ssl_apple.m': {'&': 220, '~': 3, '|': 19}, 'host/input_map.h': {'&': 47, '|': 26, '~': 4}, 'host/lan_discovery.m': {'&': 52, '^': 27, '~': 6, '|': 6}, 'host/memstat.m': {'~': 5, '&': 80, '|': 18, '^': 4}, 'host/pad_apple.h': {'|': 3}, 'host/pad_slots.h': {'&': 2}, 'host/pad_switch2_apple.m': {'&': 64, '|': 25, '^': 54, '~': 1}, 'host/profile_programs.h': {'|': 4, '&': 8}, 'host/programs_tsv.h': {'&': 8, '|': 2}, 'host/save_sync_apple.m': {'&': 17, '|': 2, '^': 2}, 'host/stick_deadzone.h': {'&': 7}, 'host/switch2_proto.h': {'|': 85, '&': 105, '^': 1, '~': 2}, 'host/web_apple.m': {'^': 60, '|': 30, '&': 31, '~': 3}, 'plat/plat_apple.c': {'^': 7, '&': 78, '|': 11, '~': 9}})  # r147 reconciliado: front_ios & 73->74, ^ 93->94 (01-5 dispatch_once/01-3); r148 reconciliado: DmGamepad.m & 179->182 (01-4/01-5/01-8); front_ios.m & 74->78, ^ 94->95 (01-1/01-2); r149 reconciliado: DmGamepad.m & 182->191, ^ 52->53, ~ 8->9 (01-4/01-6); front_adaptador.m ^ 0->1 (01-7); front_ios.m & 78->84, ^ 95->96 (01-1/01-2/01-3/01-5); r150 reconciliado: DmGamepad.m | 50->51 (01-2); front_adaptador.m & 33->34 (01-7); front_ios.m & 84->87 (01-8); r151 reconciliado: front_adaptador.m & 34->38; front_ios.m & 87->96, | 22->23; r152 reconciliado: DmGamepad.m & 191->195; front_ios.m & 96->105 (01-1 a 01-9); r153 reconciliado: DmGamepad.m & 195->203; front_ios.m | 23->19 (01-02); r154 reconciliado: DmGamepad.m & 203->205, front_adaptador.m & 38->39 (front 01-02); r163 reconciliado: DmGamepad.m & 251->266/^ 53->57 (01-3/01-4/01-5 direcciones want/pending y bloques); r164 reconciliado: DmGamepad.m & 266->268/^ 57->58 (01-2/01-3 &hitDistance/&R; 01-1 bb=b^1 en faceAt); r165 reconciliado: DmGamepad.m & 268->270 (01-02); r166 reconciliado: DmGamepad.m ^ 58->59 (01-02); r170 reconciliado: front_adaptador.m & 46->47 (01-02); r176 reconciliado: DmGamepad.m & 268->269 (01-6, v & 0xff); r178 reconciliado: front_adaptador.m & 48->49 (01-8 ent)  # r181 reconciliado: DmGamepad | 52->53 (01-1 clearGame), front_ios & 155->156/^ 96->97 (01-6 dispatch_once png); r182 reconciliado: front_ios.m & 156->155 (01-1, un atomic_load(&pending) menos al cargar pend una vez); r188 reconciliado: DmGamepad.m & 267->266/~ 9->8 (01-2 btn local); r189 reconciliado: DmGamepad.m & 266->274 (frente DmGamepad atomic_store/mutex)  # r190 reconciliado: operadores bit DmGamepad.m/front_ios.m (01); r192 reconciliado (01/04); r194 reconciliado: CloudSaves.m & 19->20 (01-7, & 0xC0), input_map.h & 46->47/| 25->26/~ 3->4 (04-6, mascara GL/GR)  # r231 reconciliado: DmGamepad.m & 282->313, front_ios.m & 167->168 (01-1/01-2/01-3, &mutex/&gen); r252 reconciliado: DmGamepad.m '&' 328->333 (01-1/01-5 &g_joy_gen/&g_act_gen), front_ios.m '&' 176->178, '^' 100->101 (01-2 atomic_store fondo, 01-3 bloque reintento); r253 reconciliado: front_ios.m '&' 178->179 (01-2, &g_save_alert_up)  # r255 reconciliado: DmGamepad.m & 333->338 (01-1, &g_parada_gen/&g_reset_para_gen); r256 reconciliado: front_ios.m & 179->181 (02-3 &g_thermal_since_ns, fragmento unico static _Atomic uint64_t g_thermal_since_ns), hle_movie.c & 292->295 (04-3 &d->mu, fragmento unico input buffer allocation failed) ; r258 reconciliado: front_ios.m & 181->184 (01-3, fragmento unico x3 &g_save_alert_gen) ; r258 reconciliado: plat_apple.c & 77->78 (10-3, fragmento unico ps & (ps - 1))  # r259 reconciliado: front_ios.m & 184->194, | 19->20 (01-1/01-2/01-4, fragmento unico | (uint32_t)nbH; pthread_mutex_lock(&g_thermal_mu)); r261 reconciliado: DmGamepad.m ^ 64->63 (01-1, fragmento unico verificado); r261 reconciliado: haptics_apple.m & 108->111 (04-1, error:&zero_error x2 y previous, fragmentos unicos verificados); r262 reconciliado: DmGamepad.m ~ 8->10 (10-2 en comentario, fragmento unico verificado (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, lx)) * 1024)); r262 reconciliado: front_ios.m & 194->192 (02-4, fuera &g_thermal_mu x2, fragmento unico verificado int dm_thermal_now(void) { if (!atomic_load(&g_power_watch_on)))  # r263 reconciliado: DmGamepad.m & 338->343 (01-2, fragmento unico static _Atomic int g_pad_inactivo;)  # r265 reconciliado: DmGamepad.m & 343->346 (01-5, fragmento unico verificado); r266 reconciliado: & DmGamepad.m 346->348 (01-2/01-3), hle_ssl_apple.m 213->220 (04-3), fragmentos unicos verificados; r268 reconciliado: DmGamepad.m ^ 63->64 (01-1 bloque apply de los ayudantes, fragmento unico verificado static void dm_pad_custom_enqueue(_Atomic int *want, _Atomic int *pending, _Atomic uint64_t *want_seq, uint64_t seq, int v, void (^apply)(int))) ; r270 reconciliado: web_apple.m ^ 58->60 (02-1)
+        # r138-17: ternario y flecha por ruta (4262 en 32
+        # r292 reconciliado: hle_movie -> 878->881 (04-1);
         # r182 reconciliado: 4256->4257, 01-9;
         # archivos, 2 formas; un ? nuevo elige otra rama de control)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('(\\?|->)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(\\?|->)', _t)},
-            {'front/CloudSaves.m': {'?': 12}, 'front/DmGamepad.m': {'?': 139, '->': 33}, 'front/DmLayout.h': {'?': 6}, 'front/front.h': {'?': 2}, 'front/front_adaptador.m': {'->': 29, '?': 30}, 'front/front_ios.m': {'?': 116, '->': 8}, 'host/audio_input.c': {'?': 13, '->': 131}, 'host/ctrl_prompt.h': {'->': 37, '?': 16}, 'host/dm.h': {'->': 1}, 'host/dm_input.h': {'->': 2}, 'host/front_hdr_apple.h': {'?': 3}, 'host/front_mac_present.h': {'?': 7, '->': 1}, 'host/haptics_apple.m': {'?': 41, '->': 232}, 'host/hle.h': {'->': 1}, 'host/hle_audio.c': {'?': 105, '->': 724}, 'host/hle_movie.c': {'?': 102, '->': 872}, 'host/hle_movie_av1.c': {'->': 163, '?': 30}, 'host/hle_movie_vt.h': {'->': 46, '?': 3}, 'host/hle_ssl_apple.m': {'?': 53, '->': 129}, 'host/input_map.h': {'?': 27, '->': 47}, 'host/lan_discovery.m': {'?': 44, '->': 111}, 'host/memstat.m': {'?': 36, '->': 13}, 'host/pad_apple.h': {'?': 5}, 'host/pad_slots.h': {'->': 16, '?': 5}, 'host/pad_switch2_apple.m': {'?': 54, '->': 141}, 'host/profile_programs.h': {'->': 31, '?': 1}, 'host/programs_tsv.h': {'?': 4}, 'host/save_sync_apple.m': {'?': 29, '->': 1}, 'host/stick_deadzone.h': {'?': 3, '->': 1}, 'host/switch2_proto.h': {'?': 74, '->': 310}, 'host/web_apple.m': {'?': 99, '->': 1}, 'plat/plat_apple.c': {'->': 137, '?': 43}})  # r147 reconciliado: front_ios -> 3->2 (01-3 texto_acotado); r148 reconciliado: DmGamepad.m -> 33->36 (01-4/01-5/01-8); r149 reconciliado: DmGamepad.m ? 96->97 (01-4); r151 reconciliado: DmGamepad.m ? 97->98; r152 reconciliado: DmGamepad.m ? 98->99, front_ios.m ? 92->91 (01-1 a 01-9); r153 reconciliado: DmGamepad.m ? 99->102; front_ios.m ? 91->92 (01-02); r154 reconciliado: front_ios.m ? 92->93 (front 01-02); r163 reconciliado: CloudSaves.m ? 12->10 (01-1 comparacion por rango); r163 reconciliado: DmGamepad.m ? 109->111 (01-3/01-4 want on?1:0); r163 reconciliado: front_ios.m ? 94->96 (01-9 desc ?:(null)); r164 reconciliado: CloudSaves.m ? 10->9 (01-9, desc/du leidos una vez), DmGamepad.m ? 111->114 (01-1, cadena ternaria de posiciones en faceAt); r165 reconciliado: front_ios.m ? 96->98 (01-02); r166 reconciliado: DmGamepad.m ? 114->120 (01-02)  # r168 reconciliado (frentes 01-02); r170 reconciliado: front_adaptador.m -> 12->17, front_ios.m ? 98->99 (01-02)  # r173 reconciliado: DmGamepad.m ? 120->129 (01-3/01-5/01-6/01-9 ternarios de radio); r176 reconciliado: DmGamepad.m ? 129->128 (01-7); r178 reconciliado: DmGamepad.m ? 128->130 (01-1), front_adaptador.m -> 26->29 (01-5/01-8); r178 reconciliado: DmGamepad.m ? 128->130 (01-1), front_adaptador.m -> 26->29 (01-5/01-8)  # r181 reconciliado: DmGamepad ? 130->131 (01-9 cur), front_ios ? 99->102 (01-5 route_port, 01-7 sub/guide); r182 reconciliado: front_ios.m ? 102->103 (01-9, ternario copied < out_cap en front_text_input); r187 reconciliado: DmGamepad.m ? 134->131 (01, ternarios separated cacheados); r189 reconciliado: DmGamepad.m ? 131->134 (frente DmGamepad)  # r190 reconciliado: ternario DmGamepad.m/front_ios.m (01); r193 reconciliado: front_ios.m ? 108->109 (01-1 ?: en el log), hle_movie_vt.h -> 45->46 (04-5 h->control en el comentario); r194 reconciliado: CloudSaves.m ? 9->12 (01-7, ternario want UTF-8)  # r195 reconciliado (coordinador)
+            {'front/CloudSaves.m': {'?': 12}, 'front/DmGamepad.m': {'?': 142, '->': 33}, 'front/DmLayout.h': {'?': 6}, 'front/front.h': {'?': 2}, 'front/front_adaptador.m': {'->': 29, '?': 32}, 'front/front_ios.m': {'?': 117, '->': 9}, 'host/audio_input.c': {'?': 14, '->': 131}, 'host/ctrl_prompt.h': {'->': 37, '?': 16}, 'host/dm.h': {'->': 1}, 'host/dm_input.h': {'->': 2}, 'host/front_hdr_apple.h': {'?': 3}, 'host/front_mac_present.h': {'?': 7, '->': 1}, 'host/haptics_apple.m': {'?': 41, '->': 232}, 'host/hle.h': {'->': 1}, 'host/hle_audio.c': {'?': 105, '->': 733}, 'host/hle_movie.c': {'?': 103, '->': 881}, 'host/hle_movie_av1.c': {'->': 163, '?': 30}, 'host/hle_movie_vt.h': {'->': 49, '?': 3}, 'host/hle_ssl_apple.m': {'?': 53, '->': 133}, 'host/input_map.h': {'?': 27, '->': 47}, 'host/lan_discovery.m': {'?': 44, '->': 111}, 'host/memstat.m': {'?': 36, '->': 13}, 'host/pad_apple.h': {'?': 5}, 'host/pad_slots.h': {'->': 16, '?': 5}, 'host/pad_switch2_apple.m': {'?': 55, '->': 141}, 'host/profile_programs.h': {'->': 31, '?': 1}, 'host/programs_tsv.h': {'?': 4}, 'host/save_sync_apple.m': {'?': 29, '->': 1}, 'host/stick_deadzone.h': {'?': 3, '->': 1}, 'host/switch2_proto.h': {'?': 74, '->': 310}, 'host/web_apple.m': {'?': 99, '->': 1}, 'plat/plat_apple.c': {'->': 138, '?': 44}})  # r147 reconciliado: front_ios -> 3->2 (01-3 texto_acotado); r148 reconciliado: DmGamepad.m -> 33->36 (01-4/01-5/01-8); r149 reconciliado: DmGamepad.m ? 96->97 (01-4); r151 reconciliado: DmGamepad.m ? 97->98; r152 reconciliado: DmGamepad.m ? 98->99, front_ios.m ? 92->91 (01-1 a 01-9); r153 reconciliado: DmGamepad.m ? 99->102; front_ios.m ? 91->92 (01-02); r154 reconciliado: front_ios.m ? 92->93 (front 01-02); r163 reconciliado: CloudSaves.m ? 12->10 (01-1 comparacion por rango); r163 reconciliado: DmGamepad.m ? 109->111 (01-3/01-4 want on?1:0); r163 reconciliado: front_ios.m ? 94->96 (01-9 desc ?:(null)); r164 reconciliado: CloudSaves.m ? 10->9 (01-9, desc/du leidos una vez), DmGamepad.m ? 111->114 (01-1, cadena ternaria de posiciones en faceAt); r165 reconciliado: front_ios.m ? 96->98 (01-02); r166 reconciliado: DmGamepad.m ? 114->120 (01-02)  # r168 reconciliado (frentes 01-02); r170 reconciliado: front_adaptador.m -> 12->17, front_ios.m ? 98->99 (01-02)  # r173 reconciliado: DmGamepad.m ? 120->129 (01-3/01-5/01-6/01-9 ternarios de radio); r176 reconciliado: DmGamepad.m ? 129->128 (01-7); r178 reconciliado: DmGamepad.m ? 128->130 (01-1), front_adaptador.m -> 26->29 (01-5/01-8); r178 reconciliado: DmGamepad.m ? 128->130 (01-1), front_adaptador.m -> 26->29 (01-5/01-8)  # r181 reconciliado: DmGamepad ? 130->131 (01-9 cur), front_ios ? 99->102 (01-5 route_port, 01-7 sub/guide); r182 reconciliado: front_ios.m ? 102->103 (01-9, ternario copied < out_cap en front_text_input); r187 reconciliado: DmGamepad.m ? 134->131 (01, ternarios separated cacheados); r189 reconciliado: DmGamepad.m ? 131->134 (frente DmGamepad)  # r190 reconciliado: ternario DmGamepad.m/front_ios.m (01); r193 reconciliado: front_ios.m ? 108->109 (01-1 ?: en el log), hle_movie_vt.h -> 45->46 (04-5 h->control en el comentario); r194 reconciliado: CloudSaves.m ? 9->12 (01-7, ternario want UTF-8)  # r195 reconciliado (coordinador); r252 reconciliado: front_ios.m '->' 8->9 (01-2, flecha en comentario secuencia 1 a 3)  # r255 reconciliado: front_adaptador.m ? 30->32 (01-4, ternarios letras/labelled); r256 reconciliado: front_ios.m ? 116->117 (02-3 dm_thermal_since_ns, fragmento unico g_thermal_since_ns), hle_movie.c ? 102->103, -> 872->878 (04-3, fragmento unico input buffer allocation failed)  # r259 reconciliado: front_ios.m ? 117->115 (01-1, fragmento unico pthread_mutex_unlock(&g_thermal_mu); return since;); r260 reconciliado: plat_apple.c ? 43->44, -> 137->138 (04-1, fragmento unico malloc_zone_pressure_relief(z ? z->z : NULL, 0)); r261 reconciliado: DmGamepad.m ? 139->138 (01-1, fragmento unico verificado); r261 reconciliado: hle_audio.c -> 724->726 (04-2/04-3, fragmentos unicos verificados); r262 reconciliado: hle_movie_vt.h -> 46->49 (04-3, fragmento unico verificado h->bytes += sample_bytes;)  # r265 reconciliado: DmGamepad.m ? 138->140 (01-5 ternarios de intervalo, fragmento unico verificado); r266 reconciliado: DmGamepad.m ? 140->142 (01-2), hle_ssl_apple.m -> 132->133 (04-3), fragmentos unicos verificados ; r270 reconciliado: audio_input.c ? 13->14
         # r138-18: literales de caracter por ruta (370 en 24
         # archivos, 45 formas; un literal nuevo cambia el separador afirmado)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall("'(?:\\\\.|[^'\\\\])'", _t)))
             for _n, _t in _fhp135.items()
             if _re.search("'(?:\\\\.|[^'\\\\])'", _t)},
-            {'front/CloudSaves.m': {"'?'": 1, "' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'0'": 1}, 'front/DmGamepad.m': {"'?'": 2, "' '": 5, "'\\t'": 3, "'\\r'": 3, "'\\n'": 3, "'0'": 3, "'1'": 1, "'.'": 2, "','": 1, "'+'": 1, "'-'": 1, "'\\v'": 1, "'\\f'": 1, "'x'": 2, "'X'": 2, "'{'": 1}, 'front/DmLayout.h': {"' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2}, 'front/front.h': {"' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'0'": 2, "'1'": 1}, 'front/front_adaptador.m': {"'?'": 5, "' '": 7, "'\\t'": 6, "'\\r'": 6, "'\\n'": 7, "'0'": 3, "'1'": 4, "'2'": 1, "'8'": 1, "'='": 2, "'_'": 2, "'A'": 1, "'Z'": 1, "'a'": 1, "'z'": 1, "'9'": 1, "'c'": 2, "'s'": 2, "'t'": 1, "'\\0'": 1}, 'front/front_ios.m': {"'?'": 2, "' '": 16, "'\\t'": 15, "'\\r'": 15, "'\\n'": 15, "'.'": 3, "','": 3, "'+'": 1, "'-'": 1, "'0'": 4, "'x'": 1, "'X'": 1, "'1'": 1, "':'": 1, "'9'": 1, "'a'": 1, "'f'": 1, "'A'": 1, "'F'": 1, "'\\0'": 1}, 'host/audio_input.c': {"' '": 4, "'\\t'": 4, "'\\r'": 4, "'\\n'": 4, "'1'": 1, "'0'": 1}, 'host/ctrl_prompt.h': {"'\\n'": 2, "'\\r'": 1, "' '": 2, "'\\t'": 1, "'?'": 2}, 'host/front_mac_present.h': {"' '": 3, "'\\t'": 3, "'\\n'": 3, "'\\v'": 1, "'\\f'": 1, "'\\r'": 3, "'+'": 1, "'-'": 1, "'0'": 4, "'9'": 2, "'A'": 4, "'Z'": 2, "'a'": 2, "'#'": 1}, 'host/haptics_apple.m': {"' '": 3, "'?'": 2, "'.'": 2, "','": 1, "'+'": 1, "'-'": 1, "'\\t'": 1, "'\\v'": 1, "'\\f'": 1, "'\\r'": 1, "'\\n'": 1, "'0'": 1, "'x'": 1, "'X'": 1}, 'host/hle_audio.c': {"'?'": 1, "'0'": 2, "'9'": 1}, 'host/hle_movie.c': {"' '": 2, "'\\t'": 2, "'\\r'": 1, "'\\n'": 1, "'1'": 1, "'0'": 1, "'v'": 1, "'o'": 1, "'r'": 1, "'b'": 1, "'i'": 1, "'s'": 1}, 'host/hle_movie_av1.c': {"' '": 2, "'\\t'": 2, "'\\r'": 1, "'\\n'": 2, "'0'": 1, "'1'": 1}, 'host/input_map.h': {"','": 2, "'='": 2, "' '": 6, "'\\t'": 5, "'\\r'": 4, "'\\n'": 4, "'?'": 2, "'0'": 3, "'9'": 1}, 'host/lan_discovery.m': {"' '": 4, "'\\t'": 4, "'\\r'": 4, "'\\n'": 4, "'a'": 2, "'f'": 1, "'A'": 1, "','": 1, "'0'": 4, "'9'": 1, "'1'": 1}, 'host/memstat.m': {"'?'": 3, "' '": 4, "'\\n'": 4, "'r'": 2, "'-'": 6, "'w'": 2, "'x'": 2, "'+'": 2, "'\\t'": 2, "'\\r'": 2, "'\\0'": 1, "'0'": 6, "'9'": 5, "'/'": 2, "','": 1, "'1'": 1}, 'host/pad_slots.h': {"' '": 1}, 'host/pad_switch2_apple.m': {"'?'": 2, "' '": 1, "'.'": 2, "','": 1, "'+'": 1, "'-'": 3, "'0'": 1, "'x'": 1, "'X'": 1, "':'": 1, "'\\0'": 1}, 'host/profile_programs.h': {"'3'": 1, "'\\0'": 2}, 'host/programs_tsv.h': {"'='": 2, "'\\t'": 7, "'\\0'": 6, "'0'": 3, "'9'": 2, "'\\n'": 3, "'\\r'": 3, "' '": 2}, 'host/save_sync_apple.m': {"'?'": 1, "'/'": 3}, 'host/stick_deadzone.h': {"' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'+'": 1, "'0'": 2, "'9'": 1}, 'host/switch2_proto.h': {"'?'": 1, "' '": 1, "'\\t'": 1, "'\\v'": 1, "'\\f'": 1, "'\\r'": 1, "'\\n'": 1, "','": 1}, 'host/web_apple.m': {"' '": 7, "':'": 1, "')'": 1, "'.'": 1, "'1'": 5, "','": 2, '\'"\'': 1, "'{'": 2, "'}'": 1, "'\\n'": 4, "'B'": 2, "'A'": 2, "'X'": 1, "'Y'": 1, "'L'": 1, "'R'": 1, "'\\t'": 4, "'\\r'": 2, "'0'": 4, "'?'": 2, "'9'": 1}, 'plat/plat_apple.c': {"' '": 1, "'?'": 2}})  # r164 reconciliado: front_ios.m '.' 2->3/',' 2->3 (01-8, pasada punto/coma y su comentario)  # r167 reconciliado (frentes 01-02); r178 reconciliado: front_adaptador.m 'c' 0->2/'s' 0->2/'t' 0->1 (01-10 despacho); r192 reconciliado (01/04); r193 reconciliado: profile_programs.h '\0' 1->2 (04-3 out[0]='\0'); r194 reconciliado: programs_tsv.h '\\0' 4->6 (04-2, out[0]='\\0' x2)
-        # r138-19: literales de cadena por ruta (2046
+            {'front/CloudSaves.m': {"'?'": 1, "' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'0'": 1}, 'front/DmGamepad.m': {"'?'": 2, "' '": 5, "'\\t'": 3, "'\\r'": 3, "'\\n'": 3, "'0'": 3, "'1'": 1, "'.'": 2, "','": 1, "'+'": 1, "'-'": 1, "'\\v'": 1, "'\\f'": 1, "'x'": 2, "'X'": 2, "'{'": 1}, 'front/DmLayout.h': {"' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2}, 'front/front.h': {"' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'0'": 2, "'1'": 1}, 'front/front_adaptador.m': {"'?'": 5, "' '": 7, "'\\t'": 6, "'\\r'": 6, "'\\n'": 7, "'0'": 3, "'1'": 4, "'2'": 1, "'8'": 1, "'='": 2, "'_'": 2, "'A'": 1, "'Z'": 1, "'a'": 1, "'z'": 1, "'9'": 1, "'c'": 2, "'s'": 2, "'t'": 1, "'\\0'": 1}, 'front/front_ios.m': {"'?'": 2, "' '": 16, "'\\t'": 15, "'\\r'": 15, "'\\n'": 15, "'.'": 3, "','": 3, "'+'": 1, "'-'": 1, "'0'": 4, "'x'": 1, "'X'": 1, "'1'": 1, "':'": 1, "'9'": 1, "'a'": 1, "'f'": 1, "'A'": 1, "'F'": 1, "'\\0'": 1}, 'host/audio_input.c': {"' '": 4, "'\\t'": 4, "'\\r'": 4, "'\\n'": 4, "'.'": 2, "','": 1, "'-'": 1, "'+'": 1, "'0'": 3, "'x'": 2, "'X'": 2, "'1'": 1}, 'host/ctrl_prompt.h': {"'\\n'": 2, "'\\r'": 1, "' '": 2, "'\\t'": 1, "'?'": 2}, 'host/front_mac_present.h': {"' '": 3, "'\\t'": 3, "'\\n'": 3, "'\\v'": 1, "'\\f'": 1, "'\\r'": 3, "'+'": 1, "'-'": 1, "'0'": 4, "'9'": 2, "'A'": 4, "'Z'": 2, "'a'": 2, "'#'": 1}, 'host/haptics_apple.m': {"' '": 5, "'?'": 2, "'\\t'": 3, "'\\r'": 3, "'\\n'": 3, "'.'": 2, "','": 1, "'+'": 1, "'-'": 1, "'\\v'": 1, "'\\f'": 1, "'0'": 1, "'x'": 1, "'X'": 1}, 'host/hle_audio.c': {"'?'": 1, "'0'": 2, "'9'": 1}, 'host/hle_movie.c': {"' '": 2, "'\\t'": 2, "'\\r'": 1, "'\\n'": 1, "'1'": 1, "'0'": 1, "'v'": 1, "'o'": 1, "'r'": 1, "'b'": 1, "'i'": 1, "'s'": 1}, 'host/hle_movie_av1.c': {"' '": 2, "'\\t'": 2, "'\\r'": 1, "'\\n'": 2, "'0'": 1, "'1'": 1}, 'host/input_map.h': {"','": 2, "'='": 2, "' '": 6, "'\\t'": 5, "'\\r'": 4, "'\\n'": 4, "'?'": 2, "'0'": 3, "'9'": 1}, 'host/lan_discovery.m': {"' '": 4, "'\\t'": 4, "'\\r'": 4, "'\\n'": 4, "'a'": 2, "'f'": 1, "'A'": 1, "','": 1, "'0'": 4, "'9'": 1, "'1'": 1}, 'host/memstat.m': {"'?'": 3, "' '": 4, "'\\n'": 4, "'r'": 2, "'-'": 6, "'w'": 2, "'x'": 2, "'+'": 2, "'\\t'": 2, "'\\r'": 2, "'\\0'": 1, "'0'": 6, "'9'": 5, "'/'": 2, "','": 1, "'1'": 1}, 'host/pad_slots.h': {"' '": 1}, 'host/pad_switch2_apple.m': {"'?'": 2, "' '": 3, "':'": 3, "'-'": 4, "'\\0'": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'.'": 2, "','": 1, "'+'": 1, "'0'": 1, "'x'": 1, "'X'": 1}, 'host/profile_programs.h': {"'3'": 1, "'\\0'": 2}, 'host/programs_tsv.h': {"'='": 2, "'\\t'": 7, "'\\0'": 6, "'0'": 3, "'9'": 2, "'\\n'": 3, "'\\r'": 3, "' '": 2}, 'host/hle_ssl_apple.m': {"':'": 1}, 'host/save_sync_apple.m': {"'?'": 1, "'/'": 3}, 'host/stick_deadzone.h': {"' '": 2, "'\\t'": 2, "'\\r'": 2, "'\\n'": 2, "'+'": 1, "'0'": 2, "'9'": 1}, 'host/switch2_proto.h': {"'?'": 1, "' '": 1, "'\\t'": 1, "'\\v'": 1, "'\\f'": 1, "'\\r'": 1, "'\\n'": 1, "','": 1}, 'host/web_apple.m': {"' '": 7, "':'": 1, "')'": 1, "'.'": 1, "'1'": 5, "','": 2, '\'"\'': 1, "'{'": 2, "'}'": 1, "'\\n'": 4, "'B'": 2, "'A'": 2, "'X'": 1, "'Y'": 1, "'L'": 1, "'R'": 1, "'\\t'": 4, "'\\r'": 2, "'0'": 4, "'?'": 2, "'9'": 1}, 'plat/plat_apple.c': {"' '": 1, "'?'": 2}})  # r164 reconciliado: front_ios.m '.' 2->3/',' 2->3 (01-8, pasada punto/coma y su comentario)  # r167 reconciliado (frentes 01-02); r178 reconciliado: front_adaptador.m 'c' 0->2/'s' 0->2/'t' 0->1 (01-10 despacho); r192 reconciliado (01/04); r193 reconciliado: profile_programs.h '\0' 1->2 (04-3 out[0]='\0'); r194 reconciliado: programs_tsv.h '\\0' 4->6 (04-2, out[0]='\\0' x2) ; r270 reconciliado: audio_input.c literales char (frente 03-04)
+        # r138-19: literales de cadena por ruta (2045
+        # r292 reconciliado: hle_movie 240->239 (04-1, rama unica);
         # r191 reconciliado CloudSaves 40->44, 01-3;
         # en 37 archivos): una cadena nueva puede ser
         # una clave/ruta de controles no afirmada.
@@ -8033,14 +8076,14 @@ class PruebasIOS(unittest.TestCase):
             _n: len(_re.findall('"(?:\\\\.|[^"\\\\])*"', _t))
             for _n, _t in _fhp135.items()
             if _re.search('"(?:\\\\.|[^"\\\\])*"', _t)},
-            {'front/CloudSaves.m': 46, 'front/DmGamepad.m': 165, 'front/DmLayout.h': 3, 'front/dm_input.h': 1, 'front/front.h': 23, 'front/front_adaptador.m': 53, 'front/front_ios.m': 317, 'front/front_peanuts.m': 3, 'front/save_sync.h': 1, 'host/audio_input.c': 20, 'host/ctrl_prompt.h': 10, 'host/dm.h': 1, 'host/dm_input.h': 1, 'host/front.h': 1, 'host/front_hdr_apple.h': 3, 'host/front_mac_present.h': 32, 'host/haptics_apple.m': 96, 'host/hle.h': 5, 'host/hle_audio.c': 313, 'host/hle_movie.c': 236, 'host/hle_movie_av1.c': 34, 'host/hle_ssl_apple.m': 15, 'host/input_map.h': 42, 'host/lan_discovery.m': 144, 'host/memstat.m': 93, 'host/pad_apple.h': 6, 'host/pad_slots.h': 3, 'host/pad_switch2_apple.m': 120, 'host/profile_programs.h': 3, 'host/programs_tsv.h': 8, 'host/romfs_image.h': 1, 'host/save_sync.h': 1, 'host/save_sync_apple.m': 30, 'host/stick_deadzone.h': 9, 'host/switch2_proto.h': 16, 'host/web_apple.m': 234, 'plat/plat_apple.c': 13})  # r163 reconciliado: CloudSaves.m literales cadena 42->40 (01-1 sin substring/clave formateada); r163 reconciliado: front_ios.m literales cadena 320->322 (01-9 tabla kinds/(null)); r164 reconciliado: front_ios.m literales cadena 322->318 (01-7 trio auto/landscape/portrait una vez, -3; 01-8 sin "%.*s", -1); r165 reconciliado: DmGamepad.m literales cadena 170->168 (01-02)  # r167 reconciliado (frentes 01-02)  # r181 reconciliado: front_ios literales cadena 318->317 (01-7 sin literal del salto); r182 reconciliado: front_ios.m literales cadena 317->297 (01-8, cada clave viva una vez en dm_live_keys en vez de repetida en listas/despacho); r189 reconciliado: front_adaptador.m literales cadena 49->50 (frente front_adaptador)  # r190 reconciliado: literales cadena front_ios.m 298->297 (01); r192 reconciliado (01/04); r193 reconciliado: front_adaptador.m 50->51 (01-3 cadena del fprintf), front_ios.m 299->305 (01-1/01-2 cadenas de los logs); r194 reconciliado: front/front_ios.m literales cadena 305->306 (01-6, log de slot guardado)  # r195 reconciliado (coordinador)
+            {'front/CloudSaves.m': 46, 'front/DmGamepad.m': 165, 'front/DmLayout.h': 4, 'front/dm_input.h': 1, 'front/front.h': 24, 'front/front_adaptador.m': 55, 'front/front_ios.m': 323, 'front/front_peanuts.m': 3, 'front/save_sync.h': 1, 'host/audio_input.c': 20, 'host/ctrl_prompt.h': 10, 'host/dm.h': 1, 'host/dm_input.h': 1, 'host/front.h': 2, 'host/front_hdr_apple.h': 3, 'host/front_mac_present.h': 32, 'host/haptics_apple.m': 98, 'host/hle.h': 5, 'host/hle_audio.c': 316, 'host/hle_movie.c': 239, 'host/hle_movie_av1.c': 34, 'host/hle_ssl_apple.m': 18, 'host/input_map.h': 42, 'host/lan_discovery.m': 146, 'host/memstat.m': 93, 'host/pad_apple.h': 6, 'host/pad_slots.h': 3, 'host/pad_switch2_apple.m': 121, 'host/profile_programs.h': 3, 'host/programs_tsv.h': 8, 'host/romfs_image.h': 1, 'host/save_sync.h': 1, 'host/save_sync_apple.m': 30, 'host/stick_deadzone.h': 9, 'host/switch2_proto.h': 16, 'host/web_apple.m': 234, 'plat/plat_apple.c': 13})  # r163 reconciliado: CloudSaves.m literales cadena 42->40 (01-1 sin substring/clave formateada); r163 reconciliado: front_ios.m literales cadena 320->322 (01-9 tabla kinds/(null)); r164 reconciliado: front_ios.m literales cadena 322->318 (01-7 trio auto/landscape/portrait una vez, -3; 01-8 sin "%.*s", -1); r165 reconciliado: DmGamepad.m literales cadena 170->168 (01-02)  # r167 reconciliado (frentes 01-02)  # r181 reconciliado: front_ios literales cadena 318->317 (01-7 sin literal del salto); r182 reconciliado: front_ios.m literales cadena 317->297 (01-8, cada clave viva una vez en dm_live_keys en vez de repetida en listas/despacho); r189 reconciliado: front_adaptador.m literales cadena 49->50 (frente front_adaptador)  # r190 reconciliado: literales cadena front_ios.m 298->297 (01); r192 reconciliado (01/04); r193 reconciliado: front_adaptador.m 50->51 (01-3 cadena del fprintf), front_ios.m 299->305 (01-1/01-2 cadenas de los logs); r194 reconciliado: front/front_ios.m literales cadena 305->306 (01-6, log de slot guardado)  # r195 reconciliado (coordinador); r256 reconciliado: hle_movie.c literales cadena 236->239 (04-3, fragmento unico input buffer allocation failed); r257 reconciliado: lan_discovery.m literales cadena 144->146 (04-2, fragmento unico caps = d[@"capabilities"]) ; r258 reconciliado: front_ios.m literales cadena 317->318 (01-3, fragmento unico 1 more save failure while the alert was up); r261 reconciliado: front_adaptador.m literales 53->54 (01-4, fragmento unico esp_texdesc offsets); r261 reconciliado: haptics_apple.m literales 96->98 (04-1, fragmentos unicos silence pulse y send parameters (previous)); r261 reconciliado: hle_audio.c literales 313->316 (04-2/04-3, 3 logs, fragmentos unicos verificados)  # r263 reconciliado: pad_switch2_apple.m cadenas 120->121 (10-1, fragmento unico out of memory, it stays in the pair)  # r264 reconciliado: front/front.h cadenas 23->24 (01-1, fragmento unico verificado extern "C" {), front_adaptador.m cadenas 54->55 (01-2, fragmento unico verificado dm_mod_vp_adjust_t layout); r264 reconciliado: host/hle_movie.c cadenas 239->240 (04-2, fragmento unico verificado the frame was not written)  # r265 reconciliado: DmLayout.h cadenas 3->4 (01-4 extern C, fragmento unico verificado) ; r270 reconciliado: lan_discovery.m 146->144
         # r138-20: #include exactos por ruta (251 en 38; r191 front_ios +<stdint.h> 01-8;
         # archivos, 90 formas; un include nuevo trae otra superficie del sistema)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('#include\\s*([<"][^>"]+[>"])', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('#include\\s*([<"][^>"]+[>"])', _t)},
-            {'front/CloudSaves.m': {'<errno.h>': 1, '<stddef.h>': 1, '<os/lock.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1}, 'front/DmGamepad.m': {'<pthread.h>': 1, '"dm.h"': 1, '"dm_input.h"': 1, '"stick_deadzone.h"': 1, '"front.h"': 1, '<game_profile.h>': 1, '"haptics_apple.h"': 1, '"motion_apple.h"': 1, '"motion_fusion.h"': 1, '"pad_apple.h"': 1, '"pad_slots.h"': 1, '"input_map.h"': 1, '"ctrl_prompt.h"': 1, '"pad_switch2_apple.h"': 1, '<stdatomic.h>': 1}, 'front/DmLayout.h': {'<stdbool.h>': 1, '<stdint.h>': 1, '<string.h>': 1, '<math.h>': 1}, 'front/dm_input.h': {'<stdint.h>': 1, '"../host/dm_input.h"': 1}, 'front/front.h': {'<stdlib.h>': 1, '<string.h>': 1, '<stdint.h>': 1, '<stddef.h>': 1}, 'front/front_adaptador.m': {'<stdatomic.h>': 2, '<pthread.h>': 2, '<stdio.h>': 2, '<stdlib.h>': 1, '<string.h>': 1, '"front.h"': 1, '<stddef.h>': 1, '<stdint.h>': 1, '"pad_join.h"': 1, '<stdbool.h>': 1, '<stdarg.h>': 1}, 'front/front_ios.m': {'<errno.h>': 1, '<limits.h>': 1, '<stdint.h>': 1, '<stdatomic.h>': 1, '<unistd.h>': 1, '<time.h>': 1, '"front.h"': 1, '"session_events.h"': 1, '"hle.h"': 1, '"dm.h"': 1, '"haptics_apple.h"': 1, '"save_sync.h"': 1, '"account_users.h"': 1, '"dm_lan_peers.h"': 1, '"ios_audio_channels.h"': 1}, 'front/front_peanuts.m': {'"../../peanuts/host/front.h"': 1}, 'front/save_sync.h': {'"../../peanuts/host/save_sync.h"': 1}, 'host/audio_input.c': {'"audio_input.h"': 1, '<math.h>': 1, '<pthread.h>': 1, '<sched.h>': 1, '<stdatomic.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<time.h>': 1}, 'host/ctrl_prompt.h': {'<stddef.h>': 1, '<stdint.h>': 1, '<stdio.h>': 1, '<string.h>': 1}, 'host/dm.h': {'<stdint.h>': 2, '"../../peanuts/host/dm.h"': 1}, 'host/dm_input.h': {'<stdint.h>': 1, '"../../peanuts/host/dm_input.h"': 1, '<stdatomic.h>': 1, '<stdlib.h>': 1}, 'host/front.h': {'<stddef.h>': 1, '<stdint.h>': 1, '"../../peanuts/host/front.h"': 1}, 'host/front_hdr_apple.h': {'<stdio.h>': 1}, 'host/front_mac_present.h': {'<stdint.h>': 1, '<math.h>': 1, '<stdlib.h>': 1, '<string.h>': 1}, 'host/haptics_apple.m': {'"pad_jc1.h"': 1, '<errno.h>': 1, '<math.h>': 1, '<pthread.h>': 1, '<stdatomic.h>': 1, '<string.h>': 1, '<time.h>': 1}, 'host/hle.h': {'"../../peanuts/host/hle.h"': 1, '<stdarg.h>': 1, '<stddef.h>': 1, '<stdint.h>': 1, '<sys/types.h>': 1, '<pthread.h>': 1, '<mach-o/getsect.h>': 1}, 'host/hle_audio.c': {'"hle.h"': 1, '"audio_input.h"': 1, '<AudioToolbox/AudioToolbox.h>': 1, '<TargetConditionals.h>': 1, '<dispatch/dispatch.h>': 1, '<sched.h>': 1, '<stdatomic.h>': 1, '<unistd.h>': 1}, 'host/hle_movie.c': {'"hle.h"': 1, '<arm_neon.h>': 1, '<mach/mach.h>': 1, '<pthread.h>': 1, '<stdatomic.h>': 1, '<unistd.h>': 1, '"vpx/vpx_decoder.h"': 1, '"vpx/vp8dx.h"': 1, '"hle_movie_avc.h"': 1, '"hle_movie_vt.h"': 1, '"hle_movie_yuv.h"': 1, '<AudioToolbox/AudioToolbox.h>': 1, '"stb_vorbis.c"': 1}, 'host/hle_movie_av1.c': {'"hle.h"': 1, '<stdatomic.h>': 1, '<VideoToolbox/VideoToolbox.h>': 1, '"dav1d/dav1d.h"': 1, '"hle_movie_av1.h"': 1, '"hle_movie_vt.h"': 1}, 'host/hle_movie_vt.h': {'<stddef.h>': 1, '<stdlib.h>': 1, '<VideoToolbox/VideoToolbox.h>': 1}, 'host/hle_ssl_apple.m': {'"ssl_backend.h"': 1, '"hle.h"': 1, '"net_socket.h"': 1, '<arpa/inet.h>': 1, '<errno.h>': 1, '<limits.h>': 1, '<poll.h>': 1, '<pthread.h>': 1, '<stdatomic.h>': 1, '<sys/socket.h>': 1, '<time.h>': 1, '<unistd.h>': 1}, 'host/input_map.h': {'<limits.h>': 1, '<stdint.h>': 1, '<stdio.h>': 1, '<string.h>': 1, '<strings.h>': 1, '"dm_input.h"': 1}, 'host/lan_discovery.m': {'"dm_lan_peers.h"': 1, '<game_profile.h>': 1, '"hle.h"': 1, '<stdio.h>': 1, '<arpa/inet.h>': 1, '<dns_sd.h>': 1, '<ifaddrs.h>': 1, '<net/if.h>': 1, '<pthread.h>': 1, '<string.h>': 1, '<time.h>': 1, '<stdatomic.h>': 1}, 'host/memstat.m': {'<TargetConditionals.h>': 1, '<limits.h>': 1, '<mach/mach.h>': 1, '<mach/vm_statistics.h>': 1, '<stdatomic.h>': 1, '<fcntl.h>': 1, '<errno.h>': 1, '<time.h>': 1, '<unistd.h>': 1, '<sys/stat.h>': 1, '<os/proc.h>': 1, '"dm.h"': 1, '<mach/thread_info.h>': 1}, 'host/pad_apple.h': {'<stdint.h>': 1, '"dm_input.h"': 1}, 'host/pad_slots.h': {'"../../peanuts/host/pad_slots.h"': 1}, 'host/pad_switch2_apple.m': {'"dm.h"': 1, '<ctype.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<strings.h>': 1, '<stdatomic.h>': 1, '<os/lock.h>': 1}, 'host/profile_programs.h': {'<stddef.h>': 1, '<stdint.h>': 1, '<string.h>': 1}, 'host/programs_tsv.h': {'<errno.h>': 1, '<fcntl.h>': 1, '<sys/stat.h>': 1, '<unistd.h>': 1, '<limits.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1}, 'host/romfs_image.h': {'"../../peanuts/host/romfs_image.h"': 1}, 'host/save_sync.h': {'"../../peanuts/host/save_sync.h"': 1}, 'host/save_sync_apple.m': {'<TargetConditionals.h>': 1, '<errno.h>': 1, '<fcntl.h>': 1, '<limits.h>': 1, '<ctype.h>': 1, '<dirent.h>': 1, '<stddef.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<sys/stat.h>': 1, '<sys/types.h>': 1, '<unistd.h>': 1, '"save_sync.h"': 1}, 'host/stick_deadzone.h': {'<math.h>': 1, '<stdatomic.h>': 1, '<stdint.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '"dm_input.h"': 1}, 'host/switch2_proto.h': {'<stddef.h>': 1, '<stdint.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<math.h>': 1, '"dm_input.h"': 1, '"stick_deadzone.h"': 1}, 'host/web_apple.m': {'<TargetConditionals.h>': 1, '"dm.h"': 1, '"dm_input.h"': 1, '"front.h"': 1, '<limits.h>': 1}, 'plat/plat_apple.c': {'"../../peanuts/host/plat/plat.h"': 1, '<errno.h>': 1, '<fcntl.h>': 1, '<limits.h>': 1, '<stdint.h>': 1, '<mach-o/getsect.h>': 1, '<mach-o/ldsyms.h>': 1, '<mach/mach.h>': 1, '<mach/mach_time.h>': 1, '<malloc/malloc.h>': 1, '<pthread.h>': 1, '<signal.h>': 1, '<stdatomic.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<sys/clonefile.h>': 1, '<sys/mman.h>': 1, '<sys/stat.h>': 1, '<sys/sysctl.h>': 1, '<sys/time.h>': 1, '<sys/types.h>': 1, '<sys/xattr.h>': 1, '<time.h>': 1, '<unistd.h>': 1, '<CommonCrypto/CommonDigest.h>': 1, '<dispatch/dispatch.h>': 1, '<libkern/OSCacheControl.h>': 1, '<pthread/qos.h>': 1}})  # r192 reconciliado (01/04)
+            {'front/CloudSaves.m': {'<errno.h>': 1, '<stddef.h>': 1, '<os/lock.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1}, 'front/DmGamepad.m': {'<pthread.h>': 1, '"dm.h"': 1, '"dm_input.h"': 1, '"stick_deadzone.h"': 1, '"front.h"': 1, '<game_profile.h>': 1, '"haptics_apple.h"': 1, '"motion_apple.h"': 1, '"motion_fusion.h"': 1, '"pad_apple.h"': 1, '"pad_slots.h"': 1, '"input_map.h"': 1, '"ctrl_prompt.h"': 1, '"pad_switch2_apple.h"': 1, '<stdatomic.h>': 1}, 'front/DmLayout.h': {'<stdbool.h>': 1, '<stdint.h>': 1, '<string.h>': 1, '<math.h>': 1}, 'front/dm_input.h': {'<stdint.h>': 1, '"../host/dm_input.h"': 1}, 'front/front.h': {'<stdlib.h>': 1, '<string.h>': 1, '<stdint.h>': 1, '<stddef.h>': 1}, 'front/front_adaptador.m': {'<stdatomic.h>': 2, '<pthread.h>': 2, '<stdio.h>': 2, '<stdlib.h>': 1, '<string.h>': 1, '"front.h"': 1, '<stddef.h>': 1, '<stdint.h>': 1, '"pad_join.h"': 1, '<stdbool.h>': 1, '<stdarg.h>': 1}, 'front/front_ios.m': {'<errno.h>': 1, '<limits.h>': 1, '<pthread.h>': 1, '<stdint.h>': 1, '<stdatomic.h>': 1, '<unistd.h>': 1, '<time.h>': 1, '"front.h"': 1, '"session_events.h"': 1, '"hle.h"': 1, '"dm.h"': 1, '"haptics_apple.h"': 1, '"save_sync.h"': 1, '"account_users.h"': 1, '"dm_lan_peers.h"': 1, '"ios_audio_channels.h"': 1}, 'front/front_peanuts.m': {'"../../peanuts/host/front.h"': 1}, 'front/save_sync.h': {'"../../peanuts/host/save_sync.h"': 1}, 'host/audio_input.c': {'"audio_input.h"': 1, '<math.h>': 1, '<pthread.h>': 1, '<sched.h>': 1, '<stdatomic.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<time.h>': 1}, 'host/ctrl_prompt.h': {'<stddef.h>': 1, '<stdint.h>': 1, '<stdio.h>': 1, '<string.h>': 1}, 'host/dm.h': {'<stdint.h>': 2, '"../../peanuts/host/dm.h"': 1}, 'host/dm_input.h': {'<stdint.h>': 1, '"../../peanuts/host/dm_input.h"': 1, '<stdatomic.h>': 1, '<stdlib.h>': 1}, 'host/front.h': {'<stddef.h>': 1, '<stdint.h>': 1, '"../../peanuts/host/front.h"': 1}, 'host/front_hdr_apple.h': {'<stdio.h>': 1}, 'host/front_mac_present.h': {'<stdint.h>': 1, '<math.h>': 1, '<stdlib.h>': 1, '<string.h>': 1}, 'host/haptics_apple.m': {'"pad_jc1.h"': 1, '<errno.h>': 1, '<math.h>': 1, '<pthread.h>': 1, '<stdatomic.h>': 1, '<string.h>': 1, '<time.h>': 1}, 'host/hle.h': {'"../../peanuts/host/hle.h"': 1, '<stdarg.h>': 1, '<stddef.h>': 1, '<stdint.h>': 1, '<sys/types.h>': 1, '<pthread.h>': 1, '<mach-o/getsect.h>': 1}, 'host/hle_audio.c': {'"hle.h"': 1, '"audio_input.h"': 1, '<AudioToolbox/AudioToolbox.h>': 1, '<TargetConditionals.h>': 1, '<dispatch/dispatch.h>': 1, '<sched.h>': 1, '<stdatomic.h>': 1, '<unistd.h>': 1}, 'host/hle_movie.c': {'"hle.h"': 1, '<arm_neon.h>': 1, '<mach/mach.h>': 1, '<pthread.h>': 1, '<stdatomic.h>': 1, '<unistd.h>': 1, '"vpx/vpx_decoder.h"': 1, '"vpx/vp8dx.h"': 1, '"hle_movie_avc.h"': 1, '"hle_movie_vt.h"': 1, '"hle_movie_yuv.h"': 1, '<AudioToolbox/AudioToolbox.h>': 1, '"stb_vorbis.c"': 1}, 'host/hle_movie_av1.c': {'"hle.h"': 1, '<stdatomic.h>': 1, '<VideoToolbox/VideoToolbox.h>': 1, '"dav1d/dav1d.h"': 1, '"hle_movie_av1.h"': 1, '"hle_movie_vt.h"': 1}, 'host/hle_movie_vt.h': {'<stddef.h>': 1, '<stdlib.h>': 1, '<VideoToolbox/VideoToolbox.h>': 1}, 'host/hle_ssl_apple.m': {'"ssl_backend.h"': 1, '"hle.h"': 1, '"net_socket.h"': 1, '<arpa/inet.h>': 1, '<errno.h>': 1, '<limits.h>': 1, '<poll.h>': 1, '<pthread.h>': 1, '<stdatomic.h>': 1, '<sys/socket.h>': 1, '<time.h>': 1, '<unistd.h>': 1}, 'host/input_map.h': {'<limits.h>': 1, '<stdint.h>': 1, '<stdio.h>': 1, '<string.h>': 1, '<strings.h>': 1, '"dm_input.h"': 1}, 'host/lan_discovery.m': {'"dm_lan_peers.h"': 1, '<game_profile.h>': 1, '"hle.h"': 1, '<stdio.h>': 1, '<arpa/inet.h>': 1, '<dns_sd.h>': 1, '<ifaddrs.h>': 1, '<net/if.h>': 1, '<pthread.h>': 1, '<string.h>': 1, '<time.h>': 1, '<stdatomic.h>': 1}, 'host/memstat.m': {'<TargetConditionals.h>': 1, '<limits.h>': 1, '<mach/mach.h>': 1, '<mach/vm_statistics.h>': 1, '<stdatomic.h>': 1, '<fcntl.h>': 1, '<errno.h>': 1, '<time.h>': 1, '<unistd.h>': 1, '<sys/stat.h>': 1, '<os/proc.h>': 1, '"dm.h"': 1, '<mach/thread_info.h>': 1}, 'host/pad_apple.h': {'<stdint.h>': 1, '"dm_input.h"': 1}, 'host/pad_slots.h': {'"../../peanuts/host/pad_slots.h"': 1}, 'host/pad_switch2_apple.m': {'"dm.h"': 1, '<ctype.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<strings.h>': 1, '<stdatomic.h>': 1, '<os/lock.h>': 1, '<time.h>': 1}, 'host/profile_programs.h': {'<stddef.h>': 1, '<stdint.h>': 1, '<string.h>': 1}, 'host/programs_tsv.h': {'<errno.h>': 1, '<fcntl.h>': 1, '<sys/stat.h>': 1, '<unistd.h>': 1, '<limits.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1}, 'host/romfs_image.h': {'"../../peanuts/host/romfs_image.h"': 1}, 'host/save_sync.h': {'"../../peanuts/host/save_sync.h"': 1}, 'host/save_sync_apple.m': {'<TargetConditionals.h>': 1, '<errno.h>': 1, '<fcntl.h>': 1, '<limits.h>': 1, '<ctype.h>': 1, '<dirent.h>': 1, '<stddef.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<sys/stat.h>': 1, '<sys/types.h>': 1, '<unistd.h>': 1, '"save_sync.h"': 1}, 'host/stick_deadzone.h': {'<math.h>': 1, '<stdatomic.h>': 1, '<stdint.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '"dm_input.h"': 1}, 'host/switch2_proto.h': {'<stddef.h>': 1, '<stdint.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<math.h>': 1, '"dm_input.h"': 1, '"stick_deadzone.h"': 1}, 'host/web_apple.m': {'<TargetConditionals.h>': 1, '"dm.h"': 1, '"dm_input.h"': 1, '"front.h"': 1, '<limits.h>': 1}, 'plat/plat_apple.c': {'"../../peanuts/host/plat/plat.h"': 1, '<errno.h>': 1, '<fcntl.h>': 1, '<limits.h>': 1, '<stdint.h>': 1, '<mach-o/getsect.h>': 1, '<mach-o/ldsyms.h>': 1, '<mach/mach.h>': 1, '<mach/mach_time.h>': 1, '<malloc/malloc.h>': 1, '<pthread.h>': 1, '<signal.h>': 1, '<stdatomic.h>': 1, '<stdio.h>': 1, '<stdlib.h>': 1, '<string.h>': 1, '<sys/clonefile.h>': 1, '<sys/mman.h>': 1, '<sys/stat.h>': 1, '<sys/sysctl.h>': 1, '<sys/time.h>': 1, '<sys/types.h>': 1, '<sys/xattr.h>': 1, '<time.h>': 1, '<unistd.h>': 1, '<CommonCrypto/CommonDigest.h>': 1, '<dispatch/dispatch.h>': 1, '<libkern/OSCacheControl.h>': 1, '<pthread/qos.h>': 1}})  # r192 reconciliado (01/04)  # r259 reconciliado: front_ios.m <pthread.h> 0->1 (01-1, fragmento unico #include <pthread.h>)
         # r139 frente 09-10: inventarios nuevos, sin
         # repetir 102-138 ni tocar workflow/engine.
         # r139-1: flags largos --* exactos (80 en 26;
@@ -8106,14 +8149,14 @@ class PruebasIOS(unittest.TestCase):
         self.assertEqual(sum(len(_re.findall(
             r'#(error|warning)\b', _t))
             for _t in _fhp135.values()), 0)
-        # r139-13: atomic_*/memory_order_*/_Atomic completo por ruta (989 en 14
+        # r139-13: atomic_*/memory_order_*/_Atomic completo por ruta (998 en 14
         # r182 reconciliado: 990->989, 01-1;
         # archivos, 23 formas; un atomico nuevo cambia la sincronizacion afirmada)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(atomic_\\w+|memory_order_\\w+|_Atomic)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(atomic_\\w+|memory_order_\\w+|_Atomic)\\b', _t)},
-            {'front/DmGamepad.m': {'_Atomic': 46, 'atomic_load': 46, 'atomic_fetch_add': 10, 'atomic_compare_exchange_weak': 1, 'atomic_exchange': 17, 'atomic_store': 35, 'atomic_load_explicit': 5, 'memory_order_relaxed': 10, 'atomic_fetch_add_explicit': 5}, 'front/front_adaptador.m': {'_Atomic': 11, 'atomic_load_explicit': 7, 'memory_order_relaxed': 14, 'atomic_store_explicit': 3, 'atomic_fetch_add_explicit': 6, 'memory_order_release': 2, 'atomic_thread_fence': 1, 'memory_order_seq_cst': 1, 'atomic_fetch_add': 2, 'atomic_load': 2, 'atomic_exchange': 2}, 'front/front_ios.m': {'_Atomic': 38, 'atomic_store_explicit': 5, 'memory_order_release': 2, 'atomic_load_explicit': 13, 'memory_order_acquire': 5, 'memory_order_relaxed': 13, 'atomic_fetch_add_explicit': 2, 'atomic_store': 53, 'atomic_load': 51, 'atomic_exchange': 17, 'atomic_compare_exchange_weak': 1, 'atomic_fetch_add': 3}, 'host/audio_input.c': {'_Atomic': 16, 'atomic_exchange_explicit': 13, 'memory_order_relaxed': 43, 'atomic_max_u32': 3, 'atomic_load_explicit': 29, 'atomic_compare_exchange_weak_explicit': 2, 'atomic_init': 28, 'atomic_store_explicit': 13, 'memory_order_seq_cst': 10, 'memory_order_release': 10, 'atomic_fetch_add_explicit': 11, 'atomic_fetch_sub_explicit': 2, 'memory_order_acquire': 11, 'atomic_compare_exchange_strong_explicit': 1}, 'host/haptics_apple.m': {'_Atomic': 2, 'atomic_load': 9, 'atomic_store': 2}, 'host/hle_audio.c': {'_Atomic': 39, 'atomic_exchange': 16, 'atomic_compare_exchange_strong_explicit': 1, 'memory_order_acq_rel': 17, 'memory_order_acquire': 29, 'atomic_load_explicit': 45, 'atomic_exchange_explicit': 17, 'atomic_store_explicit': 33, 'memory_order_release': 29, 'memory_order_relaxed': 21, 'atomic_fetch_add': 4, 'atomic_fetch_add_explicit': 3, 'atomic_load': 8, 'memory_order_seq_cst': 4, 'atomic_store': 1, 'atomic_init': 21}, 'host/hle_movie.c': {'_Atomic': 8, 'atomic_store_explicit': 4, 'memory_order_relaxed': 9, 'atomic_load_explicit': 6, 'memory_order_acquire': 2, 'atomic_compare_exchange_strong_explicit': 1, 'memory_order_acq_rel': 7, 'atomic_fetch_add_explicit': 1, 'atomic_fetch_sub_explicit': 5}, 'host/hle_movie_av1.c': {'_Atomic': 3, 'atomic_exchange': 3}, 'host/hle_ssl_apple.m': {'_Atomic': 7, 'atomic_init': 7, 'atomic_load': 32, 'atomic_store': 10, 'atomic_exchange': 1}, 'host/lan_discovery.m': {'_Atomic': 2, 'atomic_store': 2, 'atomic_load': 1, 'atomic_exchange': 1}, 'host/memstat.m': {'atomic_int': 1, 'atomic_exchange': 1}, 'host/stick_deadzone.h': {'_Atomic': 4, 'atomic_load_explicit': 1, 'memory_order_relaxed': 4, 'atomic_store_explicit': 3}, 'host/web_apple.m': {'_Atomic': 1}, 'plat/plat_apple.c': {'_Atomic': 2, 'atomic_load': 1, 'atomic_compare_exchange_strong': 1, 'atomic_store_explicit': 1, 'memory_order_release': 1, 'atomic_load_explicit': 1, 'memory_order_acquire': 1}})  # r148 reconciliado: front_ios.m _Atomic 20->21, atomic_exchange 10->11, atomic_store 22->23 (01-1/01-2); r149 reconciliado: DmGamepad.m _Atomic 9->12, atomic_load 17->18, atomic_exchange 5->8, atomic_store 11->15 (01-6); front_ios.m _Atomic 21->22, atomic_store 23->26, atomic_exchange 11->12, atomic_load 11->13 (01-5); r150 reconciliado: front_ios.m _Atomic 22->24, atomic_exchange 12->13, atomic_load 13->14, atomic_store 26->27 (01-8); r151 reconciliado: front_adaptador.m _Atomic 6->10, atomic_fetch_add_explicit 1->5, memory_order_relaxed 4->8; front_ios.m _Atomic 24->27, atomic_load 14->18, atomic_store 27->32; r152 reconciliado: DmGamepad.m _Atomic 12->15, atomic_fetch_add_explicit 0->3, memory_order_relaxed 0->3 (01-4); front_ios.m _Atomic 27->28, atomic_load 18->21, atomic_store 32->37 (01-1/01-2); r153 reconciliado: DmGamepad.m _Atomic 15->17, atomic_fetch_add_explicit 3->5, memory_order_relaxed 3->5 (01-02); r154 reconciliado: front_adaptador.m _Atomic 10->11, atomic_fetch_add_explicit 5->6, memory_order_relaxed 8->9 (front 01-02); r163 reconciliado: DmGamepad.m _Atomic 24->31/atomic_load 33->38/atomic_exchange 14->17/atomic_store 25->30 (01-3/01-4/01-5 coalescencia)  # r182 reconciliado: front_ios.m atomic_load 44->43 (01-1, pend cargado una vez); r189 reconciliado: DmGamepad.m atomic_store 30->35 (frente DmGamepad atomic_store)  # r190 reconciliado: atomicas por ruta DmGamepad.m (01)  # r231 reconciliado: DmGamepad.m _Atomic 42->44/atomic_load 39->44/atomic_fetch_add 5->8, front_ios.m atomic_load 48->49 (01-1/01-2/01-3 generaciones)
+            {'front/DmGamepad.m': {'_Atomic': 55, 'atomic_load': 59, 'atomic_fetch_add': 15, 'atomic_compare_exchange_weak': 1, 'atomic_exchange': 19, 'atomic_store': 43, 'atomic_load_explicit': 5, 'memory_order_relaxed': 10, 'atomic_fetch_add_explicit': 5}, 'front/front_adaptador.m': {'_Atomic': 11, 'atomic_load_explicit': 7, 'memory_order_relaxed': 14, 'atomic_store_explicit': 3, 'atomic_fetch_add_explicit': 6, 'memory_order_release': 2, 'atomic_thread_fence': 1, 'memory_order_seq_cst': 1, 'atomic_fetch_add': 2, 'atomic_load': 2, 'atomic_exchange': 2}, 'front/front_ios.m': {'_Atomic': 41, 'atomic_store_explicit': 4, 'memory_order_release': 2, 'atomic_load_explicit': 11, 'memory_order_acquire': 5, 'memory_order_relaxed': 10, 'atomic_fetch_add_explicit': 2, 'atomic_store': 53, 'atomic_load': 61, 'atomic_exchange': 17, 'atomic_compare_exchange_weak': 1, 'atomic_fetch_add': 7}, 'host/audio_input.c': {'_Atomic': 16, 'atomic_exchange_explicit': 13, 'memory_order_relaxed': 43, 'atomic_max_u32': 3, 'atomic_load_explicit': 29, 'atomic_compare_exchange_weak_explicit': 2, 'atomic_init': 28, 'atomic_store_explicit': 13, 'memory_order_seq_cst': 10, 'memory_order_release': 10, 'atomic_fetch_add_explicit': 11, 'atomic_fetch_sub_explicit': 2, 'memory_order_acquire': 11, 'atomic_compare_exchange_strong_explicit': 1}, 'host/haptics_apple.m': {'_Atomic': 2, 'atomic_load': 9, 'atomic_store': 2}, 'host/hle_audio.c': {'_Atomic': 39, 'atomic_exchange': 16, 'atomic_compare_exchange_strong_explicit': 1, 'memory_order_acq_rel': 17, 'memory_order_acquire': 29, 'atomic_load_explicit': 45, 'atomic_exchange_explicit': 17, 'atomic_store_explicit': 33, 'memory_order_release': 29, 'memory_order_relaxed': 21, 'atomic_fetch_add': 4, 'atomic_fetch_add_explicit': 3, 'atomic_load': 8, 'memory_order_seq_cst': 4, 'atomic_store': 1, 'atomic_init': 21}, 'host/hle_movie.c': {'_Atomic': 8, 'atomic_store_explicit': 4, 'memory_order_relaxed': 9, 'atomic_load_explicit': 6, 'memory_order_acquire': 2, 'atomic_compare_exchange_strong_explicit': 1, 'memory_order_acq_rel': 7, 'atomic_fetch_add_explicit': 1, 'atomic_fetch_sub_explicit': 5}, 'host/hle_movie_av1.c': {'_Atomic': 3, 'atomic_exchange': 3}, 'host/hle_ssl_apple.m': {'_Atomic': 8, 'atomic_fetch_sub_explicit': 3, 'memory_order_relaxed': 6, 'atomic_init': 7, 'atomic_load': 33, 'atomic_store': 10, 'atomic_load_explicit': 1, 'atomic_compare_exchange_weak_explicit': 1, 'atomic_exchange': 1}, 'host/lan_discovery.m': {'_Atomic': 2, 'atomic_store': 2, 'atomic_load': 1, 'atomic_exchange': 1}, 'host/memstat.m': {'atomic_int': 1, 'atomic_exchange': 1}, 'host/stick_deadzone.h': {'_Atomic': 4, 'atomic_load_explicit': 1, 'memory_order_relaxed': 4, 'atomic_store_explicit': 3}, 'host/web_apple.m': {'_Atomic': 1}, 'plat/plat_apple.c': {'_Atomic': 2, 'atomic_load': 1, 'atomic_compare_exchange_strong': 1, 'atomic_store_explicit': 1, 'memory_order_release': 1, 'atomic_load_explicit': 1, 'memory_order_acquire': 1}})  # r148 reconciliado: front_ios.m _Atomic 20->21, atomic_exchange 10->11, atomic_store 22->23 (01-1/01-2); r149 reconciliado: DmGamepad.m _Atomic 9->12, atomic_load 17->18, atomic_exchange 5->8, atomic_store 11->15 (01-6); front_ios.m _Atomic 21->22, atomic_store 23->26, atomic_exchange 11->12, atomic_load 11->13 (01-5); r150 reconciliado: front_ios.m _Atomic 22->24, atomic_exchange 12->13, atomic_load 13->14, atomic_store 26->27 (01-8); r151 reconciliado: front_adaptador.m _Atomic 6->10, atomic_fetch_add_explicit 1->5, memory_order_relaxed 4->8; front_ios.m _Atomic 24->27, atomic_load 14->18, atomic_store 27->32; r152 reconciliado: DmGamepad.m _Atomic 12->15, atomic_fetch_add_explicit 0->3, memory_order_relaxed 0->3 (01-4); front_ios.m _Atomic 27->28, atomic_load 18->21, atomic_store 32->37 (01-1/01-2); r153 reconciliado: DmGamepad.m _Atomic 15->17, atomic_fetch_add_explicit 3->5, memory_order_relaxed 3->5 (01-02); r154 reconciliado: front_adaptador.m _Atomic 10->11, atomic_fetch_add_explicit 5->6, memory_order_relaxed 8->9 (front 01-02); r163 reconciliado: DmGamepad.m _Atomic 24->31/atomic_load 33->38/atomic_exchange 14->17/atomic_store 25->30 (01-3/01-4/01-5 coalescencia)  # r182 reconciliado: front_ios.m atomic_load 44->43 (01-1, pend cargado una vez); r189 reconciliado: DmGamepad.m atomic_store 30->35 (frente DmGamepad atomic_store)  # r190 reconciliado: atomicas por ruta DmGamepad.m (01)  # r231 reconciliado: DmGamepad.m _Atomic 42->44/atomic_load 39->44/atomic_fetch_add 5->8, front_ios.m atomic_load 48->49 (01-1/01-2/01-3 generaciones); r252 reconciliado: DmGamepad.m _Atomic 46->47/atomic_load 46->48/atomic_fetch_add 12->14/atomic_store 35->36 (01-1/01-5 generaciones), front_ios.m atomic_store 53->55 (01-2 foco); r253 reconciliado: front_ios.m atomic_load 51->52 (01-2, g_save_alert_up)  # r255 reconciliado: DmGamepad.m _Atomic 47->49, atomic_load 48->51, atomic_fetch_add 14->15, atomic_store 36->37 (01-1); r256 reconciliado: front_ios.m _Atomic 38->39, atomic_load 52->56, atomic_store 55->53 (02-3, fragmento unico static _Atomic uint64_t g_thermal_since_ns) ; r258 reconciliado: front_ios.m _Atomic 39->40 (01-3, fragmento unico static _Atomic unsigned g_save_alert_gen) ; r258 reconciliado: front_ios.m atomic_load 56->58, atomic_fetch_add 3->4 (01-3, fragmento unico atomic_fetch_add(&g_save_alert_gen, 1))  # r259 reconciliado: front_ios.m _Atomic 40->41, atomic_load 58->61, atomic_fetch_add 4->7, explicit/relaxed como 01-2 (01-4, fragmento unico static _Atomic unsigned g_gpu_lost_alert_gen)  # r263 reconciliado: DmGamepad.m _Atomic 49->50, atomic_load 51->53, atomic_store 37->40 (01-2, fragmento unico static _Atomic int g_pad_inactivo;)  # r265 reconciliado: DmGamepad.m atomic_load 53->55, atomic_store 40->41 (01-5, fragmento unico verificado); r266 reconciliado: DmGamepad.m atomic_load 55->57 (01-2/01-3); hle_ssl_apple.m _Atomic 7->8, atomic_fetch_sub_explicit 0->3, memory_order_relaxed 0->6, atomic_load_explicit 0->1, atomic_compare_exchange_weak_explicit 0->1 (04-3), fragmentos unicos verificados; r268 reconciliado: DmGamepad.m _Atomic 50->55, atomic_load 57->59, atomic_store 41->43 (01-1 parametros y reencolado de los ayudantes, fragmento unico verificado static int g_custom_pending;)
         # r139-14: mmap/mprotect/mlock familia por ruta (5 en 3
         # archivos, 3 formas; un mmap/mprotect nuevo cambia la memoria JIT afirmada)
         self.assertEqual({
@@ -8128,21 +8171,22 @@ class PruebasIOS(unittest.TestCase):
             for _n, _t in _fhp135.items()
             if _re.search('\\b(mach_vm_\\w+|vm_\\w+)\\b', _t)},
             {'host/hle_movie.c': {'vm_address_t': 6, 'vm_read_overwrite': 4, 'vm_size_t': 2}, 'host/memstat.m': {'vm_address_t': 12, 'vm_deallocate': 2, 'vm_fmt_size': 7, 'vm_page_size': 2, 'vm_region_recurse_64': 6, 'vm_region_recurse_info_t': 4, 'vm_region_submap_info_data_64_t': 6, 'vm_size_t': 7, 'vm_statistics': 2, 'vm_top_add': 3, 'vm_top_reg_t': 4}, 'plat/plat_apple.c': {'vm_address_t': 12, 'vm_allocate': 1, 'vm_deallocate': 4, 'vm_offset_t': 1, 'vm_prot_t': 2, 'vm_protect': 4, 'vm_read_overwrite': 3, 'vm_region_64': 1, 'vm_region_basic_info_data_64_t': 1, 'vm_region_info_t': 1, 'vm_remap': 4, 'vm_size_t': 12, 'vm_write': 2}})
-        # r139-16: pthread_* completo por ruta (510 en 11
+        # r139-16: pthread_* completo por ruta (512 en 11
+        # r292 reconciliado: hle_movie unlock/join +1/+1 (04-1);
         # archivos, 40 formas; un pthread_* nuevo crea otro hilo/lock de controles)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(pthread_\\w+)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(pthread_\\w+)\\b', _t)},
-            {'front/DmGamepad.m': {'pthread_mutex_t': 8, 'pthread_mutex_lock': 35, 'pthread_mutex_unlock': 41, 'pthread_once': 1}, 'front/front_adaptador.m': {'pthread_mutex_t': 3, 'pthread_mutex_lock': 5, 'pthread_mutex_unlock': 7}, 'host/audio_input.c': {'pthread_mutex_t': 2, 'pthread_mutex_lock': 11, 'pthread_mutex_unlock': 18, 'pthread_mutex_init': 2, 'pthread_mutex_destroy': 3}, 'host/haptics_apple.m': {'pthread_mutex_t': 2, 'pthread_mutex_lock': 5, 'pthread_mutex_unlock': 7}, 'host/hle.h': {'pthread_mutex_t': 1}, 'host/hle_audio.c': {'pthread_mutex_t': 6, 'pthread_t': 7, 'pthread_set_qos_class_self_np': 1, 'pthread_mutex_lock': 38, 'pthread_once_t': 2, 'pthread_once': 2, 'pthread_mutex_unlock': 46, 'pthread_create': 7, 'pthread_join': 5, 'pthread_mutex_destroy': 12, 'pthread_detach': 1, 'pthread_mutex_init': 4}, 'host/hle_movie.c': {'pthread_mutex_t': 8, 'pthread_cond_t': 4, 'pthread_t': 2, 'pthread_mutex_lock': 20, 'pthread_cond_broadcast': 4, 'pthread_mutex_unlock': 58, 'pthread_cond_wait': 6, 'pthread_create': 3, 'pthread_once_t': 2, 'pthread_cond_signal': 4, 'pthread_cond_timedwait_relative_np': 1, 'pthread_self': 1, 'pthread_once': 2, 'pthread_setname_np': 2, 'pthread_mutex_init': 4, 'pthread_cond_init': 2, 'pthread_attr_t': 1, 'pthread_attr_init': 1, 'pthread_attr_setstacksize': 1, 'pthread_attr_destroy': 1, 'pthread_join': 3, 'pthread_mutex_destroy': 8, 'pthread_cond_destroy': 4}, 'host/hle_ssl_apple.m': {'pthread_mutex_t': 3, 'pthread_mutex_init': 2, 'pthread_mutex_destroy': 2, 'pthread_once_t': 1, 'pthread_once': 6, 'pthread_mutex_unlock': 51, 'pthread_mutex_trylock': 1}, 'host/lan_discovery.m': {'pthread_mutex_t': 2, 'pthread_mutex_lock': 7, 'pthread_mutex_unlock': 7}, 'host/memstat.m': {'pthread_setname_np': 1, 'pthread_create': 3, 'pthread_t': 4, 'pthread_detach': 2, 'pthread_from_mach_thread_np': 1}, 'plat/plat_apple.c': {'pthread_override_qos_class_start': 1, 'pthread_mutex_t': 2, 'pthread_mutex_init': 1, 'pthread_mutex_lock': 3, 'pthread_mutex_unlock': 4, 'pthread_key_t': 1, 'pthread_once_t': 1, 'pthread_key_create': 1, 'pthread_once': 3, 'pthread_setspecific': 3, 'pthread_getspecific': 1, 'pthread_t': 4, 'pthread_mach_thread_np': 1, 'pthread_setname_np': 1, 'pthread_self': 1, 'pthread_get_stackaddr_np': 1, 'pthread_get_stacksize_np': 1, 'pthread_set_qos_class_self_np': 1, 'pthread_get_qos_class_np': 1, 'pthread_override_qos_class_': 1, 'pthread_override_qos_class_start_np': 1, 'pthread_override_qos_class_end_np': 1, 'pthread_override_t': 1, 'pthread_cond_t': 1, 'pthread_cond_timedwait_relative_np': 2}})  # r150 reconciliado: front_adaptador.m pthread_mutex_unlock 6->7 (01-7); r153 reconciliado: DmGamepad.m pthread_mutex_unlock 20->21 (01-02); r189 reconciliado: DmGamepad.m pthread_mutex_lock 22->24/pthread_mutex_unlock 26->28 (frente DmGamepad mutex)  # r231 reconciliado: DmGamepad.m pthread_mutex_lock 25->35/pthread_mutex_t 5->8/pthread_mutex_unlock 29->41 (01-1/01-2 g_custom_mu/g_accel_mu/g_phone_mu)
-        # r139-17: casts a tipos basicos por ruta (1575 en 31
+            {'front/front_ios.m': {'pthread_mutex_lock': 2, 'pthread_mutex_t': 1, 'pthread_mutex_unlock': 2}, 'front/DmGamepad.m': {'pthread_mutex_t': 8, 'pthread_mutex_lock': 37, 'pthread_mutex_unlock': 43, 'pthread_once': 1}, 'front/front_adaptador.m': {'pthread_mutex_t': 3, 'pthread_mutex_lock': 5, 'pthread_mutex_unlock': 7}, 'host/audio_input.c': {'pthread_mutex_t': 2, 'pthread_mutex_lock': 11, 'pthread_mutex_unlock': 18, 'pthread_mutex_init': 2, 'pthread_mutex_destroy': 3}, 'host/haptics_apple.m': {'pthread_mutex_t': 2, 'pthread_mutex_lock': 5, 'pthread_mutex_unlock': 7}, 'host/hle.h': {'pthread_mutex_t': 1}, 'host/hle_audio.c': {'pthread_mutex_t': 6, 'pthread_t': 7, 'pthread_set_qos_class_self_np': 1, 'pthread_mutex_lock': 38, 'pthread_once_t': 2, 'pthread_once': 3, 'pthread_mutex_unlock': 46, 'pthread_create': 8, 'pthread_join': 5, 'pthread_mutex_destroy': 12, 'pthread_detach': 1, 'pthread_mutex_init': 4}, 'host/hle_movie.c': {'pthread_mutex_t': 8, 'pthread_cond_t': 4, 'pthread_t': 2, 'pthread_mutex_lock': 20, 'pthread_cond_broadcast': 4, 'pthread_mutex_unlock': 61, 'pthread_cond_wait': 6, 'pthread_create': 3, 'pthread_once_t': 2, 'pthread_cond_signal': 4, 'pthread_cond_timedwait_relative_np': 1, 'pthread_self': 1, 'pthread_once': 2, 'pthread_setname_np': 2, 'pthread_mutex_init': 4, 'pthread_cond_init': 2, 'pthread_attr_t': 1, 'pthread_attr_init': 1, 'pthread_attr_setstacksize': 1, 'pthread_attr_destroy': 1, 'pthread_join': 4, 'pthread_mutex_destroy': 8, 'pthread_cond_destroy': 4}, 'host/hle_ssl_apple.m': {'pthread_mutex_t': 3, 'pthread_mutex_init': 2, 'pthread_mutex_destroy': 2, 'pthread_once_t': 1, 'pthread_once': 6, 'pthread_mutex_unlock': 52, 'pthread_mutex_trylock': 1}, 'host/lan_discovery.m': {'pthread_mutex_t': 2, 'pthread_mutex_lock': 7, 'pthread_mutex_unlock': 7}, 'host/memstat.m': {'pthread_setname_np': 1, 'pthread_create': 3, 'pthread_t': 4, 'pthread_detach': 2, 'pthread_from_mach_thread_np': 1}, 'plat/plat_apple.c': {'pthread_override_qos_class_start': 1, 'pthread_mutex_t': 2, 'pthread_mutex_init': 1, 'pthread_mutex_lock': 3, 'pthread_mutex_unlock': 4, 'pthread_key_t': 1, 'pthread_once_t': 1, 'pthread_key_create': 1, 'pthread_once': 3, 'pthread_setspecific': 3, 'pthread_getspecific': 1, 'pthread_t': 4, 'pthread_mach_thread_np': 1, 'pthread_setname_np': 1, 'pthread_self': 1, 'pthread_get_stackaddr_np': 1, 'pthread_get_stacksize_np': 1, 'pthread_set_qos_class_self_np': 1, 'pthread_get_qos_class_np': 1, 'pthread_override_qos_class_': 1, 'pthread_override_qos_class_start_np': 1, 'pthread_override_qos_class_end_np': 1, 'pthread_override_t': 1, 'pthread_cond_t': 1, 'pthread_cond_timedwait_relative_np': 2}})  # r150 reconciliado: front_adaptador.m pthread_mutex_unlock 6->7 (01-7); r153 reconciliado: DmGamepad.m pthread_mutex_unlock 20->21 (01-02); r189 reconciliado: DmGamepad.m pthread_mutex_lock 22->24/pthread_mutex_unlock 26->28 (frente DmGamepad mutex)  # r231 reconciliado: DmGamepad.m pthread_mutex_lock 25->35/pthread_mutex_t 5->8/pthread_mutex_unlock 29->41 (01-1/01-2 g_custom_mu/g_accel_mu/g_phone_mu); r256 reconciliado: hle_movie.c pthread_mutex_unlock 58->60 (04-3, fragmento unico if (size > 0 && !d->in[i]))  # r259 reconciliado: front_ios.m pthread_mutex_t/lock/unlock 0->1/3/3 (01-1, fragmento unico static pthread_mutex_t g_thermal_mu); r262 reconciliado: front_ios.m pthread_mutex_lock/unlock 3/3->2/2 (02-4, fragmento unico verificado int dm_thermal_now(void) { if (!atomic_load(&g_power_watch_on))); r266 reconciliado: hle_ssl_apple.m pthread_mutex_unlock 51->52 (04-3, fragmento unico verificado agregado) ; r270 reconciliado: hle_audio.c pthread_create 7->8, pthread_once 2->3 (frente 03-04)
+        # r139-17: casts a tipos basicos por ruta (1576 en 31
         # r191 reconciliado front_ios uint64/int64 casts, 01-8;
         # archivos, 21 formas; un cast nuevo trunca otro valor de control/memoria)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\(\\s*(float|double|int|unsigned|long|short|char|void|size_t|uint8_t|uint16_t|uint32_t|uint64_t|int8_t|int16_t|int32_t|int64_t|BOOL|id|CGFloat|NSInteger|NSUInteger)\\s*\\*?\\s*\\)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\(\\s*(float|double|int|unsigned|long|short|char|void|size_t|uint8_t|uint16_t|uint32_t|uint64_t|int8_t|int16_t|int32_t|int64_t|BOOL|id|CGFloat|NSInteger|NSUInteger)\\s*\\*?\\s*\\)', _t)},
-            {'front/CloudSaves.m': {'void': 3}, 'front/DmGamepad.m': {'char': 1, 'void': 107, 'int64_t': 17, 'float': 9, 'double': 5, 'BOOL': 37, 'int': 27, 'CGFloat': 12, 'uint64_t': 5, 'int32_t': 4, 'uint32_t': 2, 'long': 1}, 'front/DmLayout.h': {'void': 5}, 'front/front.h': {'void': 17}, 'front/front_adaptador.m': {'void': 89, 'char': 2, 'size_t': 1, 'uint32_t': 3, 'uint64_t': 1, 'int': 1}, 'front/front_ios.m': {'void': 122, 'BOOL': 6, 'char': 3, 'double': 12, 'long': 15, 'uint64_t': 8, 'uint32_t': 6, 'int': 18, 'CGFloat': 1, 'float': 4, 'size_t': 4, 'NSUInteger': 4, 'int64_t': 5}, 'front/front_peanuts.m': {'void': 13}, 'host/audio_input.c': {'void': 8, 'uint64_t': 4, 'double': 7, 'uint32_t': 9, 'float': 3, 'int32_t': 1, 'int': 7, 'size_t': 1, 'int16_t': 2}, 'host/ctrl_prompt.h': {'size_t': 4, 'char': 1}, 'host/dm.h': {'void': 4}, 'host/dm_input.h': {'void': 6, 'uint64_t': 1}, 'host/front.h': {'void': 5}, 'host/front_mac_present.h': {'uint64_t': 1, 'uint32_t': 2, 'int': 1}, 'host/haptics_apple.m': {'void': 49, 'uint64_t': 2, 'double': 6, 'char': 1, 'long': 3, 'int64_t': 5, 'BOOL': 2, 'uint8_t': 10, 'size_t': 2, 'float': 1, 'uint16_t': 2, 'id': 1}, 'host/hle.h': {'void': 28, 'uint8_t': 1}, 'host/hle_audio.c': {'void': 61, 'uint64_t': 12, 'int16_t': 16, 'uint8_t': 6, 'uint32_t': 5, 'size_t': 16, 'unsigned': 6, 'int64_t': 7, 'int': 13, 'double': 1, 'int32_t': 1, 'uint16_t': 4, 'float': 6}, 'host/hle_movie.c': {'void': 25, 'uint64_t': 11, 'int': 37, 'int64_t': 3, 'double': 4, 'uint32_t': 17, 'size_t': 39, 'int32_t': 2, 'uint8_t': 11, 'long': 1, 'unsigned': 7, 'int16_t': 1}, 'host/hle_movie_av1.c': {'void': 9, 'uint64_t': 1, 'size_t': 12, 'int': 8, 'uint8_t': 5}, 'host/hle_movie_vt.h': {'size_t': 1}, 'host/hle_ssl_apple.m': {'uint64_t': 4, 'void': 10, 'int': 7, 'char': 2, 'size_t': 2, 'unsigned': 5, 'uint32_t': 2, 'short': 1}, 'host/input_map.h': {'int8_t': 3, 'size_t': 3, 'unsigned': 1, 'uint8_t': 1, 'uint64_t': 1, 'int32_t': 1}, 'host/lan_discovery.m': {'void': 49, 'int64_t': 3, 'int': 1, 'size_t': 2, 'uint32_t': 4, 'id': 1, 'uint8_t': 1, 'uint16_t': 1, 'NSUInteger': 1, 'unsigned': 1, 'uint64_t': 1}, 'host/memstat.m': {'char': 1, 'uint64_t': 19, 'uint32_t': 4, 'int': 6, 'double': 1, 'void': 7, 'size_t': 3, 'unsigned': 2, 'int64_t': 2}, 'host/pad_switch2_apple.m': {'void': 57, 'char': 1, 'int64_t': 1, 'uint64_t': 2, 'int': 5, 'uint32_t': 4, 'uint16_t': 1, 'uint8_t': 9, 'size_t': 5, 'float': 1, 'unsigned': 1}, 'host/profile_programs.h': {'uint32_t': 4, 'uint64_t': 2}, 'host/programs_tsv.h': {'size_t': 1, 'int': 1, 'char': 1, 'void': 1}, 'host/save_sync_apple.m': {'size_t': 2, 'int': 5, 'void': 1}, 'host/stick_deadzone.h': {'int': 1, 'void': 2, 'double': 2, 'float': 2, 'int32_t': 2}, 'host/switch2_proto.h': {'uint16_t': 14, 'uint32_t': 22, 'int16_t': 4, 'uint8_t': 7, 'float': 17, 'int32_t': 4, 'int': 5, 'uint64_t': 10, 'int64_t': 8, 'double': 1, 'int8_t': 1}, 'host/web_apple.m': {'void': 79, 'char': 1, 'BOOL': 3, 'NSUInteger': 1, 'int': 2, 'double': 1, 'uint32_t': 1}, 'plat/plat_apple.c': {'void': 28, 'uint64_t': 7, 'int64_t': 7, 'size_t': 2, 'long': 1}})  # r148 reconciliado: DmGamepad.m double 4->5, int64_t 16->17, void 106->107 (01-4/01-5/01-8); front_ios.m double 4->5, uint64_t 2->4 (01-1/01-2); r151 reconciliado: front_ios.m cast uint32_t 2->6, uint64_t 4->6; r152 reconciliado: front_ios.m cast int 8->10 (01-1); r153 reconciliado: front_ios.m double 5->11, long 7->12 (01-02); r163 reconciliado: front_ios.m cast (long) 12->14 (01-8/01-9 canales/dedup); r164 reconciliado: DmGamepad.m (int) 24->26/(CGFloat) 9->11 (01-2/01-3 firmas con parametro de salida), front_ios.m (int) 14->13 (01-8, sin cast del %.*s), save_sync_apple.m (size_t) 1->2/(int) 3->2 (06-10, cast del prefijo y sin (int)sizeof); r170 reconciliado: front_ios.m (char) 1->3 (01-02); r178 reconciliado: front_adaptador.m cast size_t 2->1 (01-4 idx fuera)  # r182 reconciliado: front_ios.m cast (int) 13->14 (01-4, (int)thermalState en locales) y (size_t) 1->4 (01-9, casts de out_cap); r187 reconciliado: DmGamepad.m cast (int) 25->26 (01)  # r190 reconciliado: casts DmGamepad.m int 26->27, front_ios.m double 11->12 (01)
+            {'front/CloudSaves.m': {'void': 3}, 'front/DmGamepad.m': {'char': 1, 'void': 108, 'int64_t': 17, 'float': 9, 'double': 5, 'BOOL': 37, 'int': 28, 'CGFloat': 12, 'uint64_t': 5, 'int32_t': 4, 'uint32_t': 2, 'long': 1}, 'front/DmLayout.h': {'void': 5}, 'front/front.h': {'void': 17}, 'front/front_adaptador.m': {'void': 89, 'char': 2, 'size_t': 1, 'uint32_t': 3, 'uint64_t': 1, 'int': 1}, 'front/front_ios.m': {'void': 122, 'BOOL': 6, 'char': 3, 'double': 12, 'long': 15, 'uint64_t': 9, 'uint32_t': 8, 'int': 16, 'CGFloat': 1, 'float': 4, 'size_t': 4, 'NSUInteger': 5, 'int64_t': 5}, 'front/front_peanuts.m': {'void': 13}, 'host/audio_input.c': {'char': 1, 'void': 8, 'uint64_t': 4, 'double': 7, 'uint32_t': 9, 'float': 3, 'int32_t': 1, 'int': 7, 'size_t': 1, 'int16_t': 2}, 'host/ctrl_prompt.h': {'size_t': 4, 'char': 1}, 'host/dm.h': {'void': 4}, 'host/dm_input.h': {'void': 6, 'uint64_t': 1}, 'host/front.h': {'void': 5}, 'host/front_mac_present.h': {'uint64_t': 1, 'uint32_t': 2, 'int': 1}, 'host/haptics_apple.m': {'void': 49, 'uint64_t': 2, 'double': 6, 'char': 1, 'long': 3, 'int64_t': 5, 'BOOL': 2, 'uint8_t': 10, 'size_t': 2, 'float': 1, 'uint16_t': 2, 'id': 1, 'int': 1}, 'host/hle.h': {'void': 28, 'uint8_t': 1}, 'host/hle_audio.c': {'void': 61, 'uint64_t': 12, 'int16_t': 16, 'uint8_t': 6, 'uint32_t': 5, 'size_t': 16, 'unsigned': 6, 'int64_t': 7, 'int': 14, 'double': 1, 'int32_t': 1, 'uint16_t': 4, 'float': 6}, 'host/hle_movie.c': {'void': 25, 'uint64_t': 11, 'int': 37, 'int64_t': 3, 'double': 4, 'uint32_t': 17, 'size_t': 39, 'int32_t': 2, 'uint8_t': 12, 'long': 1, 'unsigned': 7, 'int16_t': 1}, 'host/hle_movie_av1.c': {'void': 9, 'uint64_t': 1, 'size_t': 12, 'int': 8, 'uint8_t': 5}, 'host/hle_movie_vt.h': {'size_t': 1}, 'host/hle_ssl_apple.m': {'uint64_t': 4, 'void': 10, 'int': 7, 'char': 2, 'size_t': 2, 'unsigned': 5, 'uint32_t': 2, 'short': 1}, 'host/input_map.h': {'int8_t': 3, 'size_t': 3, 'unsigned': 1, 'uint8_t': 1, 'uint64_t': 1, 'int32_t': 1}, 'host/lan_discovery.m': {'void': 49, 'int64_t': 3, 'int': 1, 'size_t': 2, 'uint32_t': 4, 'id': 1, 'uint8_t': 1, 'uint16_t': 1, 'NSUInteger': 1, 'unsigned': 1, 'uint64_t': 1}, 'host/memstat.m': {'char': 1, 'uint64_t': 19, 'uint32_t': 4, 'int': 6, 'double': 1, 'void': 7, 'size_t': 3, 'unsigned': 2, 'int64_t': 2}, 'host/pad_switch2_apple.m': {'void': 57, 'char': 1, 'int64_t': 1, 'uint64_t': 2, 'BOOL': 2, 'int': 6, 'uint32_t': 4, 'uint16_t': 1, 'uint8_t': 13, 'size_t': 5, 'double': 2, 'float': 1, 'unsigned': 2}, 'host/profile_programs.h': {'uint32_t': 4, 'uint64_t': 2}, 'host/programs_tsv.h': {'size_t': 1, 'int': 1, 'char': 1, 'void': 1}, 'host/save_sync_apple.m': {'double': 2, 'int': 5, 'size_t': 2, 'void': 2}, 'host/stick_deadzone.h': {'int': 1, 'void': 2, 'double': 2, 'float': 2, 'int32_t': 2}, 'host/switch2_proto.h': {'uint16_t': 14, 'uint32_t': 22, 'int16_t': 4, 'uint8_t': 7, 'float': 17, 'int32_t': 4, 'int': 5, 'uint64_t': 10, 'int64_t': 8, 'double': 3, 'int8_t': 1}, 'host/web_apple.m': {'void': 95, 'char': 1, 'BOOL': 3, 'NSUInteger': 1, 'int': 3, 'double': 1, 'uint32_t': 1}, 'plat/plat_apple.c': {'void': 28, 'uint64_t': 7, 'int64_t': 7, 'size_t': 2, 'long': 1}})  # r148 reconciliado: DmGamepad.m double 4->5, int64_t 16->17, void 106->107 (01-4/01-5/01-8); front_ios.m double 4->5, uint64_t 2->4 (01-1/01-2); r151 reconciliado: front_ios.m cast uint32_t 2->6, uint64_t 4->6; r152 reconciliado: front_ios.m cast int 8->10 (01-1); r153 reconciliado: front_ios.m double 5->11, long 7->12 (01-02); r163 reconciliado: front_ios.m cast (long) 12->14 (01-8/01-9 canales/dedup); r164 reconciliado: DmGamepad.m (int) 24->26/(CGFloat) 9->11 (01-2/01-3 firmas con parametro de salida), front_ios.m (int) 14->13 (01-8, sin cast del %.*s), save_sync_apple.m (size_t) 1->2/(int) 3->2 (06-10, cast del prefijo y sin (int)sizeof); r170 reconciliado: front_ios.m (char) 1->3 (01-02); r178 reconciliado: front_adaptador.m cast size_t 2->1 (01-4 idx fuera)  # r182 reconciliado: front_ios.m cast (int) 13->14 (01-4, (int)thermalState en locales) y (size_t) 1->4 (01-9, casts de out_cap); r187 reconciliado: DmGamepad.m cast (int) 25->26 (01)  # r190 reconciliado: casts DmGamepad.m int 26->27, front_ios.m double 11->12 (01); r256 reconciliado: front_ios.m cast void 123->124 (02-3 dm_thermal_since_ns(void), fragmento unico g_thermal_since_ns), hle_movie.c cast uint8_t 11->12 (04-3 EOS, fragmento unico d->in[pk.in] ? d->in[pk.in] + pk.off)  # r257 reconciliado: pad_switch2_apple.m casts uint8_t 9->13 (04-1, fragmento unico b[14] == (uint8_t)(addr >> 16))  # r259 reconciliado: front_ios.m casts int 18->16, uint32_t 6->8, uint64_t 8->9 (01-2, fragmento unico ((uint64_t)(uint32_t)nbW << 32) | (uint32_t)nbH); r261 reconciliado: DmGamepad.m cast void 109->108 (01-1, fragmento unico verificado); r261 reconciliado: front_ios.m cast void 124->122 (01-3, fragmento unico verificado); r261 reconciliado: hle_audio.c cast int 13->14 (04-3, fragmento unico (int)stop_st); r266 reconciliado: pad_switch2_apple.m (BOOL) 0->2 (02-2 rumbleSilencioPendiente decl/def, fragmento unico verificado); r268 reconciliado: DmGamepad.m cast int 27->28 (01-1 firma apply de los ayudantes, fragmento unico verificado static void dm_pad_custom_int_set(_Atomic int *want, _Atomic int *pending, _Atomic uint64_t *want_seq, int v, void (^apply)(int))) ; r270 reconciliado: audio_input.c char 0->1; web_apple.m void 92->95
         # r139-18: constantes k* completo por ruta (228 en 15
         # archivos, 95 formas; una constante k* nueva fija otro limite del sistema)
         self.assertEqual({
@@ -8156,14 +8200,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b0[xX][0-9a-fA-F]+[uUlL]*\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b0[xX][0-9a-fA-F]+[uUlL]*\\b', _t)},
-            {'front/CloudSaves.m': {'0x20': 1, '0x7f': 1, '0x80': 1, '0xC0': 1, '0xC2': 2, '0xE0': 1, '0xF0': 1}, 'front/DmGamepad.m': {'0x80': 3, '0x20': 3, '0x7f': 2, '0xF0': 2, '0xF4': 1, '0xE0': 2, '0xC2': 1, '0xC0': 4, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0xff': 6}, 'front/front_adaptador.m': {'0x80': 6, '0x20': 5, '0x7f': 3, '0xC0': 4, '0xF0': 2, '0xE0': 2, '0xF4': 1, '0xC2': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0x25': 1, '0x38': 1, '0x1': 2, '0xD': 1}, 'front/front_ios.m': {'0x80': 3, '0x20': 1, '0x7f': 1, '0xE0': 3, '0xF0': 2, '0xF4': 1, '0xC2': 1, '0xC0': 4, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0x2': 1, '0xffffffffu': 2}, 'host/audio_input.c': {'0x100': 2}, 'host/ctrl_prompt.h': {'0x20': 1, '0x7f': 1, '0xC0': 4, '0x80': 3, '0xF0': 2, '0xE0': 2, '0xC2': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1}, 'host/dm_input.h': {'0x20': 1}, 'host/haptics_apple.m': {'0x20': 2, '0x7f': 2, '0xC0': 4, '0x80': 3, '0xF0': 2, '0xE0': 2, '0xC2': 1, '0x0F': 3, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0x11': 2, '0xA2': 2, '0x05': 8, '0xEDB88320u': 1, '0xC4': 1, '0x01': 2, '0x10': 1, '0x48': 2, '0x03': 3, '0xFF': 2, '0xEB': 2, '0x2DC8': 1, '0x6012': 1, '0x18D1': 1, '0x9400': 1, '0x0171': 1, '0x0419': 1, '0x00': 1, '0x2009': 1, '0x057E': 1, '0x05C4': 1, '0x09CC': 1, '0x0BA0': 1, '0x054C': 1}, 'host/hle.h': {'0x08': 2, '0x10': 2, '0x18': 2, '0x20': 2}, 'host/hle_audio.c': {'0xA0D10001': 1, '0xA0D10002': 1, '0xA0D10003': 1, '0xA0D10004': 1, '0x20': 1, '0x7f': 1, '0x100000000ull': 1, '0x3f800000u': 2, '0x37u': 2, '0xc': 1, '0x699': 2, '0x699u': 2, '0xe15': 1, '0x30faae8': 1, '0x1f2314': 1, '0xad0860': 1, '0xad14c0': 1, '0xad15c0': 1, '0xad1684': 1, '0xad1310': 1, '0xa99': 2, '0x221520': 1, '0x100': 2, '0x110': 1, '0x228': 1, '0x224cd4': 1, '0x1f6314': 1, '0x1f4db4': 1, '0x218': 2, '0x108': 3, '0x899': 1, '0x225a94': 1, '0x225ad0': 1, '0x1f6928': 1, '0x5eda90': 1, '0x7a0414': 1, '0x57cadc': 1, '0x187cee4': 1, '0x224d1c': 1, '0x5edb34': 1, '0x224740': 1, '0x225d10': 1, '0xbce9294': 1, '0xad14f0': 1, '0x18': 1, '0xbce9b90': 1, '0x10': 1, '0xbce9ba0': 1, '0x40': 1, '0x3f': 1, '0x3f7ed64': 1, '0x26d7ec': 1, '0x1f7040': 1, '0x340': 2, '0x1f6020': 1, '0x336ee7c': 1, '0x336d5d4': 1}, 'host/hle_movie.c': {'0x1000': 17, '0x1011': 2, '0x100e': 2, '0xFFu': 2, '0x5D000000u': 1, '0x00FFFFFFu': 3, '0xFF000000u': 2, '0xFFFFFFFFull': 1, '0x10000u': 1, '0x100000000ull': 2, '0xd0': 1, '0x1feb0': 1, '0x39edab0': 1, '0xe00000010': 1, '0x20': 5, '0x498342': 1, '0x3fff': 2, '0xff000000u': 1, '0x80000000u': 1, '0x04c11db7u': 1, '0xff': 1, '0x444d5642u': 1, '0x80': 3, '0x7f': 2, '0x2b7': 2, '0x03': 1, '0x04': 1, '0x05': 1, '0x40': 2, '0x15': 1, '0xab55a4': 1, '0xab4e18': 1, '0x08': 1, '0x10': 1, '0xe93d4c': 1, '0x200': 1, '0xe94140': 1, '0x6a2f4': 1, '0x2af4c': 1, '0x2b46c': 1, '0x2b7e8': 1, '0x8a7808': 1, '0x2de630': 1, '0x2dcde8': 1, '0x2dd16c': 1, '0x225a08': 1, '0x2002': 1, '0x2003': 1, '0x100b': 24, '0x222f14': 1, '0x223bd4': 1, '0x34e6bc': 1, '0x344f74': 1, '0x121f50': 1, '0x22440c': 1, '0xe92a74': 1, '0x226c98': 1, '0x18': 1, '0x99': 1, '0x9C': 1, '0x25': 1, '0x38': 1, '0x6d': 1, '0x37': 1, '0x2dd2cc': 1, '0xe80804': 1, '0xe7ede4': 1, '0xe7eda8': 1, '0xe7edb8': 1, '0x123a0c': 1}, 'host/hle_movie_av1.c': {'0xf9b4': 1, '0x7f': 1, '0x80': 1, '0x81': 1, '0xf0': 1, '0x10': 1}, 'host/hle_ssl_apple.m': {'0x02000001': 1, '0x05000001': 1, '0x05010001': 1, '0xffffu': 1, '0x20': 1, '0x7f': 1, '0x4e4d684374726543ull': 2, '0x21': 1, '0x7e': 1}, 'host/input_map.h': {'0x2ul': 3, '0x4ul': 3, '0x20000ul': 2, '0x1ul': 3, '0x2000ul': 3, '0x40000ul': 2, '0x20ul': 3, '0x40ul': 3, '0x80000ul': 2, '0x20': 1, '0x7f': 1, '0xC0': 4, '0x80': 3, '0xF0': 2, '0xE0': 2, '0xC2': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0xffffu': 1, '0xffffull': 1}, 'host/lan_discovery.m': {'0x30b0': 1, '0xA9FE': 1, '0xFFFFFFFFu': 2}, 'host/memstat.m': {'0x80': 5, '0x20': 2, '0x7f': 2, '0xF0': 3, '0xE0': 3, '0xC2': 2, '0xC0': 5, '0x0F': 2, '0x3F': 10, '0x800': 2, '0xD800': 2, '0xDFFF': 2, '0x07': 2, '0x10000': 2, '0x10FFFF': 2, '0x9E3779B97F4A7C15ull': 2, '0xBF58476D1CE4E5B9ull': 1}, 'host/pad_slots.h': {'0x20': 1, '0x7f': 1, '0xC0': 3, '0x80': 1, '0xF0': 1, '0xE0': 1}, 'host/pad_switch2_apple.m': {'0x80': 2, '0x20': 1, '0x7f': 1, '0xF0': 1, '0xE0': 1, '0xC2': 1, '0xC0': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 3, '0x10000': 1, '0x10FFFF': 1, '0x0B': 1, '0x40': 1, '0x10': 1, '0x01': 4, '0x16': 2, '0x1FD000': 1, '0x18': 3, '0x2F': 1, '0x3C': 3, '0x30': 2, '0x50': 1, '0x2f': 1}, 'host/save_sync_apple.m': {'0x20': 1, '0x7f': 1, '0x80': 1, '0xC0': 1, '0xC2': 2, '0xE0': 1, '0xF0': 1}, 'host/switch2_proto.h': {'0x2067': 2, '0x2066': 3, '0x0553': 3, '0x130A8': 2, '0x057E': 1, '0x2069': 1, '0x02': 6, '0x07': 5, '0x09': 3, '0x0C': 1, '0x15': 3, '0x16': 6, '0x04': 4, '0x01': 8, '0x03': 2, '0x20': 4, '0x80': 2, '0x10': 5, '0x12': 2, '0x14': 3, '0x00013000u': 1, '0x00013080u': 1, '0x000130C0u': 1, '0x001FC042u': 1, '0x001FC062u': 1, '0x001FD000u': 1, '0x130E8': 1, '0x28': 1, '0x100000': 2, '0x200000': 2, '0x1': 1, '0x2': 1, '0x4': 1, '0x8': 1, '0x40': 5, '0x100': 1, '0x200': 1, '0x400': 1, '0x800': 1, '0x1000': 2, '0x2000': 1, '0x4000': 1, '0x10000': 1, '0x20000': 1, '0x40000': 1, '0x80000': 1, '0x400000': 1, '0x800000': 1, '0x1000000': 1, '0x2000000': 1, '0x3C': 1, '0x50': 2, '0xFFF': 8, '0x1F': 2, '0x30': 2, '0x91': 2, '0xFF': 13, '0x7E': 3, '0x00': 10, '0x7e': 1, '0x19': 2, '0x1C': 1, '0x22': 1, '0x0B': 2, '0x13080': 1, '0x130C0': 1, '0x6086': 1, '0x6098': 1, '0x0F': 4, '0x05': 1, '0x0D': 1, '0x06': 1, '0x0016': 1, '0x000E': 1, '0x08': 1, '0x0E': 2, '0xE0000000u': 1, '0x3FF': 7, '0x3FE': 2, '0x00013040u': 1}, 'host/web_apple.m': {'0x40': 1, '0x80': 3, '0x100': 1, '0x200': 1, '0x400': 1, '0x800': 2, '0x20': 1, '0x7f': 1, '0xF0': 1, '0xF4': 1, '0xE0': 1, '0xC2': 1, '0xC0': 1, '0x0F': 1, '0x3F': 5, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1}, 'plat/plat_apple.c': {'0x40000000u': 4, '0x20': 1, '0x7f': 1, '0x80': 2, '0xF0': 1, '0xE0': 1, '0xC2': 1, '0xC0': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0xbf58476d1ce4e5b9ull': 1, '0x94d049bb133111ebull': 1, '0x1234': 2}})  # r152 reconciliado: front_ios.m 0xffffffffu 1->2 (01-1); r154 reconciliado: DmGamepad.m 0xff 5->6 (front 01-02); r176 reconciliado: DmGamepad.m 0xff 6->7 (01-6, v & 0xff)  # r181 reconciliado: DmGamepad 0xff 7->6 (01-1 endTouches una pasada); r194 reconciliado: CloudSaves.m 0x80 0->1/0xC0 0->1/0xC2 0->2/0xE0 0->1/0xF0 0->1 (01-7, UTF-8)
+            {'front/CloudSaves.m': {'0x20': 1, '0x7f': 1, '0x80': 1, '0xC0': 1, '0xC2': 2, '0xE0': 1, '0xF0': 1}, 'front/DmGamepad.m': {'0x80': 3, '0x20': 3, '0x7f': 2, '0xF0': 2, '0xF4': 1, '0xE0': 2, '0xC2': 1, '0xC0': 4, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0xff': 6}, 'front/front_adaptador.m': {'0x80': 6, '0x20': 5, '0x7f': 3, '0xC0': 4, '0xF0': 2, '0xE0': 2, '0xF4': 1, '0xC2': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0x25': 1, '0x38': 1, '0x1': 2, '0xD': 1}, 'front/front_ios.m': {'0x80': 3, '0x20': 1, '0x7f': 1, '0xE0': 3, '0xF0': 2, '0xF4': 1, '0xC2': 1, '0xC0': 4, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0x2': 1, '0xffffffffu': 3}, 'host/audio_input.c': {'0x100': 2}, 'host/ctrl_prompt.h': {'0x20': 1, '0x7f': 1, '0xC0': 4, '0x80': 3, '0xF0': 2, '0xE0': 2, '0xC2': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1}, 'host/dm_input.h': {'0x20': 1}, 'host/haptics_apple.m': {'0x20': 2, '0x7f': 2, '0xC0': 4, '0x80': 3, '0xF0': 2, '0xE0': 2, '0xC2': 1, '0x0F': 3, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0x11': 2, '0xA2': 2, '0x05': 8, '0xEDB88320u': 1, '0xC4': 1, '0x01': 2, '0x10': 1, '0x48': 2, '0x03': 3, '0xFF': 2, '0xEB': 2, '0x2DC8': 1, '0x6012': 1, '0x18D1': 1, '0x9400': 1, '0x0171': 1, '0x0419': 1, '0x00': 1, '0x2009': 1, '0x057E': 1, '0x05C4': 1, '0x09CC': 1, '0x0BA0': 1, '0x054C': 1}, 'host/hle.h': {'0x08': 2, '0x10': 2, '0x18': 2, '0x20': 2}, 'host/hle_audio.c': {'0xA0D10001': 1, '0xA0D10002': 1, '0xA0D10003': 1, '0xA0D10004': 1, '0x20': 1, '0x7f': 1, '0x100000000ull': 1, '0x3f800000u': 2, '0x37u': 2, '0xc': 1, '0x699': 2, '0x699u': 2, '0xe15': 1, '0x30faae8': 1, '0x1f2314': 1, '0xad0860': 1, '0xad14c0': 1, '0xad15c0': 1, '0xad1684': 1, '0xad1310': 1, '0xa99': 2, '0x221520': 1, '0x100': 2, '0x110': 1, '0x228': 1, '0x224cd4': 1, '0x1f6314': 1, '0x1f4db4': 1, '0x218': 2, '0x108': 3, '0x899': 1, '0x225a94': 1, '0x225ad0': 1, '0x1f6928': 1, '0x5eda90': 1, '0x7a0414': 1, '0x57cadc': 1, '0x187cee4': 1, '0x224d1c': 1, '0x5edb34': 1, '0x224740': 1, '0x225d10': 1, '0xbce9294': 1, '0xad14f0': 1, '0x18': 1, '0xbce9b90': 1, '0x10': 1, '0xbce9ba0': 1, '0x40': 1, '0x3f': 1, '0x3f7ed64': 1, '0x26d7ec': 1, '0x1f7040': 1, '0x340': 2, '0x1f6020': 1, '0x336ee7c': 1, '0x336d5d4': 1}, 'host/hle_movie.c': {'0x1000': 17, '0x1011': 2, '0x100e': 2, '0xFFu': 2, '0x5D000000u': 1, '0x00FFFFFFu': 3, '0xFF000000u': 2, '0xFFFFFFFFull': 1, '0x10000u': 1, '0x100000000ull': 2, '0xd0': 1, '0x1feb0': 1, '0x39edab0': 1, '0xe00000010': 1, '0x20': 5, '0x498342': 1, '0x3fff': 2, '0xff000000u': 1, '0x80000000u': 1, '0x04c11db7u': 1, '0xff': 1, '0x444d5642u': 1, '0x80': 3, '0x7f': 2, '0x2b7': 2, '0x03': 1, '0x04': 1, '0x05': 1, '0x40': 2, '0x15': 1, '0xab55a4': 1, '0xab4e18': 1, '0x08': 1, '0x10': 1, '0xe93d4c': 1, '0x200': 1, '0xe94140': 1, '0x6a2f4': 1, '0x2af4c': 1, '0x2b46c': 1, '0x2b7e8': 1, '0x8a7808': 1, '0x2de630': 1, '0x2dcde8': 1, '0x2dd16c': 1, '0x225a08': 1, '0x2002': 1, '0x2003': 1, '0x100b': 27, '0x222f14': 1, '0x223bd4': 1, '0x34e6bc': 1, '0x344f74': 1, '0x121f50': 1, '0x22440c': 1, '0xe92a74': 1, '0x226c98': 1, '0x18': 1, '0x99': 1, '0x9C': 1, '0x25': 1, '0x38': 1, '0x6d': 1, '0x37': 1, '0x2dd2cc': 1, '0xe80804': 1, '0xe7ede4': 1, '0xe7eda8': 1, '0xe7edb8': 1, '0x123a0c': 1}, 'host/hle_movie_av1.c': {'0xf9b4': 1, '0x7f': 1, '0x80': 1, '0x81': 1, '0xf0': 1, '0x10': 1}, 'host/hle_ssl_apple.m': {'0x02000001': 1, '0x05000001': 1, '0x05010001': 1, '0xffffu': 1, '0x20': 1, '0x7f': 1, '0x4e4d684374726543ull': 2, '0x21': 1, '0x7e': 1}, 'host/input_map.h': {'0x2ul': 3, '0x4ul': 3, '0x20000ul': 2, '0x1ul': 3, '0x2000ul': 3, '0x40000ul': 2, '0x20ul': 3, '0x40ul': 3, '0x80000ul': 2, '0x20': 1, '0x7f': 1, '0xC0': 4, '0x80': 3, '0xF0': 2, '0xE0': 2, '0xC2': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0xffffu': 1, '0xffffull': 1}, 'host/lan_discovery.m': {'0x30b0': 1, '0xA9FE': 1, '0xFFFFFFFFu': 2}, 'host/memstat.m': {'0x80': 5, '0x20': 2, '0x7f': 2, '0xF0': 3, '0xE0': 3, '0xC2': 2, '0xC0': 5, '0x0F': 2, '0x3F': 10, '0x800': 2, '0xD800': 2, '0xDFFF': 2, '0x07': 2, '0x10000': 2, '0x10FFFF': 2, '0x9E3779B97F4A7C15ull': 2, '0xBF58476D1CE4E5B9ull': 1}, 'host/pad_slots.h': {'0x20': 1, '0x7f': 1, '0xC0': 3, '0x80': 1, '0xF0': 1, '0xE0': 1}, 'host/pad_switch2_apple.m': {'0x7E': 1, '0x80': 2, '0x20': 1, '0x7f': 1, '0xF0': 1, '0xE0': 1, '0xC2': 1, '0xC0': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 3, '0x10000': 1, '0x10FFFF': 1, '0x0B': 1, '0x40': 1, '0x10': 1, '0x01': 4, '0x16': 2, '0x1FD000': 1, '0x18': 3, '0x2F': 1, '0x3C': 3, '0x30': 2, '0x50': 1, '0x2f': 1}, 'host/save_sync_apple.m': {'0x20': 1, '0x7f': 1, '0x80': 1, '0xC0': 1, '0xC2': 2, '0xE0': 1, '0xF0': 1}, 'host/switch2_proto.h': {'0x2067': 2, '0x2066': 3, '0x0553': 3, '0x130A8': 2, '0x057E': 1, '0x2069': 1, '0x02': 6, '0x07': 5, '0x09': 3, '0x0C': 1, '0x15': 3, '0x16': 6, '0x04': 4, '0x01': 8, '0x03': 2, '0x20': 4, '0x80': 2, '0x10': 5, '0x12': 2, '0x14': 3, '0x00013000u': 1, '0x00013080u': 1, '0x000130C0u': 1, '0x001FC042u': 1, '0x001FC062u': 1, '0x001FD000u': 1, '0x130E8': 1, '0x28': 1, '0x100000': 2, '0x200000': 2, '0x1': 1, '0x2': 1, '0x4': 1, '0x8': 1, '0x40': 5, '0x100': 1, '0x200': 1, '0x400': 1, '0x800': 1, '0x1000': 2, '0x2000': 1, '0x4000': 1, '0x10000': 1, '0x20000': 1, '0x40000': 1, '0x80000': 1, '0x400000': 1, '0x800000': 1, '0x1000000': 1, '0x2000000': 1, '0x3C': 1, '0x50': 2, '0xFFF': 8, '0x1F': 2, '0x30': 2, '0x91': 2, '0xFF': 13, '0x7E': 3, '0x00': 10, '0x7e': 1, '0x19': 2, '0x1C': 1, '0x22': 1, '0x0B': 2, '0x13080': 1, '0x130C0': 1, '0x6086': 1, '0x6098': 1, '0x0F': 4, '0x05': 1, '0x0D': 1, '0x06': 1, '0x0016': 1, '0x000E': 1, '0x08': 1, '0x0E': 2, '0xE0000000u': 1, '0x3FF': 7, '0x3FE': 2, '0x00013040u': 1}, 'host/web_apple.m': {'0x40': 1, '0x80': 3, '0x100': 1, '0x200': 1, '0x400': 1, '0x800': 2, '0x20': 1, '0x7f': 1, '0xF0': 1, '0xF4': 1, '0xE0': 1, '0xC2': 1, '0xC0': 1, '0x0F': 1, '0x3F': 5, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1}, 'plat/plat_apple.c': {'0x40000000u': 4, '0x20': 1, '0x7f': 1, '0x80': 2, '0xF0': 1, '0xE0': 1, '0xC2': 1, '0xC0': 1, '0x0F': 1, '0x3F': 5, '0x800': 1, '0xD800': 1, '0xDFFF': 1, '0x07': 1, '0x10000': 1, '0x10FFFF': 1, '0xbf58476d1ce4e5b9ull': 1, '0x94d049bb133111ebull': 1, '0x1234': 2}})  # r152 reconciliado: front_ios.m 0xffffffffu 1->2 (01-1); r154 reconciliado: DmGamepad.m 0xff 5->6 (front 01-02); r176 reconciliado: DmGamepad.m 0xff 6->7 (01-6, v & 0xff)  # r181 reconciliado: DmGamepad 0xff 7->6 (01-1 endTouches una pasada); r194 reconciliado: CloudSaves.m 0x80 0->1/0xC0 0->1/0xC2 0->2/0xE0 0->1/0xF0 0->1 (01-7, UTF-8); r256 reconciliado: hle_movie.c 0x100b 24->26 (04-3, fragmento unico input buffer allocation failed)  # r257 reconciliado: pad_switch2_apple.m 0x7E 0->1 (04-1, fragmento unico b[9] == 0x7E); hex de comentario no inflado  # r259 reconciliado: front_ios.m 0xffffffffu 2->3 (01-2, fragmento unico int a = (int)(px >> 32), c = (int)(px & 0xffffffffu);)  # r264 reconciliado: host/hle_movie.c 0x100b 26->27 (04-2, fragmento unico verificado the frame was not written)
         # r139-20: literales flotantes por ruta (403 en 19
         # archivos, 167 formas; un flotante nuevo cambia la escala de control afirmada)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b\\d+\\.\\d+(?:[eE][+-]?\\d+)?[fFlL]?\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b\\d+\\.\\d+(?:[eE][+-]?\\d+)?[fFlL]?\\b', _t)},
-            {'front/DmGamepad.m': {'0.02': 3, '0.05': 3, '0.06': 2, '0.08': 2, '0.1': 1, '0.10': 2, '0.11': 1, '0.12': 3, '0.14': 2, '0.15': 1, '0.2': 3, '0.25': 2, '0.28': 1, '0.38': 2, '0.4': 1, '0.45': 2, '0.5': 4, '0.58': 1, '0.6': 5, '0.62': 1, '0.7': 2, '0.72': 1, '0.8': 2, '0.9': 1, '0.999999999': 1, '1.0': 8, '1.25': 5, '1.3': 3, '1.35': 2, '1.4': 1, '1.45': 1, '1.5': 7, '1.50': 2, '1.5f': 1, '1.6': 5, '100.0': 2, '112.5': 2, '120.0': 1, '157.5': 2, '22.5': 2, '26.5': 1, '27.0': 2, '430.0': 2, '67.5': 2, '700.0': 1, '3.0e38': 4}, 'front/DmLayout.h': {'0.5': 1, '0.6': 1, '0.9': 2, '0.999': 3, '16.0': 1, '9.0': 1}, 'front/front.h': {'1.5': 1}, 'front/front_adaptador.m': {'3.0': 1}, 'front/front_ios.m': {'0.01': 1, '27.1': 8, '0.80': 1, '0.5': 3, '27.0': 1, '430.0': 2, '700.0': 1, '1.3': 3, '1920.0': 1, '0.45': 1, '1.0': 2, '0.001': 1, '1.5': 2, '0.35': 2, '0.67': 1, '0.33': 1, '0.06': 1, '0.94': 1, '0.72': 1, '0.85': 1, '0.55f': 1, '0.0f': 3, '0.7': 2, '0.2': 1, '1.0f': 1, '2.2': 1, '0.3': 2, '3.0': 1, '5.1': 2, '0.005': 2, '0.1': 1}, 'front/front_peanuts.m': {'3.0': 1}, 'host/audio_input.c': {'0.0': 6, '0.02f': 2, '0.0f': 5, '0.98f': 3, '1.0': 3, '1.0f': 8, '1000000.0': 6, '120.0f': 1, '192000.0': 1, '20.0': 1, '32768.0f': 1, '4294.0': 4, '8.0f': 5, '8000.0': 1}, 'host/haptics_apple.m': {'0.02': 1, '0.05': 1, '0.07': 1, '0.1': 1, '0.15': 1, '0.15f': 2, '0.23': 1, '0.4': 1, '0.45': 1, '0.5': 3, '0.5f': 2, '0.85f': 2, '0.9': 1, '0.9f': 1, '1.03': 1, '16.0f': 1, '27.0': 2}, 'host/hle_audio.c': {'0.5': 1, '1.0': 3, '1.0f': 2, '1000.0': 1, '19.3': 1, '2.0': 1, '20.5': 2, '2024.1': 1, '21.4': 1, '27.2': 1, '32767.0f': 2, '32768.0f': 3, '5.0': 2, '5.1': 9}, 'host/hle_movie.c': {'0.0': 1, '0.1873': 1, '0.3441': 1, '0.4': 1, '0.4681': 1, '0.68': 1, '0.7': 1, '0.7141': 1, '0.75': 1, '1.0': 4, '1.3': 1, '1.402': 1, '1.5': 2, '1.5748': 1, '1.772': 1, '1.8556': 1, '1000.0f': 1, '11.4': 1, '13.3': 1, '16.2': 1, '17.5': 2, '2.25': 1, '2.7': 1, '2017.4': 1, '2019.4': 1, '2022.3': 1, '219.0': 1, '224.0': 1, '255.0': 2, '3.5': 1, '3.7': 1, '32767.0f': 2, '32768.0f': 1, '4.4': 1, '4.5': 2, '6.2': 1, '7.3': 1, '8.2': 1, '8.3': 1, '9.1': 1, '9.3': 1}, 'host/hle_movie_av1.c': {'1.5': 1, '15.4': 1, '16.7': 1, '2.3': 1, '5.5': 2, '5.9': 1, '6.4': 1}, 'host/hle_ssl_apple.m': {'1.0': 3, '1.1': 2, '1.2': 5, '1.3': 2, '20.5': 1}, 'host/lan_discovery.m': {'1.0': 1, '1.1': 3, '169.254': 1}, 'host/memstat.m': {'0.001': 1, '0.5': 2, '1.3': 1, '1024.0': 1, '1048576.0': 6, '1073741824.0': 2, '9.4': 1}, 'host/pad_switch2_apple.m': {'0.001': 1, '0.015': 1, '0.1': 1, '0.98': 1, '1.0': 1, '3.14159265358979323846f': 1, '32768.0f': 4}, 'host/stick_deadzone.h': {'0.10f': 1, '1.0': 5, '100.0f': 1}, 'host/switch2_proto.h': {'0.001': 1, '0.00125f': 1, '0.03f': 1, '0.0607': 1, '0.0607f': 1, '0.070': 2, '0.070f': 1, '0.10f': 1, '0.25f': 2, '0.5f': 2, '0.6': 1, '0.79': 1, '0.98': 2, '0.98f': 2, '1.13': 1, '1.136': 1, '1.153': 1, '1.17': 1, '1.3': 1, '1.41421356f': 1, '1.5': 1, '12.6': 1, '18.7': 2, '3.14159265358979323846f': 1, '318.0105285644531f': 1, '57.29577951308232f': 1, '6.3': 2, '9.9': 1, '9.935': 1, '9.935f': 2, '90.2': 1, '90.6': 1}, 'host/web_apple.m': {'0.5': 1, '1.0': 1, '1.00003': 1, '1.1': 1, '16.0': 3, '9.0': 3}, 'plat/plat_apple.c': {'0.2': 1, '2.000': 1, '3.0': 1}})  # r148 reconciliado: DmGamepad.m 0.08 0->2 (01-4/01-5/01-8); front_ios.m 27.1 7->8 (01-1/01-2); r166 reconciliado: DmGamepad.m 1.25 1->2 (01-02)  # r173 reconciliado: DmGamepad.m 1.25 2->5/1.6 4->5 (01-2/01-4/01-5/01-7 radios inlinados); r178 reconciliado: DmGamepad.m 0.999999999 nuevo (01-2 margen shake)
+            {'front/DmGamepad.m': {'0.02': 3, '0.05': 3, '0.06': 2, '0.08': 2, '0.1': 1, '0.10': 2, '0.11': 1, '0.12': 3, '0.14': 2, '0.15': 1, '0.2': 3, '0.25': 2, '0.28': 1, '0.38': 2, '0.4': 1, '0.45': 2, '0.5': 4, '0.58': 1, '0.6': 5, '0.62': 1, '0.7': 2, '0.72': 1, '0.8': 2, '0.9': 1, '0.999999999': 1, '1.0': 15, '1.25': 5, '1.3': 3, '1.35': 2, '1.4': 1, '1.45': 1, '1.5': 7, '1.50': 2, '1.5f': 1, '1.6': 6, '100.0': 2, '112.5': 2, '120.0': 2, '157.5': 2, '22.5': 2, '26.5': 1, '27.0': 2, '430.0': 2, '67.5': 2, '700.0': 1, '3.0e38': 4, '10.0': 1}, 'front/DmLayout.h': {'0.5': 1, '0.6': 1, '0.9': 2, '0.999': 3, '16.0': 1, '9.0': 1}, 'front/front.h': {'1.5': 1}, 'front/front_adaptador.m': {'3.0': 1}, 'front/front_ios.m': {'0.01': 1, '27.1': 8, '0.80': 1, '0.5': 3, '27.0': 1, '430.0': 2, '700.0': 1, '1.3': 3, '1920.0': 1, '0.45': 1, '1.0': 2, '0.001': 1, '1.5': 2, '0.35': 2, '0.67': 1, '0.33': 1, '0.06': 1, '0.94': 1, '0.72': 1, '0.85': 1, '0.55f': 1, '0.0f': 3, '0.7': 2, '0.2': 1, '1.0f': 1, '2.2': 1, '0.3': 2, '3.0': 1, '5.1': 2, '0.005': 2, '0.1': 1}, 'front/front_peanuts.m': {'3.0': 1}, 'host/audio_input.c': {'0.0': 6, '0.02f': 2, '0.0f': 5, '0.98f': 3, '1.0': 4, '1.0f': 8, '1000000.0': 6, '120.0f': 1, '192000.0': 1, '20.0': 1, '32768.0f': 1, '4294.0': 4, '8.0f': 5, '8000.0': 1}, 'host/haptics_apple.m': {'0.02': 1, '0.05': 1, '0.07': 1, '0.1': 1, '0.15': 1, '0.15f': 2, '0.23': 1, '0.4': 1, '0.45': 1, '0.5': 3, '0.5f': 2, '0.85f': 2, '0.9': 1, '0.9f': 1, '1.03': 1, '16.0f': 1, '27.0': 2}, 'host/hle_audio.c': {'0.5': 1, '1.0': 3, '1.0f': 2, '1000.0': 1, '19.3': 1, '2.0': 1, '20.5': 2, '2024.1': 1, '21.4': 1, '27.2': 1, '32767.0f': 2, '32768.0f': 3, '5.0': 2, '5.1': 9}, 'host/hle_movie.c': {'0.0': 1, '0.1873': 1, '0.3441': 1, '0.4': 1, '0.4681': 1, '0.68': 1, '0.7': 1, '0.7141': 1, '0.75': 1, '1.0': 4, '1.3': 1, '1.402': 1, '1.5': 2, '1.5748': 1, '1.772': 1, '1.8556': 1, '1000.0f': 1, '11.4': 1, '13.3': 1, '16.2': 1, '17.5': 2, '2.25': 1, '2.7': 1, '2017.4': 1, '2019.4': 1, '2022.3': 1, '219.0': 1, '224.0': 1, '255.0': 2, '3.5': 1, '3.7': 1, '32767.0f': 2, '32768.0f': 1, '4.4': 1, '4.5': 2, '6.2': 1, '7.3': 1, '8.2': 1, '8.3': 1, '9.1': 1, '9.3': 1}, 'host/hle_movie_av1.c': {'1.5': 1, '15.4': 1, '16.7': 1, '2.3': 1, '5.5': 2, '5.9': 1, '6.4': 1}, 'host/hle_ssl_apple.m': {'1.0': 3, '1.1': 2, '1.2': 5, '1.3': 2, '20.5': 1}, 'host/lan_discovery.m': {'1.0': 1, '1.1': 3, '169.254': 1}, 'host/memstat.m': {'0.001': 1, '0.5': 2, '1.3': 1, '1024.0': 1, '1048576.0': 6, '1073741824.0': 2, '9.4': 1}, 'host/pad_switch2_apple.m': {'0.001': 1, '0.015': 1, '0.1': 1, '0.98': 1, '1.0': 1, '3.14159265358979323846f': 1, '32768.0f': 4}, 'host/stick_deadzone.h': {'0.10f': 1, '1.0': 5, '100.0f': 1}, 'host/switch2_proto.h': {'0.0': 1, '0.001': 1, '0.00125f': 1, '0.03f': 1, '0.0607': 1, '0.0607f': 1, '0.070': 2, '0.070f': 1, '0.10f': 1, '0.25f': 2, '0.5f': 2, '0.6': 1, '0.79': 1, '0.98': 2, '0.98f': 2, '1.0': 2, '1.13': 1, '1.136': 1, '1.153': 1, '1.17': 1, '1.3': 1, '1.4142135623730951': 1, '1.5': 1, '12.6': 1, '18.7': 2, '2.0': 1, '3.14159265358979323846f': 1, '318.0105285644531f': 1, '57.29577951308232f': 1, '6.3': 2, '9.9': 1, '9.935': 1, '9.935f': 2, '90.2': 1, '90.6': 1}, 'host/web_apple.m': {'0.5': 1, '1.0': 2, '1.00003': 1, '1.1': 1, '16.0': 3, '9.0': 3, '60.0': 1, '10.0': 1}, 'plat/plat_apple.c': {'0.2': 1, '2.000': 1, '3.0': 1}})  # r148 reconciliado: DmGamepad.m 0.08 0->2 (01-4/01-5/01-8); front_ios.m 27.1 7->8 (01-1/01-2); r166 reconciliado: DmGamepad.m 1.25 1->2 (01-02)  # r173 reconciliado: DmGamepad.m 1.25 2->5/1.6 4->5 (01-2/01-4/01-5/01-7 radios inlinados); r178 reconciliado: DmGamepad.m 0.999999999 nuevo (01-2 margen shake)  # r265 reconciliado: DmGamepad.m 1.0 9->13 (01-5 intervalos, fragmento unico verificado); r266 reconciliado: DmGamepad.m 1.0 13->15 (01-2), web_apple.m 1.0 1->2, 60.0 0->1, 10.0 0->1 (02-3 tolerancia), fragmentos unicos verificados
         # r140 frente 09-10: inventarios nuevos, sin
         # repetir 102-139 ni tocar workflow/engine.
         # r140-1: tokens snake_case exactos (1044 en 220;
@@ -8210,7 +8254,11 @@ class PruebasIOS(unittest.TestCase):
         # (&x/*x/<<:): un alias nuevo reutiliza un
         # bloque no afirmado en otro paso.
         self.assertEqual(_re.findall(r'(?:^|\s)(&[A-Za-z_]\w*|\*[A-Za-z_]\w*|<<:)', wf, _re.M), [])
-        # r140-11: literales decimales enteros por ruta (13751 en 37
+        # r140-11: literales decimales enteros por ruta (13778 en 37
+        # r292 reconciliado: hle_movie '0' +1, '04' +2, '1' +3, '32' +1 (04-1); r302 reconciliado: DmGamepad '01' 515->516, '1' 399->400 (01-1 marcador);
+        # r279 reconciliado: 13767->13771, front_adaptador.m '1' 106->108, '01' 139->140, '3' 20->21 (01-3 marcador y min 1 en comentario; fragmento unico verificado Jugadores necesarios: {min});
+        # r268 reconciliado: 13755->13767, DmGamepad.m '01' 511->515, '1' 392->399, '2' 162->163 (01-1 cuatro marcadores r268 (01-1) en comentarios y literales del reencolado; fragmento unico verificado static int g_custom_pending;);
+        # r267 reconciliado: 13751->13755, front_ios.m '02' 17->19 y '1' 328->330 (02-1, dos marcadores r267 (02-1) en comentarios, sin literal nuevo en codigo);
         # r238 reconciliado: 13747->13751, front_ios.m '02' +2 nuevo y '6' +2 (02-6 en comentarios);
         # r233 reconciliado: 13744->13747, switch2_proto.h '0' +1, '04' +1, '1' +1 (04-1);
         # r232 reconciliado: 13742->13744, DmGamepad.m '01' +1 y '1' +1 (01-1 en comentario);
@@ -8220,7 +8268,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(?<![\\w.])\\d+[uUlL]*\\b(?!\\.\\d)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(?<![\\w.])\\d+[uUlL]*\\b(?!\\.\\d)', _t)},
-            {'front/CloudSaves.m': {'06': 29, '8': 27, '5': 4, '01': 47, '4': 8, '9': 13, '6': 3, '0': 20, '1': 16, '160': 2, '7': 10, '3': 3, '2': 5, '176': 10, '10': 6, '8192': 3, '8193': 2}, 'front/DmGamepad.m': {'2': 145, '25': 6, '0': 463, '8': 75, '1': 370, '17': 17, '11': 29, '15': 26, '16': 46, '14': 10, '96': 1, '18': 8, '12': 33, '01': 471, '4': 81, '7': 41, '3': 89, '6': 33, '512': 15, '513': 1, '5': 59, '120': 25, '128': 8, '64': 8, '256': 10, '257': 2, '13': 15, '9': 44, '23': 2, '19': 4, '60': 10, '32': 6, '10': 30, '20': 6, '100': 25, '27': 6, '569': 1, '44': 3, '40': 1, '26': 2, '108': 1, '24': 1, '81': 2, '82': 1, '50': 5, '52': 1, '22': 13, '28': 5, '77': 1, '30': 1, '231': 1, '48': 1, '102': 1, '80': 6, '75': 3, '430': 1, '6u': 2, '1ull': 8, '45': 1, '180': 1, '32767': 3, '1u': 7, '2u': 1, '90': 1, '0ull': 1, '2971': 2, '1024': 4, '1025': 2, '1640': 1, '255': 2, '4097': 1, '4096': 1, '36': 2, '520': 1, '500': 1}, 'front/DmLayout.h': {'01': 52, '1': 32, '7': 4, '3': 9, '4': 5, '9': 4, '64': 1, '56': 1, '256': 3, '257': 1, '6': 5, '0': 49, '8': 4, '2': 17, '10': 1, '5': 6, '60': 1, '100': 1, '11': 1, '32767': 1}, 'front/dm_input.h': {'38': 1, '106': 1}, 'front/front.h': {'01': 15, '1': 37, '2': 6, '0': 40, '3': 4, '256': 2, '4': 6, '257': 1, '6': 3, '8': 3, '60': 2, '30': 1, '120': 1, '16': 3, '9': 2, '1640': 1, '33': 1, '15': 1, '1280': 1, '720': 1, '28': 1, '70': 1, '4485': 1}, 'front/front_adaptador.m': {'1': 103, '2': 39, '01': 131, '6': 22, '8': 33, '0': 123, '3': 20, '9': 25, '10': 14, '5': 8, '7': 12, '256': 7, '300': 1, '257': 3, '32': 11, '64': 6, '16': 1, '4': 23, '80': 1, '90': 8, '33': 4, '12': 3, '18': 1, '4096': 3, '1u': 1, '28': 1, '22': 1, '73': 1, '02': 3, '40': 2, '1000000000ull': 1, '30': 1, '39': 1, '108': 1, '96': 1, '14': 2, '15': 6, '120': 8, '60': 10, '100': 2, '240': 1, '36': 1}, 'front/front_ios.m': {'16': 20, '9': 74, '02': 9, '6': 82, '01': 662, '4': 90, '8': 128, '0': 265, '3': 90, '1': 304, '7': 55, '1920': 3, '16384': 6, '5': 78, '2': 96, '10': 52, '27': 2, '96': 6, '12': 2, '18': 2, '64': 11, '300': 5, '31': 4, '257': 11, '256': 12, '32': 21, '80': 3, '40': 8, '26': 5, '4096': 12, '33': 5, '4097': 2, '1469598103934665603ull': 1, '1099511628211ull': 1, '102': 1, '17': 1, '22': 7, '130u': 1, '130': 1, '11': 7, '65': 3, '1u': 1, '15': 3, '60': 6, '16ull': 1, '9u': 1, '13': 4, '20': 14, '100000': 2, '48': 2, '320': 1, '30': 1, '28': 2, '234': 1, '678': 1, '120': 3, '34': 1, '1000': 3, '1000000L': 1, '3000': 1, '128': 2, '1500': 3, '50': 2, '600': 2, '65536': 1, '977': 1, '577': 1, '181': 1, '1025': 1, '1024': 3, '56': 1, '999': 2, '4317': 1, '4008': 1, '15ull': 2, '5000': 1, '21': 1, '47': 1, '1999': 1, '2000': 1, '3826': 1, '48000': 2, '20000': 1}, 'front/front_peanuts.m': {'0': 4, '1': 1, '2': 2}, 'front/save_sync.h': {'17': 1, '3': 1}, 'host/audio_input.c': {'8': 6, '64': 1, '96000': 1, '04': 30, '7': 14, '1': 47, '0': 84, '2': 5, '257': 2, '256': 2, '4': 16, '5': 2, '3': 2, '1000000000ull': 1, '32': 1, '2000000000ull': 1}, 'host/ctrl_prompt.h': {'1640': 1, '04': 9, '6': 7, '8': 4, '0': 54, '1': 20, '5': 2, '9': 3, '8192': 2, '16': 2, '01': 1, '3': 7, '17': 1, '19': 1, '18': 3, '4': 3, '2': 4, '12': 2}, 'host/dm.h': {'38': 1, '22': 1, '43': 1, '19': 1, '1': 1, '2': 1, '23': 2, '47': 1, '250': 1, '700': 1, '383': 1, '257': 1, '29': 1, '66': 1}, 'host/dm_input.h': {'21': 1, '41': 1, '0': 12, '16': 1, '38': 1, '106': 1, '24': 2, '1u': 6, '25': 1, '26': 1, '27': 1, '1ull': 2, '61': 1, '2': 9, '62': 1, '1': 19, '360': 1, '4u': 1, '8u': 1, '9': 1, '3': 2, '13': 1, '4': 1}, 'host/front.h': {'38': 1, '0': 1}, 'host/front_hdr_apple.h': {'0': 3, '04': 1, '10': 1, '01': 1, '1': 1, '4096': 2}, 'host/front_mac_present.h': {'1821': 1, '1': 37, '0': 54, '04': 8, '3': 4, '257': 2, '256': 2, '9': 2, '6': 5, '120': 8, '60': 5, '240': 1, '30': 2, '2': 4, '4': 1, '2362': 1, '8': 1, '10': 1}, 'host/haptics_apple.m': {'14': 6, '13': 4, '0': 215, '1': 132, '17': 5, '15': 10, '16': 12, '513': 2, '3': 14, '4': 19, '2': 42, '8': 21, '12': 3, '6': 3, '18': 1, '60': 1, '2148': 1, '32': 7, '999': 1, '11': 2, '99': 1, '64': 11, '2026': 1, '07': 1, '300': 1, '4u': 2, '1u': 4, '30': 4, '27': 1, '4097': 1, '4810': 1, '78': 3, '74': 3, '0u': 1, '7': 1, '75': 2, '76': 1, '77': 1, '24': 1, '5': 4, '255': 6, '2009': 2, '2607': 1, '2804': 1, '2787': 1, '49': 2, '200': 1, '15000000ull': 1, '30000000ull': 1, '6012': 1, '20': 2, '50': 1, '9400': 1, '0171': 1, '0419': 1, '100': 5, '40': 1, '170': 1, '305165720': 1, '305164020': 2, '65535': 2, '20000000ull': 2, '50000000ull': 1, '9': 2, '2237': 2, '986': 1}, 'host/hle.h': {'12': 1, '1': 3, '2': 2, '0': 10, '22': 1, '23': 1, '19': 1, '34': 1, '26': 1, '57': 1, '5': 1, '20': 1, '13': 1, '16': 1, '28': 1, '62': 1, '24': 2, '40': 2, '8': 2, '6': 1, '29': 1, '66': 1, '280': 1}, 'host/hle_audio.c': {'0': 323, '1': 158, '2': 67, '48000': 5, '100': 2, '04': 61, '8': 28, '9': 19, '10': 11, '64': 17, '32': 9, '16': 7, '3': 15, '4': 16, '32768': 8, '32767': 7, '6': 36, '128': 3, '5': 8, '23167': 2, '8224': 1, '15': 2, '2000': 2, '0u': 1, '512': 8, '1024': 3, '200': 5, '1048576': 1, '256': 4, '1u': 1, '2u': 2, '24': 3, '36': 1, '5000000': 1, '1000': 3, '100000000': 1, '8000': 3, '1000000': 4, '1030': 2, '61': 1, '18446744073662': 1, '50': 1, '250': 1, '500': 1, '1000000ull': 4, '4ull': 2, '1000000000ull': 1, '48': 6, '12': 3, '18': 1, '20': 3, '109': 1, '21': 3, '11025': 1, '12000': 1, '16000': 1, '22050': 1, '24000': 1, '32000': 1, '44100': 1, '153': 1, '17': 2, '22': 3, '721': 1, '190': 1, '19': 1, '2026': 1, '11': 1, '240': 2, '480': 1, '40': 1, '8192': 1, '262144': 1, '10000000LL': 1, '96000': 1, '4096': 3, '30': 1}, 'host/hle_movie.c': {'103': 1, '0': 488, '4': 72, '1': 240, '3': 62, '10': 7, '4u': 2, '20': 4, '64': 14, '32': 25, '16': 30, '250000000ull': 1, '2': 85, '5': 37, '8192': 9, '8': 35, '4096': 6, '30': 12, '24': 6, '04': 16, '60': 3, '636': 1, '507': 1, '300': 1, '2622': 1, '33': 2, '50': 6, '40': 1, '4073': 1, '500000000ull': 1, '600': 1, '17': 3, '63': 1, '59': 2, '4000000': 1, '200000000': 1, '250': 1, '1000000000': 2, '26': 4, '57': 1, '13': 19, '16u': 2, '7u': 2, '1u': 6, '7': 15, '2000000': 1, '1000000000u': 2, '12': 6, '14': 3, '6386': 1, '6': 4, '9': 3, '256': 4, '16383': 1, '65536': 6, '4096LL': 2, '1920': 2, '1080': 2, '128': 9, '720': 3, '255': 10, '32768': 4, '27': 11, '65025': 5, '18': 1, '22': 2, '2048': 5, '472': 1, '024': 1, '576': 1, '32767': 1, '1024': 4, '96000': 1, '88200': 1, '64000': 1, '48000': 3, '44100': 1, '32000': 1, '24000': 1, '22050': 1, '16000': 1, '12000': 1, '11025': 1, '8000': 2, '7350': 1, '29': 4, '56': 1, '98': 1, '48': 1, '31': 1, '15': 3, '11': 5, '2u': 3, '12909': 3, '36': 2, '240': 1, '86': 1, '25': 1, '960': 1, '1131': 1, '192000': 1, '1000': 1, '19': 1, '2020': 1, '700': 1}, 'host/hle_movie_av1.c': {'82': 1, '1': 121, '04': 6, '3': 16, '512': 1, '10': 1, '12': 2, '8': 11, '5': 12, '0': 118, '2': 38, '7': 4, '32': 6, '4': 20, '15': 3, '13': 1, '31': 2, '6': 3, '8192': 3, '256': 1, '128': 1, '720': 2, '60': 1, '80': 1, '122': 1, '8192u': 2, '64': 2}, 'host/hle_movie_vt.h': {'04': 4, '9': 2, '1': 3, '0': 9, '8192': 1, '2': 1, '16': 1, '8': 1, '5': 1}, 'host/hle_ssl_apple.m': {'04': 36, '1': 49, '2': 21, '0': 132, '3': 19, '7': 4, '300000': 1, '1000': 1, '1000000': 1, '100': 3, '8': 14, '16': 13, '32': 2, '64': 5, '24': 1, '11': 1, '1u': 3, '8u': 2, '16u': 3, '32u': 2, '64u': 1, '4': 12, '1024': 6, '8859': 1, '512': 4, '71': 3, '4096': 4, '255': 2, '5': 5, '7u': 2, '6066': 1, '0ull': 1, '6': 3, '16384u': 3, '262144u': 1, '20': 2}, 'host/input_map.h': {'0': 78, '16': 6, '56': 2, '59': 2, '58': 2, '60': 2, '62': 2, '61': 2, '54': 2, '55': 1, '57': 1, '63': 1, '40': 6, '38': 3, '2': 16, '04': 9, '9': 4, '1': 61, '128': 2, '7': 5, '54u': 2, '63u': 2, '55u': 1, '57u': 1, '32': 4, '34': 1, '3': 8, '4': 10, '5': 2, '12': 5, '6': 5, '14': 5, '8': 5, '36': 1, '10': 1, '48': 1, '11': 1, '123': 2, '126': 2, '13': 3, '124': 2, '125': 2, '15': 2, '33': 1, '30': 1, '49': 1, '4097': 1, '4096': 1, '1u': 7, '999': 1, '19': 3, '20': 2, '201': 1, '200': 3, '18': 2, '17': 1, '040': 1, '10u': 1, '0ull': 3, '1ull': 6}, 'host/lan_discovery.m': {'8': 10, '32': 7, '2': 11, '4': 6, '2048': 1, '4096': 1, '3000': 1, '5000': 1, '6': 4, '15000': 1, '64': 6, '17': 11, '0': 210, '256': 11, '04': 7, '5': 3, '24': 4, '16': 15, '257': 2, '1': 86, '3': 4, '1000': 1, '1000000': 1, '127': 1, '224': 1, '200': 4, '404': 1, '400': 1, '3807': 1, '0123456789': 1, '9': 2, '7': 2, '100': 1}, 'host/memstat.m': {'1': 80, '30': 3, '2': 26, '139': 1, '111': 1, '11': 13, '13': 17, '0': 144, '12': 20, '15': 5, '0644': 2, '256': 4, '8': 4, '4': 12, '3': 11, '6': 4, '18': 5, '55': 1, '64': 7, '20': 12, '9': 7, '1ull': 5, '19': 2, '2444': 1, '10': 13, '255': 1, '32': 6, '31': 1, '04': 5, '257': 3, '14': 8, '010': 3, '01': 2, '3600': 3, '86400': 1, '65': 1, '536': 1, '100': 3, '16': 6, '29': 1, '1u': 1, '1099': 1, '1100': 1, '512': 2, '1024': 2, '17': 4, '5': 1, '999999': 1, '96': 2, '94': 1, '95': 1, '1184': 1}, 'host/pad_apple.h': {'650': 1, '2971': 1, '2': 2, '0': 9, '1': 1, '4': 2, '5': 1, '8': 1}, 'host/pad_slots.h': {'30': 1, '69': 2, '2': 2, '0': 8, '1': 13, '20': 1, '64': 1, '8': 1, '95': 1, '16': 1, '04': 1, '3': 3, '63': 1, '18': 1, '4': 1}, 'host/pad_switch2_apple.m': {'2': 54, '15': 13, '1': 71, '17': 6, '6': 15, '18': 6, '11': 1, '0': 147, '16': 11, '8': 8, '96': 1, '13': 5, '4': 22, '3': 29, '12': 5, '5': 13, '5000000ull': 1, '1023': 2, '9': 1, '20': 2, '255': 1, '100': 1, '7': 1, '00': 4, '33': 1, '63': 1, '1000000ull': 1, '1000': 5, '30000000000ull': 1, '14': 7, '512': 2, '30': 1, '10': 1, '1000000000ull': 1, '64': 1, '180': 1, '666': 1}, 'host/profile_programs.h': {'8': 19, '256': 1, '16': 10, '144': 13, '64': 9, '0': 35, '1': 14, '6': 4, '5': 4, '2': 7, '3': 5, '24': 1, '4': 3, '32': 1, '04': 6, '448': 1, '7': 3, '48': 1, '49': 1, '50': 1, '51': 1, '52': 1, '53': 1, '54': 1, '55': 1, '56': 1, '60': 1, '104': 1, '152': 1, '17': 1, '15': 1}, 'host/programs_tsv.h': {'200809L': 1, '1': 43, '04': 15, '2': 18, '0': 55, '7': 1, '9': 2, '01': 1, '10': 2, '16': 3, '2048': 1, '16384': 1, '256': 1, '4': 3, '4u': 1, '20': 1, '3': 1, '5': 2, '4353': 2, '4352': 1, '4096': 3}, 'host/save_sync.h': {'3': 1, '2': 1, '17': 1}, 'host/save_sync_apple.m': {'2': 17, '17': 1, '3': 7, '1': 58, '0': 55, '06': 46, '10': 4, '4': 7, '6': 7, '1024': 2, '144ull': 1, '8': 6, '100000ull': 1, '24': 1, '4ull': 1, '30': 1, '60': 1, '160': 2, '64': 1, '512': 1, '65536': 2, '9': 9, '5': 2, '7': 5, '0600': 2, '0644': 2, '16': 1, '176': 9, '150': 1, '1000': 1}, 'host/stick_deadzone.h': {'1': 28, '2': 8, '0': 26, '10': 6, '12': 1, '7': 3, '04': 5, '5': 3, '50': 1, '01': 1, '3': 1, '65': 2, '64': 2, '9': 1}, 'host/switch2_proto.h': {'2': 108, '645': 1, '27': 2, '63': 7, '1': 150, '600': 4, '150': 1, '4': 35, '3': 82, '200': 2, '1000': 4, '9': 8, '32': 4, '0': 251, '8': 27, '16': 21, '24': 3, '6': 31, '10': 11, '11': 3, '12': 11, '13': 4, '14': 7, '15': 7, '5': 27, '7': 4, '17': 2, '1249': 1, '00': 4, '18': 2, '20': 3, '2048': 1, '1200': 1, '100': 5, '4095': 2, '01': 1, '2477': 1, '1621': 1, '160': 2, '226': 2, '3482': 4, '1290': 2, '1583': 2, '02': 1, '2732': 1, '2730': 1, '1363': 1, '147': 2, '210': 2, '3276': 2, '724': 2, '1167': 2, '1510': 1, '1615': 1, '1163': 1, '1237': 1, '2026': 1, '40': 2, '60': 2, '32767': 6, '04': 1, '96': 3, '333': 2, '110': 2, '1023': 5, '9258': 1, '2066': 1, '2067': 1, '30': 8, '8078': 1, '7354': 1, '800': 1, '41': 2, '72': 2, '103': 2, '25': 3, '144': 2, '176': 1, '208': 1, '4096': 3, '64': 4, '1ull': 2, '1u': 3, '000': 1, '16034': 2, '33': 2, '5000000ull': 1, '3000000000ull': 1, '360': 1, '180': 1, '83': 1, '115': 1, '104': 1, '2245': 1, '164': 1, '584': 1, '4193': 1, '73': 1, '3227': 1, '2597': 1, '42670': 1, '50': 1, '10000': 2, '300': 1, '60000000ull': 1, '30u': 1, '5u': 1, '16u': 1, '1000u': 1, '1000000ull': 1, '19': 1}, 'host/web_apple.m': {'0': 160, '1': 118, '2': 51, '3': 37, '4': 38, '5': 17, '6': 19, '7': 22, '8': 33, '9': 24, '10': 15, '11': 3, '12': 5, '15': 3, '32': 5, '60': 5, '16': 2, '01': 186, '4000': 8, '13': 2, '14': 2, '30': 3, '1000': 3, '64': 4, '37': 3, '38': 3, '39': 3, '40': 3, '32767': 4, '32768': 1, '404': 10, '96': 1, '18': 8, '1280': 5, '720': 3, '256': 1, '200': 7, '206': 2, '000': 1, '416': 6, '0LL': 1, '1LL': 1, '20': 4, '50': 1, '260': 1, '24': 1, '04': 1, '1024': 2, '1u': 2}, 'plat/plat_apple.c': {'2026': 1, '12': 3, '09': 1, '1': 73, '34': 1, '0': 108, '19': 3, '17': 6, '16': 6, '999999999': 2, '1000000000ull': 4, '1000000000ll': 8, '999999': 1, '999999000ll': 1, '1000ll': 1, '18': 8, '2': 13, '64': 2, '32': 7, '4': 4, '20': 7, '16384': 1, '15': 3, '65': 1, '8': 5, '3': 3, '6': 2, '938': 1, '5': 1, '30': 1, '27': 1, '31': 1, '24': 1, '7ull': 4, '1000000': 2, '31536000ll': 2, '31536000': 4, '1000000000000ll': 4, '11': 2, '31536000ull': 2, '14': 1, '256': 1}})  # r169 reconciliado (frentes 01-02); r170 reconciliado: CloudSaves.m 8 18->20/01 34->36, DmLayout.h 01 29->37/1 27->30/3 7->9/2 12->15/0 32->36, front_adaptador.m 01 89->92/9 20->23, front_ios.m 01 442->450/4 70->72/0 234->238/6 54->56/7 37->38/1 252->256/5 55->56/2 80->79/10 25->27 (01-02)  # r173 reconciliado: DmGamepad.m 0 433->435/01 227->247/1 295->297/10 12->13/100 20->21/2 109->110/22 13->17/3 62->64/4 62->63/5 36->39/6 24->25/6u 0->1/7 27->28/8 51->55/9 13->17 (01-1..01-10 marcas y radios inlinados)  # r174 reconciliado: DmGamepad.m '01' 247->267 y digitos de marcas 01-1..01-10 (1:297->300,2:110->111,3:64->66,4:63->65,5:39->42,6:25->26,7:28->29,8:55->59,9:17->18,10:13->15,120:20->21); r176 reconciliado: DmGamepad.m '01' 280->292 y digitos de marcas/locales 01-1..01-10 (0:436->434,1:301->302,2:110->111,3:65->66,4:65->67,5:42->45,6:25->26,6u:1->2,7:28->29,9:18->19,10:16->17,120:21->22), front_ios.m '01' 485->492, 8:83->90 (01-8); r178 reconciliado: enteros DmGamepad.m/DmLayout.h/front_adaptador.m (01, marcas y literales nuevos)  # r181 reconciliado: literales enteros CloudSaves/DmGamepad/front_ios (01-1 a 01-9, numeros en comentarios r181 y codigo)  # r182 reconciliado: literales enteros DmGamepad.m (01-6) y front_ios.m (01-1 a 01-9, numeros en comentarios r182 y codigo; largos de claves vivas ya derivados en dm_live_keys); r187 reconciliado: DmGamepad.m literales 0 449->446/01 363->378/1 327->328/2 121->123/22 17->15/28 6->5/3 76->77/4 74->77/5 55->57/6 29->32/7 31->32/8 61->62/9 26->27, front_ios.m 01 590->592/10 44->45/8 118->119 (01, numeros en comentarios r187 y codigo); r188 reconciliado: DmGamepad.m literales 0 446->444/01 378->400/1 328->332/10 18->19/2 123->125/22 15->13/3 77->80/4 77->78/5 57->59/6 32->33/7 32->35/8 62->66/9 27->29 (01, numeros en comentarios r188 y codigo); r189 reconciliado: DmGamepad.m literales 0 444->454/01 400->419/1 332->336/2 125->126/3 80->81/8 66->73/9 29->39, front_adaptador.m 01 123->124/1 98->99/256 5->7/257 1->2/300 0->1/6 20->21, front_ios.m 0 246->248/01 592->602/1 273->277/10 45->50/4 85->87/5 73->74/7 49->50 (frentes DmGamepad/front_adaptador/front_ios, numeros en comentarios r189 y codigo)  # r190 reconciliado: literales decimales DmGamepad.m/front_adaptador.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h 0 41->43/01 44->45/8 2->3 (01-8), front/front.h 0 36->41/01 9->12/2 3->6 (01-2), front_adaptador.m 01 127->128/3 19->20 (01-3), front_ios.m 01 616->620/1 280->283/2 91->92/840 1->0 (01-1/01-2, fuera el comentario #840), ctrl_prompt.h 0 37->39/04 0->1/9 0->1 (04-9), hle_movie_vt.h 04 0->1/5 0->1 (04-5), profile_programs.h 0 28->30/3 1->2/04 0->1 (04-3); r194 reconciliado: CloudSaves.m 0 19->20/01 44->45/1 11->16/160 1->2/2 2->3/3 2->3/4 7->8/7 9->10/8 25->27 (01-7), DmGamepad.m 01 435->436/256 9->10/8 72->73 (01-8), DmLayout.h 0 43->45/01 45->47/1 30->31/8 3->4 (01-1), front_ios.m 01 620->622/32 20->21/6 72->73/9 73->74 (01-6), front_hdr_apple.h 04 0->1/10 0->1 (04-10), input_map.h 04 6->7/6 4->5 (04-6), programs_tsv.h 0 50->55/04 10->12/2 16->18 (04-2), stick_deadzone.h 04 1->3/1 26->27/2 6->7/5 1->3/64 0->1/65 0->1 (04-5)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m 2 131->145/0 460->461/1 349->358/01 450->465, front_ios.m 01 647->648/0 258->260/3 84->85 (01-1/01-2/01-3, r231 en comentarios)  # r232 reconciliado: DmGamepad.m '01' 465->466, '1' 358->359 (01-1)
+            {'front/CloudSaves.m': {'06': 29, '8': 27, '5': 4, '01': 47, '4': 8, '9': 13, '6': 3, '0': 20, '1': 16, '160': 2, '7': 10, '3': 3, '2': 5, '176': 10, '10': 6, '8192': 3, '8193': 2}, 'front/DmGamepad.m': {'2': 166, '25': 6, '0': 470, '8': 76, '1': 400, '17': 17, '11': 29, '15': 26, '16': 46, '14': 10, '96': 1, '18': 8, '12': 34, '01': 516, '4': 81, '7': 41, '3': 93, '6': 33, '512': 15, '513': 1, '5': 71, '120': 30, '128': 9, '64': 8, '256': 8, '257': 2, '13': 15, '9': 44, '23': 2, '19': 4, '60': 13, '32': 7, '10': 35, '20': 6, '100': 28, '27': 6, '569': 1, '44': 3, '40': 1, '26': 2, '108': 1, '24': 1, '81': 2, '82': 1, '50': 5, '52': 1, '22': 13, '28': 5, '77': 1, '30': 1, '231': 1, '48': 1, '102': 1, '80': 6, '75': 3, '430': 1, '6u': 2, '1ull': 8, '45': 1, '180': 1, '32767': 3, '1u': 7, '2u': 1, '90': 1, '0ull': 1, '2971': 2, '1024': 7, '1025': 2, '1640': 1, '255': 2, '4097': 1, '4096': 1, '36': 2, '520': 1, '500': 1, '83': 1}, 'front/DmLayout.h': {'01': 55, '1': 33, '7': 4, '3': 9, '4': 7, '9': 4, '64': 1, '56': 1, '256': 3, '257': 1, '6': 5, '0': 49, '8': 4, '2': 17, '10': 1, '5': 6, '60': 1, '100': 1, '11': 1, '32767': 1}, 'front/dm_input.h': {'38': 1, '106': 1}, 'front/front.h': {'01': 18, '1': 38, '2': 8, '0': 40, '3': 4, '256': 2, '4': 6, '257': 1, '6': 3, '8': 3, '60': 2, '30': 1, '120': 1, '16': 3, '9': 2, '1640': 1, '33': 1, '15': 1, '1280': 1, '720': 1, '28': 1, '70': 1, '4485': 1}, 'front/front_adaptador.m': {'1': 108, '2': 40, '01': 140, '6': 22, '8': 35, '0': 125, '3': 21, '9': 25, '10': 14, '5': 8, '7': 12, '256': 8, '300': 1, '257': 3, '32': 13, '34': 2, '64': 6, '16': 3, '4': 30, '80': 1, '90': 8, '33': 4, '12': 5, '18': 1, '4096': 3, '1u': 1, '28': 2, '22': 1, '73': 1, '02': 3, '40': 2, '1000000000ull': 1, '30': 1, '39': 1, '108': 1, '96': 1, '14': 2, '15': 6, '120': 8, '60': 10, '100': 2, '240': 1, '36': 2, '258': 3, '20': 2, '24': 1}, 'front/front_ios.m': {'16': 20, '9': 74, '02': 19, '6': 83, '01': 710, '4': 100, '8': 126, '1': 334, '3': 120, '0': 288, '7': 55, '1920': 3, '16384': 6, '5': 79, '2': 119, '10': 52, '27': 3, '96': 6, '12': 2, '18': 2, '64': 11, '300': 5, '31': 4, '257': 11, '256': 12, '32': 23, '80': 3, '40': 8, '17': 3, '34': 2, '26': 6, '4096': 12, '33': 5, '4097': 2, '07': 2, '1469598103934665603ull': 1, '1099511628211ull': 1, '102': 1, '22': 7, '130u': 1, '130': 1, '11': 7, '65': 3, '1u': 1, '15': 3, '60': 6, '16ull': 1, '9u': 1, '13': 4, '20': 15, '100000': 2, '48': 2, '320': 1, '30': 1, '28': 2, '234': 1, '678': 1, '120': 3, '1000': 3, '1000000L': 1, '3000': 1, '128': 2, '1500': 3, '50': 3, '600': 2, '65536': 1, '977': 1, '577': 1, '181': 1, '1025': 1, '1024': 3, '56': 1, '999': 2, '4317': 1, '4008': 1, '15ull': 2, '5000': 1, '21': 1, '47': 1, '1999': 1, '2000': 1, '3826': 1, '48000': 2, '20000': 1}, 'front/front_peanuts.m': {'0': 4, '1': 1, '2': 2}, 'front/save_sync.h': {'17': 1, '3': 1}, 'host/audio_input.c': {'8': 6, '64': 1, '96000': 1, '04': 33, '7': 14, '1': 55, '0': 95, '2': 6, '257': 3, '256': 3, '4': 16, '5': 4, '3': 3, '1000000000ull': 1, '32': 1, '2000000000ull': 1}, 'host/ctrl_prompt.h': {'1640': 1, '04': 9, '6': 7, '8': 4, '0': 54, '1': 20, '5': 2, '9': 3, '8192': 2, '16': 2, '01': 1, '3': 7, '17': 1, '19': 1, '18': 3, '4': 3, '2': 4, '12': 2}, 'host/dm.h': {'38': 1, '22': 1, '43': 1, '19': 1, '1': 1, '2': 1, '23': 2, '47': 1, '250': 1, '700': 1, '383': 1, '257': 1, '29': 1, '66': 1}, 'host/dm_input.h': {'21': 1, '41': 1, '0': 12, '16': 1, '38': 1, '106': 1, '24': 2, '1u': 6, '25': 1, '26': 1, '27': 1, '1ull': 2, '61': 1, '2': 9, '62': 1, '1': 19, '360': 1, '4u': 1, '8u': 1, '9': 1, '3': 2, '13': 1, '4': 1}, 'host/front.h': {'1': 3, '01': 3, '38': 1, '0': 1}, 'host/front_hdr_apple.h': {'0': 3, '04': 1, '10': 1, '01': 1, '1': 1, '4096': 2}, 'host/front_mac_present.h': {'1821': 1, '1': 37, '0': 54, '04': 8, '3': 4, '257': 2, '256': 2, '9': 2, '6': 5, '120': 8, '60': 5, '240': 1, '30': 2, '2': 4, '4': 1, '2362': 1, '8': 1, '10': 1}, 'host/haptics_apple.m': {'14': 6, '13': 4, '0': 217, '1': 139, '17': 5, '15': 10, '16': 12, '513': 2, '3': 15, '4': 19, '2': 44, '8': 21, '12': 3, '6': 3, '18': 1, '60': 1, '2148': 1, '32': 7, '999': 1, '11': 2, '99': 1, '64': 11, '2026': 1, '07': 1, '300': 1, '4u': 2, '1u': 4, '30': 4, '27': 1, '4097': 1, '4810': 1, '78': 3, '74': 3, '0u': 1, '7': 1, '75': 2, '76': 1, '77': 1, '24': 1, '5': 4, '255': 6, '2009': 2, '2607': 1, '2804': 1, '2787': 1, '49': 2, '200': 1, '15000000ull': 1, '30000000ull': 1, '6012': 1, '20': 2, '50': 1, '9400': 1, '0171': 1, '0419': 1, '100': 5, '40': 1, '170': 1, '305165720': 1, '305164020': 2, '65535': 2, '20000000ull': 2, '50000000ull': 1, '9': 2, '2237': 2, '986': 1, '01': 1, '04': 2, '10': 1, '256': 2}, 'host/hle.h': {'12': 1, '1': 3, '2': 2, '0': 10, '22': 1, '23': 1, '19': 1, '34': 1, '26': 1, '57': 1, '5': 1, '20': 1, '13': 1, '16': 1, '28': 1, '62': 1, '24': 2, '40': 2, '8': 2, '6': 1, '29': 1, '66': 1, '280': 1}, 'host/hle_audio.c': {'0': 324, '1': 160, '2': 68, '48000': 5, '100': 2, '04': 64, '8': 28, '9': 19, '10': 11, '64': 17, '32': 9, '16': 7, '3': 16, '4': 16, '32768': 8, '32767': 7, '6': 36, '128': 3, '5': 8, '23167': 2, '8224': 1, '15': 2, '2000': 2, '0u': 1, '512': 8, '1024': 3, '200': 6, '1048576': 1, '256': 4, '1u': 1, '2u': 2, '24': 3, '36': 1, '5000000': 1, '1000': 3, '100000000': 1, '8000': 3, '1000000': 4, '1030': 2, '61': 1, '18446744073662': 1, '50': 1, '250': 1, '500': 3, '1000000ull': 5, '4ull': 2, '1000000000ull': 1, '48': 6, '12': 3, '18': 1, '20': 4, '109': 1, '21': 3, '11025': 1, '12000': 1, '16000': 1, '22050': 1, '24000': 1, '32000': 1, '44100': 1, '153': 1, '17': 2, '22': 3, '721': 1, '190': 1, '19': 1, '2026': 1, '11': 1, '240': 2, '480': 1, '40': 1, '8192': 1, '262144': 1, '10000000LL': 1, '96000': 1, '4096': 3, '30': 1}, 'host/hle_movie.c': {'103': 1, '0': 492, '4': 74, '1': 245, '3': 66, '10': 8, '4u': 2, '20': 4, '64': 14, '32': 27, '16': 30, '250000000ull': 1, '2': 86, '5': 37, '8192': 9, '8': 35, '4096': 6, '30': 12, '24': 6, '04': 23, '60': 3, '636': 1, '507': 1, '300': 1, '2622': 1, '33': 2, '50': 6, '40': 2, '4073': 1, '500000000ull': 1, '600': 1, '17': 3, '63': 1, '59': 2, '4000000': 1, '200000000': 1, '250': 1, '1000000000': 2, '26': 4, '57': 1, '13': 19, '16u': 2, '7u': 2, '1u': 6, '7': 15, '2000000': 1, '1000000000u': 2, '12': 6, '14': 3, '6386': 1, '6': 4, '9': 3, '256': 4, '16383': 1, '65536': 6, '4096LL': 2, '1920': 2, '1080': 2, '128': 9, '720': 3, '255': 10, '32768': 4, '27': 11, '65025': 5, '18': 1, '22': 2, '2048': 5, '472': 1, '024': 1, '576': 1, '32767': 1, '1024': 4, '96000': 1, '88200': 1, '64000': 1, '48000': 3, '44100': 1, '32000': 1, '24000': 1, '22050': 1, '16000': 1, '12000': 1, '11025': 1, '8000': 2, '7350': 1, '29': 4, '56': 1, '98': 1, '48': 1, '31': 1, '15': 3, '11': 5, '2u': 3, '12909': 3, '36': 2, '240': 1, '86': 1, '25': 2, '960': 1, '1131': 1, '192000': 1, '1000': 1, '19': 1, '2020': 1, '700': 1, '512': 1}, 'host/hle_movie_av1.c': {'82': 1, '1': 121, '04': 6, '3': 16, '512': 1, '10': 1, '12': 2, '8': 11, '5': 12, '0': 118, '2': 38, '7': 4, '32': 6, '4': 20, '15': 3, '13': 1, '31': 2, '6': 3, '8192': 3, '256': 1, '128': 1, '720': 2, '60': 1, '80': 1, '122': 1, '8192u': 2, '64': 2}, 'host/hle_movie_vt.h': {'04': 8, '9': 2, '1': 3, '0': 9, '8192': 2, '2': 1, '16': 1, '8': 1, '5': 1, '20': 2, '3': 4, '64u': 2}, 'host/hle_ssl_apple.m': {'04': 46, '1': 53, '2': 24, '0': 139, '3': 26, '7': 4, '300000': 1, '1000': 1, '1000000': 1, '100': 3, '8': 14, '16': 13, '32': 2, '64': 6, '24': 1, '11': 1, '1u': 3, '8u': 3, '16u': 3, '32u': 4, '64u': 1, '4': 13, '1024': 6, '8859': 1, '512': 4, '71': 4, '4096': 4, '255': 2, '5': 5, '7u': 2, '6066': 1, '0ull': 1, '6': 3, '16384u': 3, '262144u': 1, '20': 5, '443': 2}, 'host/input_map.h': {'0': 78, '16': 6, '56': 2, '59': 2, '58': 2, '60': 2, '62': 2, '61': 2, '54': 2, '55': 1, '57': 1, '63': 1, '40': 6, '38': 3, '2': 16, '04': 9, '9': 4, '1': 61, '128': 2, '7': 5, '54u': 2, '63u': 2, '55u': 1, '57u': 1, '32': 4, '34': 1, '3': 8, '4': 10, '5': 2, '12': 5, '6': 5, '14': 5, '8': 5, '36': 1, '10': 1, '48': 1, '11': 1, '123': 2, '126': 2, '13': 3, '124': 2, '125': 2, '15': 2, '33': 1, '30': 1, '49': 1, '4097': 1, '4096': 1, '1u': 7, '999': 1, '19': 3, '20': 2, '201': 1, '200': 3, '18': 2, '17': 1, '040': 1, '10u': 1, '0ull': 3, '1ull': 6}, 'host/lan_discovery.m': {'8': 10, '32': 7, '2': 12, '4': 7, '2048': 1, '4096': 1, '3000': 1, '5000': 1, '6': 4, '15000': 1, '64': 6, '17': 11, '0': 211, '256': 11, '04': 10, '5': 3, '24': 4, '16': 15, '257': 2, '1': 90, '3': 4, '1000': 1, '1000000': 1, '127': 1, '224': 1, '200': 4, '404': 1, '400': 1, '3807': 1, '0123456789': 1, '9': 2, '7': 2, '100': 1}, 'host/memstat.m': {'1': 80, '30': 3, '2': 26, '139': 1, '111': 1, '11': 13, '13': 17, '0': 144, '12': 20, '15': 5, '0644': 2, '256': 4, '8': 4, '4': 12, '3': 11, '6': 4, '18': 5, '55': 1, '64': 7, '20': 12, '9': 7, '1ull': 5, '19': 2, '2444': 1, '10': 13, '255': 1, '32': 6, '31': 1, '04': 5, '257': 3, '14': 8, '010': 3, '01': 2, '3600': 3, '86400': 1, '65': 1, '536': 1, '100': 3, '16': 6, '29': 1, '1u': 1, '1099': 1, '1100': 1, '512': 2, '1024': 2, '17': 4, '5': 1, '999999': 1, '96': 2, '94': 1, '95': 1, '1184': 1}, 'host/pad_apple.h': {'650': 1, '2971': 1, '2': 2, '0': 9, '1': 1, '4': 2, '5': 1, '8': 1}, 'host/pad_slots.h': {'30': 1, '69': 2, '2': 2, '0': 8, '1': 13, '20': 1, '64': 1, '8': 1, '95': 1, '16': 1, '04': 1, '3': 3, '63': 1, '18': 1, '4': 1}, 'host/pad_switch2_apple.m': {'2': 66, '15': 15, '01': 3, '1': 79, '17': 7, '6': 15, '18': 6, '11': 2, '0': 159, '16': 13, '8': 9, '96': 1, '13': 6, '4': 21, '3': 30, '12': 6, '5': 14, '5000000ull': 1, '1023': 2, '02': 4, '9': 2, '20': 2, '255': 1, '04': 1, '10': 7, '14': 9, '24': 1, '100': 1, '7': 1, '00': 4, '33': 1, '63': 1, '1000000ull': 1, '1000': 5, '30000000000ull': 1, '512': 2, '30': 1, '66': 1, '1000000000ull': 1, '64': 1, '180': 1, '666': 1, '500': 2, '256': 2}, 'host/profile_programs.h': {'8': 19, '256': 1, '16': 10, '144': 13, '64': 9, '0': 35, '1': 14, '6': 4, '5': 4, '2': 7, '3': 5, '24': 1, '4': 3, '32': 1, '04': 6, '448': 1, '7': 3, '48': 1, '49': 1, '50': 1, '51': 1, '52': 1, '53': 1, '54': 1, '55': 1, '56': 1, '60': 1, '104': 1, '152': 1, '17': 1, '15': 1}, 'host/programs_tsv.h': {'200809L': 1, '1': 43, '04': 15, '2': 18, '0': 55, '7': 1, '9': 2, '01': 1, '10': 2, '16': 3, '2048': 1, '16384': 1, '256': 1, '4': 3, '4u': 1, '20': 1, '3': 1, '5': 2, '4353': 2, '4352': 1, '4096': 3}, 'host/save_sync.h': {'3': 1, '2': 1, '17': 1}, 'host/save_sync_apple.m': {'2': 17, '17': 1, '3': 7, '1': 63, '0': 54, '06': 46, '10': 4, '4': 7, '6': 7, '1024': 2, '144ull': 1, '8': 6, '100000ull': 1, '24': 1, '4ull': 1, '30': 1, '60': 1, '160': 2, '64': 1, '512': 1, '65536': 2, '9': 9, '5': 2, '7': 5, '0600': 2, '0644': 2, '16': 1, '176': 9, '150': 1, '1000': 1, '01': 5}, 'host/stick_deadzone.h': {'1': 28, '2': 8, '0': 26, '10': 6, '12': 1, '7': 3, '04': 5, '5': 3, '50': 1, '01': 1, '3': 1, '65': 2, '64': 2, '9': 1}, 'host/switch2_proto.h': {'2': 105, '645': 1, '27': 2, '63': 7, '1': 146, '600': 4, '150': 1, '4': 35, '3': 83, '200': 2, '1000': 4, '9': 8, '32': 4, '0': 249, '8': 27, '16': 21, '24': 4, '6': 31, '10': 11, '11': 3, '12': 11, '13': 4, '14': 7, '15': 7, '5': 27, '7': 4, '17': 2, '1249': 1, '00': 4, '18': 2, '20': 3, '2048': 1, '1200': 1, '100': 5, '4095': 2, '01': 1, '2477': 1, '1621': 1, '160': 2, '226': 2, '3482': 4, '1290': 2, '1583': 2, '02': 1, '2732': 1, '2730': 1, '1363': 1, '147': 2, '210': 2, '3276': 2, '724': 2, '1167': 2, '1510': 1, '1615': 1, '1163': 1, '1237': 1, '2026': 1, '40': 2, '60': 2, '32767': 6, '04': 2, '96': 3, '333': 2, '110': 2, '1023': 5, '9258': 1, '2066': 1, '2067': 1, '30': 8, '8078': 1, '7354': 1, '800': 1, '41': 2, '72': 2, '103': 2, '25': 4, '144': 2, '176': 1, '208': 1, '4096': 3, '64': 4, '1ull': 2, '1u': 3, '000': 1, '16034': 2, '33': 2, '5000000ull': 1, '3000000000ull': 1, '360': 1, '180': 1, '83': 1, '115': 1, '104': 1, '2245': 1, '164': 1, '584': 1, '4193': 1, '73': 1, '3227': 1, '2597': 1, '42670': 1, '50': 1, '10000': 2, '300': 1, '60000000ull': 1, '30u': 1, '5u': 1, '16u': 1, '1000u': 1, '1000000ull': 1, '19': 1}, 'host/web_apple.m': {'0': 161, '1': 139, '2': 52, '3': 39, '4': 39, '5': 17, '6': 19, '7': 23, '8': 33, '9': 24, '10': 15, '11': 3, '12': 5, '15': 3, '32': 5, '60': 8, '16': 3, '01': 203, '4000': 8, '13': 2, '14': 2, '30': 3, '1000': 3, '64': 4, '37': 3, '38': 3, '39': 3, '40': 3, '32767': 4, '32768': 1, '404': 10, '96': 1, '18': 8, '1280': 5, '720': 3, '256': 1, '200': 7, '206': 2, '000': 1, '416': 6, '0LL': 1, '1LL': 1, '20': 4, '50': 1, '260': 1, '24': 1, '04': 2, '1024': 2, '1u': 2, '02': 5}, 'plat/plat_apple.c': {'2026': 1, '12': 3, '09': 1, '04': 1, '1': 76, '10': 1, '34': 1, '0': 109, '19': 3, '17': 6, '16': 6, '999999999': 2, '1000000000ull': 4, '1000000000ll': 8, '999999': 1, '999999000ll': 1, '1000ll': 1, '18': 8, '2': 13, '64': 2, '32': 7, '4': 4, '20': 7, '16384': 1, '15': 3, '65': 1, '8': 5, '3': 4, '6': 2, '938': 1, '5': 1, '30': 1, '27': 1, '31': 1, '24': 1, '7ull': 4, '1000000': 2, '31536000ll': 2, '31536000': 4, '1000000000000ll': 4, '11': 2, '31536000ull': 2, '14': 1, '256': 1}})  # r169 reconciliado (frentes 01-02); r170 reconciliado: CloudSaves.m 8 18->20/01 34->36, DmLayout.h 01 29->37/1 27->30/3 7->9/2 12->15/0 32->36, front_adaptador.m 01 89->92/9 20->23, front_ios.m 01 442->450/4 70->72/0 234->238/6 54->56/7 37->38/1 252->256/5 55->56/2 80->79/10 25->27 (01-02)  # r173 reconciliado: DmGamepad.m 0 433->435/01 227->247/1 295->297/10 12->13/100 20->21/2 109->110/22 13->17/3 62->64/4 62->63/5 36->39/6 24->25/6u 0->1/7 27->28/8 51->55/9 13->17 (01-1..01-10 marcas y radios inlinados)  # r174 reconciliado: DmGamepad.m '01' 247->267 y digitos de marcas 01-1..01-10 (1:297->300,2:110->111,3:64->66,4:63->65,5:39->42,6:25->26,7:28->29,8:55->59,9:17->18,10:13->15,120:20->21); r176 reconciliado: DmGamepad.m '01' 280->292 y digitos de marcas/locales 01-1..01-10 (0:436->434,1:301->302,2:110->111,3:65->66,4:65->67,5:42->45,6:25->26,6u:1->2,7:28->29,9:18->19,10:16->17,120:21->22), front_ios.m '01' 485->492, 8:83->90 (01-8); r178 reconciliado: enteros DmGamepad.m/DmLayout.h/front_adaptador.m (01, marcas y literales nuevos)  # r181 reconciliado: literales enteros CloudSaves/DmGamepad/front_ios (01-1 a 01-9, numeros en comentarios r181 y codigo)  # r182 reconciliado: literales enteros DmGamepad.m (01-6) y front_ios.m (01-1 a 01-9, numeros en comentarios r182 y codigo; largos de claves vivas ya derivados en dm_live_keys); r187 reconciliado: DmGamepad.m literales 0 449->446/01 363->378/1 327->328/2 121->123/22 17->15/28 6->5/3 76->77/4 74->77/5 55->57/6 29->32/7 31->32/8 61->62/9 26->27, front_ios.m 01 590->592/10 44->45/8 118->119 (01, numeros en comentarios r187 y codigo); r188 reconciliado: DmGamepad.m literales 0 446->444/01 378->400/1 328->332/10 18->19/2 123->125/22 15->13/3 77->80/4 77->78/5 57->59/6 32->33/7 32->35/8 62->66/9 27->29 (01, numeros en comentarios r188 y codigo); r189 reconciliado: DmGamepad.m literales 0 444->454/01 400->419/1 332->336/2 125->126/3 80->81/8 66->73/9 29->39, front_adaptador.m 01 123->124/1 98->99/256 5->7/257 1->2/300 0->1/6 20->21, front_ios.m 0 246->248/01 592->602/1 273->277/10 45->50/4 85->87/5 73->74/7 49->50 (frentes DmGamepad/front_adaptador/front_ios, numeros en comentarios r189 y codigo)  # r190 reconciliado: literales decimales DmGamepad.m/front_adaptador.m/front_ios.m (01); r192 reconciliado (01/04); r193 reconciliado: DmLayout.h 0 41->43/01 44->45/8 2->3 (01-8), front/front.h 0 36->41/01 9->12/2 3->6 (01-2), front_adaptador.m 01 127->128/3 19->20 (01-3), front_ios.m 01 616->620/1 280->283/2 91->92/840 1->0 (01-1/01-2, fuera el comentario #840), ctrl_prompt.h 0 37->39/04 0->1/9 0->1 (04-9), hle_movie_vt.h 04 0->1/5 0->1 (04-5), profile_programs.h 0 28->30/3 1->2/04 0->1 (04-3); r194 reconciliado: CloudSaves.m 0 19->20/01 44->45/1 11->16/160 1->2/2 2->3/3 2->3/4 7->8/7 9->10/8 25->27 (01-7), DmGamepad.m 01 435->436/256 9->10/8 72->73 (01-8), DmLayout.h 0 43->45/01 45->47/1 30->31/8 3->4 (01-1), front_ios.m 01 620->622/32 20->21/6 72->73/9 73->74 (01-6), front_hdr_apple.h 04 0->1/10 0->1 (04-10), input_map.h 04 6->7/6 4->5 (04-6), programs_tsv.h 0 50->55/04 10->12/2 16->18 (04-2), stick_deadzone.h 04 1->3/1 26->27/2 6->7/5 1->3/64 0->1/65 0->1 (04-5)  # r195 reconciliado (coordinador)  # r196 reconciliado (coordinador)  # r231 reconciliado: DmGamepad.m 2 131->145/0 460->461/1 349->358/01 450->465, front_ios.m 01 647->648/0 258->260/3 84->85 (01-1/01-2/01-3, r231 en comentarios)  # r232 reconciliado: DmGamepad.m '01' 465->466, '1' 358->359 (01-1); r252 reconciliado: DmGamepad.m '2' 149->151/'0' 467->468/'1' 373->379/'01' 477->485/'5' 61->65/'120' 27->28 (01-1/01-5, comentarios incluidos), front_ios.m '6' 82->83/'01' 664->672/'0' 265->281/'3' 92->98/'1' 305->312/'2' 96->108/'50' 2->3 (01-2/01-3, comentarios incluidos); r253 reconciliado: front_adaptador.m '01' 131->132/'1' 103->104/'32' 11->12/'34' 0->2 (01-1, copia[34] y comentario), front_ios.m '01' 672->673/'0' 281->283/'1' 312->313/'2' 108->109 (01-2, comentario incluido)  # r255 reconciliado: DmGamepad.m '01' 485->490, '1' 379->384, '5' 65->66 (01-1); front_adaptador.m '01' 132->137, '1' 104->106, '256' 7->8, '258' 0->3, '4' 23->26 (01-4); r256 reconciliado: front_ios.m '0' 283->284/'02' 9->16/'3' 98->105 (02-3, fragmento unico g_thermal_since_ns), hle_movie.c '0' 488->489/'04' 16->20/'1' 240->241/'10' 7->8/'25' 1->2/'3' 62->66/'32' 25->26/'4' 72->74/'40' 1->2/'512' 0->1 (04-3, fragmento unico input buffer allocation failed)  # r257 reconciliado: DmGamepad.m numericos 01 490->491, 1 384->385, 120 28->29 (01-1, fragmento unico poll de 120 Hz se paraba); r257 reconciliado: front_ios.m numericos 01 673->674, 1 313->314, 4 90->91 (01-4, fragmento unico r257 (01-4)); r257 reconciliado: lan_discovery.m numericos 0 210->211, 04 7->8, 1 86->89, 2 12->13 (04-2, fragmento unico caps_ok = 0; break); r257 reconciliado: pad_switch2_apple.m numericos 0 147->149, 04 0->1, 1 71->72, 8 8->9, 9 1->2, 10 1->2, 11 1->2, 12 5->6, 13 5->6, 14 7->8, 15 13->14, 16 11->12, 24 0->1 (04-1, fragmento unico b[12] == (uint8_t)addr); r257 correccion cierre: lan_discovery.m numerico 2 11->12 (no 13) ; r258 reconciliado: front_ios.m numericos 01 674->679, 3 105->110, 1 314->316 (01-3, fragmento unico atomic_fetch_add(&g_save_alert_gen, 1)) ; r258 reconciliado: plat_apple.c numericos 1 73->75, 10 0->1 (10-3, fragmento unico ps & (ps - 1)) ; r258 reconciliado: plat_apple.c numerico 3 3->4 (10-3, fragmento unico r258 (10-3))  # r259 reconciliado: DmGamepad.m numericos 01 491->494, 1 385->386, 5 66->68 (01-5, fragmento unico uint64_t joy_gen = atomic_load(&g_joy_gen);)  # r259 reconciliado: front_ios.m numericos 0/01/1/2/3/32/4 como diff (01-1..01-4, fragmento unico static _Atomic unsigned g_gpu_lost_alert_gen); r260 reconciliado: DmGamepad.m numericos 01/3, front_ios.m 01/1/2/3 y plat_apple.c 0/04/1 como diff (01-1..01-3/04-1, fragmentos unicos joy_pending diccionario; unsigned gen = atomic_load(&g_save_alert_gen); plat_zone_pressure_relief); r261 reconciliado: DmGamepad.m numericos '01' 496->498, '1' 386->388 (01-1 en comentarios, fragmentos unicos verificados); r261 reconciliado: front.h numericos '01' 15->17, '2' 6->8 (01-2 en comentarios); r261 reconciliado: front_adaptador.m numericos offsets 0/4/8/12/16/20/24/28/32/36 y '01'/'4' (01-4, fragmento unico verificado); r261 reconciliado: front_ios.m numericos '01' 701->702, '3' 114->115 (01-3 en comentario, fragmento unico verificado); r261 reconciliado: haptics_apple.m numericos '0' 215->216, '04' 0->2, '1' 132->134 (04-1, fragmentos unicos verificados); r261 reconciliado: hle_audio.c numericos '04' 61->63, '2' 67->68, '3' 15->16 (04-2/04-3 en comentarios, fragmentos unicos verificados); r262 reconciliado: DmGamepad.m numericos '1' 388->389, '2' 151->153, '10' 30->32, '12' 33->34, '32' 6->7, '128' 8->9, '256' 10->8, '1024' 4->7 (10-2, fragmento unico verificado (int32_t)lroundf(fmaxf(-4.f, fminf(4.f, lx)) * 1024)); r262 reconciliado: front_ios.m numericos '01' 702->704, '02' 16->17, '1' 327->328, '4' 97->99 (02-4 en comentario, fragmento unico verificado int dm_thermal_now(void) { if (!atomic_load(&g_power_watch_on))); r262 reconciliado: hle_movie_vt.h numericos '04' 4->8, '3' 0->4, '20' 0->2, '64u' 0->2, '8192' 1->2 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r262 reconciliado: hle_ssl_apple.m numericos '0' 135->136, '2' 22->23, '4' 12->13, '04' 38->39, '20' 2->3, '64' 5->6, '71' 3->4, '8u' 2->3 (04-2, fragmento unico verificado bytes_total > (8u << 20))  # r263 reconciliado: DmGamepad.m 2 153->159, 0 468->470, 1 389->390, 01 498->504 (01-2, fragmento unico nivel de inactividad del mando), front_ios.m 01 704->705, 3 115->116, 20 14->15 (01-3, fragmento unico un fondo repetido (onAppear ya), pad_switch2_apple.m 1 72->73, 10 2->3 (10-1, fragmento unico sin memoria para el pad nuevo)  # r264 reconciliado: front/front.h numericos 01 17->18, 1 37->38 (01-1, fragmento unico verificado extern "C" {); r264 reconciliado: front_adaptador.m numericos 0 124->125, 01 138->139, 12 4->5, 16 2->3, 2 39->40, 20 1->2, 4 29->30, 8 34->35 (01-2, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20); r264 reconciliado: host/hle_movie.c numericos 0 489->491, 04 20->21, 1 241->242, 2 85->86 (04-2, fragmento unico verificado the frame was not written)  # r265 reconciliado: DmGamepad.m numericos 01 504->507, 1 390->392, 100 26->27, 2 159->160, 5 68->70, 60 11->12 (01-5); DmLayout.h 01 52->55, 1 32->33, 4 5->7 (01-4); hle_ssl_apple.m 0 136->138, 04 39->40, 1 51->53, 2 23->24 (04-2), fragmentos unicos verificados; r266 reconciliado: numericos DmGamepad.m 01 507->511, 100 27->28, 120 29->30, 2 160->162, 3 92->93, 5 70->71, 60 12->13 (01-2/01-3); hle_ssl_apple.m 0 138->139, 04 40->46, 20 3->5, 3 20->26, 32u 2->4 (04-3); pad_switch2_apple.m 0 149->150, 02 0->4, 1 73->74, 15 14->15, 2 57->61, 66 0->1 (02-2); web_apple.m 01 201->202, 02 0->1, 16 2->3, 3 37->38, 4 38->39, 60 5->7, 7 22->23 (02-3), fragmentos unicos verificados ; r270 reconciliado: literales numericos audio_input/lan_discovery/programs_tsv/web_apple (diff verificado)  # r271 reconciliado: host/front.h 01=3, 1=3  # r280 reconciliado: pad_switch2_apple.m '10' 4->6, '2' 64->65 (10-2 marcador y plazo en comentario)
         # r140-12: @selector completo por ruta (22 en 2
         # archivos, 13 formas; un selector nuevo despacha otro metodo de controles)
         self.assertEqual({
@@ -8255,14 +8303,15 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(?m)^[-+]\\s*\\([^)]*\\)\\s*([A-Za-z_]\\w*)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(?m)^[-+]\\s*\\([^)]*\\)\\s*([A-Za-z_]\\w*)', _t)},
-            {'front/DmGamepad.m': {'arrange': 2, 'menuTakes': 2, 'menuOpen': 2, 'menuRevealedBy': 2, 'kbdReread': 2, 'pushGame': 2, 'pointInside': 1, 'contextMenuInteraction': 2, 'initWithFrame': 1, 'dealloc': 1, 'controlShown': 1, 'leftStickOn': 1, 'dpadOn': 1, 'rightStickOn': 1, 'stickClicksOn': 1, 'customOffered': 1, 'setExtActive': 1, 'padConnected': 1, 'swapFace': 1, 'padScale': 1, 'padOpacity': 1, 'customChanged': 1, 'loadCustomPrefs': 1, 'saveShowPrefs': 1, 'applyOpacity': 1, 'setSwapFace': 1, 'setControl': 1, 'setPadScale': 1, 'setPadOpacity': 1, 'resetCustomPrefs': 1, 'applyLayout': 1, 'tapMode': 1, 'setTapMode': 1, 'opmodeChanged': 1, 'willMoveToSuperview': 1, 'showMenu': 1, 'fadeMenu': 1, 'setTouchFeedback': 1, 'safe': 1, 'corner': 1, 'uWithSafe': 1, 'u': 1, 'portraitControls': 1, 'portraitThumbCenter': 1, 'faceCenter': 1, 'faceGap': 1, 'faceR': 1, 'faceHitR': 1, 'facePos': 1, 'stickHome': 1, 'stickCentre': 1, 'stickR': 1, 'inRightArea': 1, 'dpadCenter': 1, 'dpadR': 1, 'dropCenter': 1, 'dropR': 1, 'clickCenter': 1, 'pillRect': 1, 'defaultMenuCenter': 1, 'menuHitRadius': 1, 'menuTravelArea': 1, 'menuPositionLeavesControlsFree': 1, 'menuCenter': 1, 'dragMenu': 1, 'buttonDistance': 1, 'btnAt': 2, 'faceAt': 1, 'dpadAt': 1, 'knobOffset': 2, 'recompute': 1, 'extTapX': 1, 'extTapExpireIn': 1, 'gameBegin': 1, 'controlAt': 1, 'hitTest': 1, 'touchesBegan': 1, 'touchesMoved': 1, 'endTouches': 1, 'touchesEnded': 1, 'touchesCancelled': 1, 'reset': 1, 'layoutSubviews': 1, 'safeAreaInsetsDidChange': 1, 'refresh': 1, 'updateControlsVisibility': 1, 'keyboardAllowed': 1, 'handleKeyboard': 1, 'keyboardChanged': 1, 'keyboardTextChanged': 1, 'windowResignedKey': 1, 'windowBecameKey': 1, 'appWillResign': 1, 'appDidBecome': 1, 'padsChanged': 1, 'done': 1, 'cancel': 1}, 'front/front_ios.m': {'didMoveToWindow': 1, 'hingeChanged': 2, 'initWithFrame': 1, 'layerClass': 1, 'layoutSubviews': 1, 'loadView': 1, 'preferredScreenEdgesDeferringSystemGestures': 1, 'prefersHomeIndicatorAutoHidden': 1, 'prefersStatusBarHidden': 1, 'requiresConstraintBasedLayout': 1, 'scene': 1, 'sceneDidDisconnect': 1, 'showFPS': 2, 'showHint': 1, 'startGame': 2, 'supportedInterfaceOrientations': 1, 'updateConstraints': 1, 'userNotificationCenter': 1, 'viewDidAppear': 1, 'viewDidLayoutSubviews': 2, 'viewDidLoad': 2}, 'host/haptics_apple.m': {'apply': 5, 'applyLevel': 1, 'close': 2, 'dealloc': 1, 'engineFailed': 1, 'failed': 1, 'guarded': 1, 'halt': 1, 'pulse': 1, 'silenceTimerFired': 2, 'startEngine': 1, 'stop': 5, 'stoppedEngine': 1}, 'host/hle_ssl_apple.m': {'dealloc': 2, 'init': 2}, 'host/pad_switch2_apple.m': {'attachPad': 1, 'begin': 1, 'bond': 1, 'centralManager': 4, 'centralManagerDidUpdateState': 1, 'clearShipment': 1, 'dealloc': 1, 'fail': 1, 'features': 1, 'finish': 1, 'frameCmd': 1, 'gesture': 1, 'handshake': 1, 'initWith': 1, 'joinPadOf': 1, 'leavePair': 1, 'mouseOn': 1, 'peripheral': 5, 'playerSync': 1, 'pump': 1, 'readCal': 1, 'readMemory': 1, 'report': 1, 'rumbleTick': 1, 'saveRest': 1, 'scan': 1, 'seedRest': 1, 'send': 1, 'setLEDs': 1, 'sideReport': 1, 'teardown': 1}, 'host/web_apple.m': {'close': 1, 'deliver': 1, 'failed': 1, 'hitTest': 2, 'initWithDir': 1, 'layoutSubviews': 1, 'panelPresenter': 1, 'place': 2, 'poll': 1, 'presentPanel': 1, 'remaskInput': 2, 'resizeSubviewsWithOldSize': 1, 'script': 2, 'send': 1, 'serve': 2, 'setHiddenState': 1, 'startInput': 1, 'stopInput': 1, 'userContentController': 1, 'webView': 14, 'webViewWebContentProcessDidTerminate': 1}})  # r148 reconciliado: DmGamepad.m extTapExpireIn 0->1 (01-4/01-5/01-8); r164 reconciliado: DmGamepad.m btnAt 1->2/knobOffset 1->2 (01-2/01-3, variantes con parametro de salida y envoltorio)
-        # r140-17: accesos ->campo por ruta (3138 en 20
+            {'front/DmGamepad.m': {'arrange': 2, 'menuTakes': 2, 'menuOpen': 2, 'menuRevealedBy': 2, 'kbdReread': 2, 'pushGame': 2, 'pointInside': 1, 'contextMenuInteraction': 2, 'initWithFrame': 1, 'dealloc': 1, 'controlShown': 1, 'leftStickOn': 1, 'dpadOn': 1, 'rightStickOn': 1, 'stickClicksOn': 1, 'customOffered': 1, 'setExtActive': 1, 'padConnected': 1, 'swapFace': 1, 'padScale': 1, 'padOpacity': 1, 'customChanged': 1, 'loadCustomPrefs': 1, 'saveShowPrefs': 1, 'applyOpacity': 1, 'setSwapFace': 1, 'setControl': 1, 'setPadScale': 1, 'setPadOpacity': 1, 'resetCustomPrefs': 1, 'applyLayout': 1, 'tapMode': 1, 'setTapMode': 1, 'opmodeChanged': 1, 'willMoveToSuperview': 1, 'showMenu': 1, 'fadeMenu': 1, 'setTouchFeedback': 1, 'safe': 1, 'corner': 1, 'uWithSafe': 1, 'u': 1, 'portraitControls': 1, 'portraitThumbCenter': 1, 'faceCenter': 1, 'faceGap': 1, 'faceR': 1, 'faceHitR': 1, 'facePos': 1, 'stickHome': 1, 'stickCentre': 1, 'stickR': 1, 'inRightArea': 1, 'dpadCenter': 1, 'dpadR': 1, 'dropCenter': 1, 'dropR': 1, 'clickCenter': 1, 'pillRect': 1, 'defaultMenuCenter': 1, 'menuHitRadius': 1, 'menuTravelArea': 1, 'menuPositionLeavesControlsFree': 1, 'menuCenter': 1, 'dragMenu': 1, 'buttonDistance': 1, 'btnAt': 2, 'faceAt': 1, 'dpadAt': 1, 'knobOffset': 2, 'recompute': 1, 'extTapX': 1, 'extTapExpireIn': 1, 'gameBegin': 1, 'controlAt': 1, 'hitTest': 1, 'touchesBegan': 1, 'touchesMoved': 1, 'endTouches': 1, 'touchesEnded': 1, 'touchesCancelled': 1, 'reset': 1, 'layoutSubviews': 1, 'safeAreaInsetsDidChange': 1, 'refresh': 1, 'updateControlsVisibility': 1, 'keyboardAllowed': 1, 'handleKeyboard': 1, 'keyboardChanged': 1, 'keyboardTextChanged': 1, 'windowResignedKey': 1, 'windowBecameKey': 1, 'appWillResign': 1, 'appDidBecome': 1, 'padsChanged': 1, 'done': 1, 'cancel': 1}, 'front/front_ios.m': {'didMoveToWindow': 1, 'hingeChanged': 2, 'initWithFrame': 1, 'layerClass': 1, 'layoutSubviews': 1, 'loadView': 1, 'preferredScreenEdgesDeferringSystemGestures': 1, 'prefersHomeIndicatorAutoHidden': 1, 'prefersStatusBarHidden': 1, 'requiresConstraintBasedLayout': 1, 'scene': 1, 'sceneDidDisconnect': 1, 'showFPS': 2, 'showHint': 1, 'startGame': 2, 'supportedInterfaceOrientations': 1, 'updateConstraints': 1, 'userNotificationCenter': 1, 'viewDidAppear': 1, 'viewDidLayoutSubviews': 2, 'viewDidLoad': 2}, 'host/haptics_apple.m': {'apply': 5, 'applyLevel': 1, 'close': 2, 'dealloc': 1, 'engineFailed': 1, 'failed': 1, 'guarded': 1, 'halt': 1, 'pulse': 1, 'silenceTimerFired': 2, 'startEngine': 1, 'stop': 5, 'stoppedEngine': 1}, 'host/hle_ssl_apple.m': {'dealloc': 2, 'init': 2}, 'host/pad_switch2_apple.m': {'attachPad': 1, 'begin': 1, 'bond': 1, 'centralManager': 4, 'centralManagerDidUpdateState': 1, 'clearShipment': 1, 'dealloc': 1, 'fail': 1, 'features': 1, 'finish': 1, 'frameCmd': 1, 'gesture': 1, 'handshake': 1, 'initWith': 1, 'joinPadOf': 1, 'leavePair': 1, 'mouseOn': 1, 'peripheral': 5, 'playerSync': 1, 'pump': 1, 'readCal': 1, 'readMemory': 1, 'report': 1, 'rumbleTick': 1, 'saveRest': 1, 'scan': 1, 'seedRest': 1, 'send': 1, 'setLEDs': 1, 'sideReport': 1, 'teardown': 1, 'rumbleSilencioPendiente': 2}, 'host/web_apple.m': {'cancelPanel': 3, 'close': 1, 'deliver': 1, 'failed': 1, 'hitTest': 2, 'initWithDir': 1, 'layoutSubviews': 1, 'panelPresenter': 1, 'place': 2, 'poll': 1, 'presentPanel': 1, 'presentPanelTry': 1, 'remaskInput': 2, 'resizeSubviewsWithOldSize': 1, 'script': 2, 'send': 1, 'serve': 2, 'setHiddenState': 1, 'startInput': 1, 'stopInput': 1, 'userContentController': 1, 'vigilarFoco': 1, 'webView': 14, 'webViewWebContentProcessDidTerminate': 1}})  # r148 reconciliado: DmGamepad.m extTapExpireIn 0->1 (01-4/01-5/01-8); r164 reconciliado: DmGamepad.m btnAt 1->2/knobOffset 1->2 (01-2/01-3, variantes con parametro de salida y envoltorio); r266 reconciliado: pad_switch2_apple.m rumbleSilencioPendiente 0->2 (02-2 decl/def) ; r270 reconciliado: web_apple.m vigilarFoco 0->1 (02-1)
+        # r140-17: accesos ->campo por ruta (3141 en 20
+        # r292 reconciliado: hle_movie dmu 9->11, wk 2->3 (04-1);
         # archivos, 472 formas; un ->campo nuevo toca otro estado de control/memoria)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('->([a-z_]\\w*)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('->([a-z_]\\w*)', _t)},
-            {'front/DmGamepad.m': {'_ignoreSaved': 1, '_menu': 2, '_extTapDeadline': 1, '_extTapOn': 2, '_extTapTimerOn': 1, '_keyboard': 1, 'next': 5, '_padConnected': 2, '_kbHidden': 1, 'st': 3, 'name': 6}, 'front/front_adaptador.m': {'slot': 1, 'open': 1, 'nickname': 2, 'min': 1, 'single': 1, 'max': 1, 'target': 1, 'format': 1, 'width': 1, 'height': 1, 'depth': 1, 'levels': 1, 'key': 5, 'set': 3, 'val': 4, 'env_ok': 3}, 'front/front_ios.m': {'slot': 1, 'nickname': 4, 'open': 1, 'int': 1}, 'host/audio_input.c': {'samples': 9, 'pre_squares': 4, 'post_squares': 4, 'pre_peak': 5, 'post_peak': 5, 'muted': 8, 'capacity': 9, 'head': 7, 'tail': 7, 'gain_bits': 6, 'user_gain_bits': 4, 'state': 10, 'read_lock': 9, 'closing': 4, 'refs': 5, 'notify': 5, 'sample_mask': 4, 'dropped': 3, 'captured': 3, 'read': 3, 'read_requests': 3, 'underruns': 3, 'zero_fill': 3, 'level_samples': 3, 'last_report_ns': 3, 'notify_ctx': 2}, 'host/ctrl_prompt.h': {'min': 7, 'max': 7, 'joined': 7, 'phase': 7, 'a_up': 3, 'b_up': 3, 'ok': 2}, 'host/dm.h': {'id': 1}, 'host/haptics_apple.m': {'bluetooth': 6, 'motor': 16, 'dev': 17, 'sent': 26, 'amplitude_low': 2, 'amplitude_high': 2, 'hold': 12, 'counter': 2, 'len': 2, 'last': 11, 'armed': 9, 'due': 4, 'gen': 13, 'fmt': 2, 'peak': 13, 'cur': 9, 'io': 9, 'log': 5, 'timeout_hint': 1, 'in_flight': 6, 'dead': 5, 'stops': 8, 'uncertain': 7, 'want_suspend_stop': 6, 'bt_stops': 2, 'spec': 10, 'in_flight_zero': 2, 'q': 3, 'timedOut': 4, 'refresh_ns': 2, 'min_ns': 2, 'max_val': 1, 'guest_on': 3, 'id': 2, 'vendor': 1, 'pid': 1, 'probe': 1, 'target': 1}, 'host/hle_audio.c': {'name': 4, 'base': 1, 'nlog': 3, 'id': 26, 'notify_pending': 4, 'notify_armed': 4, 'notify_sem': 12, 'event': 26, 'notify_run': 5, 'ptr': 3, 'q_head': 5, 'staged_pos': 9, 'staged_size': 7, 'state': 24, 'staged': 3, 'q_played': 5, 'q_tail': 7, 'under_n': 2, 'under_b': 2, 'q': 5, 'q_data': 2, 'q_size': 2, 'pos': 10, 'ch': 20, 'rel_tail': 6, 'rel_head': 7, 'rel': 3, 'played_bytes': 3, 'vol': 4, 'rel_sem': 11, 'sink_pcm': 6, 'dev_ch': 9, 'allow_early_release': 3, 'cb_n': 3, 'st_calls': 3, 'st_fmin': 4, 'st_fmax': 4, 'st_qsum': 3, 'st_count': 3, 'st_pending': 5, 'st_report': 2, 'st_u0': 2, 'st_ub0': 2, 'device_pulling': 4, 'hold_device': 4, 'mBuffers': 6, 'mChannelLayoutTag': 1, 'mNumberChannelDescriptions': 1, 'au': 28, 'rate': 14, 'unit_lost': 6, 'null_run': 5, 'null_th': 2, 'backend': 24, 'start_phase': 20, 'stalled': 6, 'retry_ms': 7, 'retry_at': 5, 'route_until': 11, 'reset_pending': 7, 'dump': 13, 'm': 61, 'closed': 3, 'wd_n': 6, 'wd_t': 8, 'stats': 1, 'calls': 1, 'fmin': 1, 'fmax': 1, 'qsum': 1, 'count': 2, 'underruns': 1, 'zero_bytes': 1, 'magic': 4, 'notify_th': 3, 'dump_ch': 3, 'dump_tried': 2, 'wake_pending': 8, 'wake_armed': 8, 'wake_sem': 15, 'p_head': 8, 'p_tail': 7, 'pending': 4, 'r_head': 5, 'r_tail': 5, 'released': 3, 'filled': 9, 'pending_target': 2, 'stream': 28, 'pending_dst': 2, 'run': 7, 'th': 4, 'key': 10, 'queued': 7, 'nblk': 6, 'frames': 2, 'fmt': 13, 'cap': 4, 'closing': 2, 'pcm': 3, 'b': 6, 'format': 2, 'channels': 2, 'threshold': 3, 'name_lock': 9}, 'host/hle_movie.c': {'type': 22, 'mode': 5, 'nout_cli': 15, 'nout': 6, 'noutq': 10, 'ncli': 5, 'cli_slot': 5, 'cli_last': 4, 'has_out_pts': 5, 'last_out_pts': 6, 'cancelled': 6, 'dec': 4, 'ns': 7, 'hz': 9, 'n': 4, 'unknown_hz': 1, 'starved': 3, 'ts': 3, 'nwin': 16, 'win': 8, 'win_ns': 17, 'win_pres': 9, 'pres': 2, 'win_dec': 6, 'base_ts': 3, 'base_ns': 3, 'pace_n': 3, 'logged_hz': 2, 'r': 6, 'ro_off': 4, 'data_off': 3, 'size': 1, 'base': 1, 'evc': 2, 'ev': 3, 'mu': 45, 'started': 6, 'ncall': 3, 'w': 22, 'h': 18, 'd_w': 6, 'd_h': 6, 'planes': 6, 'stride': 6, 'range': 2, 'cs': 3, 'vpx_on': 4, 'vpx': 7, 'red_dec': 5, 'fmt': 7, 'red_img': 5, 'vpx_cs': 4, 'vpx_full': 2, 'out': 73, 'ogg_gran': 3, 'ogg_seq': 2, 'vhdr': 17, 'red_vb': 6, 'vhdr_n': 23, 'vb': 12, 'ch': 23, 'rate': 14, 'hold_n': 11, 'hold': 9, 'mode_count': 2, 'blocksize': 1, 'mode_config': 1, 'vb_prev': 3, 'hold_cap': 2, 'aac_pkt': 6, 'mNumberBuffers': 1, 'mBuffers': 3, 'aac_pkt_n': 4, 'aac_desc': 2, 'aac_out_rate': 10, 'aac': 12, 'avc': 16, 'jpts': 2, 'jflush': 4, 'jpts_out': 6, 'wmu': 11, 'job': 5, 'wcv': 7, 'jgot': 4, 'jp': 5, 'jn': 5, 'jslot': 7, 'dec_n': 4, 'dec_ns': 2, 'dec_max': 3, 'dec_last': 2, 'pkm': 14, 'pk_go': 3, 'pk_quit': 4, 'pkc': 7, 'pk_on': 4, 'dmu': 9, 'avc_drain': 6, 'drain_pts': 2, 'outq': 7, 'avc_due': 5, 'in_eos': 7, 'npend': 14, 'pend': 11, 'in': 8, 'infree': 14, 'ninfree': 13, 'aac_sdk_capacity': 2, 'pk': 3, 'wk': 2, 'out_align': 6, 'vt': 3, 'bgra': 8, 'fmt_sent': 4, 'fps': 3, 'instale': 8, 'inown': 8, 'bad_size': 3, 'tex_rel': 2, 'bgra_cap': 3}, 'host/hle_movie_av1.c': {'soft': 8, 'history': 13, 'control': 1, 'next_ts': 3, 'locked': 6, 'got': 12, 'has_pic': 4, 'pic': 6, 'vs': 12, 'fd': 6, 'nseq': 6, 'in': 13, 'dav1d': 13, 'draining': 5, 'y8': 4, 'uv': 4, 'bit': 4, 'n': 1, 'bad': 2, 'p': 5, 'seq': 9, 'red': 11, 'nuv': 1, 'ny8': 1, 'data': 4, 'stride': 4, 'seq_hdr': 2, 'mtrx': 1, 'color_range': 1, 'm': 1}, 'host/hle_movie_vt.h': {'samples': 13, 'count': 11, 'capacity': 9, 'key': 2, 'replaying': 5, 'control': 4, 'status': 2}, 'host/hle_ssl_apple.m': {'lastError': 2, 'closed': 12, 'descriptor': 12, 'wanted': 7, 'lock': 61, 'tls': 20, 'closeSent': 2, 'doNotClose': 4, 'guestDescriptor': 3, 'socketGeneration': 2, 'verifyError': 4}, 'host/input_map.h': {'fn': 16, 'to': 23, 'held': 1}, 'host/lan_discovery.m': {'addr': 10, 'mask': 6, 'wifi': 4, 'index': 2, 'id': 5, 'title': 5, 'name': 14, 'busy': 8, 'fails': 8, 'due_ms': 10, 'sa_family': 3, 'sin_addr': 4, 'resolve': 9, 'conn': 7, 'reconfirmed': 2, 'port': 3, 'ifa_next': 1, 'ifa_addr': 3, 'ifa_name': 3, 'ifa_netmask': 2, 'ifa_flags': 2}, 'host/memstat.m': {'user_tag': 1, 'external_pager': 1, 'is_submap': 1, 'path': 7, 'walk_every': 3}, 'host/pad_slots.h': {'owner': 2, 'last': 13, 'pressed': 1}, 'host/pad_switch2_apple.m': {'player': 3, 'motor': 1, 'amplitude_low': 1, 'frequency_low': 1, 'amplitude_high': 1, 'frequency_high': 1, 'lf_amp': 2, 'hf_amp': 2, 'st': 24, 'have': 2, 'colored': 2, 'rgb': 3, 'alone': 6, 'next': 6, 'name': 4, '_handshaken': 1, '_pending': 3, '_seq': 1, '_viaVc': 4, '_replied': 1, '_vc': 2, '_pid': 25, '_cb': 3, '_queue': 1, '_side': 2, '_peripheral': 2, '_cal': 3, '_serial': 2, '_colored': 2, '_rgb': 10, '_use': 1, '_rest': 2, 'pid': 1, 'cal': 2, '_pad': 6, '_wr': 1, '_mouseOn': 1, 'r': 1, '_live': 1, '_hold': 4}, 'host/profile_programs.h': {'md': 7, 'n': 2, 'fs_variant': 2, 'alpha_func': 2, 'a2c': 2, 'samples': 2, 'depth_clamp': 2, 'poly_mode': 2, 'pad': 2, 'vin_u': 2, 'vin_s': 2, 'tex_u': 2, 'tex_s': 2}, 'host/save_sync_apple.m': {'d_name': 1}, 'host/switch2_proto.h': {'clock_ms': 1, 'buttons': 1, 'lx': 1, 'ly': 1, 'rx': 1, 'ry': 1, 'battery_mv': 1, 'raw': 1, 'mouse_x': 2, 'mouse_y': 2, 'mouse_q': 2, 'mouse_s': 3, 'vid': 2, 'pid': 4, 'pairing': 3, 'host': 2, 'cx': 6, 'cy': 6, 'maxx': 7, 'maxy': 7, 'minx': 7, 'miny': 7, 'valid': 5, 'dead': 9, 'cal': 3, 'pro': 19, 'left': 22, 'right': 25, 'have': 6, 'st': 2, 'q': 3, 'lf_hz': 3, 'lf_amp': 4, 'hf_hz': 3, 'hf_amp': 4, 'n': 14, 't': 4, 'm': 5, 'end': 9, 'next': 11, 'now': 3, 'r': 4, 'kind': 2, 'since': 3, 'done': 1, 'want': 3, 'need': 3, 'sum': 3, 'gmin': 4, 'gmax': 4, 'amin': 4, 'amax': 4, 'bias': 2, 'iv': 3, 'win_i': 5, 'win_n': 6, 'win': 2, 'ms': 2, 'dev': 8, 'anchor': 9, 'low_n': 6, 'low': 3, 'ns': 6}, 'plat/plat_apple.c': {'numer': 2, 'denom': 2, 'z': 12, 'cap': 32, 'k': 30, 'v': 16, 'mu': 8, 'n': 6, 'x': 2, 'fp': 1, 'lr': 1, 'sp': 1, 'pc': 1, 'cpsr': 1, 's': 6, 'tv_sec': 3, 'tv_nsec': 3, 'q': 7, 'uc_mcontext': 2, '__es': 1}})  # r148 reconciliado: DmGamepad.m _extTapDeadline 0->1, _extTapGen 1->0, _extTapOn 1->3, _extTapTimerOn 0->1 (01-4/01-5/01-8); r170 reconciliado: front_adaptador.m ->slot 0->1/->open 0->1/->nickname 0->3 (01-02); r178 reconciliado: front_adaptador.m ->nickname 3->2 (01-5), ->key 1->3/->set 2->3/->val 3->4 (01-8 ent); r193 reconciliado: hle_movie_vt.h control 3->4 (04-5 h->control en el comentario)  # r195 reconciliado (coordinador)
+            {'front/DmGamepad.m': {'_ignoreSaved': 1, '_menu': 2, '_extTapDeadline': 1, '_extTapOn': 2, '_extTapTimerOn': 1, '_keyboard': 1, 'next': 5, '_padConnected': 2, '_kbHidden': 1, 'st': 3, 'name': 6}, 'front/front_adaptador.m': {'slot': 1, 'open': 1, 'nickname': 2, 'min': 1, 'single': 1, 'max': 1, 'target': 1, 'format': 1, 'width': 1, 'height': 1, 'depth': 1, 'levels': 1, 'key': 5, 'set': 3, 'val': 4, 'env_ok': 3}, 'front/front_ios.m': {'slot': 1, 'nickname': 4, 'open': 1, 'int': 1}, 'host/audio_input.c': {'samples': 9, 'pre_squares': 4, 'post_squares': 4, 'pre_peak': 5, 'post_peak': 5, 'muted': 8, 'capacity': 9, 'head': 7, 'tail': 7, 'gain_bits': 6, 'user_gain_bits': 4, 'state': 10, 'read_lock': 9, 'closing': 4, 'refs': 5, 'notify': 5, 'sample_mask': 4, 'dropped': 3, 'captured': 3, 'read': 3, 'read_requests': 3, 'underruns': 3, 'zero_fill': 3, 'level_samples': 3, 'last_report_ns': 3, 'notify_ctx': 2}, 'host/ctrl_prompt.h': {'min': 7, 'max': 7, 'joined': 7, 'phase': 7, 'a_up': 3, 'b_up': 3, 'ok': 2}, 'host/dm.h': {'id': 1}, 'host/haptics_apple.m': {'bluetooth': 6, 'motor': 16, 'dev': 17, 'sent': 26, 'amplitude_low': 2, 'amplitude_high': 2, 'hold': 12, 'counter': 2, 'len': 2, 'last': 11, 'armed': 9, 'due': 4, 'gen': 13, 'fmt': 2, 'peak': 13, 'cur': 9, 'io': 9, 'log': 5, 'timeout_hint': 1, 'in_flight': 6, 'dead': 5, 'stops': 8, 'uncertain': 7, 'want_suspend_stop': 6, 'bt_stops': 2, 'spec': 10, 'in_flight_zero': 2, 'q': 3, 'timedOut': 4, 'refresh_ns': 2, 'min_ns': 2, 'max_val': 1, 'guest_on': 3, 'id': 2, 'vendor': 1, 'pid': 1, 'probe': 1, 'target': 1}, 'host/hle_audio.c': {'name': 4, 'base': 1, 'nlog': 3, 'id': 27, 'notify_pending': 4, 'notify_armed': 4, 'notify_sem': 12, 'event': 26, 'notify_run': 5, 'ptr': 3, 'q_head': 5, 'staged_pos': 9, 'staged_size': 7, 'state': 24, 'staged': 3, 'q_played': 5, 'q_tail': 7, 'under_n': 2, 'under_b': 2, 'q': 5, 'q_data': 2, 'q_size': 2, 'pos': 10, 'ch': 20, 'rel_tail': 6, 'rel_head': 7, 'rel': 3, 'played_bytes': 3, 'vol': 4, 'rel_sem': 11, 'sink_pcm': 6, 'dev_ch': 9, 'allow_early_release': 3, 'cb_n': 3, 'st_calls': 3, 'st_fmin': 4, 'st_fmax': 4, 'st_qsum': 3, 'st_count': 3, 'st_pending': 5, 'st_report': 2, 'st_u0': 2, 'st_ub0': 2, 'device_pulling': 4, 'hold_device': 4, 'mBuffers': 6, 'mChannelLayoutTag': 1, 'mNumberChannelDescriptions': 1, 'au': 29, 'rate': 14, 'unit_lost': 6, 'null_run': 5, 'null_th': 2, 'backend': 27, 'start_phase': 21, 'stalled': 6, 'retry_ms': 7, 'retry_at': 7, 'route_until': 12, 'reset_pending': 7, 'dump': 13, 'm': 61, 'closed': 3, 'wd_n': 6, 'wd_t': 8, 'stats': 1, 'calls': 1, 'fmin': 1, 'fmax': 1, 'qsum': 1, 'count': 2, 'underruns': 1, 'zero_bytes': 1, 'magic': 4, 'notify_th': 3, 'dump_ch': 3, 'dump_tried': 2, 'wake_pending': 8, 'wake_armed': 8, 'wake_sem': 15, 'p_head': 8, 'p_tail': 7, 'pending': 4, 'r_head': 5, 'r_tail': 5, 'released': 3, 'filled': 9, 'pending_target': 2, 'stream': 28, 'pending_dst': 2, 'run': 7, 'th': 4, 'key': 10, 'queued': 7, 'nblk': 6, 'frames': 2, 'fmt': 13, 'cap': 4, 'closing': 2, 'pcm': 3, 'b': 6, 'format': 2, 'channels': 2, 'threshold': 3, 'name_lock': 9}, 'host/hle_movie.c': {'type': 22, 'mode': 5, 'nout_cli': 15, 'nout': 6, 'noutq': 10, 'ncli': 5, 'cli_slot': 5, 'cli_last': 4, 'has_out_pts': 5, 'last_out_pts': 6, 'cancelled': 6, 'dec': 4, 'ns': 7, 'hz': 9, 'n': 4, 'unknown_hz': 1, 'starved': 3, 'ts': 3, 'nwin': 16, 'win': 8, 'win_ns': 17, 'win_pres': 9, 'pres': 2, 'win_dec': 6, 'base_ts': 3, 'base_ns': 3, 'pace_n': 3, 'logged_hz': 2, 'r': 6, 'ro_off': 4, 'data_off': 3, 'size': 1, 'base': 1, 'evc': 2, 'ev': 3, 'mu': 48, 'started': 6, 'ncall': 3, 'w': 22, 'h': 18, 'd_w': 6, 'd_h': 6, 'planes': 6, 'stride': 6, 'range': 2, 'cs': 3, 'vpx_on': 4, 'vpx': 7, 'red_dec': 6, 'fmt': 7, 'red_img': 5, 'vpx_cs': 4, 'vpx_full': 2, 'out': 73, 'ogg_gran': 3, 'ogg_seq': 2, 'vhdr': 17, 'red_vb': 6, 'vhdr_n': 23, 'vb': 12, 'ch': 23, 'rate': 14, 'hold_n': 11, 'hold': 9, 'mode_count': 2, 'blocksize': 1, 'mode_config': 1, 'vb_prev': 3, 'hold_cap': 2, 'aac_pkt': 6, 'mNumberBuffers': 1, 'mBuffers': 3, 'aac_pkt_n': 4, 'aac_desc': 2, 'aac_out_rate': 10, 'aac': 12, 'avc': 16, 'jpts': 2, 'jflush': 4, 'jpts_out': 6, 'wmu': 11, 'job': 5, 'wcv': 7, 'jgot': 4, 'jp': 5, 'jn': 5, 'jslot': 7, 'dec_n': 4, 'dec_ns': 2, 'dec_max': 3, 'dec_last': 2, 'pkm': 14, 'pk_go': 3, 'pk_quit': 4, 'pkc': 7, 'pk_on': 4, 'dmu': 11, 'avc_drain': 6, 'drain_pts': 2, 'outq': 7, 'avc_due': 5, 'in_eos': 7, 'npend': 14, 'pend': 11, 'in': 10, 'infree': 14, 'ninfree': 13, 'aac_sdk_capacity': 2, 'pk': 3, 'wk': 3, 'out_align': 6, 'vt': 3, 'bgra': 8, 'fmt_sent': 4, 'fps': 3, 'instale': 8, 'inown': 8, 'bad_size': 3, 'tex_rel': 2, 'bgra_cap': 3}, 'host/hle_movie_av1.c': {'soft': 8, 'history': 13, 'control': 1, 'next_ts': 3, 'locked': 6, 'got': 12, 'has_pic': 4, 'pic': 6, 'vs': 12, 'fd': 6, 'nseq': 6, 'in': 13, 'dav1d': 13, 'draining': 5, 'y8': 4, 'uv': 4, 'bit': 4, 'n': 1, 'bad': 2, 'p': 5, 'seq': 9, 'red': 11, 'nuv': 1, 'ny8': 1, 'data': 4, 'stride': 4, 'seq_hdr': 2, 'mtrx': 1, 'color_range': 1, 'm': 1}, 'host/hle_movie_vt.h': {'samples': 13, 'count': 11, 'capacity': 9, 'key': 2, 'replaying': 5, 'control': 4, 'status': 2, 'bytes': 3}, 'host/hle_ssl_apple.m': {'lastError': 2, 'closed': 12, 'descriptor': 13, 'wanted': 7, 'lock': 62, 'tls': 20, 'closeSent': 2, 'doNotClose': 4, 'guestDescriptor': 3, 'socketGeneration': 2, 'verifyError': 4, 'sin6_port': 1, 'sin_port': 1}, 'host/input_map.h': {'fn': 16, 'to': 23, 'held': 1}, 'host/lan_discovery.m': {'addr': 10, 'mask': 6, 'wifi': 4, 'index': 2, 'id': 5, 'title': 5, 'name': 14, 'busy': 8, 'fails': 8, 'due_ms': 10, 'sa_family': 3, 'sin_addr': 4, 'resolve': 9, 'conn': 7, 'reconfirmed': 2, 'port': 3, 'ifa_next': 1, 'ifa_addr': 3, 'ifa_name': 3, 'ifa_netmask': 2, 'ifa_flags': 2}, 'host/memstat.m': {'user_tag': 1, 'external_pager': 1, 'is_submap': 1, 'path': 7, 'walk_every': 3}, 'host/pad_slots.h': {'owner': 2, 'last': 13, 'pressed': 1}, 'host/pad_switch2_apple.m': {'player': 3, 'motor': 1, 'amplitude_low': 1, 'frequency_low': 1, 'amplitude_high': 1, 'frequency_high': 1, 'lf_amp': 2, 'hf_amp': 2, 'st': 24, 'have': 2, 'colored': 2, 'rgb': 3, 'alone': 6, 'next': 6, 'name': 4, '_handshaken': 1, '_pending': 3, '_seq': 1, '_viaVc': 4, '_replied': 1, '_vc': 2, '_pid': 25, '_cb': 3, '_queue': 1, '_side': 2, '_peripheral': 2, '_cal': 3, '_serial': 2, '_colored': 2, '_rgb': 10, '_use': 1, '_rest': 2, 'pid': 1, 'cal': 2, '_pad': 6, '_wr': 1, '_mouseOn': 1, 'r': 1, '_live': 1, '_hold': 4}, 'host/profile_programs.h': {'md': 7, 'n': 2, 'fs_variant': 2, 'alpha_func': 2, 'a2c': 2, 'samples': 2, 'depth_clamp': 2, 'poly_mode': 2, 'pad': 2, 'vin_u': 2, 'vin_s': 2, 'tex_u': 2, 'tex_s': 2}, 'host/save_sync_apple.m': {'d_name': 1}, 'host/switch2_proto.h': {'clock_ms': 1, 'buttons': 1, 'lx': 1, 'ly': 1, 'rx': 1, 'ry': 1, 'battery_mv': 1, 'raw': 1, 'mouse_x': 2, 'mouse_y': 2, 'mouse_q': 2, 'mouse_s': 3, 'vid': 2, 'pid': 4, 'pairing': 3, 'host': 2, 'cx': 6, 'cy': 6, 'maxx': 7, 'maxy': 7, 'minx': 7, 'miny': 7, 'valid': 5, 'dead': 9, 'cal': 3, 'pro': 19, 'left': 22, 'right': 25, 'have': 6, 'st': 2, 'q': 3, 'lf_hz': 3, 'lf_amp': 4, 'hf_hz': 3, 'hf_amp': 4, 'n': 14, 't': 4, 'm': 5, 'end': 9, 'next': 11, 'now': 3, 'r': 4, 'kind': 2, 'since': 3, 'done': 1, 'want': 3, 'need': 3, 'sum': 3, 'gmin': 4, 'gmax': 4, 'amin': 4, 'amax': 4, 'bias': 2, 'iv': 3, 'win_i': 5, 'win_n': 6, 'win': 2, 'ms': 2, 'dev': 8, 'anchor': 9, 'low_n': 6, 'low': 3, 'ns': 6}, 'plat/plat_apple.c': {'numer': 2, 'denom': 2, 'z': 13, 'cap': 32, 'k': 30, 'v': 16, 'mu': 8, 'n': 6, 'x': 2, 'fp': 1, 'lr': 1, 'sp': 1, 'pc': 1, 'cpsr': 1, 's': 6, 'tv_sec': 3, 'tv_nsec': 3, 'q': 7, 'uc_mcontext': 2, '__es': 1}})  # r148 reconciliado: DmGamepad.m _extTapDeadline 0->1, _extTapGen 1->0, _extTapOn 1->3, _extTapTimerOn 0->1 (01-4/01-5/01-8); r170 reconciliado: front_adaptador.m ->slot 0->1/->open 0->1/->nickname 0->3 (01-02); r178 reconciliado: front_adaptador.m ->nickname 3->2 (01-5), ->key 1->3/->set 2->3/->val 3->4 (01-8 ent); r193 reconciliado: hle_movie_vt.h control 3->4 (04-5 h->control en el comentario)  # r195 reconciliado (coordinador); r256 reconciliado: hle_movie.c ->in 8->10, ->mu 45->48, ->red_dec 5->6 (04-3, fragmento unico input buffer allocation failed); r260 reconciliado: plat_apple.c ->z 12->13 (04-1, fragmento unico z ? z->z : NULL); r261 reconciliado: hle_audio.c ->au 28->29, ->id 26->27 (04-3, fragmento unico verificado); r262 reconciliado: hle_movie_vt.h ->bytes 0->3 (04-3, fragmento unico verificado h->bytes += sample_bytes;); r266 reconciliado: hle_ssl_apple.m ->lock 61->62 (04-3)
         # r140-18: accesos .campo por ruta (375 en 17
         # r182 reconciliado: 371->375, 01-8;
         # archivos, 148 formas; un .campo nuevo toca otra propiedad de controles)
@@ -8270,7 +8319,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(?<![\\w.])\\.([a-z_]\\w*)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(?<![\\w.])\\.([a-z_]\\w*)', _t)},
-            {'front/CloudSaves.m': {'precomposedStringWithCanonicalMapping': 1, 'firstObject': 1}, 'front/DmGamepad.m': {'length': 3, 'strokeColor': 1, 'hidden': 2, 'x': 8, 'y': 7, 'unsignedLongLongValue': 6, 'fillColor': 1, 'foregroundColor': 1, 'isPressed': 10, 'location': 1, 'pressedChangedHandler': 1, 'windows': 1}, 'front/front.h': {'open': 1}, 'front/front_ios.m': {'origin': 2, 'size': 2, 'largo': 1, 'nombre': 1, 'clave': 3, 'window': 2, 'windows': 1, 'length': 1, 'firstObject': 1, 'png': 4, 'dm': 1}, 'host/audio_input.c': {'samples': 2, 'pre_squares': 1, 'post_squares': 1, 'pre_peak': 1, 'post_peak': 1}, 'host/ctrl_prompt.h': {'phase': 1, 'min': 1, 'max': 1, 'joined': 1, 'a_up': 1, 'b_up': 1}, 'host/front_mac_present.h': {'display_id': 1, 'name': 1}, 'host/haptics_apple.m': {'isMuted': 1, 'gen': 2, 'armed': 2, 'amplitude_low': 6, 'amplitude_high': 6, 'dev': 4, 'id': 4, 'bluetooth': 2, 'name': 1, 'location': 2, 'io': 1, 'motor': 1, 'lastObject': 2, 'count': 2}, 'host/hle_audio.c': {'mData': 3, 'mDataByteSize': 3, 'mChannelLayoutTag': 2, 'componentType': 1, 'componentSubType': 2, 'componentManufacturer': 1, 'mSampleRate': 1, 'mFormatID': 1, 'mFormatFlags': 1, 'mBytesPerPacket': 1, 'mFramesPerPacket': 1, 'mBytesPerFrame': 1, 'mChannelsPerFrame': 1, 'mBitsPerChannel': 1}, 'host/hle_movie.c': {'dec': 2, 'lib': 1, 'unknown_hz': 1, 'name': 1, 'd': 3, 'ev': 2, 'due': 4, 'threads': 1, 'w': 1, 'h': 1, 'cap': 8, 'frm': 19, 'bytes': 3, 'blockflag': 1, 'mData': 1, 'mDataByteSize': 1, 'mNumberChannels': 1, 'mSampleRate': 2, 'mFormatID': 2, 'mFramesPerPacket': 2, 'mChannelsPerFrame': 2, 'mFormatFlags': 1, 'mBytesPerPacket': 1, 'mBytesPerFrame': 1, 'mBitsPerChannel': 1, 'used': 11, 'pic': 11, 'pts': 5, 'flags': 5, 'cli': 7, 'rnd': 6, 'in': 2, 'off': 1, 'size': 1}, 'host/hle_ssl_apple.m': {'fd': 2, 'events': 2, 'bytes': 1}, 'host/input_map.h': {'code': 1, 'fn': 1}, 'host/lan_discovery.m': {'addr': 4, 'firstObject': 1, 'mutableCopy': 1, 'local': 2, 'location': 1, 'busy': 2, 'sin_len': 1, 'sin_family': 1, 'sin_port': 1, 'sin_addr': 1, 'index': 3, 'wifi': 2, 'start': 1, 'peer_interface': 1, 'peer_addresses': 1, 'wifi_ipconfig': 1}, 'host/memstat.m': {'regions': 6, 'base': 2, 'size': 13, 'tag': 4, 'prot': 2, 'addr': 2, 'oid': 1, 'offset': 1}, 'host/save_sync_apple.m': {'nosync': 6, 'icloud': 2, 'path': 1}, 'host/switch2_proto.h': {'xyz': 1, 'lf_amp': 2, 'lf_hz': 1, 'hf_amp': 2, 'hf_hz': 1}, 'host/web_apple.m': {'forEach': 8, 'join': 1, 'filter': 4, 'insertBefore': 1, 'firstChild': 1, 'removeAttribute': 2, 'split': 1, 'replace': 1, 'getContext': 1, 'width': 2, 'matches': 2, 'slice': 2, 'indexOf': 2, 'trim': 1, 'style': 1, 'concat': 1, 'map': 4, 'type': 2, 'target': 2, 'addedNodes': 2, 'observe': 1, 'visibility': 1, 'el': 2, 'sort': 1, 'length': 4, 'mjs': 1, 'wasm': 1, 'windows': 1}})  # r147 reconciliado: DmGamepad .length 2->3 (01-2); r148 reconciliado: front_ios.m origin 0->2, size 0->2 (01-1/01-2); r150 reconciliado: front_adaptador.m .set 2->3, .val 2->3 (01-7); r154 reconciliado: DmGamepad.m .hidden 1->2, .unsignedLongLongValue 6->8 (front 01-02); r163 reconciliado: CloudSaves.m .length 1->0 (01-1 sin substring); r163 reconciliado: front_adaptador.m .key 3->4/.val 3->4 (01-7 memcmp DM_CTL); r165 reconciliado: DmGamepad.m .hidden 3->2 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_adaptador.m .slot 1->0/.open 1->0/.nickname 4->0 (01-02)  # r173 reconciliado: DmGamepad.m contentsScale 2->0 (01-8 lab local), x 7->8/y 6->7 (01-10)  # r174 reconciliado: DmGamepad.m .strokeColor 2->1, .shadowOpacity 1->0 (01-2, key local en vez de _key[b].); r176 reconciliado: DmGamepad.m .preferredSystemGestureState 2->0 (01-10, home local en vez de botones[GCInputButtonHome].); r178 reconciliado: front_adaptador.m .key 4->2/.set 1->0/.val 1->0 (01-8 ent->)  # r181 reconciliado: DmGamepad unsignedLongLongValue 7->6 (01-1 endTouches una pasada); r182 reconciliado: front_ios.m .clave 0->2/.largo 0->1/.nombre 0->1 (01-8, campos de dm_live_keys); r188 reconciliado: DmGamepad.m .b 1->0/.angle 1->0 (01-9 arm __auto_type); r189 reconciliado: front_ios.m .clave 2->3 (frente front_ios)
+            {'front/CloudSaves.m': {'precomposedStringWithCanonicalMapping': 1, 'firstObject': 1}, 'front/DmGamepad.m': {'length': 3, 'strokeColor': 1, 'hidden': 2, 'x': 8, 'y': 7, 'unsignedLongLongValue': 8, 'fillColor': 1, 'foregroundColor': 1, 'isPressed': 10, 'location': 1, 'pressedChangedHandler': 1, 'windows': 1}, 'front/front.h': {'open': 1}, 'front/front_ios.m': {'origin': 2, 'size': 2, 'largo': 1, 'nombre': 1, 'clave': 3, 'window': 2, 'windows': 1, 'length': 1, 'firstObject': 1, 'png': 4, 'dm': 1}, 'host/audio_input.c': {'samples': 2, 'pre_squares': 1, 'post_squares': 1, 'pre_peak': 1, 'post_peak': 1}, 'host/ctrl_prompt.h': {'phase': 1, 'min': 1, 'max': 1, 'joined': 1, 'a_up': 1, 'b_up': 1}, 'host/front_mac_present.h': {'display_id': 1, 'name': 1}, 'host/haptics_apple.m': {'isMuted': 1, 'gen': 2, 'armed': 2, 'amplitude_low': 6, 'amplitude_high': 6, 'dev': 4, 'id': 4, 'bluetooth': 2, 'name': 1, 'location': 2, 'io': 1, 'motor': 1, 'lastObject': 2, 'count': 2}, 'host/hle_audio.c': {'mData': 3, 'mDataByteSize': 3, 'mChannelLayoutTag': 2, 'componentType': 1, 'componentSubType': 2, 'componentManufacturer': 1, 'mSampleRate': 1, 'mFormatID': 1, 'mFormatFlags': 1, 'mBytesPerPacket': 1, 'mFramesPerPacket': 1, 'mBytesPerFrame': 1, 'mChannelsPerFrame': 1, 'mBitsPerChannel': 1}, 'host/hle_movie.c': {'dec': 2, 'lib': 1, 'unknown_hz': 1, 'name': 1, 'd': 3, 'ev': 2, 'due': 4, 'threads': 1, 'w': 1, 'h': 1, 'cap': 8, 'frm': 19, 'bytes': 3, 'blockflag': 1, 'mData': 1, 'mDataByteSize': 1, 'mNumberChannels': 1, 'mSampleRate': 2, 'mFormatID': 2, 'mFramesPerPacket': 2, 'mChannelsPerFrame': 2, 'mFormatFlags': 1, 'mBytesPerPacket': 1, 'mBytesPerFrame': 1, 'mBitsPerChannel': 1, 'used': 11, 'pic': 11, 'pts': 5, 'flags': 5, 'cli': 7, 'rnd': 6, 'in': 2, 'off': 1, 'size': 1}, 'host/hle_ssl_apple.m': {'fd': 2, 'events': 2, 'bytes': 1, 'unsignedLongLongValue': 1}, 'host/input_map.h': {'code': 1, 'fn': 1}, 'host/lan_discovery.m': {'addr': 4, 'firstObject': 1, 'mutableCopy': 1, 'local': 2, 'location': 1, 'busy': 2, 'sin_len': 1, 'sin_family': 1, 'sin_port': 1, 'sin_addr': 1, 'index': 3, 'wifi': 2, 'start': 1, 'peer_interface': 1, 'peer_addresses': 1, 'wifi_ipconfig': 1}, 'host/memstat.m': {'regions': 6, 'base': 2, 'size': 13, 'tag': 4, 'prot': 2, 'addr': 2, 'oid': 1, 'offset': 1}, 'host/save_sync_apple.m': {'nosync': 6, 'icloud': 2, 'path': 1}, 'host/switch2_proto.h': {'xyz': 1, 'lf_amp': 2, 'lf_hz': 1, 'hf_amp': 2, 'hf_hz': 1}, 'host/web_apple.m': {'forEach': 8, 'join': 1, 'filter': 4, 'insertBefore': 1, 'firstChild': 1, 'removeAttribute': 2, 'split': 1, 'replace': 1, 'getContext': 1, 'width': 2, 'matches': 2, 'slice': 2, 'indexOf': 2, 'trim': 1, 'style': 1, 'concat': 1, 'map': 4, 'type': 2, 'target': 2, 'addedNodes': 2, 'observe': 1, 'visibility': 1, 'el': 2, 'sort': 1, 'length': 4, 'mjs': 1, 'wasm': 1, 'windows': 1}})  # r147 reconciliado: DmGamepad .length 2->3 (01-2); r148 reconciliado: front_ios.m origin 0->2, size 0->2 (01-1/01-2); r150 reconciliado: front_adaptador.m .set 2->3, .val 2->3 (01-7); r154 reconciliado: DmGamepad.m .hidden 1->2, .unsignedLongLongValue 6->8 (front 01-02); r163 reconciliado: CloudSaves.m .length 1->0 (01-1 sin substring); r163 reconciliado: front_adaptador.m .key 3->4/.val 3->4 (01-7 memcmp DM_CTL); r165 reconciliado: DmGamepad.m .hidden 3->2 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: front_adaptador.m .slot 1->0/.open 1->0/.nickname 4->0 (01-02)  # r173 reconciliado: DmGamepad.m contentsScale 2->0 (01-8 lab local), x 7->8/y 6->7 (01-10)  # r174 reconciliado: DmGamepad.m .strokeColor 2->1, .shadowOpacity 1->0 (01-2, key local en vez de _key[b].); r176 reconciliado: DmGamepad.m .preferredSystemGestureState 2->0 (01-10, home local en vez de botones[GCInputButtonHome].); r178 reconciliado: front_adaptador.m .key 4->2/.set 1->0/.val 1->0 (01-8 ent->)  # r181 reconciliado: DmGamepad unsignedLongLongValue 7->6 (01-1 endTouches una pasada); r182 reconciliado: front_ios.m .clave 0->2/.largo 0->1/.nombre 0->1 (01-8, campos de dm_live_keys); r188 reconciliado: DmGamepad.m .b 1->0/.angle 1->0 (01-9 arm __auto_type); r189 reconciliado: front_ios.m .clave 2->3 (frente front_ios); r260 reconciliado: DmGamepad.m .unsignedLongLongValue 6->8 (01-3, fragmento unico joy_pending[key].unsignedLongLongValue == joy_gen && joy_pending[key]); r266 reconciliado: hle_ssl_apple.m .unsignedLongLongValue 0->1 (04-3)
         # r140-19: __attribute__ no-enlace por ruta (3 en 3
         # archivos, 2 formas; un atributo nuevo cambia la semantica afirmada)
         self.assertEqual({
@@ -8284,7 +8333,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(NSArray|NSDictionary|NSSet|NSMutableArray|NSMutableDictionary)<', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(NSArray|NSDictionary|NSSet|NSMutableArray|NSMutableDictionary)<', _t)},
-            {'front/DmGamepad.m': {'NSDictionary': 1, 'NSArray': 3, 'NSMutableArray': 5, 'NSMutableDictionary': 2, 'NSSet': 5}, 'front/front_ios.m': {'NSArray': 3, 'NSDictionary': 2, 'NSMutableArray': 2, 'NSMutableDictionary': 2}, 'host/haptics_apple.m': {'NSArray': 1, 'NSMutableArray': 1}, 'host/hle_ssl_apple.m': {'NSArray': 4, 'NSMutableDictionary': 3}, 'host/lan_discovery.m': {'NSArray': 2}, 'host/pad_switch2_apple.m': {'NSArray': 1, 'NSDictionary': 1, 'NSMutableArray': 1, 'NSMutableDictionary': 2}, 'host/web_apple.m': {'NSArray': 1, 'NSMutableArray': 1}})  # r148 reconciliado: front_ios.m NSDictionary 1->2, NSMutableDictionary 1->2 (01-1/01-2); r150 reconciliado: DmGamepad.m NSArray 1->2 (01-1); r151 reconciliado: DmGamepad.m NSArray< 2->4, NSMutableArray< 1->2; r152 reconciliado: DmGamepad.m NSArray< 4->2, NSMutableArray< 2->4 (01-3); r181 reconciliado: front_ios NSArray< 2->3 (01-5 cur_outputs)
+            {'front/DmGamepad.m': {'NSDictionary': 1, 'NSArray': 3, 'NSMutableArray': 5, 'NSMutableDictionary': 3, 'NSSet': 5}, 'front/front_ios.m': {'NSArray': 3, 'NSDictionary': 2, 'NSMutableArray': 2, 'NSMutableDictionary': 2}, 'host/haptics_apple.m': {'NSArray': 1, 'NSMutableArray': 1}, 'host/hle_ssl_apple.m': {'NSArray': 4, 'NSMutableDictionary': 4}, 'host/lan_discovery.m': {'NSArray': 2}, 'host/pad_switch2_apple.m': {'NSArray': 1, 'NSDictionary': 1, 'NSMutableArray': 1, 'NSMutableDictionary': 2}, 'host/web_apple.m': {'NSArray': 1, 'NSMutableArray': 1}})  # r148 reconciliado: front_ios.m NSDictionary 1->2, NSMutableDictionary 1->2 (01-1/01-2); r150 reconciliado: DmGamepad.m NSArray 1->2 (01-1); r151 reconciliado: DmGamepad.m NSArray< 2->4, NSMutableArray< 1->2; r152 reconciliado: DmGamepad.m NSArray< 4->2, NSMutableArray< 2->4 (01-3); r181 reconciliado: front_ios NSArray< 2->3 (01-5 cur_outputs); r260 reconciliado: DmGamepad.m NSMutableDictionary< 2->3 (01-3, fragmento unico static NSMutableDictionary<NSValue *, NSNumber *> *joy_pending;); r266 reconciliado: hle_ssl_apple.m NSMutableDictionary< 3->4 (04-3 anchorSizes)
         # r140-20b: sin @protocol/categorias/
         # @synthesize/@dynamic/TODO/FIXME (0): uno
         # nuevo anade superficie o deuda no afirmada.
@@ -8352,11 +8401,12 @@ class PruebasIOS(unittest.TestCase):
             for _t in _fhp135.values()), 0)
         # r141-14: clock_gettime/CLOCK_* por ruta (11 en 5
         # archivos, 2 formas; un reloj nuevo mide otro tiempo de control no afirmado)
+        # r267 reconciliado: front_ios.m CLOCK_MONOTONIC 0->1 (02-1, fragmento unico verificado clock_gettime_nsec_np(CLOCK_MONOTONIC) en thermal_store, calma termica en reloj continuo)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(clock_gettime|clock_settime|clock_getres|CLOCK_\\w+)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(clock_gettime|clock_settime|clock_getres|CLOCK_\\w+)\\b', _t)},
-            {'host/audio_input.c': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'host/haptics_apple.m': {'CLOCK_MONOTONIC': 3, 'clock_gettime': 1}, 'host/hle_ssl_apple.m': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'host/lan_discovery.m': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'plat/plat_apple.c': {'clock_gettime': 1}})
+            {'front/front_ios.m': {'CLOCK_MONOTONIC': 1}, 'host/audio_input.c': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'host/haptics_apple.m': {'CLOCK_MONOTONIC': 3, 'clock_gettime': 1}, 'host/hle_ssl_apple.m': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'host/lan_discovery.m': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'host/pad_switch2_apple.m': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 2}, 'host/save_sync_apple.m': {'CLOCK_MONOTONIC': 1, 'clock_gettime': 1}, 'plat/plat_apple.c': {'clock_gettime': 1}})
         # r141-15: sysctl familia por ruta (4 en 1
         # archivos, 2 formas; un sysctl nuevo lee otro limite del sistema no afirmado)
         self.assertEqual({
@@ -8371,7 +8421,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(_Static_assert|static_assert|_Alignof|_Alignas|alignof|alignas|offsetof)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(_Static_assert|static_assert|_Alignof|_Alignas|alignof|alignas|offsetof)\\b', _t)},
-            {'front/DmGamepad.m': {'_Static_assert': 1}, 'front/front_adaptador.m': {'_Static_assert': 1}, 'front/front_ios.m': {'_Static_assert': 1}, 'host/hle.h': {'_Alignof': 1, '_Static_assert': 1, 'offsetof': 4}, 'host/hle_audio.c': {'offsetof': 2}})  # r182 reconciliado: front_ios.m _Static_assert 0->1 (01-8, enum/tabla dm_live_keys)
+            {'front/DmGamepad.m': {'_Static_assert': 1}, 'front/front_adaptador.m': {'_Static_assert': 3}, 'front/front_ios.m': {'_Static_assert': 1}, 'host/hle.h': {'_Alignof': 1, '_Static_assert': 1, 'offsetof': 4}, 'host/hle_audio.c': {'offsetof': 2}})  # r182 reconciliado: front_ios.m _Static_assert 0->1 (01-8, enum/tabla dm_live_keys); r261 reconciliado: front_adaptador.m _Static_assert 1->2 (01-4, fragmento unico verificado)  # r264 reconciliado: front_adaptador.m _Static_assert 2->3 (01-2, fragmento unico verificado sizeof(dm_mod_vp_adjust_t) == 20)
         # r141-17: asm inline por ruta (2 en 1
         # archivos, 1 formas; un asm nuevo ejecuta otra instruccion no afirmada)
         self.assertEqual({
@@ -8505,7 +8555,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(BOOL|NSInteger|NSUInteger|CGFloat|NSTimeInterval|NSRange|NSPoint|NSSize|NSRect|CGPoint|CGSize|CGRect|CGVector|UIEdgeInsets)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(BOOL|NSInteger|NSUInteger|CGFloat|NSTimeInterval|NSRange|NSPoint|NSSize|NSRect|CGPoint|CGSize|CGRect|CGVector|UIEdgeInsets)\\b', _t)},
-            {'front/CloudSaves.m': {'BOOL': 19}, 'front/DmGamepad.m': {'NSUInteger': 10, 'NSRange': 1, 'BOOL': 157, 'CGFloat': 101, 'NSTimeInterval': 2, 'NSInteger': 1, 'CGPoint': 76, 'CGRect': 36, 'UIEdgeInsets': 3, 'CGSize': 2}, 'front/DmLayout.h': {'CGRect': 17, 'BOOL': 8, 'UIEdgeInsets': 3, 'CGFloat': 33, 'CGPoint': 4}, 'front/front_adaptador.m': {'NSUInteger': 2}, 'front/front_ios.m': {'CGFloat': 28, 'BOOL': 32, 'CGSize': 2, 'CGRect': 29, 'NSInteger': 9, 'UIEdgeInsets': 1, 'NSUInteger': 10, 'NSRange': 1}, 'host/front_hdr_apple.h': {'BOOL': 1}, 'host/haptics_apple.m': {'NSTimeInterval': 11, 'BOOL': 46, 'NSUInteger': 1}, 'host/hle_ssl_apple.m': {'BOOL': 5, 'NSRange': 3, 'NSUInteger': 6}, 'host/lan_discovery.m': {'NSRange': 3, 'NSUInteger': 3}, 'host/pad_switch2_apple.m': {'BOOL': 10, 'NSUInteger': 2}, 'host/save_sync_apple.m': {'BOOL': 1}, 'host/web_apple.m': {'BOOL': 14, 'CGSize': 1, 'CGRect': 1, 'CGPoint': 1, 'NSSize': 1, 'NSPoint': 1, 'NSInteger': 1, 'NSUInteger': 3, 'NSRange': 1}})  # r148 reconciliado: DmGamepad.m BOOL 116->118, CGFloat 67->69 (01-4/01-5/01-8); front_ios.m BOOL 23->24 (01-1/01-2); r149 reconciliado: DmGamepad.m BOOL 118->121, CGPoint 60->62 (01-4/01-6); front_adaptador.m NSUInteger 0->1 (01-7); front_ios.m CGRect 8->9 (01-2); r150 reconciliado: DmGamepad.m BOOL 121->123, CGFloat 69->70, CGPoint 62->63, CGRect 24->25, UIEdgeInsets 1->2 (01-2); front_ios.m CGRect 9->15 (01-4); r151 reconciliado: DmGamepad.m NSUInteger 1->3; front_ios.m BOOL 24->25, CGRect 15->16; r154 reconciliado: DmGamepad.m BOOL 123->128 (front 01-02); r163 reconciliado: front_ios.m NSInteger 6->7 (01-8 out_now una vez); r164 reconciliado: DmGamepad.m CGFloat 72->78/CGPoint 65->69/CGRect 28->32 (01-1 a 01-4 locales y parametros), front_ios.m CGFloat 20->21/BOOL 26->28/CGRect 16->18/NSInteger 7->8 (01-5 hinge/partiallyOpen/isActive locales; 01-6 bounds/maxPixelWidth locales); r165 reconciliado: DmGamepad.m BOOL 131->132/NSUInteger 3->6, front_ios.m CGRect 18->20 (01-02); r166 reconciliado: CloudSaves.m NSUInteger 0->1 (01-02), DmGamepad.m BOOL 132->133/CGFloat 78->84/CGPoint 69->72/CGRect 32->33/UIEdgeInsets 2->3 (01-02), front_ios.m CGFloat 21->22/CGRect 20->21 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: DmLayout.h CGFloat 22->29 (01-02)  # r173 reconciliado: DmGamepad.m BOOL 135->137/CGFloat 86->92/CGRect 33->34 (01-2..01-10 locales)  # r174 reconciliado: DmGamepad.m BOOL 137->139 (01-3 clicksOn/separated, 01-8 isGui); r176 reconciliado: DmGamepad.m BOOL 140->143/CGFloat 92->93 (01-1/01-3/01-4/01-5), front_ios.m BOOL 28->29/CGRect 24->25 (01-8); r181 reconciliado: front_ios.m CGFloat 24->25, CGRect 27->29 (01-2 status_toast_attach hb/mx); r181 reconciliado: CloudSaves NSUInteger 1->0 (01-8), DmGamepad BOOL 143->144 (01-1 anyGame), front_ios NSUInteger 11->12 (01-7 sub_len/guide_len)  # r182 reconciliado: DmGamepad.m BOOL 144->145 (01-6, BOOL huecoLibre), front_ios.m CGFloat 25->26 (01-5, static CGFloat layout_w/layout_h); r187 reconciliado: DmGamepad.m BOOL 148->151/CGFloat 96->100/CGPoint 73->75/CGRect 35->36/CGSize 1->2 (01-1 a 01-6, locales cacheados); r188 reconciliado: DmGamepad.m BOOL 151->156/CGFloat 100->101/CGPoint 75->76 (01-5 a 01-10 locales); r189 reconciliado: DmGamepad.m BOOL 156->157 (frente DmGamepad); r192 reconciliado (01/04)
+            {'front/CloudSaves.m': {'BOOL': 19}, 'front/DmGamepad.m': {'NSUInteger': 10, 'NSRange': 1, 'BOOL': 157, 'CGFloat': 101, 'NSTimeInterval': 2, 'NSInteger': 1, 'CGPoint': 76, 'CGRect': 36, 'UIEdgeInsets': 3, 'CGSize': 2}, 'front/DmLayout.h': {'CGRect': 17, 'BOOL': 8, 'UIEdgeInsets': 3, 'CGFloat': 33, 'CGPoint': 4}, 'front/front_adaptador.m': {'NSUInteger': 2}, 'front/front_ios.m': {'CGFloat': 28, 'BOOL': 33, 'CGSize': 2, 'CGRect': 29, 'NSInteger': 9, 'UIEdgeInsets': 1, 'NSUInteger': 11, 'NSRange': 1}, 'host/front_hdr_apple.h': {'BOOL': 1}, 'host/haptics_apple.m': {'NSTimeInterval': 11, 'BOOL': 47, 'NSUInteger': 1}, 'host/hle_ssl_apple.m': {'BOOL': 5, 'NSRange': 3, 'NSUInteger': 7}, 'host/lan_discovery.m': {'NSRange': 3, 'NSUInteger': 3}, 'host/pad_switch2_apple.m': {'BOOL': 13, 'NSUInteger': 2}, 'host/save_sync_apple.m': {'BOOL': 1}, 'host/web_apple.m': {'BOOL': 14, 'CGSize': 1, 'CGRect': 1, 'CGPoint': 1, 'NSSize': 1, 'NSPoint': 1, 'NSInteger': 1, 'NSUInteger': 3, 'NSRange': 1}})  # r148 reconciliado: DmGamepad.m BOOL 116->118, CGFloat 67->69 (01-4/01-5/01-8); front_ios.m BOOL 23->24 (01-1/01-2); r149 reconciliado: DmGamepad.m BOOL 118->121, CGPoint 60->62 (01-4/01-6); front_adaptador.m NSUInteger 0->1 (01-7); front_ios.m CGRect 8->9 (01-2); r150 reconciliado: DmGamepad.m BOOL 121->123, CGFloat 69->70, CGPoint 62->63, CGRect 24->25, UIEdgeInsets 1->2 (01-2); front_ios.m CGRect 9->15 (01-4); r151 reconciliado: DmGamepad.m NSUInteger 1->3; front_ios.m BOOL 24->25, CGRect 15->16; r154 reconciliado: DmGamepad.m BOOL 123->128 (front 01-02); r163 reconciliado: front_ios.m NSInteger 6->7 (01-8 out_now una vez); r164 reconciliado: DmGamepad.m CGFloat 72->78/CGPoint 65->69/CGRect 28->32 (01-1 a 01-4 locales y parametros), front_ios.m CGFloat 20->21/BOOL 26->28/CGRect 16->18/NSInteger 7->8 (01-5 hinge/partiallyOpen/isActive locales; 01-6 bounds/maxPixelWidth locales); r165 reconciliado: DmGamepad.m BOOL 131->132/NSUInteger 3->6, front_ios.m CGRect 18->20 (01-02); r166 reconciliado: CloudSaves.m NSUInteger 0->1 (01-02), DmGamepad.m BOOL 132->133/CGFloat 78->84/CGPoint 69->72/CGRect 32->33/UIEdgeInsets 2->3 (01-02), front_ios.m CGFloat 21->22/CGRect 20->21 (01-02)  # r167 reconciliado (frentes 01-02); r170 reconciliado: DmLayout.h CGFloat 22->29 (01-02)  # r173 reconciliado: DmGamepad.m BOOL 135->137/CGFloat 86->92/CGRect 33->34 (01-2..01-10 locales)  # r174 reconciliado: DmGamepad.m BOOL 137->139 (01-3 clicksOn/separated, 01-8 isGui); r176 reconciliado: DmGamepad.m BOOL 140->143/CGFloat 92->93 (01-1/01-3/01-4/01-5), front_ios.m BOOL 28->29/CGRect 24->25 (01-8); r181 reconciliado: front_ios.m CGFloat 24->25, CGRect 27->29 (01-2 status_toast_attach hb/mx); r181 reconciliado: CloudSaves NSUInteger 1->0 (01-8), DmGamepad BOOL 143->144 (01-1 anyGame), front_ios NSUInteger 11->12 (01-7 sub_len/guide_len)  # r182 reconciliado: DmGamepad.m BOOL 144->145 (01-6, BOOL huecoLibre), front_ios.m CGFloat 25->26 (01-5, static CGFloat layout_w/layout_h); r187 reconciliado: DmGamepad.m BOOL 148->151/CGFloat 96->100/CGPoint 73->75/CGRect 35->36/CGSize 1->2 (01-1 a 01-6, locales cacheados); r188 reconciliado: DmGamepad.m BOOL 151->156/CGFloat 100->101/CGPoint 75->76 (01-5 a 01-10 locales); r189 reconciliado: DmGamepad.m BOOL 156->157 (frente DmGamepad); r192 reconciliado (01/04); r261 reconciliado: haptics_apple.m BOOL 46->47 (04-1, fragmento unico BOOL silenced); r262 reconciliado: hle_ssl_apple.m NSUInteger 6->7 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;); r266 reconciliado: pad_switch2_apple.m BOOL 10->13 (02-2)
         # r143 frente 09-10: entrada artesanal + puertas locales,
         # sin repetir 102-142 ni tocar workflow/engine/manifiesto.
         # r143-1: modos git de checkout exactos (4 en 2;
@@ -8576,7 +8626,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(OSSwap\\w*|NSSwap\\w*|CFSwap\\w*|htons|htonl|ntohs|ntohl|__BYTE_ORDER__|__ORDER_\\w+__)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(OSSwap\\w*|NSSwap\\w*|CFSwap\\w*|htons|htonl|ntohs|ntohl|__BYTE_ORDER__|__ORDER_\\w+__)\\b', _t)},
-            {'host/lan_discovery.m': {'htonl': 1, 'htons': 1, 'ntohl': 6, 'ntohs': 1}})
+            {'host/hle_ssl_apple.m': {'ntohs': 2}, 'host/lan_discovery.m': {'htonl': 1, 'htons': 1, 'ntohl': 6, 'ntohs': 1}})
         # r143-16: UUID/NSUUID por ruta (21 en 3
         # archivos, 2 formas; un UUID artesanal nuevo identifica otro mando no afirmado)
         self.assertEqual({
@@ -8597,7 +8647,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(traitCollection|UITrait\\w*|safeArea\\w*|layoutMargins|directionalLayoutMargins|UIUserInterfaceStyle\\w*|overrideUserInterfaceStyle)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(traitCollection|UITrait\\w*|safeArea\\w*|layoutMargins|directionalLayoutMargins|UIUserInterfaceStyle\\w*|overrideUserInterfaceStyle)\\b', _t)},
-            {'front/DmGamepad.m': {'UITraitCollection': 1, 'UITraitDisplayScale': 1, 'UITraitEnvironment': 1, 'layoutMargins': 1, 'safeAreaInsets': 4, 'safeAreaInsetsDidChange': 2, 'traitCollection': 1}, 'front/front_ios.m': {'UITraitCollection': 2, 'UITraitDisplayScale': 1, 'UITraitEnvironment': 1, 'safeAreaInsets': 1, 'safeAreaLayoutGuide': 1, 'traitCollection': 2}})  # r150 reconciliado: DmGamepad.m safeAreaInsets 2->4, traitCollection 1->3 (01-2); r153 reconciliado: DmGamepad.m traitCollection 3->5 (01-02); r166 reconciliado: DmGamepad.m traitCollection 5->1 (01-02)
+            {'front/DmGamepad.m': {'UITraitCollection': 2, 'UITraitDisplayScale': 1, 'UITraitEnvironment': 1, 'layoutMargins': 1, 'safeAreaInsets': 4, 'safeAreaInsetsDidChange': 2, 'traitCollection': 1}, 'front/front_ios.m': {'UITraitCollection': 3, 'UITraitDisplayScale': 1, 'UITraitEnvironment': 1, 'safeAreaInsets': 1, 'safeAreaLayoutGuide': 1, 'traitCollection': 2}})  # r150 reconciliado: DmGamepad.m safeAreaInsets 2->4, traitCollection 1->3 (01-2); r153 reconciliado: DmGamepad.m traitCollection 3->5 (01-02); r166 reconciliado: DmGamepad.m traitCollection 5->1 (01-02)
         # r143-19: sin IB/storyboard/segue/NSCoder por ruta (0 en 0
         # archivos, 0 formas; una entrada artesanal de storyboard nueva crea controles no afirmados)
         self.assertEqual(sum(len(_re.findall(
@@ -8660,7 +8710,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(NSNotification\\w*|addObserverForName|postNotification\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(NSNotification\\w*|addObserverForName|postNotification\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'NSNotification': 9, 'NSNotificationCenter': 3, 'NSNotificationName': 2}, 'front/front_ios.m': {'NSNotification': 7, 'NSNotificationCenter': 4, 'addObserverForName': 7}, 'host/haptics_apple.m': {'NSNotification': 8, 'NSNotificationCenter': 2, 'addObserverForName': 8}})  # r149 reconciliado: DmGamepad.m NSNotification 7->9 (01-6); r169 reconciliado: front_ios.m NSNotificationCenter 6->4 (01-02)
+            {'front/DmGamepad.m': {'NSNotification': 9, 'NSNotificationCenter': 3, 'NSNotificationName': 2}, 'front/front_ios.m': {'NSNotification': 7, 'NSNotificationCenter': 4, 'addObserverForName': 7}, 'host/haptics_apple.m': {'NSNotification': 8, 'NSNotificationCenter': 2, 'addObserverForName': 8}, 'host/web_apple.m': {'NSNotification': 2, 'NSNotificationCenter': 4, 'addObserverForName': 2}})  # r149 reconciliado: DmGamepad.m NSNotification 7->9 (01-6); r169 reconciliado: front_ios.m NSNotificationCenter 6->4 (01-02) ; r270 reconciliado: web_apple.m NSNotification 2, Center 4, addObserverForName 2 (02-1)
         # r144-13: NSURLRequest/claves/errores NSURL por ruta (15 en 3
         # archivos, 9 formas; una clave/error NSURL nuevo cambia la entrada de archivos no afirmada; NSURL solo en r133-15)
         self.assertEqual({
@@ -8673,13 +8723,13 @@ class PruebasIOS(unittest.TestCase):
         self.assertEqual(sum(len(_re.findall(
             '\\b(NSPropertyListSerialization|NSPredicate|NSExpression|NSAttributedString|NSMutableAttributedString|NSParagraphStyle|NSUndoManager|regcomp|regexec|regfree)\\b', _t))
             for _t in _fhp135.values()), 0)
-        # r144-15: accesibilidad/puntero/lapiz/foco/menu contextual por ruta (12 en 2
+        # r144-15: accesibilidad/puntero/lapiz/foco/menu contextual por ruta (r275 reconciliado: anuncios/foco VoiceOver 01-2/01-3/04-1/10-2; 12 en 2
         # archivos, 6 formas; r238 reconciliado: 11->12, front_ios.m UIAccessibility +1 nuevo (02-6); una entrada accesibilidad/puntero/menu nueva crea controles no afirmados)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(UIAccessibility\\w*|accessibilityLabel|accessibilityHint|accessibilityTraits|isAccessibilityElement|UIPointer\\w*|UIPencil\\w*|UIFocus\\w*|UIContextMenu\\w*|UIMenu|UIAction)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(UIAccessibility\\w*|accessibilityLabel|accessibilityHint|accessibilityTraits|isAccessibilityElement|UIPointer\\w*|UIPencil\\w*|UIFocus\\w*|UIContextMenu\\w*|UIMenu|UIAction)\\b', _t)},
-            {'front/DmGamepad.m': {'UIAction': 4, 'UIContextMenuConfiguration': 2, 'UIContextMenuInteraction': 2, 'UIContextMenuInteractionAnimating': 2, 'accessibilityLabel': 1, 'UIMenu': 1}, 'front/front_ios.m': {'UIAccessibility': 1}})
+            {'front/DmGamepad.m': {'UIAction': 4, 'UIContextMenuConfiguration': 2, 'UIContextMenuInteraction': 2, 'UIContextMenuInteractionAnimating': 2, 'accessibilityLabel': 1, 'UIMenu': 1, 'UIAccessibilityPostNotification': 1, 'UIAccessibilityScreenChangedNotification': 1}, 'front/front_ios.m': {'UIAccessibility': 1, 'UIAccessibilityPostNotification': 3, 'UIAccessibilityScreenChangedNotification': 1, 'UIAccessibilityAnnouncementNotification': 2}, 'host/web_apple.m': {'UIAccessibilityPostNotification': 1, 'UIAccessibilityScreenChangedNotification': 1}})
         # r144-16: sin frameworks de sensores/identidad por ruta (0 en 0
         # archivos, 0 formas; un framework de sensores artesanal nuevo mete datos no afirmados)
         self.assertEqual(sum(len(_re.findall(
@@ -8767,7 +8817,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(presentViewController|dismissViewControllerAnimated|modalPresentationStyle|modalTransitionStyle|popoverPresentationController|presentingViewController|presentedViewController|definesPresentationContext|providesPresentationContextTransitionStyle)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(presentViewController|dismissViewControllerAnimated|modalPresentationStyle|modalTransitionStyle|popoverPresentationController|presentingViewController|presentedViewController|definesPresentationContext|providesPresentationContextTransitionStyle)\\b', _t)},
-            {'front/DmGamepad.m': {'presentedViewController': 1}, 'front/front_ios.m': {'dismissViewControllerAnimated': 1, 'presentViewController': 2, 'presentedViewController': 5, 'presentingViewController': 6}, 'host/web_apple.m': {'presentViewController': 3, 'presentedViewController': 2}})  # r169 reconciliado: front_ios.m presentedViewController 6->5 (01-02)
+            {'front/DmGamepad.m': {'presentedViewController': 1}, 'front/front_ios.m': {'dismissViewControllerAnimated': 1, 'presentViewController': 2, 'presentedViewController': 5, 'presentingViewController': 6}, 'host/web_apple.m': {'presentViewController': 3, 'presentedViewController': 2, 'dismissViewControllerAnimated': 1, 'presentingViewController': 1}})  # r169 reconciliado: front_ios.m presentedViewController 6->5 (01-02)
         # r145-13: sin nav/tab/split/toolbar/keyCommands/presses por ruta (0 en 0
         # archivos, 0 formas; una nav/keyCommand artesanal nueva crea entrada de controles no afirmada)
         self.assertEqual(sum(len(_re.findall(
@@ -8793,28 +8843,28 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(NSTimeInterval|timeIntervalSince\\w*|dateByAddingTimeInterval|dateWithTimeInterval\\w*|CFAbsoluteTime\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(NSTimeInterval|timeIntervalSince\\w*|dateByAddingTimeInterval|dateWithTimeInterval\\w*|CFAbsoluteTime\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'NSTimeInterval': 2}, 'host/haptics_apple.m': {'NSTimeInterval': 11}, 'host/pad_switch2_apple.m': {'timeIntervalSinceNow': 1}, 'host/save_sync_apple.m': {'dateWithTimeIntervalSinceNow': 1, 'timeIntervalSinceNow': 3}})  # r148 reconciliado: DmGamepad.m CFAbsoluteTimeGetCurrent 0->2 (01-4/01-5/01-8)
+            {'front/DmGamepad.m': {'NSTimeInterval': 2}, 'host/haptics_apple.m': {'NSTimeInterval': 11}})  # r148 reconciliado: DmGamepad.m CFAbsoluteTimeGetCurrent 0->2 (01-4/01-5/01-8)
         # r145-17: NSNumber value/NSRange por ruta (62 en 8
         # archivos, 12 formas; un value/NSRange artesanal nuevo convierte entrada no afirmada; NSNumber clase en r133-15)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(NSIndexPath|NSRange|NSMakeRange|NSMaxRange|NSLocationInRange|NSUnionRange|NSIntersectionRange|boolValue|charValue|shortValue|intValue|longValue|longLongValue|integerValue|floatValue|doubleValue|unsigned\\w*Value|decimalValue|stringValue)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(NSIndexPath|NSRange|NSMakeRange|NSMaxRange|NSLocationInRange|NSUnionRange|NSIntersectionRange|boolValue|charValue|shortValue|intValue|longValue|longLongValue|integerValue|floatValue|doubleValue|unsigned\\w*Value|decimalValue|stringValue)\\b', _t)},
-            {'front/CloudSaves.m': {'boolValue': 1}, 'front/DmGamepad.m': {'NSMakeRange': 5, 'NSRange': 1, 'doubleValue': 1, 'integerValue': 1, 'boolValue': 2, 'unsignedLongLongValue': 7}, 'front/front_ios.m': {'boolValue': 1, 'NSRange': 1, 'NSMakeRange': 2, 'unsignedIntegerValue': 3}, 'host/haptics_apple.m': {'intValue': 4, 'unsignedIntegerValue': 1}, 'host/hle_ssl_apple.m': {'NSRange': 3, 'NSMakeRange': 5, 'NSMaxRange': 3}, 'host/lan_discovery.m': {'NSRange': 3, 'NSMakeRange': 6}, 'host/pad_switch2_apple.m': {'NSMakeRange': 1, 'floatValue': 2, 'intValue': 1}, 'host/web_apple.m': {'NSMakeRange': 3, 'longLongValue': 9, 'stringValue': 2, 'intValue': 1, 'doubleValue': 1, 'NSRange': 1}})  # r147 reconciliado: DmGamepad NSMakeRange 2->3 (01-2); r154 reconciliado: DmGamepad.m unsignedLongLongValue 6->8 (front 01-02); r163 reconciliado: CloudSaves.m NSMakeRange 0->1 (01-1 comparacion por rango)  # r167 reconciliado (frentes 01-02)  # r181 reconciliado: CloudSaves NSMakeRange 1->0 (01-8), DmGamepad unsignedLongLongValue 8->7 (01-1)
+            {'front/CloudSaves.m': {'boolValue': 1}, 'front/DmGamepad.m': {'NSMakeRange': 5, 'NSRange': 1, 'doubleValue': 1, 'integerValue': 1, 'boolValue': 2, 'unsignedLongLongValue': 9}, 'front/front_ios.m': {'boolValue': 1, 'NSRange': 1, 'NSMakeRange': 2, 'unsignedIntegerValue': 3}, 'host/haptics_apple.m': {'intValue': 4, 'unsignedIntegerValue': 1}, 'host/hle_ssl_apple.m': {'NSRange': 3, 'NSMakeRange': 5, 'NSMaxRange': 3, 'unsignedLongLongValue': 1}, 'host/lan_discovery.m': {'NSRange': 3, 'NSMakeRange': 6}, 'host/pad_switch2_apple.m': {'NSMakeRange': 1, 'floatValue': 2, 'intValue': 1, 'doubleValue': 1}, 'host/web_apple.m': {'NSMakeRange': 3, 'longLongValue': 9, 'stringValue': 2, 'intValue': 1, 'doubleValue': 1, 'NSRange': 1}})  # r147 reconciliado: DmGamepad NSMakeRange 2->3 (01-2); r154 reconciliado: DmGamepad.m unsignedLongLongValue 6->8 (front 01-02); r163 reconciliado: CloudSaves.m NSMakeRange 0->1 (01-1 comparacion por rango)  # r167 reconciliado (frentes 01-02)  # r181 reconciliado: CloudSaves NSMakeRange 1->0 (01-8), DmGamepad unsignedLongLongValue 8->7 (01-1); r260 reconciliado: DmGamepad.m unsignedLongLongValue 7->9 (01-3, fragmento unico joy_pending[key] = @(joy_gen);); r266 reconciliado: hle_ssl_apple.m unsignedLongLongValue 0->1 (04-3)
         # r145-18: metodos NSString por ruta (174 en 11
         # archivos, 19 formas; un metodo NSString artesanal nuevo parsea entrada no afirmada; NSString clase en r133-15, comparacion C en r132-16)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(stringWithFormat|stringByAppending\\w*|componentsSeparatedByString|componentsSeparatedByCharactersInSet|rangeOfString|rangeOfCharacterFromSet|substring\\w*|hasPrefix|hasSuffix|isEqualToString|uppercaseString|lowercaseString|capitalizedString|dataUsingEncoding|stringByTrimmingCharactersInSet|stringByReplacingOccurrencesOfString|containsString|localizedCaseInsensitiveContainsString)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(stringWithFormat|stringByAppending\\w*|componentsSeparatedByString|componentsSeparatedByCharactersInSet|rangeOfString|rangeOfCharacterFromSet|substring\\w*|hasPrefix|hasSuffix|isEqualToString|uppercaseString|lowercaseString|capitalizedString|dataUsingEncoding|stringByTrimmingCharactersInSet|stringByReplacingOccurrencesOfString|containsString|localizedCaseInsensitiveContainsString)\\b', _t)},
-            {'front/CloudSaves.m': {'stringByAppendingPathComponent': 1, 'stringByAppendingString': 1, 'isEqualToString': 5, 'hasPrefix': 2, 'substring': 1}, 'front/DmGamepad.m': {'substringToIndex': 4, 'isEqualToString': 5, 'containsString': 3, 'substring': 3, 'rangeOfString': 1, 'stringWithFormat': 2}, 'front/front_ios.m': {'stringWithFormat': 21, 'isEqualToString': 16, 'substringToIndex': 2, 'stringByAppendingPathComponent': 4, 'stringByAppendingFormat': 1}, 'host/front_mac_present.h': {'substring': 1}, 'host/haptics_apple.m': {'hasPrefix': 1, 'substring': 1, 'isEqualToString': 6, 'rangeOfString': 2}, 'host/hle_ssl_apple.m': {'rangeOfString': 2, 'substringWithRange': 1, 'stringWithFormat': 1, 'dataUsingEncoding': 1}, 'host/lan_discovery.m': {'componentsSeparatedByString': 3, 'isEqualToString': 5, 'hasPrefix': 3, 'stringWithFormat': 2, 'dataUsingEncoding': 2, 'rangeOfString': 2, 'substringToIndex': 1, 'substringFromIndex': 1, 'stringByTrimmingCharactersInSet': 1}, 'host/pad_apple.h': {'isEqualToString': 1, 'containsString': 1}, 'host/pad_switch2_apple.m': {'stringWithFormat': 5}, 'host/save_sync_apple.m': {'stringWithFormat': 1}, 'host/web_apple.m': {'substringToIndex': 3, 'componentsSeparatedByCharactersInSet': 1, 'substringWithRange': 2, 'lowercaseString': 5, 'stringWithFormat': 9, 'stringByAppendingString': 5, 'hasPrefix': 7, 'substringFromIndex': 4, 'stringByAppendingPathComponent': 4, 'isEqualToString': 24, 'containsString': 2, 'componentsSeparatedByString': 2, 'hasSuffix': 1, 'rangeOfCharacterFromSet': 1}})  # r147 reconciliado: DmGamepad containsString 3->4, substringToIndex 2->3 (01-1/01-2); r148 reconciliado: DmGamepad.m isEqualToString 4->5 (01-4/01-5/01-8); r149 reconciliado: front_ios.m isEqualToString 13->14 (01-3); r150 reconciliado: front_ios.m isEqualToString 14->16 (01-5); r151 reconciliado: front_ios.m isEqualToString 16->17, stringWithFormat 26->27; r152 reconciliado: DmGamepad.m isEqualToString 5->6 (01-4), front_ios.m stringWithFormat 27->26 (01-6); r153 reconciliado: DmGamepad.m isEqualToString 6->5; front_ios.m isEqualToString 17->15, stringWithFormat 26->24 (01-02); r154 reconciliado: DmGamepad.m containsString 4->3 (front 01-02); r163 reconciliado: CloudSaves.m isEqualToString 4->3/substringFromIndex 1->substring 1 (01-1 rango sin substring); r163 reconciliado: DmGamepad.m substring 2->3 (01-10 comentario recorte); r163 reconciliado: front_ios.m stringWithFormat 23->18 (01-9 dedup sin formatear)  # r181 reconciliado: CloudSaves isEqualToString 3->5/stringByAppendingString 2->1 (01-8 prefijo/valor)
+            {'front/CloudSaves.m': {'stringByAppendingPathComponent': 1, 'stringByAppendingString': 1, 'isEqualToString': 5, 'hasPrefix': 2, 'substring': 1}, 'front/DmGamepad.m': {'substringToIndex': 4, 'isEqualToString': 5, 'containsString': 3, 'substring': 3, 'rangeOfString': 1, 'stringWithFormat': 2}, 'front/front_ios.m': {'stringWithFormat': 23, 'isEqualToString': 16, 'substringToIndex': 2, 'stringByAppendingPathComponent': 4, 'stringByAppendingFormat': 1}, 'host/front_mac_present.h': {'substring': 1}, 'host/haptics_apple.m': {'hasPrefix': 1, 'substring': 1, 'isEqualToString': 6, 'rangeOfString': 2}, 'host/hle_ssl_apple.m': {'rangeOfString': 2, 'substringWithRange': 1, 'stringWithFormat': 1, 'dataUsingEncoding': 1}, 'host/lan_discovery.m': {'componentsSeparatedByString': 3, 'isEqualToString': 5, 'hasPrefix': 3, 'stringWithFormat': 2, 'dataUsingEncoding': 2, 'rangeOfString': 2, 'substringToIndex': 1, 'substringFromIndex': 1, 'stringByTrimmingCharactersInSet': 1}, 'host/pad_apple.h': {'isEqualToString': 1, 'containsString': 1}, 'host/pad_switch2_apple.m': {'stringWithFormat': 5}, 'host/save_sync_apple.m': {'stringWithFormat': 1}, 'host/web_apple.m': {'substringToIndex': 3, 'componentsSeparatedByCharactersInSet': 1, 'substringWithRange': 2, 'lowercaseString': 5, 'stringWithFormat': 9, 'stringByAppendingString': 5, 'hasPrefix': 7, 'substringFromIndex': 4, 'stringByAppendingPathComponent': 4, 'isEqualToString': 24, 'containsString': 2, 'componentsSeparatedByString': 2, 'hasSuffix': 1, 'rangeOfCharacterFromSet': 1}})  # r147 reconciliado: DmGamepad containsString 3->4, substringToIndex 2->3 (01-1/01-2); r148 reconciliado: DmGamepad.m isEqualToString 4->5 (01-4/01-5/01-8); r149 reconciliado: front_ios.m isEqualToString 13->14 (01-3); r150 reconciliado: front_ios.m isEqualToString 14->16 (01-5); r151 reconciliado: front_ios.m isEqualToString 16->17, stringWithFormat 26->27; r152 reconciliado: DmGamepad.m isEqualToString 5->6 (01-4), front_ios.m stringWithFormat 27->26 (01-6); r153 reconciliado: DmGamepad.m isEqualToString 6->5; front_ios.m isEqualToString 17->15, stringWithFormat 26->24 (01-02); r154 reconciliado: DmGamepad.m containsString 4->3 (front 01-02); r163 reconciliado: CloudSaves.m isEqualToString 4->3/substringFromIndex 1->substring 1 (01-1 rango sin substring); r163 reconciliado: DmGamepad.m substring 2->3 (01-10 comentario recorte); r163 reconciliado: front_ios.m stringWithFormat 23->18 (01-9 dedup sin formatear)  # r181 reconciliado: CloudSaves isEqualToString 3->5/stringByAppendingString 2->1 (01-8 prefijo/valor)
         # r145-19: malloc_zone/malloc_size de plat por ruta (15 en 1
         # archivos, 9 formas; una zona malloc artesanal nueva mueve la memoria JIT no afirmada; malloc/free en r130-20)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(malloc_size|malloc_zone\\w*|malloc_good_size|reallocf|valloc|pvalloc|memalign|cfree)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(malloc_size|malloc_zone\\w*|malloc_good_size|reallocf|valloc|pvalloc|memalign|cfree)\\b', _t)},
-            {'plat/plat_apple.c': {'malloc_good_size': 1, 'malloc_size': 1, 'malloc_zone_free': 2, 'malloc_zone_from_ptr': 2, 'malloc_zone_malloc': 1, 'malloc_zone_memalign': 2, 'malloc_zone_pressure_relief': 1, 'malloc_zone_realloc': 2, 'malloc_zone_t': 3}})
+            {'plat/plat_apple.c': {'malloc_good_size': 1, 'malloc_size': 1, 'malloc_zone_free': 2, 'malloc_zone_from_ptr': 2, 'malloc_zone_malloc': 1, 'malloc_zone_memalign': 2, 'malloc_zone_pressure_relief': 2, 'malloc_zone_realloc': 2, 'malloc_zone_t': 3}})  # r260 reconciliado: plat_apple.c malloc_zone_pressure_relief 1->2 (04-1, fragmento unico plat_zone_pressure_relief)
         # r145-20: sin madvise/msync/mlockall/shm/pthread_jit/sigaction/dladdr/backtrace/associated/swizzling por ruta (0 en 0
         # archivos, 0 formas; un madvise/pthread_jit/dladdr/swizzling artesanal nuevo mueve memoria/JIT no afirmado; mmap en r139-14, icache en r141-12, signal en r134-16)
         self.assertEqual(sum(len(_re.findall(
@@ -8868,7 +8918,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(objectForKey|objectAtIndex|firstObject|lastObject|addObject|removeObject\\w*|setObject|removeObjectForKey|allKeys|allValues|containsObject|indexOfObject|sortedArray\\w*|componentsJoinedByString|arrayWith\\w*|dictionaryWith\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(objectForKey|objectAtIndex|firstObject|lastObject|addObject|removeObject\\w*|setObject|removeObjectForKey|allKeys|allValues|containsObject|indexOfObject|sortedArray\\w*|componentsJoinedByString|arrayWith\\w*|dictionaryWith\\w*)\\b', _t)},
-            {'front/CloudSaves.m': {'firstObject': 1, 'setObject': 2, 'removeObjectForKey': 1}, 'front/DmGamepad.m': {'arrayWithCapacity': 2, 'addObject': 9, 'sortedArrayUsingSelector': 1, 'objectForKey': 13, 'setObject': 13, 'removeObjectForKey': 10, 'firstObject': 4, 'allKeys': 2, 'removeObject': 3, 'allValues': 2, 'containsObject': 8, 'indexOfObject': 1, 'removeObjectAtIndex': 1}, 'front/front_ios.m': {'addObject': 3, 'containsObject': 1, 'removeObject': 2, 'lastObject': 1, 'firstObject': 4, 'removeObjectForKey': 2}, 'host/haptics_apple.m': {'addObject': 4, 'firstObject': 3, 'lastObject': 2, 'containsObject': 5, 'sortedArrayUsingSelector': 1, 'componentsJoinedByString': 1}, 'host/hle_ssl_apple.m': {'allValues': 5, 'removeObjectForKey': 3, 'addObject': 4}, 'host/lan_discovery.m': {'firstObject': 3}, 'host/pad_switch2_apple.m': {'addObject': 3, 'firstObject': 1, 'removeObjectAtIndex': 1, 'setObject': 1, 'allValues': 3, 'removeObjectForKey': 1, 'containsObject': 2}, 'host/web_apple.m': {'componentsJoinedByString': 1, 'dictionaryWithDictionary': 1, 'firstObject': 1, 'addObject': 1}})  # r151 reconciliado: DmGamepad.m addObject 5->6, indexOfObject 0->1, removeObjectAtIndex 0->1; front_ios.m addObject 2->3; r153 reconciliado: DmGamepad.m containsObject 6->7 (01-02); r154 reconciliado: DmGamepad.m allKeys 2->3, objectForKey 11->13, removeObjectForKey 10->11 (front 01-02)  # r181 reconciliado: DmGamepad objectForKey 14->13 (01-1/01-9), front_ios firstObject 3->4 (01-5 cur_outputs); r189 reconciliado: front_ios.m removeObjectForKey 0->2 (frente front_ios @synchronized)
+            {'front/CloudSaves.m': {'firstObject': 1, 'setObject': 2, 'removeObjectForKey': 1}, 'front/DmGamepad.m': {'arrayWithCapacity': 2, 'addObject': 8, 'sortedArrayUsingSelector': 1, 'objectForKey': 13, 'setObject': 13, 'removeObjectForKey': 11, 'firstObject': 5, 'allKeys': 2, 'removeObject': 2, 'allValues': 2, 'containsObject': 7, 'indexOfObject': 1, 'removeObjectAtIndex': 1}, 'front/front_ios.m': {'addObject': 3, 'containsObject': 1, 'removeObject': 2, 'lastObject': 1, 'firstObject': 4, 'removeObjectForKey': 2}, 'host/haptics_apple.m': {'addObject': 4, 'firstObject': 3, 'lastObject': 2, 'containsObject': 5, 'sortedArrayUsingSelector': 1, 'componentsJoinedByString': 1}, 'host/hle_ssl_apple.m': {'allValues': 6, 'removeObjectForKey': 4, 'addObject': 4}, 'host/lan_discovery.m': {'containsObject': 1, 'firstObject': 3}, 'host/pad_switch2_apple.m': {'addObject': 3, 'firstObject': 1, 'removeObjectAtIndex': 1, 'setObject': 1, 'allValues': 4, 'removeObjectForKey': 1, 'containsObject': 2}, 'host/web_apple.m': {'componentsJoinedByString': 1, 'dictionaryWithDictionary': 1, 'firstObject': 1, 'addObject': 1}})  # r151 reconciliado: DmGamepad.m addObject 5->6, indexOfObject 0->1, removeObjectAtIndex 0->1; front_ios.m addObject 2->3; r153 reconciliado: DmGamepad.m containsObject 6->7 (01-02); r154 reconciliado: DmGamepad.m allKeys 2->3, objectForKey 11->13, removeObjectForKey 10->11 (front 01-02)  # r181 reconciliado: DmGamepad objectForKey 14->13 (01-1/01-9), front_ios firstObject 3->4 (01-5 cur_outputs); r189 reconciliado: front_ios.m removeObjectForKey 0->2 (frente front_ios @synchronized)  # r257 reconciliado: lan_discovery.m containsObject 0->1 (04-2, fragmento unico caps containsObject); r260 reconciliado: DmGamepad.m addObject 9->8, containsObject 8->7, removeObject 3->2, removeObjectForKey 10->11 (01-3, fragmento unico joy_pending[key] = @(joy_gen);); r262 reconciliado: hle_ssl_apple.m allValues 5->6 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;); r266 reconciliado: hle_ssl_apple.m removeObjectForKey 3->4 (04-3), pad_switch2_apple.m allValues 3->4 (02-2) ; r270 reconciliado: lan_discovery.m containsObject 1->0  # r271 reconciliado: host/lan_discovery.m containsObject=1
         # r146-12: metodos NSData/NSURL por ruta (42 en 7
         # archivos, 11 formas; un dataWithBytes/URL artesanal nuevo lee otra entrada no afirmada; NSURLRequest en r144-13, NSFileHandle en r145-15)
         self.assertEqual({
@@ -8882,14 +8932,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(addSubview|removeFromSuperview|insertSubview\\w*|bringSubviewToFront|sendSubviewToBack|subviews|superview|backgroundColor|clipsToBounds|userInteractionEnabled|contentMode|autoresizingMask|translatesAutoresizingMaskIntoConstraints|setNeedsDisplay|setNeedsLayout|layoutIfNeeded|sizeToFit|hidden|alpha|opaque|tintColor)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(addSubview|removeFromSuperview|insertSubview\\w*|bringSubviewToFront|sendSubviewToBack|subviews|superview|backgroundColor|clipsToBounds|userInteractionEnabled|contentMode|autoresizingMask|translatesAutoresizingMaskIntoConstraints|setNeedsDisplay|setNeedsLayout|layoutIfNeeded|sizeToFit|hidden|alpha|opaque|tintColor)\\b', _t)},
-            {'front/DmGamepad.m': {'addSubview': 3, 'alpha': 25, 'autoresizingMask': 1, 'backgroundColor': 4, 'hidden': 35, 'opaque': 1, 'removeFromSuperview': 2, 'setNeedsDisplay': 1, 'setNeedsLayout': 12, 'superview': 3, 'tintColor': 1, 'translatesAutoresizingMaskIntoConstraints': 1}, 'front/front.h': {'hidden': 2}, 'front/front_ios.m': {'addSubview': 20, 'alpha': 10, 'autoresizingMask': 7, 'backgroundColor': 8, 'hidden': 4, 'insertSubview': 2, 'layoutIfNeeded': 1, 'opaque': 1, 'removeFromSuperview': 8, 'setNeedsLayout': 16, 'subviews': 2, 'superview': 19, 'tintColor': 1, 'translatesAutoresizingMaskIntoConstraints': 2, 'userInteractionEnabled': 3}, 'host/front.h': {'hidden': 1}, 'host/front_mac_present.h': {'opaque': 7}, 'host/hle_movie.c': {'hidden': 1, 'opaque': 1}, 'host/hle_movie_av1.c': {'hidden': 1}, 'host/hle_ssl_apple.m': {'hidden': 1}, 'host/profile_programs.h': {'alpha': 2}, 'host/web_apple.m': {'addSubview': 1, 'alpha': 1, 'autoresizingMask': 2, 'backgroundColor': 3, 'hidden': 5, 'opaque': 1, 'removeFromSuperview': 1, 'superview': 1}})  # r150 reconciliado: DmGamepad.m setNeedsLayout 11->12 (01-2, comentario); r152 reconciliado: front_ios.m hidden 2->3 (01-5, comentario); r154 reconciliado: DmGamepad.m hidden 27->31 (front 01-02); r169 reconciliado: DmGamepad.m hidden 35->34 (01-02); r170 reconciliado: front_ios.m hidden 3->4 (01-02); r187 reconciliado: front_ios.m superview 18->19 (01-10 handoff)
+            {'front/DmGamepad.m': {'addSubview': 3, 'alpha': 25, 'autoresizingMask': 1, 'backgroundColor': 4, 'hidden': 35, 'opaque': 1, 'removeFromSuperview': 2, 'setNeedsDisplay': 1, 'setNeedsLayout': 12, 'superview': 3, 'tintColor': 1, 'translatesAutoresizingMaskIntoConstraints': 1}, 'front/front.h': {'hidden': 2}, 'front/front_ios.m': {'addSubview': 20, 'alpha': 10, 'autoresizingMask': 7, 'backgroundColor': 8, 'hidden': 4, 'insertSubview': 2, 'layoutIfNeeded': 1, 'opaque': 1, 'removeFromSuperview': 8, 'setNeedsLayout': 16, 'subviews': 2, 'superview': 19, 'tintColor': 1, 'translatesAutoresizingMaskIntoConstraints': 2, 'userInteractionEnabled': 3}, 'host/front.h': {'hidden': 1}, 'host/front_mac_present.h': {'opaque': 7}, 'host/hle_movie.c': {'hidden': 1, 'opaque': 1}, 'host/hle_movie_av1.c': {'hidden': 1}, 'host/hle_ssl_apple.m': {'hidden': 1}, 'host/profile_programs.h': {'alpha': 2}, 'host/web_apple.m': {'addSubview': 1, 'alpha': 2, 'autoresizingMask': 2, 'backgroundColor': 3, 'hidden': 5, 'opaque': 1, 'removeFromSuperview': 1, 'superview': 1}})  # r150 reconciliado: DmGamepad.m setNeedsLayout 11->12 (01-2, comentario); r152 reconciliado: front_ios.m hidden 2->3 (01-5, comentario); r154 reconciliado: DmGamepad.m hidden 27->31 (front 01-02); r169 reconciliado: DmGamepad.m hidden 35->34 (01-02); r170 reconciliado: front_ios.m hidden 3->4 (01-02); r187 reconciliado: front_ios.m superview 18->19 (01-10 handoff)
         # r146-14: UIApplication/escena/ventana por ruta (81 en 3
         # archivos, 19 formas; una escena/backgroundTask artesanal nueva mueve el ciclo de controles no afirmada; present/modal en r145-12, orientacion en r145-14)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(sharedApplication|openURL\\w*|canOpenURL|applicationState|keyWindow|rootViewController|makeKeyAndVisible|windowScene|connectedScenes|UIWindowScene\\w*|UIScene\\w*|beginBackgroundTask\\w*|endBackgroundTask|idleTimerDisabled|isIdleTimerDisabled)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(sharedApplication|openURL\\w*|canOpenURL|applicationState|keyWindow|rootViewController|makeKeyAndVisible|windowScene|connectedScenes|UIWindowScene\\w*|UIScene\\w*|beginBackgroundTask\\w*|endBackgroundTask|idleTimerDisabled|isIdleTimerDisabled)\\b', _t)},
-            {'front/DmGamepad.m': {'sharedApplication': 3, 'applicationState': 2, 'UIWindowScene': 4, 'windowScene': 3, 'UISceneActivationStateForegroundActive': 2, 'rootViewController': 1, 'UIScene': 1, 'connectedScenes': 1, 'UIWindowSceneSessionRoleApplication': 1}, 'front/front_ios.m': {'windowScene': 4, 'UISceneConfiguration': 2, 'UIWindowSceneSessionRoleExternalDisplayNonInteractive': 1, 'UISceneAccessory': 1, 'sharedApplication': 12, 'idleTimerDisabled': 3, 'UIScene': 5, 'connectedScenes': 3, 'UIWindowScene': 10, 'UIWindowSceneSessionRoleApplication': 3, 'rootViewController': 7, 'UIWindowSceneGeometryPreferencesIOS': 1, 'UIWindowSceneDelegate': 1, 'UISceneSession': 1, 'UISceneConnectionOptions': 1, 'applicationState': 1, 'endBackgroundTask': 1, 'beginBackgroundTaskWithName': 1}, 'host/web_apple.m': {'UIScene': 1, 'sharedApplication': 1, 'connectedScenes': 1, 'UIWindowScene': 2, 'UIWindowSceneSessionRoleApplication': 1, 'rootViewController': 2}})  # r165 reconciliado: front_ios.m rootViewController 8->7 (01-02)
+            {'front/DmGamepad.m': {'sharedApplication': 8, 'applicationState': 6, 'UIWindowScene': 4, 'windowScene': 3, 'UISceneActivationStateForegroundActive': 2, 'rootViewController': 1, 'UIScene': 1, 'connectedScenes': 1, 'UIWindowSceneSessionRoleApplication': 1}, 'front/front_ios.m': {'windowScene': 4, 'UISceneConfiguration': 2, 'UIWindowSceneSessionRoleExternalDisplayNonInteractive': 1, 'UISceneAccessory': 1, 'sharedApplication': 14, 'idleTimerDisabled': 4, 'UIScene': 5, 'connectedScenes': 3, 'UIWindowScene': 10, 'UIWindowSceneSessionRoleApplication': 3, 'rootViewController': 7, 'UIWindowSceneGeometryPreferencesIOS': 1, 'UIWindowSceneDelegate': 1, 'UISceneSession': 1, 'UISceneConnectionOptions': 1, 'applicationState': 1, 'endBackgroundTask': 1, 'beginBackgroundTaskWithName': 1}, 'host/web_apple.m': {'UIScene': 1, 'applicationState': 1, 'sharedApplication': 2, 'connectedScenes': 1, 'UIWindowScene': 2, 'UIWindowSceneSessionRoleApplication': 1, 'rootViewController': 2}})  # r165 reconciliado: front_ios.m rootViewController 8->7 (01-02)  # r265 reconciliado: DmGamepad.m applicationState 2->4, sharedApplication 3->5 (01-5, fragmento unico verificado); r266 reconciliado: DmGamepad.m applicationState 4->6, sharedApplication 5->7 (01-2/01-3, fragmento unico verificado) ; r270 reconciliado: web_apple.m applicationState 0->1, sharedApplication 1->2 (02-1)
         # r146-15: UITouch/UIEvent por ruta (37 en 2
         # archivos, 6 formas; un locationInView/touch artesanal nuevo crea entrada tactil no afirmada; toques emparejados en r131-12, gestures en r128-14)
         self.assertEqual({
@@ -8910,7 +8960,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(whiteColor|blackColor|clearColor|colorWithRed|colorWithWhite|colorWithHue|system\\w+Color|labelColor|secondaryLabelColor|systemFontOfSize|boldSystemFontOfSize|italicSystemFontOfSize|preferredFontForTextStyle|fontWithName|monospaced\\w*Font\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(whiteColor|blackColor|clearColor|colorWithRed|colorWithWhite|colorWithHue|system\\w+Color|labelColor|secondaryLabelColor|systemFontOfSize|boldSystemFontOfSize|italicSystemFontOfSize|preferredFontForTextStyle|fontWithName|monospaced\\w*Font\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'blackColor': 2, 'clearColor': 1, 'colorWithWhite': 14, 'systemFontOfSize': 1, 'colorWithRed': 1}, 'front/front_ios.m': {'blackColor': 3, 'whiteColor': 7, 'monospacedDigitSystemFontOfSize': 4, 'colorWithWhite': 5, 'systemFontOfSize': 4}, 'host/web_apple.m': {'clearColor': 3}})
+            {'front/DmGamepad.m': {'blackColor': 2, 'clearColor': 1, 'colorWithWhite': 14, 'systemFontOfSize': 1, 'colorWithRed': 1}, 'front/front_ios.m': {'blackColor': 3, 'whiteColor': 7, 'monospacedDigitSystemFontOfSize': 4, 'colorWithWhite': 5, 'systemFontOfSize': 5}, 'host/web_apple.m': {'clearColor': 3}})
         # r146-18: string.h resto por ruta (45 en 11
         # archivos, 9 formas; un strchr/strcasecmp artesanal nuevo parsea entrada no afirmada; comparacion/longitud en r132-16, parsers strto en r133-12, memcpy en r131-20)
         self.assertEqual({
@@ -8925,7 +8975,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(@\\[|@\\{|@\\(|@\\"|@YES|@NO)', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(@\\[|@\\{|@\\(|@\\"|@YES|@NO)', _t)},
-            {'front/CloudSaves.m': {'@"': 8}, 'front/DmGamepad.m': {'@(': 17, '@"': 36, '@[': 6}, 'front/front_ios.m': {'@[': 4, '@"': 97, '@{': 2, '@(': 6}, 'front/front_peanuts.m': {'@"': 2}, 'host/ctrl_prompt.h': {'@(': 2}, 'host/haptics_apple.m': {'@(': 6, '@[': 8, '@"': 18}, 'host/hle_ssl_apple.m': {'@"': 4, '@(': 3, '@{': 1, '@YES': 1}, 'host/lan_discovery.m': {'@{': 1, '@"': 31, '@(': 6, '@[': 1}, 'host/pad_apple.h': {'@"': 2}, 'host/pad_switch2_apple.m': {'@"': 16, '@[': 1, '@(': 3, '@{': 2, '@YES': 2}, 'host/save_sync_apple.m': {'@(': 4, '@"': 1, '@YES': 1}, 'host/web_apple.m': {'@"': 163, '@[': 1, '@{': 4, '@NO': 1, '@(': 5}})  # r147 reconciliado: DmGamepad @" 33->34 (01-2), front_ios @" 108->107 (01-3); r148 reconciliado: DmGamepad.m @( 16->17 (01-4/01-5/01-8); r151 reconciliado: front_ios.m @" 107->108; r152 reconciliado: DmGamepad.m @" 34->35 (01-4), front_ios.m @" 108->106, @( 5->6 (01-6); r153 reconciliado: front_ios.m @" 106->104 (01-02); r154 reconciliado: DmGamepad.m @[ 7->8 (front 01-02); r163 reconciliado: CloudSaves.m @" 10->8 (01-1); r163 reconciliado: front_ios.m @" 111->103 (01-9 dedup sin formatear)  # r181 reconciliado: front_ios @" 103->102 (01-7 sin literal del salto); r182 reconciliado: front_ios.m @" 102->92 (01-8, claves NSString derivadas por macro DM_LIVE_KEY @nombre, sin 10 literales @"DM_...")
+            {'front/CloudSaves.m': {'@"': 8}, 'front/DmGamepad.m': {'@(': 18, '@"': 36, '@[': 6}, 'front/front_ios.m': {'@[': 4, '@"': 101, '@{': 2, '@(': 6}, 'front/front_peanuts.m': {'@"': 2}, 'host/ctrl_prompt.h': {'@(': 2}, 'host/haptics_apple.m': {'@(': 6, '@[': 8, '@"': 18}, 'host/hle_ssl_apple.m': {'@"': 6, '@(': 7, '@{': 1, '@YES': 1}, 'host/lan_discovery.m': {'@{': 1, '@"': 33, '@(': 6, '@[': 1}, 'host/pad_apple.h': {'@"': 2}, 'host/pad_switch2_apple.m': {'@"': 16, '@[': 1, '@(': 4, '@{': 2, '@YES': 2}, 'host/save_sync_apple.m': {'@(': 4, '@"': 1, '@YES': 1}, 'host/web_apple.m': {'@"': 163, '@[': 1, '@{': 4, '@NO': 1, '@(': 5}})  # r147 reconciliado: DmGamepad @" 33->34 (01-2), front_ios @" 108->107 (01-3); r148 reconciliado: DmGamepad.m @( 16->17 (01-4/01-5/01-8); r151 reconciliado: front_ios.m @" 107->108; r152 reconciliado: DmGamepad.m @" 34->35 (01-4), front_ios.m @" 108->106, @( 5->6 (01-6); r153 reconciliado: front_ios.m @" 106->104 (01-02); r154 reconciliado: DmGamepad.m @[ 7->8 (front 01-02); r163 reconciliado: CloudSaves.m @" 10->8 (01-1); r163 reconciliado: front_ios.m @" 111->103 (01-9 dedup sin formatear)  # r181 reconciliado: front_ios @" 103->102 (01-7 sin literal del salto); r182 reconciliado: front_ios.m @" 102->92 (01-8, claves NSString derivadas por macro DM_LIVE_KEY @nombre, sin 10 literales @"DM_...")  # r257 reconciliado: lan_discovery.m @" 31->33 (04-2, fragmento unico @"capabilities"); r260 reconciliado: DmGamepad.m @( 17->18 (01-3, fragmento unico joy_pending[key] = @(joy_gen);); r266 reconciliado: hle_ssl_apple.m @( 3->7 (04-3 anchorSizes) ; r270 reconciliado: lan_discovery.m @cadena 33->31  # r271 reconciliado: host/lan_discovery.m @"=33
         # r146-20: sin NSTask/XPC/servicios sistema por ruta (0 en 0
         # archivos, 0 formas; un NSTask/XPC/ubicacion artesanal nuevo ejecuta o lee datos no afirmados; spawn C en r142-14, sensores en r144-16)
         self.assertEqual(sum(len(_re.findall(
@@ -8980,14 +9030,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(appendString|appendFormat|appendAttributedString|insertString|deleteCharactersInRange|replaceCharactersInRange\\w*|setString)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(appendString|appendFormat|appendAttributedString|insertString|deleteCharactersInRange|replaceCharactersInRange\\w*|setString)\\b', _t)},
-            {'front/DmGamepad.m': {'appendString': 2}})
+            {'front/DmGamepad.m': {'appendString': 2}, 'host/hle_ssl_apple.m': {'appendFormat': 1}})
         # r147-12: tipo dinamico isKindOfClass/responds/perform por ruta (30 en 6
         # archivos, 3 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; ObjC dinamico NSClassFromString en r127-14)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(isKindOfClass|isMemberOfClass|isSubclassOfClass|respondsToSelector|conformsToProtocol|performSelector\\w*|instancesRespondToSelector)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(isKindOfClass|isMemberOfClass|isSubclassOfClass|respondsToSelector|conformsToProtocol|performSelector\\w*|instancesRespondToSelector)\\b', _t)},
-            {'front/DmGamepad.m': {'isKindOfClass': 4, 'performSelector': 1, 'respondsToSelector': 1}, 'front/front_ios.m': {'isKindOfClass': 8}, 'host/haptics_apple.m': {'isKindOfClass': 5}, 'host/lan_discovery.m': {'isKindOfClass': 5}, 'host/pad_switch2_apple.m': {'isKindOfClass': 1}, 'host/web_apple.m': {'isKindOfClass': 6}})
+            {'front/DmGamepad.m': {'isKindOfClass': 4, 'performSelector': 1, 'respondsToSelector': 1}, 'front/front_ios.m': {'isKindOfClass': 8}, 'host/haptics_apple.m': {'isKindOfClass': 5}, 'host/lan_discovery.m': {'isKindOfClass': 7}, 'host/pad_switch2_apple.m': {'isKindOfClass': 1}, 'host/web_apple.m': {'isKindOfClass': 6}})  # r257 reconciliado: lan_discovery.m isKindOfClass 5->7 (04-2, fragmento unico caps isKindOfClass:NSArray.class) ; r270 reconciliado: lan_discovery.m isKindOfClass 7->5  # r271 reconciliado: host/lan_discovery.m isKindOfClass=7
         # r147-13: NSException por ruta sin @throw artesanal (7 en 3
         # archivos, 2 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; @try/@catch en r137-16)
         self.assertEqual({
@@ -9023,7 +9073,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(removeAllObjects|addObjectsFromArray|insertObject\\w*|addEntriesFromDictionary|setDictionary|setArray|exchangeObjectAtIndex\\w*|replaceObjectAtIndex\\w*|removeLastObject|subarrayWithRange)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(removeAllObjects|addObjectsFromArray|insertObject\\w*|addEntriesFromDictionary|setDictionary|setArray|exchangeObjectAtIndex\\w*|replaceObjectAtIndex\\w*|removeLastObject|subarrayWithRange)\\b', _t)},
-            {'front/DmGamepad.m': {'removeAllObjects': 6, 'addObjectsFromArray': 2}, 'front/front_ios.m': {'removeAllObjects': 3}, 'host/haptics_apple.m': {'removeAllObjects': 1}, 'host/hle_ssl_apple.m': {'removeAllObjects': 2, 'addObjectsFromArray': 1}, 'host/pad_switch2_apple.m': {'insertObject': 1, 'removeAllObjects': 2}, 'host/web_apple.m': {'removeAllObjects': 1}})  # r148 reconciliado: front_ios.m removeAllObjects 1->2 (01-1/01-2); r151 reconciliado: front_ios.m removeAllObjects 2->3; r152 reconciliado: DmGamepad.m removeAllObjects 3->5, addObjectsFromArray 0->2 (01-3)  # r167 reconciliado (frentes 01-02)
+            {'front/DmGamepad.m': {'removeAllObjects': 9, 'addObjectsFromArray': 2}, 'front/front_ios.m': {'removeAllObjects': 3}, 'host/haptics_apple.m': {'removeAllObjects': 1}, 'host/hle_ssl_apple.m': {'removeAllObjects': 2, 'addObjectsFromArray': 1}, 'host/pad_switch2_apple.m': {'insertObject': 1, 'removeAllObjects': 2}, 'host/web_apple.m': {'removeAllObjects': 1}})  # r148 reconciliado: front_ios.m removeAllObjects 1->2 (01-1/01-2); r151 reconciliado: front_ios.m removeAllObjects 2->3; r152 reconciliado: DmGamepad.m removeAllObjects 3->5, addObjectsFromArray 0->2 (01-3)  # r167 reconciliado (frentes 01-02)
         # r147-18: comparacion isEqual/compare/hash resto por ruta (29 en 9
         # archivos, 5 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; isEqualToString en r145-18, strcmp en r132-16)
         self.assertEqual({
@@ -9037,14 +9087,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\.(count|length)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\.(count|length)\\b', _t)},
-            {'front/CloudSaves.m': {'length': 6}, 'front/DmGamepad.m': {'length': 12, 'count': 11}, 'front/front.h': {'count': 1}, 'front/front_ios.m': {'count': 5, 'length': 13}, 'host/front_mac_present.h': {'count': 1}, 'host/haptics_apple.m': {'count': 5}, 'host/hle_ssl_apple.m': {'count': 14, 'length': 16}, 'host/lan_discovery.m': {'count': 3, 'length': 12}, 'host/pad_switch2_apple.m': {'count': 4, 'length': 22}, 'host/web_apple.m': {'length': 46, 'count': 4}})  # r147 reconciliado: DmGamepad .length 9->11 (01-1/01-2/01-4); puerta r147-19 contada antes de aterrizar 01-02; r151 reconciliado: DmGamepad.m .count 7->10; r153 reconciliado: DmGamepad.m count 10->11 (01-02); r163 reconciliado: CloudSaves.m .length 10->11 (01-1 longitudes prefix/v/said); r165 reconciliado: DmGamepad.m .count 12->11/.length 14->13 (01-02); r166 reconciliado: CloudSaves.m length 11->9 (01-02)  # r167 reconciliado (frentes 01-02); r181 reconciliado: CloudSaves length 9->6 (01-8 prefijo/valor)
+            {'front/CloudSaves.m': {'length': 6}, 'front/DmGamepad.m': {'length': 12, 'count': 11}, 'front/front.h': {'count': 1}, 'front/front_ios.m': {'count': 5, 'length': 15}, 'host/front_mac_present.h': {'count': 1}, 'host/haptics_apple.m': {'count': 5}, 'host/hle_ssl_apple.m': {'count': 14, 'length': 18}, 'host/lan_discovery.m': {'count': 3, 'length': 12}, 'host/pad_switch2_apple.m': {'count': 4, 'length': 22}, 'host/web_apple.m': {'length': 46, 'count': 4}})  # r147 reconciliado: DmGamepad .length 9->11 (01-1/01-2/01-4); puerta r147-19 contada antes de aterrizar 01-02; r151 reconciliado: DmGamepad.m .count 7->10; r153 reconciliado: DmGamepad.m count 10->11 (01-02); r163 reconciliado: CloudSaves.m .length 10->11 (01-1 longitudes prefix/v/said); r165 reconciliado: DmGamepad.m .count 12->11/.length 14->13 (01-02); r166 reconciliado: CloudSaves.m length 11->9 (01-02)  # r167 reconciliado (frentes 01-02); r181 reconciliado: CloudSaves length 9->6 (01-8 prefijo/valor)
         # r147-20: enumeracion rapida for-in por tipo por ruta (55 en 6
         # archivos, 19 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; if/for/while en r136-16, toques en r146-15)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\bfor\\s*\\(\\s*([A-Za-z_]\\w*)\\s*\\*?\\s*\\w+\\s+in\\s+', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\bfor\\s*\\(\\s*([A-Za-z_]\\w*)\\s*\\*?\\s*\\w+\\s+in\\s+', _t)},
-            {'front/DmGamepad.m': {'GCController': 6, 'NSNotificationName': 1, 'NSString': 3, 'NSValue': 1, 'NSNumber': 1, 'UIScene': 1, 'UITouch': 7, 'UIWindow': 1, 'id': 2}, 'front/front_ios.m': {'NSLayoutConstraint': 1, 'NSString': 2, 'UIScene': 3, 'UIView': 1, 'UIViewReservedRegion': 2, 'UIWindow': 2, 'id': 1}, 'host/haptics_apple.m': {'DmRumbleChannel': 6}, 'host/hle_ssl_apple.m': {'DmTlsConnection': 3, 'NSArray': 2, 'NSData': 1, 'NSDictionary': 1}, 'host/pad_switch2_apple.m': {'CBCharacteristic': 1, 'CBService': 1, 'S2Session': 3}, 'host/web_apple.m': {'NSString': 1, 'UIScene': 1, 'UIWindow': 1}})  # r148 reconciliado: front_ios.m NSString 1->2, UIViewReservedRegion 1->2 (01-1/01-2); r151 reconciliado: DmGamepad.m GCController for-in 8->7 (bucle indexado 01-7); r154 reconciliado: DmGamepad.m for-in NSString 4->5, UITouch 8->9 (front 01-02); r181 reconciliado: DmGamepad for-in UITouch 8->7 (01-1 endTouches una pasada)
+            {'front/DmGamepad.m': {'GCController': 6, 'NSNotificationName': 1, 'NSString': 3, 'NSValue': 1, 'NSNumber': 1, 'UIScene': 1, 'UITouch': 7, 'UIWindow': 1, 'id': 2}, 'front/front_ios.m': {'NSLayoutConstraint': 1, 'NSString': 2, 'UIScene': 3, 'UIView': 1, 'UIViewReservedRegion': 2, 'UIWindow': 2, 'id': 1}, 'host/haptics_apple.m': {'DmRumbleChannel': 6}, 'host/hle_ssl_apple.m': {'DmTlsConnection': 3, 'NSArray': 3, 'NSData': 1, 'NSDictionary': 1, 'NSString': 1, 'id': 2}, 'host/pad_switch2_apple.m': {'CBCharacteristic': 1, 'CBService': 1, 'S2Session': 4}, 'host/web_apple.m': {'NSString': 1, 'UIScene': 1, 'UIWindow': 1}, 'host/lan_discovery.m': {'id': 1}})  # r271 reconciliado: lan_discovery.m for-in id 0->1 (r257 restaurada)  # r148 reconciliado: front_ios.m NSString 1->2, UIViewReservedRegion 1->2 (01-1/01-2); r151 reconciliado: DmGamepad.m GCController for-in 8->7 (bucle indexado 01-7); r154 reconciliado: DmGamepad.m for-in NSString 4->5, UITouch 8->9 (front 01-02); r181 reconciliado: DmGamepad for-in UITouch 8->7 (01-1 endTouches una pasada); r257 reconciliado: lan_discovery.m for-in id 0->1 (04-2, fragmento unico for (id c in caps)); r262 reconciliado: hle_ssl_apple.m for-in NSArray 2->3, id 0->2 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;); r266 reconciliado: pad_switch2_apple.m for-in S2Session 3->4 (02-2) ; r270 reconciliado: lan_discovery.m sin entrada (id generico 1->0)
         # r148 frente 09-10: die/abort y cuadraticas por entrada
         # artesanal + puertas locales, sin repetir 102-147 ni
         # tocar workflow/engine/manifiesto.
@@ -9143,14 +9193,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('(for\\s*\\(\\s*;\\s*;\\s*\\)|while\\s*\\(\\s*1\\s*\\)|while\\s*\\(\\s*true\\s*\\))', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('(for\\s*\\(\\s*;\\s*;\\s*\\)|while\\s*\\(\\s*1\\s*\\)|while\\s*\\(\\s*true\\s*\\))', _t)},
-            {'front/front_ios.m': {'for (;;)': 4}, 'host/hle_audio.c': {'for (;;)': 4}, 'host/hle_movie.c': {'for (;;)': 4}, 'host/hle_movie_vt.h': {'for (;;)': 1}, 'host/hle_ssl_apple.m': {'for (;;)': 4}, 'host/memstat.m': {'for (;;)': 5}, 'host/save_sync_apple.m': {'for (;;)': 1}})
+            {'front/front_ios.m': {'for (;;)': 5}, 'host/hle_audio.c': {'for (;;)': 4}, 'host/hle_movie.c': {'for (;;)': 4}, 'host/hle_movie_vt.h': {'for (;;)': 1}, 'host/hle_ssl_apple.m': {'for (;;)': 5}, 'host/memstat.m': {'for (;;)': 5}, 'host/save_sync_apple.m': {'for (;;)': 1}})  # r266 reconciliado: hle_ssl_apple.m for (;;) 4->5 (04-3 CAS agregado)
         # r148-19: isMainThread sin perform-en-main/waitUntilDone por ruta (16 en 2
         # archivos, 1 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; clase NSThread en r134-18, performSelector en r147-12)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(isMainThread|currentThread|mainThread|sleepForTimeInterval|detachNewThread\\w*|threadDictionary|performSelectorOnMainThread|performSelectorInBackground|waitUntilDone)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(isMainThread|currentThread|mainThread|sleepForTimeInterval|detachNewThread\\w*|threadDictionary|performSelectorOnMainThread|performSelectorInBackground|waitUntilDone)\\b', _t)},
-            {'front/DmGamepad.m': {'isMainThread': 16}, 'front/front_ios.m': {'isMainThread': 7}})  # r163 reconciliado: DmGamepad.m isMainThread 11->14 (01-3/01-4/01-5); r190 reconciliado: DmGamepad.m isMainThread 14->16 (01)
+            {'front/DmGamepad.m': {'isMainThread': 15}, 'front/front_ios.m': {'isMainThread': 7}})  # r163 reconciliado: DmGamepad.m isMainThread 11->14 (01-3/01-4/01-5); r190 reconciliado: DmGamepad.m isMainThread 14->16 (01); r261 reconciliado: DmGamepad.m isMainThread 16->15 (01-1, fragmento unico verificado)
         # r148-20: NSValue valueWith resto sin os_log/numberWith por ruta (7 en 2
         # archivos, 2 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; clase NSValue en r134-18, @encode en r137-16)
         self.assertEqual({
@@ -9208,14 +9258,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(alloc|new|init|initWith(?!Bytes|Coder)\\w+)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(alloc|new|init|initWith(?!Bytes|Coder)\\w+)\\b', _t)},
-            {'front/CloudSaves.m': {'new': 4}, 'front/DmGamepad.m': {'init': 8, 'new': 5, 'initWithFrame': 4, 'alloc': 7, 'initWithStyle': 2, 'initWithTarget': 1, 'initWithArrangedSubviews': 2}, 'front/front.h': {'new': 1}, 'front/front_ios.m': {'initWithFrame': 11, 'alloc': 18, 'new': 10, 'initWithUpdateHandler': 1, 'initWithName': 1, 'initWithInterfaceOrientations': 1, 'initWithWindowScene': 1, 'initWithProgressViewStyle': 1, 'init': 3, 'initWithImage': 1, 'initWithArrangedSubviews': 1}, 'host/haptics_apple.m': {'alloc': 14, 'initWithEventType': 2, 'initWithParameterID': 9, 'initWithEvents': 2, 'new': 11, 'initWithAudioSession': 1, 'init': 1}, 'host/hle_audio.c': {'new': 11, 'init': 1}, 'host/hle_movie.c': {'new': 3}, 'host/hle_movie_av1.c': {'new': 1}, 'host/hle_ssl_apple.m': {'init': 4, 'new': 10, 'alloc': 5, 'initWithBase64EncodedString': 1}, 'host/lan_discovery.m': {'new': 7, 'alloc': 2, 'initWithData': 2}, 'host/pad_switch2_apple.m': {'init': 3, 'new': 7, 'alloc': 2, 'initWithDelegate': 1}, 'host/save_sync_apple.m': {'new': 2, 'alloc': 2, 'initWithFilePresenter': 2}, 'host/switch2_proto.h': {'new': 3, 'init': 1}, 'host/web_apple.m': {'new': 16, 'alloc': 9, 'initWithData': 2, 'initWithDir': 2, 'initWithFrame': 3, 'initWithSource': 1, 'initWithURL': 1}})  # r149 reconciliado: front_ios.m new 11->12 (01-3)
+            {'front/CloudSaves.m': {'new': 4}, 'front/DmGamepad.m': {'init': 10, 'new': 5, 'initWithFrame': 4, 'alloc': 7, 'initWithStyle': 2, 'initWithTarget': 1, 'initWithArrangedSubviews': 2}, 'front/front.h': {'new': 1}, 'front/front_ios.m': {'initWithFrame': 11, 'alloc': 18, 'new': 10, 'initWithUpdateHandler': 1, 'initWithName': 1, 'initWithInterfaceOrientations': 1, 'initWithWindowScene': 1, 'initWithProgressViewStyle': 1, 'init': 4, 'initWithImage': 1, 'initWithArrangedSubviews': 1}, 'host/haptics_apple.m': {'alloc': 14, 'initWithEventType': 2, 'initWithParameterID': 9, 'initWithEvents': 2, 'new': 11, 'initWithAudioSession': 1, 'init': 1}, 'host/hle_audio.c': {'new': 11, 'init': 1}, 'host/hle_movie.c': {'new': 3}, 'host/hle_movie_av1.c': {'new': 1}, 'host/hle_ssl_apple.m': {'init': 4, 'new': 11, 'alloc': 5, 'initWithBase64EncodedString': 1}, 'host/lan_discovery.m': {'new': 7, 'alloc': 2, 'initWithData': 2}, 'host/pad_switch2_apple.m': {'init': 3, 'new': 7, 'alloc': 2, 'initWithDelegate': 1}, 'host/save_sync_apple.m': {'new': 2, 'alloc': 2, 'initWithFilePresenter': 2}, 'host/switch2_proto.h': {'new': 3, 'init': 1}, 'host/web_apple.m': {'new': 16, 'alloc': 9, 'initWithData': 2, 'initWithDir': 2, 'initWithFrame': 3, 'initWithSource': 1, 'initWithURL': 1}})  # r149 reconciliado: front_ios.m new 11->12 (01-3); r266 reconciliado: hle_ssl_apple.m new 10->11 (04-3 anchorSizes)
         # r149-12: NSRunLoop resto mainRunLoop/addTimer/cancelPrevious por ruta (9 en 3
         # archivos, 4 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; clase NSRunLoop en r134-18, NSTimer en r128-13, performSelector en r147-12)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(mainRunLoop|currentRunLoop|addTimer|NSRunLoopCommonModes|NSDefaultRunLoopMode|cancelPreviousPerformRequests\\w*|runMode|runUntilDate)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(mainRunLoop|currentRunLoop|addTimer|NSRunLoopCommonModes|NSDefaultRunLoopMode|cancelPreviousPerformRequests\\w*|runMode|runUntilDate)\\b', _t)},
-            {'front/DmGamepad.m': {'cancelPreviousPerformRequestsWithTarget': 3}, 'front/front_ios.m': {'NSRunLoopCommonModes': 1, 'addTimer': 1, 'mainRunLoop': 1}, 'host/web_apple.m': {'NSRunLoopCommonModes': 1, 'addTimer': 1, 'mainRunLoop': 1}})
+            {'front/DmGamepad.m': {'cancelPreviousPerformRequestsWithTarget': 3, 'NSRunLoopCommonModes': 1, 'addTimer': 1, 'mainRunLoop': 1}, 'front/front_ios.m': {'NSRunLoopCommonModes': 1, 'addTimer': 1, 'mainRunLoop': 1}, 'host/web_apple.m': {'NSRunLoopCommonModes': 1, 'addTimer': 1, 'mainRunLoop': 1}})  # r257 reconciliado: DmGamepad.m NSRunLoopCommonModes/addTimer/mainRunLoop 0->1 (01-1, fragmento unico NSRunLoop.mainRunLoop addTimer:g_joy_timer)
         # r149-13: NSMutableIndexSet resto por ruta sin indexPath artesanal (5 en 1
         # archivos, 4 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; clase NSIndexSet en r134-18, NSIndexPath/NSRange en r145-17)
         self.assertEqual({
@@ -9324,13 +9374,13 @@ class PruebasIOS(unittest.TestCase):
             for _n, _t in _fhp135.items()
             if _re.search('\\b(contentOffset|contentSize|scrollEnabled|pagingEnabled|bounces|decelerationRate|showsVerticalScrollIndicator|showsHorizontalScrollIndicator|zoomScale|minimumZoomScale|maximumZoomScale|reloadData|dequeueReusableCell\\w*|numberOfRowsInSection|numberOfItemsInSection)\\b', _t)},
             {'host/web_apple.m': {'bounces': 1, 'scrollEnabled': 1}})
-        # r150-12: responder/teclado sin superficie por ruta (0 en 0
+        # r150-12: responder/teclado por ruta (2 en 1; r301 01-1;
         # archivos, 0 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; UITouch/UIEvent en r146-15, UIControl en r145-11)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(becomeFirstResponder|resignFirstResponder|isFirstResponder|canBecomeFirstResponder|inputAccessoryView|inputView|keyboardType|returnKeyType|autocorrectionType|autocapitalizationType|secureTextEntry|textContentType)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(becomeFirstResponder|resignFirstResponder|isFirstResponder|canBecomeFirstResponder|inputAccessoryView|inputView|keyboardType|returnKeyType|autocorrectionType|autocapitalizationType|secureTextEntry|textContentType)\\b', _t)},
-            {})
+            {'front/front_ios.m': {'autocorrectionType': 1, 'autocapitalizationType': 1}})  # r301 reconciliado: 0->2 en 1 (01-1 caja del juego sin autocorreccion del telefono)
         # r150-13: NSURLComponents/queryItems sin superficie por ruta (0 en 0
         # archivos, 0 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; NSURL metodos en r146-12, percent-encoding en r148-14)
         self.assertEqual({
@@ -9451,7 +9501,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(UIAlertController|UIAlertAction|UIAlertControllerStyle\\w*|UIAlertActionStyle\\w*|addAction|preferredAction|addTextField\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(UIAlertController|UIAlertAction|UIAlertControllerStyle\\w*|UIAlertActionStyle\\w*|addAction|preferredAction|addTextField\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'addAction': 2}, 'front/front_ios.m': {'UIAlertAction': 20, 'UIAlertActionStyleCancel': 2, 'UIAlertActionStyleDefault': 8, 'UIAlertController': 41, 'UIAlertControllerStyleAlert': 6, 'addAction': 10, 'addTextFieldWithConfigurationHandler': 1, 'preferredAction': 1}, 'host/web_apple.m': {'UIAlertAction': 10, 'UIAlertActionStyleCancel': 2, 'UIAlertActionStyleDefault': 3, 'UIAlertController': 6, 'UIAlertControllerStyleAlert': 3, 'addAction': 5, 'addTextFieldWithConfigurationHandler': 1}})
+            {'front/DmGamepad.m': {'addAction': 2}, 'front/front_ios.m': {'UIAlertAction': 20, 'UIAlertActionStyleCancel': 2, 'UIAlertActionStyleDefault': 8, 'UIAlertController': 41, 'UIAlertControllerStyleAlert': 6, 'addAction': 10, 'addTextFieldWithConfigurationHandler': 1, 'preferredAction': 1}, 'host/web_apple.m': {'UIAlertAction': 10, 'UIAlertActionStyleCancel': 2, 'UIAlertActionStyleDefault': 3, 'UIAlertController': 8, 'UIAlertControllerStyleAlert': 3, 'addAction': 5, 'addTextFieldWithConfigurationHandler': 1}})
         # r151-14: dispatch group/barrier/block/specific resto por ruta (17 en 3
         # archivos, 8 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; semaforos en r128-12, dispatch en r130-16)
         self.assertEqual({
@@ -9479,7 +9529,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(CFString\\w*|CFArray\\w*|CFDictionary\\w*|CFData\\w*|CFNumber\\w*|CFBoolean\\w*|CFURL\\w*|CFDate\\w*)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(CFString\\w*|CFArray\\w*|CFDictionary\\w*|CFData\\w*|CFNumber\\w*|CFBoolean\\w*|CFURL\\w*|CFDate\\w*)\\b', _t)},
-            {'front/DmGamepad.m': {'CFBoolean': 1, 'CFBooleanGetTypeID': 2}, 'front/front_ios.m': {'CFStringRef': 1, 'CFURLCreateFromFileSystemRepresentation': 1, 'CFURLRef': 1}, 'host/front_hdr_apple.h': {'CFStringGetCString': 1, 'CFStringRef': 1}, 'host/haptics_apple.m': {'CFDictionarySetValue': 1, 'CFNumberRef': 1}, 'host/hle_audio.c': {'CFString': 1, 'CFStringGetCString': 2, 'CFStringRef': 4}, 'host/hle_movie_av1.c': {'CFDataCreate': 1, 'CFDataRef': 1, 'CFDictionaryCreate': 3, 'CFDictionaryRef': 3, 'CFNumberCreate': 1, 'CFNumberRef': 1, 'CFStringRef': 1}, 'host/hle_movie_vt.h': {'CFDictionaryRef': 1}, 'host/hle_ssl_apple.m': {'CFArrayGetCount': 1, 'CFArrayGetValueAtIndex': 1, 'CFArrayRef': 4, 'CFDataCreate': 1, 'CFDataRef': 4, 'CFDictionaryRef': 1, 'CFStringRef': 1}, 'host/lan_discovery.m': {'CFBooleanGetTypeID': 1, 'CFStringGetCString': 1, 'CFStringGetTypeID': 1, 'CFStringRef': 2}, 'plat/plat_apple.c': {'CFDictionary': 1}})
+            {'front/DmGamepad.m': {'CFBoolean': 1, 'CFBooleanGetTypeID': 2}, 'front/front_ios.m': {'CFStringRef': 1, 'CFURLCreateFromFileSystemRepresentation': 1, 'CFURLRef': 1}, 'host/front_hdr_apple.h': {'CFStringGetCString': 1, 'CFStringRef': 1}, 'host/haptics_apple.m': {'CFDictionarySetValue': 1, 'CFNumberRef': 1}, 'host/hle_audio.c': {'CFString': 1, 'CFStringGetCString': 2, 'CFStringRef': 4}, 'host/hle_movie_av1.c': {'CFDataCreate': 1, 'CFDataRef': 1, 'CFDictionaryCreate': 3, 'CFDictionaryRef': 3, 'CFNumberCreate': 1, 'CFNumberRef': 1, 'CFStringRef': 1}, 'host/hle_movie_vt.h': {'CFDictionaryRef': 1}, 'host/hle_ssl_apple.m': {'CFArrayGetCount': 1, 'CFArrayGetValueAtIndex': 1, 'CFArrayRef': 4, 'CFDataCreate': 1, 'CFDataRef': 6, 'CFDictionaryRef': 1, 'CFStringRef': 1, 'CFDataGetLength': 2}, 'host/lan_discovery.m': {'CFBooleanGetTypeID': 1, 'CFStringGetCString': 1, 'CFStringGetTypeID': 1, 'CFStringRef': 2}, 'plat/plat_apple.c': {'CFDictionary': 1}})  # r262 reconciliado: hle_ssl_apple.m CFDataGetLength 0->2, CFDataRef 4->6 (04-2, fragmento unico verificado NSUInteger bytes_total = 0;)
         # r151-18: search/refresh/stepper/datePicker sin superficie por ruta (0 en 0
         # archivos, 0 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; scroll en r150-11, UIControl en r145-11)
         self.assertEqual({
@@ -9558,7 +9608,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(UIViewController|rootViewController|childViewControllers|parentViewController|presentedViewController|presentingViewController|navigationController|tabBarController|splitViewController|modalPresentationStyle|modalTransitionStyle|preferredContentSize)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(UIViewController|rootViewController|childViewControllers|parentViewController|presentedViewController|presentingViewController|navigationController|tabBarController|splitViewController|modalPresentationStyle|modalTransitionStyle|preferredContentSize)\\b', _t)},
-            {'front/DmGamepad.m': {'presentedViewController': 1, 'rootViewController': 1}, 'front/front_ios.m': {'UIViewController': 10, 'presentedViewController': 5, 'presentingViewController': 6, 'rootViewController': 7}, 'host/web_apple.m': {'UIViewController': 8, 'presentedViewController': 2, 'rootViewController': 2}})  # r165 reconciliado: front_ios.m rootViewController 8->7 (01-02); r169 reconciliado: front_ios.m UIViewController 8->10, presentedViewController 6->5 (01-02)
+            {'front/DmGamepad.m': {'presentedViewController': 1, 'rootViewController': 1}, 'front/front_ios.m': {'UIViewController': 10, 'presentedViewController': 5, 'presentingViewController': 6, 'rootViewController': 7}, 'host/web_apple.m': {'UIViewController': 10, 'presentedViewController': 2, 'rootViewController': 2, 'presentingViewController': 1}})  # r165 reconciliado: front_ios.m rootViewController 8->7 (01-02); r169 reconciliado: front_ios.m UIViewController 8->10, presentedViewController 6->5 (01-02)
         # r152-13: CALayer resto por ruta (11 en 1
         # archivos, 4 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; capas CoreAnimation en r133-19, props de capa en r150-14)
         self.assertEqual({
@@ -9579,14 +9629,14 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(NSThread|currentThread|mainThread|threadDictionary|sleepForTimeInterval|sleepUntilDate|detachNewThread\\w*|stackSize|threadPriority)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(NSThread|currentThread|mainThread|threadDictionary|sleepForTimeInterval|sleepUntilDate|detachNewThread\\w*|stackSize|threadPriority)\\b', _t)},
-            {'front/DmGamepad.m': {'NSThread': 16}, 'front/front_ios.m': {'NSThread': 7}})  # r163 reconciliado: DmGamepad.m NSThread 11->14 (01-3/01-4/01-5); r190 reconciliado: DmGamepad.m NSThread 14->16 (01)
+            {'front/DmGamepad.m': {'NSThread': 15}, 'front/front_ios.m': {'NSThread': 7}})  # r163 reconciliado: DmGamepad.m NSThread 11->14 (01-3/01-4/01-5); r190 reconciliado: DmGamepad.m NSThread 14->16 (01); r261 reconciliado: DmGamepad.m NSThread 16->15 (01-1, fragmento unico verificado)
         # r152-16: dispatch once/source/data/queue resto por ruta (51 en 6
         # archivos, 15 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; dispatch completo en r137-12, group en r151-14)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall('\\b(dispatch_once\\w*|dispatch_source\\w*|dispatch_data\\w*|dispatch_io\\w*|DISPATCH_SOURCE\\w*|dispatch_queue_create\\w*|dispatch_set_target_queue|dispatch_suspend|dispatch_resume)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(dispatch_once\\w*|dispatch_source\\w*|dispatch_data\\w*|dispatch_io\\w*|DISPATCH_SOURCE\\w*|dispatch_queue_create\\w*|dispatch_set_target_queue|dispatch_suspend|dispatch_resume)\\b', _t)},
-            {'front/DmGamepad.m': {'dispatch_once_t': 1, 'dispatch_once': 1}, 'front/front_ios.m': {'dispatch_once_t': 2, 'dispatch_once': 6}, 'host/haptics_apple.m': {'dispatch_once_t': 2, 'dispatch_once': 2, 'dispatch_queue_create': 2}, 'host/lan_discovery.m': {'dispatch_source_t': 3, 'dispatch_queue_create': 1, 'dispatch_data_t': 7, 'dispatch_data_create': 3, 'dispatch_data_apply': 2, 'dispatch_source_cancel': 1, 'dispatch_source_create': 1, 'DISPATCH_SOURCE_TYPE_TIMER': 1, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_set_timer': 1}, 'host/pad_switch2_apple.m': {'dispatch_source_t': 4, 'dispatch_source_create': 1, 'DISPATCH_SOURCE_TYPE_TIMER': 1, 'dispatch_source_set_timer': 1, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_cancel': 4}, 'plat/plat_apple.c': {'dispatch_queue_create': 1, 'dispatch_source_t': 1, 'dispatch_source_create': 1, 'DISPATCH_SOURCE_TYPE_SIGNAL': 1, 'dispatch_source_set_event_handler_f': 1, 'dispatch_resume': 1}})  # r181 reconciliado: front_ios dispatch_once 4->6/dispatch_once_t 1->2 (01-6 png_once)
+            {'front/DmGamepad.m': {'dispatch_once_t': 1, 'dispatch_once': 1}, 'front/front_ios.m': {'dispatch_once_t': 2, 'dispatch_once': 6}, 'host/haptics_apple.m': {'dispatch_once_t': 2, 'dispatch_once': 2, 'dispatch_queue_create': 2}, 'host/lan_discovery.m': {'dispatch_source_t': 3, 'dispatch_queue_create': 1, 'dispatch_data_t': 7, 'dispatch_data_create': 3, 'dispatch_data_apply': 2, 'dispatch_source_cancel': 1, 'dispatch_source_create': 1, 'DISPATCH_SOURCE_TYPE_TIMER': 1, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_set_timer': 1}, 'host/pad_switch2_apple.m': {'dispatch_source_t': 4, 'dispatch_source_create': 1, 'DISPATCH_SOURCE_TYPE_TIMER': 1, 'dispatch_source_set_timer': 1, 'dispatch_source_set_event_handler': 1, 'dispatch_resume': 1, 'dispatch_source_cancel': 5}, 'plat/plat_apple.c': {'dispatch_queue_create': 1, 'dispatch_source_t': 1, 'dispatch_source_create': 1, 'DISPATCH_SOURCE_TYPE_SIGNAL': 1, 'dispatch_source_set_event_handler_f': 1, 'dispatch_resume': 1}})  # r181 reconciliado: front_ios dispatch_once 4->6/dispatch_once_t 1->2 (01-6 png_once); r266 reconciliado: pad_switch2_apple.m dispatch_source_cancel 4->5 (02-2)
         # r152-17: os_unfair_lock resto sin os_log/signpost por ruta (15 en 2
         # archivos, 3 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; NSLock en r151-15, pthread completo en r139-16)
         self.assertEqual({
@@ -9600,7 +9650,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(fmod|fmodf|hypot|hypotf|ceil|ceilf|round|roundf|trunc|truncf|copysign|copysignf|lrint|lrintf|llround|llroundf|sqrt|sqrtf|nextafter|nextafterf|remainder|remainderf|fma|fmaf|fdim|fdimf)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(fmod|fmodf|hypot|hypotf|ceil|ceilf|round|roundf|trunc|truncf|copysign|copysignf|lrint|lrintf|llround|llroundf|sqrt|sqrtf|nextafter|nextafterf|remainder|remainderf|fma|fmaf|fdim|fdimf)\\b', _t)},
-            {'front/DmGamepad.m': {'hypot': 6, 'lrint': 5, 'round': 5, 'sqrt': 2, 'trunc': 1}, 'front/front_ios.m': {'llround': 4}, 'host/audio_input.c': {'copysignf': 1, 'sqrt': 1}, 'host/haptics_apple.m': {'lrintf': 4}, 'host/hle_audio.c': {'ceil': 1}, 'host/hle_ssl_apple.m': {'remainder': 4}, 'host/memstat.m': {'round': 1}, 'host/stick_deadzone.h': {'hypot': 2, 'hypotf': 1, 'lrintf': 2}, 'host/switch2_proto.h': {'lrintf': 6, 'round': 1, 'sqrt': 1, 'sqrtf': 1}})  # r173 reconciliado: hypot 5->6 (01-10); r178 reconciliado: DmGamepad.m sqrt 1->2 (01-2, mencion en comentario); r189 reconciliado: DmGamepad.m lrint 2->3 (frente DmGamepad), front_ios.m llround 3->4 (frente front_ios); r190 reconciliado: DmGamepad.m lrint 3->5 (01)
+            {'front/DmGamepad.m': {'hypot': 6, 'lrint': 5, 'round': 5, 'sqrt': 2, 'trunc': 1}, 'front/front_ios.m': {'llround': 4}, 'host/audio_input.c': {'copysignf': 1, 'sqrt': 1}, 'host/haptics_apple.m': {'lrintf': 4}, 'host/hle_audio.c': {'ceil': 1}, 'host/hle_ssl_apple.m': {'remainder': 4}, 'host/memstat.m': {'round': 1}, 'host/stick_deadzone.h': {'hypot': 2, 'hypotf': 1, 'lrintf': 2}, 'host/switch2_proto.h': {'lrintf': 6, 'round': 1, 'sqrt': 2}})  # r173 reconciliado: hypot 5->6 (01-10); r178 reconciliado: DmGamepad.m sqrt 1->2 (01-2, mencion en comentario); r189 reconciliado: DmGamepad.m lrint 2->3 (frente DmGamepad), front_ios.m llround 3->4 (frente front_ios); r190 reconciliado: DmGamepad.m lrint 3->5 (01)
         # r152-19: calloc/realloc/strdup/aligned resto por ruta (42 en 9
         # archivos, 5 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; asignacion C en r130-20, malloc_zone en r145-19)
         self.assertEqual({
@@ -9786,7 +9836,7 @@ class PruebasIOS(unittest.TestCase):
             _n: dict(_Counter127(_re.findall('\\b(__auto_type|_Noreturn|_Generic|_Pragma|_Bool|_Complex|__extension__)\\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search('\\b(__auto_type|_Noreturn|_Generic|_Pragma|_Bool|_Complex|__extension__)\\b', _t)},
-            {'front/DmGamepad.m': {'__auto_type': 5}, 'front/front_adaptador.m': {'__auto_type': 3}, 'front/front_ios.m': {'_Noreturn': 1, '__auto_type': 20}})  # r171 reconciliado: front_adaptador __auto_type 1 nuevo, front_ios 10->14 (01-02); r166 reconciliado: front_ios.m __auto_type 4->7 (01-02); r170 reconciliado: front_ios.m __auto_type 7->10 (01-02)  # r173 reconciliado: DmGamepad.m __auto_type 0->1 (01-1 grav/uacc/rotr); r178 reconciliado: front_adaptador.m __auto_type 1->2 (01-8 ent); r188 reconciliado: DmGamepad.m __auto_type 1->2 (01-9 arm)
+            {'front/DmGamepad.m': {'__auto_type': 6}, 'front/front_adaptador.m': {'__auto_type': 3}, 'front/front_ios.m': {'_Noreturn': 1, '__auto_type': 20}})  # r171 reconciliado: front_adaptador __auto_type 1 nuevo, front_ios 10->14 (01-02); r166 reconciliado: front_ios.m __auto_type 4->7 (01-02); r170 reconciliado: front_ios.m __auto_type 7->10 (01-02)  # r173 reconciliado: DmGamepad.m __auto_type 0->1 (01-1 grav/uacc/rotr); r178 reconciliado: front_adaptador.m __auto_type 1->2 (01-8 ent); r188 reconciliado: DmGamepad.m __auto_type 1->2 (01-9 arm)
         # r154-13: NEON/SIMD resto por ruta (5 en 1
         # archivos, 4 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; asm inline en r141-17, __builtin en r135-18)
         self.assertEqual({
@@ -15719,11 +15769,12 @@ class PruebasIOS(unittest.TestCase):
             {})
         # r205-17: clock nanosleep/settimeofday/adjtime/clock-gettime-nsec-np resto clock_nanosleep/settimeofday/adjtime/clock_gettime_nsec_np sin superficie por ruta (0 en 0
         # archivos, 0 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; aio return/suspend/cancel/fsync resto en r205-16)
+        # r267 reconciliado: front_ios.m clock_gettime_nsec_np 0->1 (02-1, fragmento unico verificado clock_gettime_nsec_np(CLOCK_MONOTONIC) en thermal_store; clock_nanosleep/settimeofday/adjtime siguen 0)
         self.assertEqual({
             _n: dict(_Counter127(_re.findall(r'\b(clock_nanosleep|settimeofday|adjtime|clock_gettime_nsec_np)\b', _t)))
             for _n, _t in _fhp135.items()
             if _re.search(r'\b(clock_nanosleep|settimeofday|adjtime|clock_gettime_nsec_np)\b', _t)},
-            {})
+            {'front/front_ios.m': {'clock_gettime_nsec_np': 1}})
         # r205-18: arc4random-uniform/mrand48/nrand48/erand48 resto arc4random_uniform/mrand48/nrand48/erand48 sin superficie por ruta (0 en 0
         # archivos, 0 formas; un artesanal nuevo aqui aborta o recorre entrada no afirmada; clock nanosleep/settimeofday/adjtime/clock-gettime-nsec-np resto en r205-17)
         self.assertEqual({
@@ -17590,7 +17641,7 @@ class PruebasIOS(unittest.TestCase):
         # r222-17: sync-swapchain VK HK_EVENT/HK_FENCE/HK_SWAPIMAGE/handle_forget presente (registro/handles r221;
         # si cae, evento/fence forjados se leen o senalan, o la imagen de swapchain no se anota/retira y su destroy deja de ser no-op seguro (r221 02-7/02-8); grabacion VK HK_PIPELINE/set_is_live/transfer-src/query_at HK_QUERY presente resto en r222-16)
         _h222 = (RAIZ / "engine/apple/gfx/vk/hle_vk.m").read_text(encoding="utf-8", errors="replace")
-        self.assertGreaterEqual(_h222.count('if (!handle_kind_is(e, HK_EVENT)) return VK_EVENT_RESET;'), 1)
+        self.assertEqual(_h222.count('if (!handle_kind_is(e, HK_EVENT)) { RED1("vkGetEventStatus with a forged or destroyed event"); return VK_ERROR_INITIALIZATION_FAILED; }'), 1)  # r255 reconciliado (03-4): evento forjado ya no contesta VK_EVENT_RESET para siempre; fragmento unico verificado
         self.assertGreaterEqual(_h222.count('if (f && !handle_kind_is(f, HK_FENCE))'), 1)
         self.assertGreaterEqual(_h222.count('(void)handle_live(im, HK_SWAPIMAGE);'), 1)
         self.assertGreaterEqual(_h222.count('handle_forget(sc->img[i])'), 1)
@@ -17606,7 +17657,7 @@ class PruebasIOS(unittest.TestCase):
         _h222 = "".join((RAIZ / _p222).read_text(encoding="utf-8", errors="replace") for _p222 in ('engine/peanuts/gfx/nvn/nvn_vpool.c', 'engine/peanuts/gfx/nvn/nvn_dpool.c', 'engine/peanuts/gfx/nvn/nvn_sync.c', 'engine/peanuts/gfx/nvn/nvn_present.c', 'engine/peanuts/host/hle_audren_svc.c'))
         self.assertGreaterEqual(_h222.count('static struct vpool *vpool_live_of_locked(const void *pool)'), 1)
         self.assertGreaterEqual(_h222.count('int ok = nvn_dpool_slot(t, pool) >= 0 || dpool_unplaced_has(t == &g_tpt ? 0 : 1, pool);'), 1)
-        self.assertGreaterEqual(_h222.count('if (!nvn_queue_serial_ok(q, qh.serial))'), 2)
+        self.assertGreaterEqual(_h222.count('nvn_queue_serial_ok(q, qh.serial)'), 6)  # r260 reconciliado: puerta queue-serial al fragmento exacto nuevo (02-1..02-3, fragmento unico nvn_queue_serial_ok(q, h.serial) en QueueFinish)
         self.assertGreaterEqual(_h222.count('hle_signal_event_token(r->ev_w, r->ev_token);'), 1)
         # r222-20: handles host r221 codec-gen/blank-gen/eos-token/dir-token presente (registro/handles r221;
         # si cae, native/blank reusados aliasan por ABA, el EOS forjado sirve sin carga viva o DirectoryHandle vuelve a ser el puntero host (r221 04-1/04-2/04-3/04-5); handles NVN-evento r221 vpool_live_of_locked/dpool_unplaced/queue-serial/event-token presente resto en r222-19)
@@ -17679,9 +17730,9 @@ class PruebasIOS(unittest.TestCase):
         # r223-14: registro-audren-g_ar_open-identidad-sin-contador presente (handles r223;
         # si cae, vuelve el contador que un Close forjado consume para robar una entrada objmap tras mas de 64 renderers (r223 04-1); pk_entry_owned_by_snap-copia-no-retira-serial presente resto en r223-13)
         _h223 = (RAIZ / "engine/peanuts/host/hle_audren.c").read_text(encoding="utf-8", errors="replace")
-        self.assertGreaterEqual(_h223.count('static void **g_ar_open; static int g_ar_open_n, g_ar_open_cap;'), 1)
+        self.assertGreaterEqual(_h223.count('static void **g_ar_open; static int g_ar_open_n, g_ar_open_cap, g_ar_open_pending;'), 1)  # r265 reconciliado: hle_audren.c declaracion g_ar_open con g_ar_open_pending (04-3, fragmento unico verificado)
         self.assertGreaterEqual(_h223.count('if (g_ar_open_n == g_ar_open_cap) { int nc = g_ar_open_cap ? g_ar_open_cap * 2 : 64;'), 1)
-        self.assertGreaterEqual(_h223.count('if (g_ar_open_n < g_ar_open_cap) g_ar_open[g_ar_open_n++] = hw[0];'), 1)
+        self.assertGreaterEqual(_h223.count('if (g_ar_open_n < g_ar_open_cap) { g_ar_open[g_ar_open_n++] = hw[0]; g_ar_open_pending--; }'), 1)  # r265 reconciliado: hle_audren.c registro con g_ar_open_pending-- (04-3, fragmento unico verificado)
         self.assertGreaterEqual(_h223.count('for (int i = 0; i < g_ar_open_n && !conocido; i++) if (g_ar_open[i] == obj) { g_ar_open[i] = g_ar_open[--g_ar_open_n]; conocido = 1; }'), 1)
         # r223-15: tombstone-movie-md_free-buffers-anulados presente (handles r223;
         # si cae, el impl se libera y una copia caducada del Decoder aliasa el decoder nuevo que reuse la direccion (ABA) (r223 04-2); registro-audren-g_ar_open-identidad-sin-contador presente resto en r223-14)
@@ -17775,10 +17826,10 @@ class PruebasIOS(unittest.TestCase):
         # r224-12: queue-serial-present-acquire-fence-finish presente (handles r224;
         # si cae, una queue copia/forjada vuelve a adquirir, presentar, fencear o acabar el trabajo de todas solo con el magic (r224 03-1); cb_is_live-record_sets-push-execute-forjado presente resto en r224-11)
         _h224 = "".join((RAIZ / _p224).read_text(encoding="utf-8", errors="replace") for _p224 in ('engine/peanuts/gfx/nvn/nvn_present.c', 'engine/peanuts/gfx/nvn/nvn_sync.c'))
-        self.assertGreaterEqual(_h224.count('!nvn_queue_serial_ok(q, qh.serial)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueueAcquireTexture'), 1)
+        self.assertGreaterEqual(_h224.count("queue_live = !plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) && qh.magic == MAGIC('Q', 'U', 'E', 'U') && qh.serial == serial && nvn_queue_serial_ok(q, serial);"), 1)  # r260 reconciliado: puerta QueueAcquireTexture al fragmento exacto nuevo (02-2, fragmento unico qh.serial == serial && nvn_queue_serial_ok(q, serial))
         self.assertGreaterEqual(_h224.count('!nvn_queue_serial_ok(q, qh.serial)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueuePresentTexture'), 1)
-        self.assertGreaterEqual(_h224.count('!nvn_queue_serial_ok(q, qh.serial)) { static _Atomic int once; if (!atomic_exchange(&once, 1)) LOG("[RED] [nvn] QueueFenceSync'), 1)
-        self.assertGreaterEqual(_h224.count('!nvn_queue_serial_ok(q, h.serial)) { LOG8("[RED] QueueFinish'), 1)
+        self.assertGreaterEqual(_h224.count("int queue_live = q && !plat_mem_read((uint64_t)(uintptr_t)q, &qh, sizeof qh) && qh.magic == MAGIC('Q', 'U', 'E', 'U') && nvn_queue_serial_ok(q, qh.serial);"), 1)  # r259 reconciliado: puerta QueueFenceSync al fragmento exacto nuevo (02-5, fragmento unico int queue_live = q && !plat_mem_read)
+        self.assertGreaterEqual(_h224.count('if (!queue_live) { LOG8("[RED] QueueFinish on a queue that is not live: nothing finished"); return; }'), 1)  # r260 reconciliado: puerta QueueFinish al fragmento exacto nuevo (02-3, fragmento unico nvn_queue_serial_ok(q, h.serial))
         # r224-13: owner-exacto-programa-textura-gl-dueno presente (handles r224;
         # si cae, una entrada sin dueno vuelve a contar como propia de cualquiera o una copia de textura suelta el GL del dueno vivo (r224 03-2/03-3); queue-serial-present-acquire-fence-finish presente resto en r224-12)
         _h224 = "".join((RAIZ / _p224).read_text(encoding="utf-8", errors="replace") for _p224 in ('engine/peanuts/gfx/nvn/nvn_program.c', 'engine/peanuts/gfx/nvn/nvn_texture.c'))
@@ -17824,7 +17875,7 @@ class PruebasIOS(unittest.TestCase):
         # r224-19: opcionValida-enumValido-sin-caja-ascii presente (handles r224;
         # si cae, una opcion o enum guardado en otra caja ASCII vuelve a caer al defecto/nil perdiendo la eleccion (r224 07.2/07.3); duplicados-amiibo-id-uid-panel-amiiboPorJuego presente resto en r224-18)
         _h224 = "".join((RAIZ / _p224).read_text(encoding="utf-8", errors="replace") for _p224 in ('ios/PeanutsIOS/Modelos.swift', 'ios/PeanutsIOS/ModelosSuperficie.swift'))
-        self.assertGreaterEqual(_h224.count('let plegada = minusculasASCII(guardada)'), 1)
+        self.assertGreaterEqual(_h224.count('let plegada = minusculasASCII(\n        recorteBlancoC(guardada))'), 1)  # r259 reconciliado: puerta opcionValida al fragmento exacto nuevo (07.2, fragmento unico recorteBlancoC(guardada))
         self.assertGreaterEqual(_h224.count('guard guardada.utf8.prefix(65).count <= 64'), 1)
         self.assertGreaterEqual(_h224.count('func enumValido<T: RawRepresentable & CaseIterable>('), 1)
         self.assertGreaterEqual(_h224.count('return texto.isEmpty ? nil : T(rawValue: texto)'), 1)
@@ -17916,7 +17967,7 @@ class PruebasIOS(unittest.TestCase):
         self.assertGreaterEqual(_h225.count('if (!addr || !len) return NULL;'), 1)
         self.assertGreaterEqual(_h225.count('VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {\n        vm_deallocate(mach_task_self(), dst, (vm_size_t)len);\n        return NULL;'), 1)
         self.assertGreaterEqual(_h225.count('void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);'), 1)
-        self.assertGreaterEqual(_h225.count('return ps > 0 ? (size_t)ps : 16384;'), 1)
+        self.assertGreaterEqual(_h225.count('return ps > 0 && !(ps & (ps - 1)) ? (size_t)ps : 16384;'), 1)  # r258 reconciliado: puerta plat_page_size al fragmento exacto nuevo (10-3, fragmento unico verificado)
         # r225-17: guard-gate-bigstack-prot-none presente (controles/memoria/JIT r225;
         # si cae, la pila gate o la big-stack pierden su guard page PROT_NONE y un desborde corrompe el mapeo vecino en silencio; plat-alias-icache-pagesize-jit presente resto en r225-16)
         _h225 = "".join((RAIZ / _p225).read_text(encoding="utf-8", errors="replace") for _p225 in ('engine/peanuts/host/thread.c', 'engine/peanuts/host/hle_bigstack.c'))
@@ -18054,7 +18105,7 @@ class PruebasIOS(unittest.TestCase):
         self.assertGreaterEqual(_h226.count('y: c.y.isFinite ? min(max(c.y, 0), 1) : defecto.y,'), 1)
         self.assertGreaterEqual(_h226.count('? min(max(c.escala * factor, 0.5), 4.0)'), 1)
         self.assertGreaterEqual(_h226.count('return Int32((min(max(valor, -1), 1) * 32767).rounded())'), 1)
-        self.assertGreaterEqual(_h226.count('guard distancia > muerta, radio > 0 else { return .zero }'), 1)
+        self.assertGreaterEqual(_h226.count('distancia > muerta, radio > 0 else { return .zero }'), 1)  # r252-10.2: guarda finita delante
         # r227-1: flags cero-empaquetado-elipsis-arc-bridge zero-as-null-pointer-constant/address-of-packed-member/ambiguous-ellipsis/arc-bridge-casts-disallowed-in-nonarc resto -Wzero-as-null-pointer-constant/-Waddress-of-packed-member/-Wambiguous-ellipsis/-Warc-bridge-casts-disallowed-in-nonarc sin superficie (0 en 0;
         # un artesanal nuevo aqui deja cero como puntero nulo, direccion de miembro empaquetado, elipsis ambigua o casts ARC bridge en no-ARC no afirmado; flags vla-void-volatile-xor vla-extension/void-ptr-dereference/volatile-register-var/xor-used-as-pow resto -Wvla-extension/-Wvoid-ptr-dereference/-Wvolatile-register-var/-Wxor-used-as-pow resto en r226-10)
         self.assertEqual(_Counter127(_re.findall(r'(\-Wzero\-as\-null\-pointer\-constant|\-Waddress\-of\-packed\-member|\-Wambiguous\-ellipsis|\-Warc\-bridge\-casts\-disallowed\-in\-nonarc)\b', wf)),
@@ -18140,7 +18191,7 @@ class PruebasIOS(unittest.TestCase):
         # r227-17: hid-finito-motion-sens presente (controles/memoria/JIT r227;
         # si cae, un cvarf NaN/inf, un signo de acelerometro o una sensibilidad no finita/fuera de float, o un rot NaN envenena el motion del invitado; plat-ptrmap-slot-tsd-limite presente resto en r227-16)
         _h227 = "".join((RAIZ / _p227).read_text(encoding="utf-8", errors="replace") for _p227 in ('engine/peanuts/host/hle_hid.c',))
-        self.assertGreaterEqual(_h227.count('if (errno || e2 == line + 6 || e3 == e2 || *e3 || !isfinite(v)) LOG("[RED] DM_CTL: cvarf wants <hex offset> <finite float>");'), 1)
+        self.assertGreaterEqual(_h227.count('if (errno || !ctl_hex_start(line + 6) || e2 == line + 6 || hid_float_hex(e2) || e3 == e2 || *e3 || !isfinite(v))'), 1)  # r299 reconciliado: cvarf exige ctl_hex_start(line + 6) sin signo y valor decimal sin hex (10-1, fragmento unico verificado en hle_hid.c)
         self.assertGreaterEqual(_h227.count('if (end != e && !*end && isfinite(v) && v) g_motion_map.acc_sign = v < 0 ? -1 : 1;'), 1)
         self.assertGreaterEqual(_h227.count('atomic_store(&g_motion_sens, (float)(sens > 10 ? 10 : sens));'), 1)   # r238 (10-3): saturado a 10
         self.assertGreaterEqual(_h227.count('!isfinite(rot[0]) || !isfinite(rot[1]) || !isfinite(rot[2])) return;'), 1)
@@ -19846,6 +19897,8685 @@ int main(void) {
         self.assertIn("best-fit", _gl240)
         self.assertIn("best-fit", _vk240)
         # fin r240
+        # r247 frentes 09-10: repone las puertas locales
+        # r241-r246 perdidas al restaurar este test desde
+        # el zip r240 (las correcciones de producto siguen
+        # en el arbol). Bloque autocontenido: funcionales
+        # donde el codigo es Python, cadena/orden exactos
+        # donde es C/ObjC/Swift, para cazar regresiones
+        # que conserven el marcador rNNN.
+        import ast as _ast247
+        import contextlib as _ctx247
+        import errno as _errno247
+        import hashlib as _hl247
+        import io as _io247
+        import re as _re247
+
+        def _txt247(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg247(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden247(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1 (r241): contratos entre modulos. Fuentes y
+        # bits Swift contra im_names, nvn_dirty.h identico
+        # en sus dos copias, silgen definidos no-static
+        # (salvo mtl_present_count, en el nvn_mtl.m
+        # ausente conocido), enum DM_LIVE = su tabla,
+        # nombres host_msl conocidos, EXCLUIR/INCLUDES
+        # contra el arbol parcial, flags del workflow en
+        # el argparse y firma entera del bridging.
+        _im247 = _re247.findall(
+            r'"([^"]+)"', _re247.search(
+                r"im_names\[IM_N\] = \{([^}]*)\}",
+                _txt247("engine/apple/host/input_map.h"))
+            .group(1))
+        self.assertEqual(len(_im247), 27)
+        _modelos247 = _txt247("ios/PeanutsIOS/Modelos.swift")
+        _fuentes247 = _re247.findall(
+            r'\(\"([^\"]+)\",',
+            _seg247(_modelos247, "static let fuentes", "\n    ]"))
+        self.assertEqual(
+            _fuentes247, _im247[:16] + ["GL", "GR"])
+        _controles247 = _txt247(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _bits247 = {
+            n: int(s) for n, s in _re247.findall(
+                r'case "(\w+)": mascara \|= 1 << (\d+)',
+                _seg247(_controles247,
+                        "static func bitsPulsaciones",
+                        "static func bits("))}
+        _alias247 = {"ls": "l3", "rs": "r3"}
+        self.assertEqual(_bits247, {
+            _alias247.get(n.lower(), n.lower()): i
+            for i, n in enumerate(_im247[:16])})
+        self.assertEqual(
+            (RAIZ / "engine/apple/gfx/nvn/nvn_dirty.h")
+            .read_bytes(),
+            (RAIZ / "engine/peanuts/gfx/nvn/nvn_dirty.h")
+            .read_bytes())
+        _silgen247 = set()
+        for _swift247 in (RAIZ / "ios/PeanutsIOS").glob(
+                "*.swift"):
+            _silgen247 |= set(_re247.findall(
+                r'@_silgen_name\("([^"]+)"\)',
+                _swift247.read_text(
+                    encoding="utf-8", errors="replace")))
+        self.assertEqual(len(_silgen247), 25)  # r258 reconciliado: silgen 22->25 (01-1, fragmento unico @_silgen_name dm_movie_active/dm_gamepad_active/dm_gamepad_inactive)
+        _motor247 = "\n".join(
+            _p247.read_text(
+                encoding="utf-8", errors="replace")
+            for _p247 in (RAIZ / "engine").rglob("*")
+            if _p247.is_file() and _p247.suffix in (
+                ".c", ".m", ".mm", ".cpp"))
+        for _sym247 in sorted(_silgen247):
+            if _sym247 == "mtl_present_count":
+                self.assertNotRegex(
+                    _motor247,
+                    r"(?m)^[^\n;]*\bmtl_present_count\s*"
+                    r"\([^;]*\)\s*\{")
+                continue
+            self.assertRegex(
+                _motor247,
+                r"(?m)^(?!static\b)[^\n;]*\b" + _sym247
+                + r"\s*\([^;]*\)\s*\{", _sym247)
+        _front247 = _txt247("engine/apple/front/front_ios.m")
+        self.assertEqual(
+            _re247.findall(
+                r"DM_LIVE_(\w+)",
+                _seg247(_front247, "enum { DM_LIVE_",
+                        "#define DM_LIVE_KEY")),
+            _re247.findall(
+                r'DM_LIVE_KEY\("DM_(\w+)"\)', _front247))
+        self.assertEqual(
+            set(_re247.findall(
+                r'host_msl_lib\([^)]*?"(\w+)"', _motor247)),
+            {"gl_util", "gl_ff", "deswz", "vk_fan", "clear"})
+        _gen247 = _txt247("tools/generar_proyecto_motor.py")
+        _ast_gen247 = _ast247.parse(_gen247)
+        _excluir247 = _includes247 = None
+        for _n247 in _ast_gen247.body:
+            if isinstance(_n247, _ast247.Assign) and \
+                    getattr(_n247.targets[0], "id", "") \
+                    == "EXCLUIR":
+                _excluir247 = _ast247.literal_eval(
+                    _n247.value)
+            if isinstance(_n247, _ast247.Assign) and \
+                    getattr(_n247.targets[0], "id", "") \
+                    == "INCLUDES":
+                _includes247 = eval(compile(
+                    _ast247.Expression(_n247.value),
+                    "INCLUDES", "eval"))
+        self.assertEqual(len(_excluir247), 10)
+        self.assertEqual(
+            len({e for e, _m in _excluir247}), 10)
+        self.assertTrue(all(
+            _m.strip() for _e, _m in _excluir247))
+        self.assertEqual(
+            {e for e, _m in _excluir247
+             if not (RAIZ / e).exists()},
+            {"engine/peanuts/gfx/tex/nvn_deswizzle.c",
+             "engine/peanuts/peanuts/import/nximport_cli.c",
+             "engine/peanuts/host/hle_audio.c",
+             "engine/peanuts/host/hle_movie_av1.c",
+             "engine/peanuts/gfx/nvn/nvn_dirty.c",
+             "engine/peanuts/peanuts/pack_worker/"})
+        self.assertEqual(len(_includes247), 37)
+        self.assertEqual(
+            {i.replace("$(SRCROOT)/../", "")
+             for i in _includes247
+             if not (RAIZ / i.replace(
+                 "$(SRCROOT)/../", "")).is_dir()},
+            {"engine/peanuts/gfx/nvn/include",
+             "engine/peanuts/gfx/tex",
+             "engine/peanuts/peanuts/rt/include",
+             "engine/peanuts/third_party",
+             "engine/peanuts/third_party/libvpx",
+             "engine/peanuts/third_party/libvpx/config",
+             "engine/peanuts/third_party/dav1d",
+             "engine/peanuts/third_party/dav1d/include",
+             "engine/peanuts/third_party/dav1d/config",
+             "engine/peanuts/third_party/dav1d_config",
+             "engine/peanuts/third_party/mbedtls/include",
+             "engine/peanuts/third_party/stb",
+             "engine/peanuts/third_party/stb_vorbis",
+             "engine/peanuts/third_party/bc_decoder",
+             "engine/peanuts/third_party/astc",
+             "engine/peanuts/third_party/vulkan-headers"
+             "/include",
+             "engine/apple/third_party/spirv-cross",
+             "engine/packer-stage/Python.xcframework"
+             "/ios-arm64/Python.framework/Headers"})
+        for _tool247, _flags247 in (
+                ("tools/ci_reunir_motor.py",
+                 ("--check", "--upstream-dir")),
+                ("tools/generar_proyecto_motor.py",
+                 ("--check",)),
+                ("engine/apple/tools/host_msl.py",
+                 ("--sdk", "--min"))):
+            _args247 = set(_re247.findall(
+                r'add_argument\(\s*["\'](--[\w-]+)["\']',
+                _txt247(_tool247)))
+            self.assertTrue(
+                set(_flags247) <= _args247,
+                f"{_tool247}: {_args247}")
+        _cloud247 = " ".join(_txt247(
+            "engine/apple/front/CloudSaves.m").split())
+        for _decl247 in _re247.findall(
+                r"(?m)^(?:NSString|BOOL|void)\b[^\n]*"
+                r"\bdm_[a-z_]+\([^)]*\);",
+                _txt247("ios/PeanutsIOS/"
+                        "PeanutsIOS-Bridging-Header.h")):
+            self.assertIn(
+                " ".join(_decl247.rstrip(";").split()),
+                _cloud247, _decl247)
+        # 09-2 (r242): recuperacion tras fallo parcial.
+        # Preparar restaura el .old mas nuevo antes de
+        # limpiar obsoletos y --check no recupera ni borra;
+        # empaquetar invalida la marca antes de publicar
+        # tools.zip y sella tras re-afirmar python.zip;
+        # las salidas multiples se escriben y fsyncan
+        # antes del primer replace; reunir valida la
+        # primera pasada y relee el manifiesto generado
+        # antes de publicar.
+        _preparar247 = _txt247("tools/preparar_ci_repo.py")
+        _orden247(
+            _preparar247,
+            "viejos = [] if (check or solo_marcas)",
+            "os.replace(os.path.join(RAIZ, viejos.pop()),"
+            " DESTINO)",
+            '_rmtree_o_aviso(ruta, "el staging obsoleto")')
+        self.assertIn(
+            "atexit.register(shutil.rmtree, staging,",
+            _preparar247)
+        _empaquetar247 = _txt247(
+            "tools/empaquetar_tools_ios.py")
+        _orden247(
+            _empaquetar247,
+            'f.write("incompleto\\n")',
+            "version_invalida.replace(salida /"
+            ' "version.txt")',
+            "parcial.replace(destino)",
+            "if _huella_python() != _huella_antes:",
+            "version_parcial.replace(salida /"
+            ' "version.txt")')
+        for _multi247, _bucle247, _rep247 in (
+                (_gen247,
+                 "for p, temporal in temporales.items():",
+                 "os.replace(temporal, p)"),
+                (_txt247("tools/generar_icono.py"),
+                 "for ruta, temporal in temporales.items():",
+                 "os.replace(temporal, ruta)")):
+            _seg_multi247 = _seg247(
+                _multi247, "temporales = {}", _rep247)
+            _orden247(
+                _seg_multi247, "tempfile.mkstemp(",
+                "os.fsync(fh.fileno())"
+                if "fh.fileno" in _seg_multi247
+                else "os.fsync(f.fileno())",
+                _bucle247)
+        _reunir247 = _txt247("tools/ci_reunir_motor.py")
+        _seg_reunir247 = _seg247(
+            _reunir247, "def reunir(upstream_dir):",
+            "def generar_manifiesto")
+        _primera247 = _seg_reunir247.index(
+            "for destino, repo, origen, digest in filas:")
+        _segunda247 = _seg_reunir247.index(
+            "for destino, repo, origen, digest in filas:",
+            _primera247 + 1)
+        self.assertIn(
+            "return 1",
+            _seg_reunir247[_primera247:_segunda247])
+        self.assertLess(
+            _segunda247,
+            _seg_reunir247.index(
+                "if _ya_en_sitio(fuente, ruta, digest):"))
+        _orden247(
+            _reunir247, "if leer_manifiesto(temporal)"
+            " != filas:",
+            "os.replace(temporal, MANIFIESTO)")
+        # 09-3 (r243+r245+r246): disco lleno y manifiesto
+        # por la frontera exacta, funcional. _ya_en_sitio
+        # solo salta hash+modo que casan sin hardlink ni
+        # symlink ni bits especiales; leer_manifiesto
+        # acepta 20000 filas/8192 bytes y rechaza 20001,
+        # 8193 y >16 MiB; ENOSPC/EDQUOT empaquetando es
+        # return 1 tras retirar el parcial y antes de
+        # invalidar la marca; el log se expurga in-place
+        # ante disco lleno y sin expurgar no se sube.
+        from tools import ci_reunir_motor as _reunir_mod247
+        _dir247 = self.base / "r247"
+        _dir247.mkdir()
+        _origen247 = _dir247 / "origen.bin"
+        _origen247.write_bytes(b"peanuts r247")
+        os.chmod(_origen247, 0o644)
+        _digest247 = _hl247.sha256(
+            b"peanuts r247").hexdigest()
+        _destino247 = _dir247 / "destino.bin"
+        _destino247.write_bytes(b"peanuts r247")
+        os.chmod(_destino247, 0o644)
+        self.assertTrue(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_destino247),
+            _digest247))
+        _hard247 = _dir247 / "hard.bin"
+        os.link(_origen247, _hard247)
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_hard247), _digest247))
+        _link247 = _dir247 / "link.bin"
+        os.symlink(_origen247, _link247)
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_link247), _digest247))
+        os.chmod(_destino247, 0o600)
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_destino247),
+            _digest247))
+        os.chmod(_destino247, 0o644)
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_destino247),
+            "0" * 64))
+        os.chmod(_origen247, 0o4644)
+        os.chmod(_destino247, 0o4644)
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_destino247),
+            _digest247))
+        os.chmod(_origen247, 0o644)
+        os.chmod(_destino247, 0o644)
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_dir247 / "ausente"),
+            _digest247))
+        self.assertFalse(_reunir_mod247._ya_en_sitio(
+            str(_origen247), str(_dir247), _digest247))
+        _cab247 = [
+            linea for linea in _txt247(
+                "tools/motor-origenes.tsv").splitlines()
+            if linea.startswith(
+                ("# peanuts-native ", "# nxnative "))]
+        self.assertEqual(len(_cab247), 2)
+
+        def _manifiesto247(nombre, nfilas, extra=""):
+            ruta = _dir247 / nombre
+            ruta.write_text(
+                "\n".join(_cab247) + "\n" + "".join(
+                    f"engine/f{i}.c\tpropio\t-\t"
+                    + "0" * 64 + "\n"
+                    for i in range(nfilas)) + extra,
+                encoding="utf-8")
+            return str(ruta)
+
+        self.assertEqual(
+            len(_reunir_mod247.leer_manifiesto(
+                _manifiesto247("m20000.tsv", 20000))),
+            20000)
+        with self.assertRaises(SystemExit):
+            _reunir_mod247.leer_manifiesto(
+                _manifiesto247("m20001.tsv", 20001))
+        self.assertEqual(
+            len(_reunir_mod247.leer_manifiesto(
+                _manifiesto247(
+                    "m8192.tsv", 1,
+                    "#" + "x" * 8190 + "\n"))), 1)
+        with self.assertRaises(SystemExit):
+            _reunir_mod247.leer_manifiesto(
+                _manifiesto247(
+                    "m8193.tsv", 1,
+                    "#" + "x" * 8191 + "\n"))
+        _grande247 = _dir247 / "mgrande.tsv"
+        with open(_grande247, "wb") as _fh247:
+            _fh247.truncate((16 << 20) + 1)
+        with self.assertRaises(SystemExit):
+            _reunir_mod247.leer_manifiesto(str(_grande247))
+        _try_zip247 = None
+        for _n247 in _ast247.walk(
+                _ast247.parse(_empaquetar247)):
+            if isinstance(_n247, _ast247.Try) and any(
+                    isinstance(_s247, _ast247.Call)
+                    and getattr(_s247.func, "id", "")
+                    == "_escribir_tools_zip"
+                    for _s247 in _ast247.walk(_n247)):
+                _try_zip247 = _n247
+        self.assertIsNotNone(_try_zip247)
+        _handler247 = [
+            h for h in _try_zip247.handlers
+            if getattr(h.type, "id", "") == "OSError"]
+        self.assertEqual(len(_handler247), 1)
+        _cuerpo247 = _handler247[0].body
+        self.assertIn(
+            "parcial.unlink(missing_ok=True)",
+            _ast247.unparse(_cuerpo247[0]))
+        _si247 = [s for s in _cuerpo247
+                  if isinstance(s, _ast247.If)]
+        self.assertEqual(len(_si247), 1)
+        self.assertIn("errno.ENOSPC",
+                      _ast247.unparse(_si247[0].test))
+        self.assertIn("errno.EDQUOT",
+                      _ast247.unparse(_si247[0].test))
+        self.assertEqual(
+            [s.value.value for s in _si247[0].body
+             if isinstance(s, _ast247.Return)], [1])
+        self.assertIsInstance(_cuerpo247[-1], _ast247.Raise)
+        self.assertLess(
+            _try_zip247.end_lineno,
+            _empaquetar247[:_empaquetar247.index(
+                "version_invalida.replace")].count("\n") + 1)
+        _wf247 = _txt247(".github/workflows/ios.yml")
+        _seg_log247 = _seg247(
+            _wf247, "id: expurgar-log",
+            "- name: Subir mapa de enlace")
+        _orden247(
+            _seg_log247, "tempfile.mkstemp(",
+            "except OSError as _e243:",
+            "errno.ENOSPC, errno.EDQUOT",
+            'open(ruta, "r+b")',
+            "f.truncate(len(datos))")
+        self.assertEqual(
+            _wf247.count(
+                "steps.expurgar-log.outcome == 'success'"),
+            2)
+        # 09-4 (r242+r244): finally que retira el parcial
+        # ante cualquier fallo en catalogo/interruptores
+        # (AST: el try de mkstemp+replace, no el texto), y
+        # walks con onerror que nombran la carpeta ilegible
+        # (funcional) en preparar y comprobar_app; todo
+        # os.walk de ambas herramientas lleva onerror.
+        for _gen_file247 in (
+                "tools/generar_catalogo.py",
+                "tools/generar_interruptores.py"):
+            _ast247_file = _ast247.parse(
+                _txt247(_gen_file247))
+            _try247 = None
+            for _n247 in _ast247.walk(_ast247_file):
+                if isinstance(_n247, _ast247.Try) and \
+                        "mkstemp" in _ast247.unparse(
+                            _n247.body) and \
+                        ".replace(" in _ast247.unparse(
+                            _n247.body):
+                    _try247 = _n247
+            self.assertIsNotNone(_try247, _gen_file247)
+            self.assertEqual(
+                [getattr(h.type, "id", "")
+                 for h in _try247.handlers], ["OSError"],
+                _gen_file247)
+            _fin247 = _ast247.unparse(_try247.finalbody)
+            self.assertIn("if parcial is not None:", _fin247)
+            self.assertIn(
+                "parcial.unlink(missing_ok=True)", _fin247)
+            self.assertTrue(any(
+                isinstance(_n247, _ast247.Assign)
+                and getattr(_n247.targets[0], "id", "")
+                == "parcial"
+                and isinstance(_n247.value, _ast247.Constant)
+                and _n247.value.value is None
+                and _n247.lineno < _try247.lineno
+                for _n247 in _ast247.walk(_ast247_file)),
+                _gen_file247)
+        from tools import preparar_ci_repo as _prep_mod247
+        _prep_mod247._walk_error_preparar(OSError(
+            _errno247.ENOENT, "no existe", "audit"))
+        for _err247 in (
+                OSError(_errno247.ENOENT, "no existe",
+                        "audit/sub"),
+                OSError(_errno247.EACCES, "sin permiso",
+                        "audit")):
+            with self.assertRaises(SystemExit) as _cm247:
+                _prep_mod247._walk_error_preparar(_err247)
+            self.assertIn(_err247.filename, str(_cm247.exception))
+        _fichero247 = _dir247 / "no-borrable"
+        _fichero247.write_text("x", encoding="utf-8")
+        _salida247 = _io247.StringIO()
+        with _ctx247.redirect_stdout(_salida247):
+            _prep_mod247._rmtree_o_aviso(
+                str(_fichero247), "el staging de prueba")
+        self.assertIn(
+            "el staging de prueba", _salida247.getvalue())
+        self.assertIn(
+            "queda en disco, borralo a mano",
+            _salida247.getvalue())
+        _carpeta247 = _dir247 / "borrable"
+        _carpeta247.mkdir()
+        _salida247 = _io247.StringIO()
+        with _ctx247.redirect_stdout(_salida247):
+            _prep_mod247._rmtree_o_aviso(
+                str(_carpeta247), "el staging de prueba")
+        self.assertEqual(_salida247.getvalue(), "")
+        self.assertFalse(_carpeta247.exists())
+        for _walk_file247 in (
+                "tools/preparar_ci_repo.py",
+                "tools/generar_proyecto_motor.py"):
+            _walks247 = [
+                _n247 for _n247 in _ast247.walk(
+                    _ast247.parse(_txt247(_walk_file247)))
+                if isinstance(_n247, _ast247.Call)
+                and _ast247.unparse(_n247.func) == "os.walk"]
+            self.assertGreaterEqual(
+                len(_walks247), 2, _walk_file247)
+            for _walk247 in _walks247:
+                self.assertIn(
+                    "onerror",
+                    {k.arg for k in _walk247.keywords},
+                    f"{_walk_file247}:{_walk247.lineno}")
+        # 09-5 (r244): CI no finge verde. Los unicos
+        # continue-on-error son restaurar/guardar la cache
+        # de rustup, y el xattr tolerado lo caza el
+        # codesign siguiente.
+        _coe247 = [m.start() for m in _re247.finditer(
+            r"continue-on-error: true", _wf247)]
+        self.assertEqual(len(_coe247), 2)
+        for _pos247 in _coe247:
+            self.assertIn(
+                "caché de rustup",
+                _wf247[max(0, _pos247 - 400):_pos247])
+            self.assertRegex(
+                _wf247[_pos247:_pos247 + 200],
+                r"uses: actions/cache/(restore|save)@")
+        _lineas_wf247 = _wf247.splitlines()
+        _xattr247 = [
+            i for i, linea in enumerate(_lineas_wf247)
+            if 'xattr -cr "$APP"' in linea]
+        self.assertEqual(len(_xattr247), 1)
+        self.assertIn("|| true", _lineas_wf247[_xattr247[0]])
+        self.assertTrue(any(
+            "codesign --force" in linea
+            for linea in _lineas_wf247[
+                _xattr247[0] + 1:_xattr247[0] + 4]))
+        # 10-1 (r241+r243): arena GL best-fit con la actual
+        # completada como candidata, reemplazo del
+        # completado mas pequeno y reintento a la mitad
+        # hasta el pedido bajo presion.
+        _gl247 = _txt247("engine/apple/gfx/gl/hle_gl.m")
+        _arena247 = _seg247(
+            _gl247, "static id<MTLBuffer> arena_alloc",
+            "static id<MTLCommandBuffer> g_last_cb")
+        self.assertIn(
+            "if (a->serial <= done && buf.length >= sz",
+            _arena247)
+        self.assertIn(
+            "buf.length < g_arena[mejor].buf.length",
+            _arena247)
+        # r262 (03-4): la cuota agregada si excluye la actual
+        # al soltar el completado mas grande (fragmento unico
+        # verificado if (i != g_cur_arena && g_arena[i].serial
+        # <= done_q); fuera de ese barrido, best-fit y
+        # reemplazo siguen sin excluirla (r241 10-1).
+        self.assertEqual(
+            _arena247.count("i != g_cur_arena"), 1)
+        self.assertIn(
+            "if (i != g_cur_arena && "
+            "g_arena[i].serial <= done_q", _arena247)
+        _arena_resto247 = _arena247[
+            _arena247.index("uint64_t done = g_narena"):]
+        self.assertNotIn("i != g_cur_arena", _arena_resto247)
+        self.assertNotIn("g_cur_arena != i", _arena247)
+        self.assertIn(
+            "g_arena[i].serial <= done2", _arena247)
+        self.assertIn(
+            "g_arena[i].buf.length < g_arena[k].buf.length",
+            _arena247)
+        _orden247(
+            _arena247, "if (buf || sz <= n) break;",
+            "sz = sz / 2 > n ? sz / 2 : n;")
+        # 10-2 (r244): guest_copy devuelve el prefijo por
+        # pagina guest y EFAULT solo sin prefijo;
+        # guest_release -1 solo si sigue accesible y
+        # UnmapProcessMemory no finge el desmapeo; el
+        # alias compara == 1, no truthy.
+        _svc247 = _txt247("engine/peanuts/host/hle_svc.c")
+        _copy247 = _seg247(
+            _svc247, "static size_t guest_copy",
+            "uint64_t dm_guest_read_mapped")
+        _orden247(
+            _copy247,
+            "size_t chunk = 0x1000 - "
+            "(((uintptr_t)s + done) & 0xFFF);",
+            "if (chunk > n - done) chunk = n - done;",
+            "if (plat_mem_read((uint64_t)s + done, "
+            "(char *)d + done, chunk)) break;",
+            "done += chunk;",
+            "if (!done) errno = EFAULT;")
+        _release247 = _seg247(
+            _svc247, "static int guest_release",
+            "static void alias_initialize")
+        self.assertEqual(_release247.count("return -1;"), 1)
+        _orden247(
+            _release247,
+            "if (mprotect((void *)lo, hi - lo, PROT_NONE))",
+            "return -1;")
+        self.assertLess(
+            _release247.index("return -1;"),
+            _release247.rindex("return 0;"))
+        self.assertIn(
+            "if (guest_release(dst, dst + size) < 0)",
+            _svc247)
+        self.assertIn(
+            "else { free(g_pmap[k - 1].before);", _svc247)
+        self.assertIn(
+            "if (guest_release(mlo, mhi) == 1)", _svc247)
+        # 10-3 (r242+r244+r245): probe y sonda JIT. El
+        # restore once nombra apertura y re-sellado y solo
+        # despues limpia la entrada; abrir/sellar/instalar
+        # slots mueren nombrando y el sellado se marca tras
+        # el mprotect; la sonda consulta las previas antes
+        # de guardarlas y sin previa no instala ni restaura.
+        _probe247 = _txt247("engine/peanuts/host/probe.c")
+        _once247 = _seg247(
+            _probe247, "if (g_probe[i].once)",
+            "return 1; }")
+        _orden247(
+            _once247,
+            "if (!mprotect((void *)pg, ps, "
+            "PROT_READ | PROT_WRITE))",
+            "*w = g_probe[i].slot[0];",
+            "if (mprotect((void *)pg, ps, "
+            "PROT_READ | PROT_EXEC))",
+            "[RED] probe: code page not made executable"
+            " again (r242 10-5)",
+            "plat_icache_invalidate(w, 4);",
+            "[RED] probe: code page not made writable",
+            "g_probe[i].at = 0;")
+        for _die247 in (
+                'die("probe slots mprotect (open)")',
+                'die("probe slots mprotect (seal)")',
+                'die("probe slots mprotect (install)")',
+                'die("probe mprotect (restore)")'):
+            self.assertEqual(_probe247.count(_die247), 1,
+                             _die247)
+        _orden247(
+            _probe247,
+            'die("probe slots mprotect (install)")',
+            "g_slots_sealed = 1;")
+        _puente247 = _txt247("engine/puente/PeanutsMotor.c")
+        _sonda247 = _seg247(
+            _puente247, "static int sonda_ejecutar_en",
+            "g_sonda_armada = 1;")
+        _orden247(
+            _sonda247,
+            "if (sigaction(SIGBUS, NULL, &vieja_bus) != 0 ||",
+            "sigaction(SIGSEGV, NULL, &vieja_segv) != 0)",
+            "return 0;",
+            "g_sonda_previa_bus = vieja_bus;")
+        _orden247(
+            _seg247(_puente247, "int previa_ok",
+                    "g_sonda_armada = 1;"),
+            "int previa_ok = sigaction(SIGBUS, NULL, "
+            "&vieja_bus) == 0 &&",
+            "if (previa_ok) {",
+            "g_sonda_previa_bus = vieja_bus;",
+            "if (!previa_ok || sigaction(SIGBUS, &sa, "
+            "NULL) != 0 ||")
+        self.assertEqual(
+            _puente247.count(
+                "if (previa_ok && sigaction("), 2)
+        # 10-4 (r243+r245): active/inactive por generacion
+        # con reset pendiente consumido por el bloque que
+        # corre; aviso de memoria en la raiz con caches
+        # acotadas; cap termico encendido por defecto en
+        # Apple y opt-in fuera.
+        _pad247 = _txt247("engine/apple/front/DmGamepad.m")
+        _active247 = _seg247(
+            _pad247, "void dm_gamepad_active(void)",
+            "void dm_gamepad_inactive(void)")
+        _orden247(
+            _active247,
+            "uint64_t gen = atomic_fetch_add(&g_act_gen, 1)"
+            " + 1;",
+            "if (gen != atomic_load(&g_act_gen)) return;",
+            "if (atomic_exchange(&g_act_reset_pendiente, 0))",
+            "[g_view reset];",
+            "pads_reread();")
+        _inactive247 = _seg247(
+            _pad247, "void dm_gamepad_inactive(void)",
+            "void dm_gamepad_reset(void)")
+        _orden247(
+            _inactive247,
+            "atomic_store(&g_act_reset_pendiente, 1);",
+            "uint64_t gen = atomic_fetch_add(&g_act_gen, 1)"
+            " + 1;",
+            "if (gen != atomic_load(&g_act_gen)) return;",
+            "atomic_store(&g_act_reset_pendiente, 0);",
+            "[g_view reset]; pads_release();")
+        _app247 = _txt247("ios/PeanutsIOS/PeanutsIOSApp.swift")
+        _orden247(
+            _app247, ".didReceiveMemoryWarningNotification)",
+            "PuenteMotor.soltarPresionMemoria()")
+        _amiibo247 = _txt247("ios/PeanutsIOS/AmiiboBase.swift")
+        self.assertEqual(
+            _amiibo247.count("cache.totalCostLimit = 32 << 20"),
+            2)
+        self.assertEqual(
+            _amiibo247.count("cache.countLimit = 128"), 2)
+        self.assertEqual(
+            _amiibo247.count("cache.totalCostLimit = 16 << 20"),
+            1)
+        self.assertEqual(
+            _amiibo247.count("cache.countLimit = 64"), 1)
+        _present247 = _txt247(
+            "engine/peanuts/gfx/nvn/nvn_present.c")
+        _orden247(
+            _seg247(_present247,
+                    "static int thermal_capped(void)",
+                    "int dm_thermal_capped(void)"),
+            "#if defined(__APPLE__)",
+            'present_env_bool("DM_THERMAL_CAP", 1)',
+            "#else",
+            'present_env_bool("DM_THERMAL_CAP", 0)')
+        self.assertIn("if (th >= 2)", _present247)
+        # 10-5 (r241+r246): limites de controles cruzados.
+        # Los 12 deslizadores de la disposicion enseñan en
+        # el editor el rango/paso que normalizarRejilla
+        # Editor aplica al decodificar/importar; escala y
+        # posicion del elemento casan con su clamp de
+        # decode; cruceta y stick Swift comparten centro
+        # muerto, umbrales, bits y zona muerta/tope con
+        # DmGamepad; el eje satura finito a +-32767 y
+        # valida solo emite lo que el parser acepta.
+        _superficie247 = _txt247(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        _rejilla247 = {}
+        for _campo247, _min247, _max247, _paso247 in \
+                _re247.findall(
+                    r"(\w+) = alPasoEditor\(\s*\w+, "
+                    r"minimo: (-?[\d.]+),\s*maximo: "
+                    r"(-?[\d.]+),\s*paso: ([\d.]+)\)",
+                    _seg247(_superficie247,
+                            "mutating func "
+                            "normalizarRejillaEditor()",
+                            "for indice in elementos.indices")):
+            _rejilla247[_campo247] = (
+                float(_min247), float(_max247),
+                float(_paso247))
+        self.assertEqual(len(_rejilla247), 12)
+        _editor247 = {}
+        for _campo247, _min247, _max247, _paso247 in \
+                _re247.findall(
+                    r"disposicion\.(\w+),\s*in: "
+                    r"(-?[\d.]+)\.\.\.(-?[\d.]+), "
+                    r"step: ([\d.]+)\)", _controles247):
+            _editor247[_campo247] = (
+                float(_min247), float(_max247),
+                float(_paso247))
+        for _campo247, _min247, _max247, _paso247 in \
+                _re247.findall(
+                    r"disposicion\.(\w+),\s*"
+                    r"(-?[\d.]+)\.\.\.(-?[\d.]+), "
+                    r"([\d.]+), [\d.]+\)", _controles247):
+            _editor247[_campo247] = (
+                float(_min247), float(_max247),
+                float(_paso247))
+        _opacidad247 = _re247.search(
+            r"\.opacidadGlobalFijada = true\s*\}\),\s*in: "
+            r"(-?[\d.]+)\.\.\.(-?[\d.]+), step: ([\d.]+)\)",
+            _controles247)
+        self.assertIsNotNone(_opacidad247)
+        _editor247["opacidadGlobal"] = tuple(
+            float(g) for g in _opacidad247.groups())
+        self.assertEqual(_editor247, _rejilla247)
+        self.assertIn("in: 0.5...4.0, step: 0.1)",
+                      _controles247)
+        self.assertIn(
+            "elementos[indice].escala = alPasoEditor(",
+            _superficie247)
+        self.assertRegex(
+            _superficie247,
+            r"elementos\[indice\]\.escala,\s*"
+            r"minimo: 0\.5, maximo: 4, paso: 0\.1\)")
+        for _pos247, _rango247 in (
+                ("x", "0.02...0.98"), ("y", "0.04...0.96")):
+            self.assertIn(f"in: {_rango247}, step: 0.01)",
+                          _controles247)
+            _min247, _max247 = _rango247.split("...")
+            self.assertIn(
+                f"defecto: 0.5, minimo: {_min247}, "
+                f"maximo: {_max247})", _superficie247)
+        _enum_b247 = _re247.findall(
+            r"\b(B_\w+)(?: = \d+)?[, }]",
+            _seg247(_pad247, "enum { B_A = 0", "};"))
+        self.assertEqual(
+            [_enum_b247.index(b) for b in (
+                "B_LEFT", "B_UP", "B_RIGHT", "B_DOWN")],
+            [12, 13, 14, 15])
+        _cruceta247 = _seg247(
+            _controles247, "private func bitsCruceta",
+            "private func moverStick")
+        _dpad247 = _seg247(
+            _pad247, "- (uint64_t)dpadAt:(CGPoint)p",
+            "- (CGPoint)knobOffset")
+        for _umbral247 in (
+                "0.25", "-67.5", "67.5", "22.5", "157.5",
+                "112.5", "-112.5", "-22.5", "-157.5"):
+            self.assertIn(_umbral247, _cruceta247)
+            self.assertIn(_umbral247, _dpad247)
+        for _bit247, _nombre247 in (
+                (14, "B_RIGHT"), (13, "B_UP"),
+                (12, "B_LEFT"), (15, "B_DOWN")):
+            self.assertIn(f"bits |= 1 << {_bit247}",
+                          _cruceta247)
+            self.assertIn(f"m |= 1ull << {_nombre247}",
+                          _dpad247)
+        _eje247 = _seg247(
+            _controles247, "private func ejeDesde",
+            "private func moverSwipe")
+        self.assertIn("let muerta = radio * 0.1", _eje247)
+        self.assertIn("radio * 0.8 - muerta", _eje247)
+        self.assertIn("K_DEAD = 0.1,", _pad247)
+        self.assertIn("K_FULL = 0.8,", _pad247)
+        self.assertIn(
+            "guard valor.isFinite else { return 0 }",
+            _controles247)
+        self.assertIn(
+            "Int32((min(max(valor, -1), 1) * 32767)"
+            ".rounded())", _controles247)
+        self.assertIn(
+            "lrint(o.x * m * 32767)", _pad247)
+        self.assertIn(
+            "lrint(-o.y * m * 32767)", _pad247)
+        _valida247 = _seg247(
+            _modelos247, "static func valida(",
+            "static func valor(")
+        self.assertIn('en: destinosCanon,', _valida247)  # r259 reconciliado: puerta valida none al fragmento exacto nuevo (07.1, fragmento unico destinosCanon)
+        self.assertIn(
+            "let destino = opcionValida(", _valida247)  # r259 reconciliado: puerta valida destino al fragmento exacto nuevo (07.1)
+        self.assertIn(
+            "destino != fuente", _valida247)  # r259 reconciliado: puerta valida identidad al fragmento exacto nuevo (07.1)
+        self.assertIn(
+            "Array(fuentes.prefix(16))", _modelos247)
+        # fin r247
+        # r248 frentes 09-10: reproducibilidad y orden
+        # determinista (diccionario/set, fechas, rutas
+        # absolutas) en herramientas/CI y controles.
+        # Funcional donde el codigo es Python; cadena/
+        # orden exactos donde es Swift/YAML.
+        import ast as _ast248
+        import os as _os248
+        import re as _re248
+        import struct as _struct248
+        import zipfile as _zip248
+
+        def _txt248(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg248(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden248(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: tools.zip byte a byte igual aunque el
+        # dict entre al reves y las fuentes cambien de
+        # mtime/modo: entradas ordenadas, fecha fija,
+        # create_system/atributos fijos, sin extra ni
+        # comentario (el deflate si depende de zlib).
+        from tools import empaquetar_tools_ios as _emp248
+        _dir248 = self.base / "r248"
+        _dir248.mkdir()
+        _arch248 = {}
+        for _nombre248, _datos248 in (
+                ("z/ultimo.txt", b"ultimo\n"),
+                ("a/primero.txt", b"primero\n" * 50),
+                ("m/medio.txt", b"medio\n")):
+            _ruta248 = _dir248 / _nombre248.split("/")[1]
+            _ruta248.write_bytes(_datos248)
+            _arch248[_nombre248] = _ruta248
+        _os248.chmod(_arch248["a/primero.txt"], 0o755)
+        _os248.utime(_arch248["a/primero.txt"],
+                     (1000000000, 1000000000))
+        _zip_a248 = _dir248 / "a.zip"
+        _emp248._escribir_tools_zip(_zip_a248, _arch248)
+        _os248.chmod(_arch248["a/primero.txt"], 0o644)
+        _os248.utime(_arch248["a/primero.txt"],
+                     (1700000000, 1700000000))
+        _zip_b248 = _dir248 / "b.zip"
+        _emp248._escribir_tools_zip(
+            _zip_b248,
+            dict(reversed(list(_arch248.items()))))
+        self.assertEqual(_zip_a248.read_bytes(),
+                         _zip_b248.read_bytes())
+        with _zip248.ZipFile(_zip_a248) as _z248:
+            self.assertEqual(_z248.comment, b"")
+            _infos248 = _z248.infolist()
+        self.assertEqual(
+            [i.filename for i in _infos248],
+            ["a/primero.txt", "m/medio.txt",
+             "z/ultimo.txt"])
+        for _i248 in _infos248:
+            self.assertEqual(_i248.date_time,
+                             (2026, 1, 1, 0, 0, 0))
+            self.assertEqual(_i248.create_system, 3)
+            self.assertEqual(_i248.external_attr,
+                             0o644 << 16)
+            self.assertEqual(_i248.extra, b"")
+            self.assertEqual(_i248.comment, b"")
+            self.assertEqual(_i248.compress_type,
+                             _zip248.ZIP_DEFLATED)
+        _emp_txt248 = _txt248(
+            "tools/empaquetar_tools_ios.py")
+        self.assertIn("for nombre in sorted(archivos):",
+                      _emp_txt248)
+        self.assertIn("compresslevel=9", _emp_txt248)
+        # Reunir: patrones en orden de lista, glob
+        # ordenado, perfiles y rglob ordenados.
+        _reunir248 = _seg248(_emp_txt248, "def reunir(",
+                             "def _comprobar_constantes")
+        _orden248(_reunir248, "for patron in INCLUIR:",
+                  "sorted(upstream.glob(patron))",
+                  "sorted(juegos.iterdir())",
+                  'sorted(juego.rglob("*"))')
+
+        # 09-2: proyecto/catalogo/interruptores. El
+        # orden de fuentes es el de INCLUIR (patron a
+        # patron, glob ordenado, primera aparicion
+        # gana) y project_yml lo emite tal cual, con
+        # rutas relativas y sin fecha ni ruta absoluta;
+        # el orden de INCLUDES/FRAMEWORKS manda en
+        # busqueda/enlace y se emite en orden de lista.
+        from tools import generar_proyecto_motor as _gpm248
+        _yml248 = _gpm248.project_yml([
+            "engine/peanuts/third_party/x.c",
+            "engine/a.c"])
+        _orden248(_yml248,
+                  "- path: ../engine/peanuts/third_party/x.c",
+                  "- ../engine/a.c")
+        self.assertNotIn(str(RAIZ), _yml248)
+        self.assertNotIn("/Users/", _yml248)
+        self.assertIn("HEADER_SEARCH_PATHS: $(SRCROOT)/../",
+                      _yml248)
+        _inc248 = _seg248(_yml248, "HEADER_SEARCH_PATHS:",
+                          "\n        GCC_C_LANGUAGE_STANDARD")
+        _orden248(_inc248, "/engine/gen ",
+                  "/engine/puente ",
+                  "/engine/apple/host ",
+                  "/engine/peanuts/host ")
+        _pos_fw248 = [_yml248.index(f"- sdk: {fw}.framework")
+                      for fw in _gpm248.FRAMEWORKS]
+        self.assertEqual(_pos_fw248, sorted(_pos_fw248))
+        self.assertIn('CURRENT_PROJECT_VERSION: "1"',
+                      _yml248)
+        self.assertIn('MARKETING_VERSION: "0.2.3"', _yml248)
+        _gpm_txt248 = _txt248(
+            "tools/generar_proyecto_motor.py")
+        _fuentes248 = _seg248(_gpm_txt248, "def fuentes():",
+                              "def flags(f):")
+        _orden248(_fuentes248, "for patron in INCLUIR:",
+                  "sorted(glob.glob(patron, recursive=True))",
+                  "if f not in out_set:")
+        # Catalogo: orden total (casefold + titleID
+        # unico), builds por numero unico descendente,
+        # claves JSON en orden de construccion fijo.
+        _cat248 = _txt248("tools/generar_catalogo.py")
+        self.assertIn("carpetas = sorted(games.iterdir())",
+                      _cat248)
+        self.assertIn(
+            "builds.sort(key=lambda b: int(b[0]), "
+            "reverse=True)", _cat248)
+        self.assertIn(
+            'j.get("nombreCatalogo", j["nombre"])'
+            ".casefold(),\n    j[\"titleID\"]))", _cat248)
+        self.assertIn(
+            'entrada = {"titleID": title_id, '
+            '"nombre": nombre,', _cat248)
+        self.assertIn(
+            "json.dumps(catalogo, ensure_ascii=False, "
+            "indent=1) + \"\\n\"", _cat248)
+        # Interruptores: orden del TSV de advanced y
+        # claves fijas; sin pareja ordenado en el error.
+        _int248 = _txt248("tools/generar_interruptores.py")
+        _orden248(_int248, "for columnas in adv:",
+                  "interruptores.append({")
+        _claves_int248 = _re248.findall(
+            r'^\s+"(\w+)":', _seg248(
+                _int248, "interruptores.append({",
+                "sin_pareja ="), _re248.M)
+        self.assertEqual(_claves_int248, [
+            "nombre", "nivel", "area", "etiqueta",
+            "pruebaSi", "tipo", "opciones", "defecto",
+            "ambito", "aviso", "significado"])
+        self.assertIn(
+            "sin_pareja = sorted(set(significados) - vistos)",
+            _int248)
+        self.assertIn(
+            "json.dumps(interruptores,\n"
+            "                           ensure_ascii=False, "
+            "indent=1))", _int248)
+
+        # 09-3: icono y fechas/aleatorio en generadores.
+        # PNG solo IHDR/IDAT/IEND (sin tIME/tEXt), semilla
+        # fija unica y ningun reloj/uuid/urandom en las
+        # salidas generadas; el uuid de preparar solo
+        # nombra staging/.old temporales, no contenido.
+        from tools import generar_icono as _icono248
+        _png248 = _icono248.png([b"\x01\x02\x03"] * 4)
+        _chunks248 = []
+        _pos248 = 8
+        while _pos248 < len(_png248):
+            _largo248 = _struct248.unpack(
+                ">I", _png248[_pos248:_pos248 + 4])[0]
+            _chunks248.append(
+                _png248[_pos248 + 4:_pos248 + 8])
+            _pos248 += 12 + _largo248
+        self.assertEqual(_chunks248,
+                         [b"IHDR", b"IDAT", b"IEND"])
+        _icono_txt248 = _txt248("tools/generar_icono.py")
+        self.assertEqual(
+            _icono_txt248.count("random.Random(20261227)"),
+            1)
+        self.assertIn(
+            'print("escrito", os.path.relpath(DESTINO, RAIZ))',
+            _icono_txt248)
+        for _rel248 in (
+                "tools/ci_reunir_motor.py",
+                "tools/empaquetar_tools_ios.py",
+                "tools/generar_catalogo.py",
+                "tools/generar_icono.py",
+                "tools/generar_interruptores.py",
+                "tools/generar_proyecto_motor.py",
+                "tools/regenerar_schema_stamp.py"):
+            _llamadas248 = {
+                n.func.attr
+                for n in _ast248.walk(
+                    _ast248.parse(_txt248(_rel248)))
+                if isinstance(n, _ast248.Call)
+                and isinstance(n.func, _ast248.Attribute)}
+            self.assertFalse(
+                _llamadas248 & {"now", "today", "utcnow",
+                                "time", "uuid4", "urandom",
+                                "random"},
+                f"{_rel248}: reloj/aleatorio en salida")
+        _prep248 = _txt248("tools/preparar_ci_repo.py")
+        self.assertEqual(_prep248.count("uuid.uuid4()"), 2)
+        self.assertIn('f".ci-repo.tmp-{os.getpid()}-"',
+                      _prep248)
+        self.assertIn('f".ci-repo.old-{os.getpid()}-"',
+                      _prep248)
+
+        # 09-4: ci-repo/manifiesto/parche deterministas
+        # y desempates r248. gitignore igual con la
+        # entrada al reves; compacto y parche iguales
+        # al repetir, cabeceras relativas sin fecha;
+        # cache de secretos ordenada.
+        from tools import ci_reunir_motor as _reun248
+        from tools import preparar_ci_repo as _prep_mod248
+        _propios248 = ["engine/b/x.c", "engine/a/z.c",
+                       "engine/a/y.c"]
+        _git_a248 = _prep_mod248.gitignore(_propios248)
+        _git_b248 = _prep_mod248.gitignore(
+            list(reversed(_propios248)))
+        self.assertEqual(_git_a248, _git_b248)
+        _orden248(_git_a248, "!engine/a/\n", "!engine/b/\n",
+                  "!engine/a/y.c\n", "!engine/a/z.c\n",
+                  "!engine/b/x.c\n")
+        _filas248 = [
+            ("engine/a.c", "peanuts-native", "a.c",
+             "00" * 32),
+            ("engine/b.c", "nxnative", "b.c", "11" * 32),
+            ("engine/c.c", "propio", "-", "22" * 32)]
+        _compacto248 = _reun248.compactar_manifiesto(
+            _filas248)
+        self.assertEqual(
+            _compacto248,
+            _reun248.compactar_manifiesto(_filas248))
+        _orden248(_compacto248, "# peanuts-native ",
+                  "# nxnative ", "# propio =")
+        self.assertNotIn(str(RAIZ), _compacto248)
+        _parche248 = _reun248.generar_parche(
+            "engine/apple/gfx/nvn/nvn_mtl.m",
+            "a\nb\n", "a\nc\n")
+        self.assertEqual(
+            _parche248, _reun248.generar_parche(
+                "engine/apple/gfx/nvn/nvn_mtl.m",
+                "a\nb\n", "a\nc\n"))
+        self.assertIn("--- a/dm/gfx/nvn/nvn_mtl.m\n",
+                      _parche248)
+        self.assertIn(
+            "+++ b/engine/apple/gfx/nvn/nvn_mtl.m\n",
+            _parche248)
+        self.assertIsNone(_re248.search(
+            r"\d{4}-\d{2}-\d{2}", _parche248))
+        self.assertIn(
+            '"\\n".join(sorted(hashes))', _prep248)
+        self.assertIn("for d in sorted(dirs):", _prep248)
+        self.assertIn(
+            "for ruta in sorted(lista_propios):", _prep248)
+        # Desempates: mtime igual en .ci-repo.old-* lo
+        # decide el nombre, no listdir; symlinks de
+        # carpeta ordenados como archivos_engine.
+        self.assertIn(
+            "viejos.sort(key=lambda n: (os.path.getmtime(\n"
+            "            os.path.join(RAIZ, n)), n))",
+            _prep248)
+        _reun_txt248 = _txt248("tools/ci_reunir_motor.py")
+        self.assertIn(
+            "return sorted(out)",
+            _seg248(_reun_txt248,
+                    "def symlinks_carpeta_engine():",
+                    "def comprobar("))
+        self.assertIn(
+            "return sorted(out)",
+            _seg248(_reun_txt248, "def archivos_engine():",
+                    "def symlinks_carpeta_engine():"))
+        # Candidatos del manifiesto: clave total
+        # (preferido, sufijo, largo, ruta).
+        self.assertIn(
+            "candidatos.sort(key=lambda c: "
+            "(c[0] != preferido,", _reun_txt248)
+        self.assertIn("len(c[1]), c[1]))", _reun_txt248)
+
+        # 09-5: CI. Locale/TZ fijados en cada paso run
+        # (sort/glob de shell no dependen del runner),
+        # dmsh con PathMap/Deterministic y kits strip;
+        # limite declarado: la IPA no es byte a byte
+        # reproducible (zip -qr con mtime/orden del FS,
+        # build run_number.run_attempt intencional para
+        # distinguir intentos, sin prefix-map): se
+        # afirma la forma exacta, no se finge verde.
+        _wf248 = _txt248(".github/workflows/ios.yml")
+        _runs248 = len(_re248.findall(
+            r"(?m)^\s+run: \|$", _wf248))
+        self.assertGreater(_runs248, 0)
+        for _pin248 in ('LC_ALL: "en_US.UTF-8"',
+                        'LANG: "en_US.UTF-8"',
+                        'TZ: "UTC"'):
+            self.assertEqual(_wf248.count(_pin248),
+                             _runs248, _pin248)
+        self.assertEqual(
+            _wf248.count("zip -qr PeanutsNative-iOS.ipa "
+                         "Payload"), 1)
+        self.assertIn(
+            "CURRENT_PROJECT_VERSION="
+            "${{ github.run_number }}."
+            "${{ github.run_attempt }} build", _wf248)
+        self.assertNotIn("SOURCE_DATE_EPOCH", _wf248)
+        self.assertNotIn("prefix-map", _wf248)
+        self.assertEqual(
+            _wf248.count('prop("Deterministic", "true")'),
+            2)
+        self.assertEqual(_wf248.count('prop("PathMap",'), 2)
+        self.assertIn("strip = true",
+                      _txt248("engine/kits/Cargo.toml"))
+        self.assertIn(
+            "key=lambda p: (-peso[p], p))[:20]:",
+            _txt248("tools/verificar_ipa.py"))
+
+        # 10-1: export .pnc determinista. controls.json
+        # primero, skins ordenadas UTF-16 (carpeta y
+        # archivo), fondo al final; JSON sortedKeys sin
+        # escapar barras; zip stored con fecha DOS fija
+        # 1980, sin extra/comentario/atributos; nombre
+        # fijo, sin Date/UUID/ruta de origen en el
+        # paquete que sale de la disposicion.
+        _pnc248 = _txt248("ios/PeanutsIOS/FormatoPncV2.swift")
+        _escribir248 = _seg248(
+            _pnc248, "static func escribir(_ paquete:",
+            "private static func fusionar")
+        _orden248(
+            _escribir248,
+            "(entrada, try ValorJSON.codificar",
+            "paquete.skins.keys.sorted(by: antesUTF16)",
+            "archivos.keys.sorted(by: antesUTF16)",
+            "entradas.append((fondoEditor, fondo))",
+            "return try ZipPnc.escribir(entradas)")
+        self.assertIn(
+            "codificador.outputFormatting = "
+            "[.sortedKeys, .withoutEscapingSlashes]",
+            _pnc248)
+        _zip_pnc248 = _seg248(
+            _pnc248, "enum ZipPnc {",
+            "/// Entradas en el orden del archivo")
+        self.assertEqual(
+            _zip_pnc248.count("UInt16(0x21).le"), 2)
+        self.assertIn("UInt16(0).le)                // stored",
+                      _zip_pnc248)
+        self.assertIn("UInt16(0).le)                // hora DOS",
+                      _zip_pnc248)
+        self.assertIn("// sin extra", _zip_pnc248)
+        self.assertIn("// sin comentario", _zip_pnc248)
+        self.assertIn("// atributos externos", _zip_pnc248)
+        self.assertIn(
+            ".numero((valor * 1e5).rounded() / 1e5)",
+            _pnc248)
+        _paquete248 = _seg248(
+            _pnc248, "static func paquete(de disposicion:",
+            "static func extrasQueNoCaben")
+        self.assertIn('layout.nombre = "Mi disposición"',
+                      _paquete248)
+        self.assertNotIn("paquete.origen", _paquete248)
+        self.assertNotIn("Date(", _pnc248)
+        self.assertNotIn("UUID", _pnc248)
+        _controles248 = _txt248(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertIn(
+            '.appendingPathComponent("Mi disposición.pnc")',
+            _controles248)
+
+        # 10-2: importar con topes/primer-gana en orden
+        # UTF-16 (Java), no en orden de diccionario:
+        # juegos 512 y gemela de caja, origen 8, skins
+        # y carpeta canonica APFS, ajustes, pantalla
+        # de mayor aspecto; listas en orden del archivo
+        # con duplicados rechazados o deduplicados al
+        # primer sitio.
+        self.assertIn(
+            "a.utf16.lexicographicallyPrecedes(b.utf16)",
+            _txt248("ios/PeanutsIOS/Modelos.swift"))
+        for _marca248 in (
+                "juegos.keys.sorted(by: antesUTF16)"
+                ".prefix(512)",
+                "guard tidsVistos.insert(tid).inserted",
+                "origen.keys.sorted(by: antesUTF16)",
+                "where paquete.origen.count < 8",
+                "entradas.keys.sorted(by: antesUTF16)",
+                "carpetaSkinPorClave[claveCarpeta]",
+                "ajustes.sorted(by: { antesUTF16"
+                "($0.key, $1.key) })",
+                "layout.pantallas.keys.sorted"
+                "(by: antesUTF16)",
+                "formas.max { aspecto($0) < aspecto($1) }",
+                "guard vistos.insert(id).inserted else",
+                "if !salida.contains(boton) "
+                "{ salida.append(boton) }"):
+            self.assertIn(_marca248, _pnc248, _marca248)
+        _orden248(_pnc248,
+                  "juegos.keys.sorted(by: antesUTF16)",
+                  "origen.keys.sorted(by: antesUTF16)",
+                  "entradas.keys.sorted(by: antesUTF16)")
+
+        # 10-3: publicar suma bits (OR conmutativo): el
+        # orden de cuentas/enclavados/macroBits no manda
+        # y el primer elemento con cada id gana en las
+        # dos ramas (activos.remove / first(where:)).
+        _publicar248 = _seg248(
+            _controles248, "private func publicar() {",
+            "private func despertar()")
+        self.assertIn(
+            "for bits in macroBits.values "
+            "{ mascara |= bits }", _publicar248)
+        self.assertIn(
+            "if activos.remove(elemento.id) != nil",
+            _publicar248)
+        self.assertIn(
+            "else if let elemento = disposicion\n"
+            "                            .elementos.first(",
+            _publicar248)
+        self.assertIn("for (id, cuenta) in cuentas",
+                      _publicar248)
+        self.assertIn("for id in enclavados",
+                      _publicar248)
+        self.assertNotIn(".sorted", _publicar248)
+
+        # 10-4: empate de distancia en controlEn y en
+        # el destino de la cara: gana el primero de la
+        # lista (elementos en su orden + combinados por
+        # indice), con < estricto y nunca <=.
+        _control_en248 = _seg248(
+            _controles248, "private func controlEn(",
+            "private func sobreOcupado")
+        self.assertEqual(
+            _control_en248.count(
+                "distancia < mejorDistancia"), 1)
+        self.assertEqual(
+            _control_en248.count(
+                "distancia < mejorFlotanteDistancia"), 1)
+        self.assertNotIn("distancia <= mejor", _control_en248)
+        self.assertIn(
+            "for indice in combinados.indices {",
+            _controles248)
+        _movidos248 = _seg248(
+            _controles248, "override func touchesMoved",
+            "override func touchesEnded")
+        self.assertIn(
+            "distancia < destinoDistancia", _movidos248)
+        self.assertNotIn("distancia <= destino", _movidos248)
+
+        # 10-5: dedos simultaneos y fechas de controles.
+        # touchesBegan ordena por posicion (dueno fijo
+        # si dos dedos caen en el mismo stick/cruceta/
+        # accion); moved/soltar no lo necesitan (dueno
+        # unico y cuentas conmutativas). r267 reconciliado:
+        # duraciones acotadas en systemUptime (01-1/01-2, sin
+        # Date() de pared), sin aleatorio/UUID.
+        _began248 = _seg248(
+            _controles248, "override func touchesBegan",
+            "override func touchesMoved")
+        _orden248(_began248, "touches.sorted(by: {",
+                  "let a = $0.location(in: self)",
+                  "return a.x != b.x ? a.x < b.x : a.y < b.y",
+                  "guard let control = controlEn(p)")
+        self.assertIn(  # r267 reconciliado: swipe (ahora - fechaAntes) en systemUptime (01-2, fragmento unico verificado en ControlesTactiles.swift)
+            "let ms = min(max((ahora - fechaAntes) * 1000, 4), 60)", _controles248)
+        self.assertIn("generacionSwipeGlobal += 1",
+                      _controles248)
+        self.assertIn(  # r267 reconciliado: toque corto en systemUptime (01-2, fragmento unico verificado en ControlesTactiles.swift)
+            "ProcessInfo.processInfo.systemUptime - inicioFecha <= 0.25",
+            _controles248)
+        self.assertNotIn("UUID", _controles248)
+        self.assertNotIn(".random", _controles248)
+        self.assertNotIn("shuffled", _controles248)
+        # fin r248
+        # r249 frentes 09-10: puertas contra regresiones
+        # que r247/r248 dejaban pasar (conteo/orden de
+        # lista, condicion exacta AST, variantes YAML,
+        # arena VK sin puerta) y presion de memoria en
+        # controles/JIT (aviso raiz completo y en orden,
+        # caches puras que faltaban, sonda que libera).
+        import ast as _ast249
+        import re as _re249
+
+        def _txt249(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg249(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden249(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: contratos r247 sin hueco. Cada silgen
+        # definido una sola vez por linea (una segunda
+        # definicion pasaba el assertRegex y rompia el
+        # enlace; mtl_present_count sigue ausente), el
+        # enum DM_LIVE sin valores explicitos (un =5
+        # desincronizaba la tabla sin cambiar nombres),
+        # INCLUDES en su orden exacto (manda en la
+        # busqueda de cabeceras; r247 solo contaba) y
+        # todo flag que el workflow pasa a una
+        # herramienta existe en su argparse/manual
+        # (r247 miraba al reves: flags sueltos sueltos).
+        _silgen249 = set()
+        for _swift249 in (RAIZ / "ios/PeanutsIOS").glob(
+                "*.swift"):
+            _silgen249 |= set(_re249.findall(
+                r'@_silgen_name\("([^"]+)"\)',
+                _swift249.read_text(
+                    encoding="utf-8", errors="replace")))
+        self.assertEqual(len(_silgen249), 25)  # r258 reconciliado: silgen 22->25 (01-1, fragmento unico @_silgen_name dm_movie_active/dm_gamepad_active/dm_gamepad_inactive)
+        _motor249 = "\n".join(
+            _p249.read_text(
+                encoding="utf-8", errors="replace")
+            for _p249 in (RAIZ / "engine").rglob("*")
+            if _p249.is_file() and _p249.suffix in (
+                ".c", ".m", ".mm", ".cpp"))
+        _defs249 = {}
+        for _sym249 in _re249.findall(
+                r"(?m)^(?!static\b)[^\n;]*\b("
+                + "|".join(sorted(_silgen249))
+                + r")\s*\([^;\n]*\)\s*\{", _motor249):
+            _defs249[_sym249] = _defs249.get(_sym249, 0) + 1
+        for _sym249 in sorted(_silgen249):
+            self.assertEqual(
+                _defs249.get(_sym249, 0),
+                0 if _sym249 == "mtl_present_count" else 1,
+                _sym249)
+        _front249 = _txt249(
+            "engine/apple/front/front_ios.m")
+        self.assertNotIn(
+            "=", _seg249(_front249, "enum { DM_LIVE_",
+                         "#define DM_LIVE_KEY"))
+        self.assertIn(
+            "_Static_assert(DM_LIVE_AUDIO_MUTE + 1 ==",
+            _front249)
+        _includes249 = None
+        for _n249 in _ast249.parse(_txt249(
+                "tools/generar_proyecto_motor.py")).body:
+            if isinstance(_n249, _ast249.Assign) and \
+                    getattr(_n249.targets[0], "id", "") \
+                    == "INCLUDES":
+                _includes249 = eval(compile(
+                    _ast249.Expression(_n249.value),
+                    "INCLUDES", "eval"))
+        self.assertEqual(_includes249, [
+            "$(SRCROOT)/../" + _i249 for _i249 in (
+                "engine/gen", "engine/puente",
+                "engine/kits/include",
+                "engine/apple/host",
+                "engine/peanuts/host",
+                "engine/peanuts/gfx/nvn",
+                "engine/peanuts/gfx/nvn/include",
+                "engine/peanuts/gfx/tex",
+                "engine/peanuts/peanuts",
+                "engine/peanuts/peanuts/profile",
+                "engine/peanuts/peanuts/coop",
+                "engine/peanuts/peanuts/net",
+                "engine/peanuts/peanuts/import",
+                "engine/peanuts/peanuts/rt",
+                "engine/peanuts/peanuts/rt/shim",
+                "engine/peanuts/peanuts/rt/include",
+                "engine/apple/gfx/nvn",
+                "engine/apple/gfx/tex",
+                "engine/apple/gfx/gl",
+                "engine/apple/gfx/vk",
+                "engine/apple/front", "engine/apple/gpb",
+                "engine/peanuts/third_party",
+                "engine/peanuts/third_party/libvpx",
+                "engine/peanuts/third_party/libvpx/config",
+                "engine/peanuts/third_party/dav1d",
+                "engine/peanuts/third_party/dav1d/include",
+                "engine/peanuts/third_party/dav1d/config",
+                "engine/peanuts/third_party/dav1d_config",
+                "engine/peanuts/third_party/mbedtls/include",
+                "engine/peanuts/third_party/stb",
+                "engine/peanuts/third_party/stb_vorbis",
+                "engine/peanuts/third_party/bc_decoder",
+                "engine/peanuts/third_party/astc",
+                "engine/peanuts/third_party"
+                "/vulkan-headers/include",
+                "engine/apple/third_party/spirv-cross",
+                "engine/packer-stage/Python.xcframework"
+                "/ios-arm64/Python.framework/Headers")])
+        _wf249 = _txt249(".github/workflows/ios.yml")
+        _herramientas249 = {
+            "tools/ci_reunir_motor.py": set(),
+            "tools/generar_proyecto_motor.py": set(),
+            "tools/generar_catalogo.py": set(),
+            "tools/generar_interruptores.py": set(),
+            "tools/generar_icono.py": set(),
+            "tools/preparar_ci_repo.py":
+                {"--check", "--solo-marcas"},
+            "tools/regenerar_schema_stamp.py": set(),
+            "tools/verificar_ipa.py": set(),
+            "engine/apple/tools/host_msl.py": set(),
+        }
+        for _rel249 in _herramientas249:
+            _herramientas249[_rel249] |= set(
+                _re249.findall(
+                    r'add_argument\(\s*["\'](--[\w-]+)["\']',
+                    _txt249(_rel249)))
+        _invocaciones249 = 0
+        for _linea249 in _wf249.splitlines():
+            for _rel249, _flags249 in \
+                    _herramientas249.items():
+                if "python3" in _linea249 and \
+                        _rel249 in _linea249:
+                    _invocaciones249 += 1
+                    self.assertLessEqual(
+                        set(_re249.findall(
+                            r"--[\w-]+",
+                            _linea249.split(
+                                _rel249, 1)[1])),
+                        _flags249, _linea249.strip())
+        self.assertGreaterEqual(_invocaciones249, 10)
+
+        # 09-2: recuperacion/publicacion con la
+        # condicion exacta (AST), no solo el orden de
+        # cadenas r247: viejos solo sin check/marcas,
+        # restaurar solo si falta DESTINO, sort sin
+        # reverse (el pop es el mas nuevo), huella de
+        # python.zip con retorno 1 si cambia y sello
+        # de 16 hex del digest python+tools en ese
+        # orden; la primera pasada de reunir verifica
+        # hash propio y de origen antes de copiar.
+        _prep249 = _txt249("tools/preparar_ci_repo.py")
+        _ast_prep249 = _ast249.parse(_prep249)
+        _viejos249 = [
+            _n249 for _n249 in _ast249.walk(_ast_prep249)
+            if isinstance(_n249, _ast249.Assign)
+            and getattr(_n249.targets[0], "id", "")
+            == "viejos"
+            and isinstance(_n249.value, _ast249.IfExp)]
+        self.assertEqual(len(_viejos249), 1)
+        self.assertEqual(
+            _ast249.unparse(_viejos249[0].value.test),
+            "check or solo_marcas")
+        _restaurar249 = [
+            _n249 for _n249 in _ast249.walk(_ast_prep249)
+            if isinstance(_n249, _ast249.If)
+            and "viejos.pop()" in _ast249.unparse(_n249)]
+        self.assertEqual(len(_restaurar249), 1)
+        self.assertEqual(
+            _ast249.unparse(_restaurar249[0].test),
+            "not os.path.lexists(DESTINO) and viejos")
+        _sort_viejos249 = [
+            _n249 for _n249 in _ast249.walk(
+                _restaurar249[0])
+            if isinstance(_n249, _ast249.Call)
+            and _ast249.unparse(_n249.func)
+            == "viejos.sort"]
+        self.assertEqual(len(_sort_viejos249), 1)
+        self.assertEqual(
+            [k.arg for k in _sort_viejos249[0].keywords],
+            ["key"])
+        _emp249 = _txt249("tools/empaquetar_tools_ios.py")
+        _huella249 = [
+            _n249 for _n249 in _ast249.walk(
+                _ast249.parse(_emp249))
+            if isinstance(_n249, _ast249.If)
+            and "_huella_python()" in _ast249.unparse(
+                _n249.test)]
+        self.assertEqual(len(_huella249), 1)
+        self.assertEqual(
+            _ast249.unparse(_huella249[0].test),
+            "_huella_python() != _huella_antes")
+        self.assertEqual(
+            _ast249.unparse(_huella249[0].body[-1]),
+            "return 1")
+        self.assertIn(
+            'for nombre in ("python.zip", "tools.zip"):',
+            _emp249)
+        self.assertIn(
+            'f.write(h.hexdigest()[:16] + "\\n")',
+            _emp249)
+        _reunir249 = _seg249(
+            _txt249("tools/ci_reunir_motor.py"),
+            "def reunir(upstream_dir):",
+            "copiados = propios = ya = 0")
+        _orden249(
+            _reunir249,
+            "for destino, repo, origen, digest in filas:",
+            "if sha256(ruta_p) != digest:",
+            "if sha256(fuente_p) != digest:")
+
+        # 09-3: disco/walks con identidad, no solo
+        # presencia: el test ENOSPC/EDQUOT exacto (un
+        # "or True" pasaba r247), el expurgado del log
+        # con su condicion negada exacta y f.write
+        # antes de truncate, y todo os.walk de tools/
+        # (ci_reunir incluido, fuera de r247) con un
+        # manejador nombrado _walk_error*, no un
+        # lambda que se trague la carpeta ilegible.
+        _enospc249 = [
+            _n249 for _n249 in _ast249.walk(
+                _ast249.parse(_emp249))
+            if isinstance(_n249, _ast249.If)
+            and "ENOSPC" in _ast249.unparse(_n249.test)]
+        self.assertEqual(len(_enospc249), 1)
+        self.assertEqual(
+            _ast249.unparse(_enospc249[0].test),
+            "e.errno in (errno.ENOSPC, errno.EDQUOT)")
+        _log249 = _seg249(
+            _wf249, "except OSError as _e243:",
+            "- name: Subir mapa de enlace")
+        _orden249(
+            _log249,
+            "if _e243.errno not in (\n"
+            "                          errno.ENOSPC, "
+            "errno.EDQUOT):",
+            "raise",
+            'with open(ruta, "r+b") as f:',
+            "f.write(datos)",
+            "f.truncate(len(datos))",
+            "os.fsync(f.fileno())")
+        _walks249 = {}
+        for _p249 in sorted((RAIZ / "tools").glob("*.py")):
+            _lista249 = [
+                _n249 for _n249 in _ast249.walk(
+                    _ast249.parse(_p249.read_text(
+                        encoding="utf-8",
+                        errors="replace")))
+                if isinstance(_n249, _ast249.Call)
+                and _ast249.unparse(_n249.func)
+                == "os.walk"]
+            if _lista249:
+                _walks249[_p249.name] = _lista249
+        self.assertEqual(
+            {k: len(v) for k, v in _walks249.items()},
+            {"ci_reunir_motor.py": 3,
+             "generar_proyecto_motor.py": 2,
+             "preparar_ci_repo.py": 8})
+        for _nombre249, _lista249 in _walks249.items():
+            for _walk249 in _lista249:
+                _onerror249 = {
+                    k.arg: k.value
+                    for k in _walk249.keywords}
+                self.assertIn("onerror", _onerror249,
+                              _nombre249)
+                self.assertIsInstance(
+                    _onerror249["onerror"], _ast249.Name,
+                    _nombre249)
+                self.assertTrue(
+                    _onerror249["onerror"].id.startswith(
+                        "_walk_error"), _nombre249)
+
+        # 09-4: determinismo r248 sin la via de
+        # from-import (time() a secas no es atributo y
+        # pasaba el barrido AST): ningun generador
+        # importa reloj/aleatorio ni por nombre; el
+        # unico reloj+urandom de pack_ios es el nonce
+        # ?t= de _manifiesto_kits (red, no salida) y
+        # gitignore/compacto exactos funcionales (el
+        # compacto es delta por orden de filas: al
+        # reves no es el mismo y no debe serlo).
+        for _rel249 in (
+                "tools/ci_reunir_motor.py",
+                "tools/empaquetar_tools_ios.py",
+                "tools/generar_catalogo.py",
+                "tools/generar_icono.py",
+                "tools/generar_interruptores.py",
+                "tools/generar_proyecto_motor.py",
+                "tools/regenerar_schema_stamp.py"):
+            _ast_gen249 = _ast249.parse(_txt249(_rel249))
+            _importados249 = {
+                _alias249.name.split(".")[0]
+                for _n249 in _ast249.walk(_ast_gen249)
+                if isinstance(_n249, _ast249.Import)
+                for _alias249 in _n249.names}
+            _importados249 |= {
+                (_n249.module or "").split(".")[0]
+                for _n249 in _ast249.walk(_ast_gen249)
+                if isinstance(_n249, _ast249.ImportFrom)}
+            # datetime solo valida la fecha DOS de
+            # python.zip y random va con semilla fija
+            # en el icono (r248); reloj/uuid, nunca.
+            self.assertLessEqual(
+                _importados249 & {
+                    "datetime", "random", "time", "uuid"},
+                {"datetime"} if _rel249.endswith(
+                    "empaquetar_tools_ios.py")
+                else {"random"} if _rel249.endswith(
+                    "generar_icono.py") else set(),
+                f"{_rel249}: {_importados249}")
+            _nombres249 = {
+                _n249.func.id
+                for _n249 in _ast249.walk(_ast_gen249)
+                if isinstance(_n249, _ast249.Call)
+                and isinstance(_n249.func, _ast249.Name)}
+            self.assertFalse(
+                _nombres249 & {
+                    "now", "today", "time", "uuid4",
+                    "urandom"},
+                f"{_rel249}: {_nombres249}")
+        _pack249 = _txt249("tools/pack_ios.py")
+        self.assertEqual(_pack249.count("time.time()"), 1)
+        self.assertEqual(
+            _pack249.count("os.urandom(8)"), 1)
+        _orden249(
+            _pack249, "def _manifiesto_kits():",
+            "time.time()", "os.urandom(8)",
+            "_descargar(BASE_KITS + nombre + fresco")
+        from tools import ci_reunir_motor as _reun_mod249
+        from tools import preparar_ci_repo as _prep_mod249
+        _git249 = _prep_mod249.gitignore(
+            ["engine/b/x.c", "engine/a/z.c",
+             "engine/a/y.c"])
+        _orden249(
+            _git249, "engine/**\n", "!engine/\n",
+            "!engine/a/\n", "!engine/b/\n",
+            "!engine/a/y.c\n", "!engine/a/z.c\n",
+            "!engine/b/x.c\n",
+            "ios/project.yml\n",
+            "engine/apple/gfx/nvn/nvn_mtl.m\n")
+        self.assertTrue(_git249.endswith("\n"))
+        _filas249 = [
+            ("engine/a.c", "peanuts-native", "a.c",
+             "00" * 32),
+            ("engine/b.c", "nxnative", "b.c",
+             "11" * 32),
+            ("engine/c.c", "propio", "-", "22" * 32)]
+        _compacto249 = _reun_mod249.compactar_manifiesto(
+            _filas249)
+        self.assertNotEqual(
+            _compacto249,
+            _reun_mod249.compactar_manifiesto(
+                list(reversed(_filas249))))
+        self.assertIn(
+            "!engine/a.c\tg!a.c\t" + "0" * 40 + "\n",
+            _compacto249)
+
+        # 09-5: CI no finge verde por variantes: todo
+        # continue-on-error (cualquier valor) son los
+        # dos true de rustup, sin set +e/+o ni exit 0,
+        # y los || true son el inventario conocido
+        # (conteos/grep/xattr/otool que otro paso
+        # juzga), no un comando nuevo tolerado.
+        self.assertEqual(
+            _re249.findall(
+                r"continue-on-error:\s*(\S+)", _wf249),
+            ["true", "true"])
+        self.assertNotIn("set +e", _wf249)
+        self.assertNotIn("set +o pipefail", _wf249)
+        self.assertNotIn("exit 0", _wf249)
+        _tolerados249 = [
+            _l249.strip() for _l249 in _wf249.splitlines()
+            if "|| true" in _l249]
+        self.assertEqual(len(_tolerados249), 21)
+        for _l249 in _tolerados249:
+            self.assertTrue(
+                _l249.startswith((
+                    "XCODEGEN_VERSION=", "N=", "N_SRC=",
+                    "TOOLCHAINS=", "N_TOOLCHAINS=",
+                    "RESTO=", "xattr ", "N_LINKMAP=",
+                    "{ file ", "grep ", "DLSYM_SWIFT=",
+                    "CTYPES_PY=", "PN_SPV_USO=",
+                    "FIRMAS=", "# Shaders")),
+                _l249)
+
+        # 10-1: arena GL/VK bajo presion. La VK no
+        # tenia puerta (r247 solo GL): best-fit entre
+        # completados, hueco vacio primero y menor
+        # completado al reemplazar, slab 256 KiB.
+        # Sospecha abierta: ninguna de las dos arenas
+        # (64 bloques, GL de >=4 MiB) tiene via de
+        # suelta al aviso de memoria; soltar desde el
+        # hilo principal chocaria con el dueno
+        # (GL/g_qmu en VK) y queda para CI/iPhone,
+        # afirmada la ausencia para no fingirla.
+        _vk249 = _txt249("engine/apple/gfx/vk/hle_vk.m")
+        _arena_vk249 = _seg249(
+            _vk249, "static id<MTLBuffer> vk_arena_alloc",
+            "static uint64_t g_enc_id")
+        _orden249(
+            _arena_vk249,
+            "if (!g_vk_arena[i].buf) { if (vacio < 0) "
+            "vacio = i; continue; }",
+            "if (g_vk_arena[i].serial > done) continue;",
+            "g_vk_arena[i].buf.length >= sz",
+            "k = vacio >= 0 ? vacio : menor;")
+        self.assertIn(
+            "enum { VK_ARENA_N = 64, "
+            "VK_ARENA_SLAB = 256u << 10 };", _vk249)
+        _gl249 = _txt249("engine/apple/gfx/gl/hle_gl.m")
+        self.assertIn(
+            "static arena_t g_arena[64];", _gl249)
+        self.assertIn(
+            "size_t sz = n > (4u << 20) ? n : (4u << 20);",
+            _gl249)
+        for _arena249 in (_gl249, _vk249):
+            self.assertNotIn("arena_presion", _arena249)
+            self.assertNotIn(
+                "pressure_relief", _arena249)
+
+        # 10-2: JIT/sonda bajo presion: la sonda
+        # libera cada mmap/vm_remap que abre (conteos
+        # exactos, sin pagina retenida por sondeo),
+        # los slots son una pagina de 16 KiB sellada
+        # y la tabla de probes 64 entradas fijas; el
+        # alivio del asignador es de todas las zonas
+        # (NULL, incluida la guest) en puente y plat,
+        # y el loader lo llama tras precargar NRO.
+        _puente249 = _txt249("engine/puente/PeanutsMotor.c")
+        self.assertEqual(
+            _puente249.count("munmap(p, pagina)"), 2)
+        self.assertEqual(
+            _puente249.count("munmap(origen, pagina)"), 1)
+        self.assertEqual(
+            _puente249.count("munmap(arena, pagina * 4)"),
+            1)
+        self.assertEqual(
+            _puente249.count("vm_deallocate("), 2)
+        self.assertIn(
+            "malloc_zone_pressure_relief(NULL, 0);",
+            _puente249)
+        self.assertIn(
+            "malloc_zone_pressure_relief(NULL, 0);",
+            _txt249("engine/apple/plat/plat_apple.c"))
+        _probe249 = _txt249("engine/peanuts/host/probe.c")
+        self.assertIn("#define MAX_PROBE 64", _probe249)
+        self.assertEqual(
+            _probe249.count("mmap(NULL, 0x4000,"), 2)
+        _loader249 = _txt249(
+            "engine/peanuts/host/loader.c")
+        _orden249(
+            _loader249, "preload_nros(dir, nros);",
+            "if (plat_pressure_relief) "
+            "plat_pressure_relief();")
+
+        # 10-3: controles: la cache de bits de
+        # combinado (256 etiquetas de <=64 B) se
+        # suelta al aviso como las demas puras, la
+        # pila de deshacer del editor topa en 50 en
+        # sus dos sitios, el fondo del editor se
+        # decodifica a <=1024 en sus dos vias y los
+        # generadores hapticos son por estilo
+        # (<=3), no uno por pulsacion.
+        _controles249 = _txt249(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _soltar_bits249 = _seg249(
+            _controles249,
+            "static func soltarCachesPresion() {",
+            "static func bitsCombinado(")
+        _orden249(
+            _soltar_bits249, "cerrojoBitsCombinado.lock()",
+            "cacheBitsCombinado.removeAll()",
+            "cerrojoBitsCombinado.unlock()")
+        self.assertIn(
+            "if cacheBitsCombinado.count < 256 {",
+            _controles249)
+        self.assertIn(
+            "guard texto.utf8.prefix(65).count <= 64 else {",
+            _controles249)
+        self.assertEqual(
+            _controles249.count(
+                "if pilaDeshacer.count > 50 {"), 2)
+        self.assertEqual(
+            _controles249.count("maximoLado: 1024,"), 2)
+        self.assertIn(
+            "generadores[estilo.rawValue]", _controles249)
+
+        # 10-4: aviso de memoria en la raiz completo
+        # y en orden: asignador, todas las caches
+        # puras (busqueda/Ajustes/Biblioteca/kits/
+        # mods/controles/amiibo) y la nota al log la
+        # ultima (estaba en medio: su E/S corria
+        # antes de soltar media lista, contra el
+        # comentario r243). Amiibo suelta sus tres
+        # NSCache y los derivados puros de la base.
+        _app249 = _txt249("ios/PeanutsIOS/PeanutsIOSApp.swift")
+        _aviso249 = _seg249(
+            _app249, ".didReceiveMemoryWarningNotification)",
+            ".onAppear {")
+        _orden249(
+            _aviso249,
+            "PuenteMotor.soltarPresionMemoria()",
+            "JuegoCatalogo.soltarCachesBusqueda()",
+            "AjustesView.soltarCachesPresion()",
+            "BibliotecaView.soltarCachesPresion()",
+            "ModKits.soltarCachesPresion()",
+            "ModsYTrucosAplicados.soltarCachesPresion()",
+            "GeometriaTactil.soltarCachesPresion()",
+            "AmiiboBase.soltarCachesPresion()",
+            '"aviso de presión de memoria de iOS"')
+        _amiibo249 = _txt249("ios/PeanutsIOS/AmiiboBase.swift")
+        _soltar_amiibo249 = _seg249(
+            _amiibo249,
+            "static func soltarCachesPresion() {",
+            "private static func esPNG")
+        for _cache249 in (
+                "cacheImagenes.removeAllObjects()",
+                "cacheMiniaturasDueno.removeAllObjects()",
+                "cacheFotos.removeAllObjects()",
+                "todosCache = nil",
+                "paraJuegoCache = [:]",
+                "indiceBusqueda = nil"):
+            self.assertIn(_cache249, _soltar_amiibo249)
+        _orden249(
+            _soltar_amiibo249, "cerrojoBase.lock()",
+            "todosCache = nil", "cerrojoBase.unlock()")
+
+        # 10-5: diccionarios por dedo sin fuga de
+        # sesion: soltar borra dueno/inicio/fecha/
+        # swipe/generacion de ese dedo, olvidarDuenos
+        # vacia los cinco y pasa los duenos a
+        # olvidados, y soltarTodo vacia cuentas/
+        # enclavados/macro/generaciones (las claves
+        # de cuentas quedan a cero entre soltados,
+        # acotadas por los elementos de la
+        # disposicion, <=256 por el tope de decode).
+        _soltar_dedo249 = _seg249(
+            _controles249,
+            "private func soltar(_ touches: Set<UITouch>, "
+            "esFin: Bool) {",
+            "private func bitsCruceta")
+        for _borra249 in (
+                "duenos.removeValue(forKey: clave)",
+                "inicios.removeValue(forKey: clave)",
+                "iniciosFecha.removeValue(",
+                "ultimoSwipe[clave] = nil",
+                "generacionSwipe[clave] = nil",
+                "olvidados.remove(clave)"):
+            self.assertIn(_borra249, _soltar_dedo249)
+        _olvidar249 = _seg249(
+            _controles249, "func olvidarDuenos() {",
+            "private func control(")
+        for _vacia249 in (
+                "olvidados.formUnion(duenos.keys)",
+                "duenos = [:]", "inicios = [:]",
+                "iniciosFecha = [:]",
+                "ultimoSwipe = [:]",
+                "generacionSwipe = [:]"):
+            self.assertIn(_vacia249, _olvidar249)
+        _soltar_todo249 = _seg249(
+            _controles249, "private func soltarTodo() {",
+            "private func pulsar(")
+        for _vacia249 in (
+                "cuentas = [:]", "enclavados = []",
+                "macroBits = [:]", "generaciones = [:]",
+                "centrosFlotantes = [:]",
+                "PuenteTactil.soltar()"):
+            self.assertIn(_vacia249, _soltar_todo249)
+        # fin r249
+        # r250 frentes 09-10: escapes de mutacion que
+        # r247-r249 dejaban pasar conservando el
+        # marcador (definicion silgen multilinea o en
+        # cabecera, invocacion del workflow partida con
+        # continuacion o fuera del inventario, variantes
+        # YAML/shell de verde fingido, import dinamico
+        # en generadores, cuerpos AST sin mirar) y
+        # controles (cuenta cero que sigue en el
+        # diccionario, estado que soltarTodo no
+        # afirmaba, precedencia macro/interruptor/
+        # turbo, deslizamiento entre botones de la cara
+        # y las tres tablas de bits).
+        import ast as _ast250
+        import re as _re250
+
+        def _txt250(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg250(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden250(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: silgen sin hueco multilinea/cabecera.
+        # r249 contaba definiciones de una linea en
+        # .c/.m/.mm/.cpp y las declaraciones como
+        # conjunto: una segunda definicion con los
+        # parametros partidos entre lineas, una en un
+        # .h (duplicada al incluirla en dos TU) o una
+        # declaracion Swift repetida pasaban. Escaneo
+        # por ocurrencia: prefijo de la linea solo de
+        # tipo/cualificadores (sin static, sin llamada
+        # ni asignacion), parentesis equilibrados sin
+        # ';' y '{' tras el cierre, en todo engine/
+        # con cabeceras incluidas.
+        _decl250 = []
+        for _swift250 in sorted(
+                (RAIZ / "ios/PeanutsIOS").glob("*.swift")):
+            _decl250 += _re250.findall(
+                r'@_silgen_name\("([^"]+)"\)',
+                _swift250.read_text(
+                    encoding="utf-8", errors="replace"))
+        self.assertEqual(len(_decl250), 25)  # r258 reconciliado: silgen 22->25 (01-1, fragmento unico @_silgen_name dm_movie_active/dm_gamepad_active/dm_gamepad_inactive)
+        self.assertEqual(len(set(_decl250)), 25)  # r258 reconciliado: silgen unicos 22->25 (01-1, fragmento unico @_silgen_name dm_gamepad_inactive)
+        _motor250 = "\n".join(
+            _p250.read_text(
+                encoding="utf-8", errors="replace")
+            for _p250 in (RAIZ / "engine").rglob("*")
+            if _p250.is_file() and _p250.suffix in (
+                ".c", ".m", ".mm", ".cpp", ".h"))
+        _defs250 = {s: 0 for s in set(_decl250)}
+        for _m250 in _re250.finditer(
+                r"\b(" + "|".join(sorted(set(_decl250)))
+                + r")\s*\(", _motor250):
+            if True:
+                _ini250 = _motor250.rfind(
+                    "\n", 0, _m250.start()) + 1
+                _prefijo250 = _motor250[
+                    _ini250:_m250.start()]
+                if _re250.search(
+                        r"[;{}#=]|\b(if|while|for|return|"
+                        r"sizeof|static)\b", _prefijo250):
+                    continue
+                _prefijo250 = _re250.sub(
+                    r"__attribute__\s*\(\((?:[^()]"
+                    r"|\([^()]*\))++\)\)", "",
+                    _prefijo250)
+                if not _re250.fullmatch(
+                        r"[\w\s\*]*", _prefijo250):
+                    continue
+                _prof250 = 0
+                _j250 = _motor250.index("(", _m250.start())
+                while _j250 < len(_motor250) and \
+                        _j250 < _m250.start() + 600:
+                    _c250 = _motor250[_j250]
+                    if _c250 == "(":
+                        _prof250 += 1
+                    elif _c250 == ")":
+                        _prof250 -= 1
+                        if _prof250 == 0:
+                            break
+                    elif _c250 == ";" and _prof250 == 1:
+                        break
+                    _j250 += 1
+                else:
+                    continue
+                if _prof250 != 0:
+                    continue
+                _resto250 = _motor250[_j250 + 1:
+                                      _j250 + 40].lstrip()
+                if _resto250.startswith("{"):
+                    _defs250[_m250.group(1)] += 1
+        for _sym250 in sorted(set(_decl250)):
+            self.assertEqual(
+                _defs250[_sym250],
+                0 if _sym250 == "mtl_present_count" else 1,
+                _sym250)
+        self.assertEqual(
+            _re250.findall(
+                r'alias\("('
+                + "|".join(sorted(set(_decl250)))
+                + r')"\)', _motor250), [])
+
+        # 09-2: invocaciones del workflow enteras.
+        # r249 miraba linea a linea las 9 herramientas
+        # de su lista: un flag tras la continuacion
+        # '\' (host_msl y verificar_ipa ya se invocan
+        # asi), una invocacion nueva de pack_ios/
+        # empaquetar (fuera de la lista) o un alias
+        # segundo de add_argument escapaban. Lineas
+        # unidas por continuacion, inventario exacto
+        # de .py mencionados e invocaciones por
+        # herramienta, flags contra todos los alias
+        # constantes de su argparse (AST).
+        _wf250 = _txt250(".github/workflows/ios.yml")
+        _unido250 = _re250.sub(r"\\\n\s*", " ", _wf250)
+        self.assertEqual(
+            set(_re250.findall(
+                r"(?:tools|engine/apple/tools)"
+                r"/[a-z_]+\.py", _wf250)),
+            {"tools/ci_reunir_motor.py",
+             "tools/generar_catalogo.py",
+             "tools/generar_icono.py",
+             "tools/generar_interruptores.py",
+             "tools/generar_proyecto_motor.py",
+             "tools/pack_ios.py",
+             "tools/preparar_ci_repo.py",
+             "tools/regenerar_schema_stamp.py",
+             "tools/verificar_ipa.py",
+             "engine/apple/tools/host_msl.py"})
+        _herr250 = {
+            "tools/ci_reunir_motor.py": set(),
+            "tools/empaquetar_tools_ios.py": set(),
+            "tools/generar_catalogo.py": set(),
+            "tools/generar_icono.py": set(),
+            "tools/generar_interruptores.py": set(),
+            "tools/generar_proyecto_motor.py": set(),
+            "tools/pack_ios.py": set(),
+            "tools/preparar_ci_repo.py":
+                {"--check", "--solo-marcas"},
+            "tools/regenerar_schema_stamp.py": set(),
+            "tools/verificar_ipa.py": set(),
+            "engine/apple/tools/host_msl.py": set(),
+        }
+        for _rel250 in _herr250:
+            for _n250 in _ast250.walk(_ast250.parse(
+                    _txt250(_rel250))):
+                if isinstance(_n250, _ast250.Call) and \
+                        _ast250.unparse(_n250.func) \
+                        .endswith("add_argument"):
+                    for _a250 in _n250.args:
+                        if isinstance(_a250,
+                                      _ast250.Constant) \
+                                and isinstance(
+                                    _a250.value, str) \
+                                and _a250.value.startswith(
+                                    "--"):
+                            _herr250[_rel250].add(
+                                _a250.value)
+        _inv250 = {}
+        for _linea250 in _unido250.splitlines():
+            for _rel250, _flags250 in _herr250.items():
+                if "python3" in _linea250 and \
+                        _rel250 in _linea250:
+                    _inv250[_rel250] = \
+                        _inv250.get(_rel250, 0) + 1
+                    self.assertLessEqual(
+                        set(_re250.findall(
+                            r"--[\w-]+",
+                            _linea250.split(
+                                _rel250, 1)[1])),
+                        _flags250, _linea250.strip())
+        self.assertEqual(_inv250, {
+            "tools/ci_reunir_motor.py": 2,
+            "tools/generar_catalogo.py": 1,
+            "tools/generar_icono.py": 1,
+            "tools/generar_interruptores.py": 1,
+            "tools/generar_proyecto_motor.py": 2,
+            "tools/preparar_ci_repo.py": 1,
+            "tools/regenerar_schema_stamp.py": 1,
+            "tools/verificar_ipa.py": 1,
+            "engine/apple/tools/host_msl.py": 1})
+
+        # 09-3: verde fingido por variantes que r249
+        # no veia: clave YAML entrecomillada o con
+        # espacio antes de ':', '||true' sin espacio
+        # o un '|| true' anadido a una linea tolerada
+        # ya conocida (el prefijo pasaba y el conteo
+        # de lineas no cambiaba), '|| :', '; true',
+        # 'set +o errexit' y 'exit 0' con espacios.
+        # Ocurrencias totales, no lineas.
+        self.assertEqual(_wf250.count(
+            "continue-on-error"), 2)
+        self.assertEqual(
+            _re250.findall(
+                r"""(?m)^\s*["']?continue-on-error"""
+                r"""["']?\s*:\s*(\S+)""", _wf250),
+            ["true", "true"])
+        self.assertEqual(
+            len(_re250.findall(r"\|\|\s*true\b", _wf250)),
+            26)
+        self.assertEqual(
+            _re250.findall(r"\|\|\s*:", _wf250), [])
+        self.assertEqual(
+            _re250.findall(r";\s*true\b", _wf250), [])
+        self.assertNotIn("set +o", _wf250)
+        self.assertEqual(
+            _re250.findall(r"\bexit\s+0\b", _wf250), [])
+
+        # 09-4: determinismo sin import dinamico y
+        # walks en subcarpetas. r249 cerraba el
+        # from-import de reloj/uuid, pero os.urandom
+        # (os ya importado), __import__/importlib o
+        # getattr(os, "urandom") daban aleatorio sin
+        # importar nada nuevo; y su inventario de
+        # os.walk era tools/*.py de primer nivel, sin
+        # tools/tests ni engine/apple/tools. host_msl
+        # genera una cabecera y entra en el barrido.
+        for _rel250 in (
+                "tools/ci_reunir_motor.py",
+                "tools/empaquetar_tools_ios.py",
+                "tools/generar_catalogo.py",
+                "tools/generar_icono.py",
+                "tools/generar_interruptores.py",
+                "tools/generar_proyecto_motor.py",
+                "tools/regenerar_schema_stamp.py",
+                "engine/apple/tools/host_msl.py"):
+            _ast_gen250 = _ast250.parse(_txt250(_rel250))
+            _llamadas250 = {
+                _n250.func.attr
+                if isinstance(_n250.func, _ast250.Attribute)
+                else _n250.func.id
+                if isinstance(_n250.func, _ast250.Name)
+                else ""
+                for _n250 in _ast250.walk(_ast_gen250)
+                if isinstance(_n250, _ast250.Call)}
+            self.assertFalse(
+                _llamadas250 & {
+                    "urandom", "eval", "exec",
+                    "__import__", "import_module"},
+                f"{_rel250}: {_llamadas250}")
+            _importados250 = {
+                _alias250.name.split(".")[0]
+                for _n250 in _ast250.walk(_ast_gen250)
+                if isinstance(_n250, _ast250.Import)
+                for _alias250 in _n250.names}
+            _importados250 |= {
+                (_n250.module or "").split(".")[0]
+                for _n250 in _ast250.walk(_ast_gen250)
+                if isinstance(_n250, _ast250.ImportFrom)}
+            self.assertNotIn(
+                "importlib", _importados250, _rel250)
+            for _n250 in _ast250.walk(_ast_gen250):
+                if isinstance(_n250, _ast250.Call) and \
+                        isinstance(_n250.func,
+                                   _ast250.Name) and \
+                        _n250.func.id == "getattr" and \
+                        len(_n250.args) >= 2 and \
+                        isinstance(_n250.args[1],
+                                   _ast250.Constant):
+                    self.assertNotIn(
+                        _n250.args[1].value,
+                        {"urandom", "time", "now",
+                         "uuid4", "random"}, _rel250)
+        _walks250 = {}
+        for _base250 in ("tools", "engine/apple/tools"):
+            for _p250 in sorted(
+                    (RAIZ / _base250).rglob("*.py")):
+                _lista250 = [
+                    _n250 for _n250 in _ast250.walk(
+                        _ast250.parse(_p250.read_text(
+                            encoding="utf-8",
+                            errors="replace")))
+                    if isinstance(_n250, _ast250.Call)
+                    and _ast250.unparse(_n250.func)
+                    == "os.walk"]
+                if _lista250:
+                    _walks250[_p250.name] = _lista250
+        self.assertEqual(
+            {k: len(v) for k, v in _walks250.items()},
+            {"ci_reunir_motor.py": 3,
+             "generar_proyecto_motor.py": 2,
+             "preparar_ci_repo.py": 8})
+        for _nombre250, _lista250 in _walks250.items():
+            for _walk250 in _lista250:
+                _onerror250 = {
+                    k.arg: k.value
+                    for k in _walk250.keywords}
+                self.assertIn("onerror", _onerror250,
+                              _nombre250)
+                self.assertIsInstance(
+                    _onerror250["onerror"], _ast250.Name,
+                    _nombre250)
+                self.assertTrue(
+                    _onerror250["onerror"].id.startswith(
+                        "_walk_error"), _nombre250)
+
+        # 09-5: cuerpos de recuperacion/publicacion,
+        # no solo su condicion (r249): el orelse de
+        # viejos lista solo .ci-repo.old-*, restaurar
+        # reemplaza sin borrar nada antes, el handler
+        # ENOSPC retira el parcial y relanza lo que
+        # no es ENOSPC/EDQUOT, y la huella se juzga
+        # antes de sellar version.txt (el replace de
+        # tools.zip ya ocurrio: queda invalidada).
+        _prep250 = _txt250("tools/preparar_ci_repo.py")
+        _ast_prep250 = _ast250.parse(_prep250)
+        _viejos250 = [
+            _n250 for _n250 in _ast250.walk(_ast_prep250)
+            if isinstance(_n250, _ast250.Assign)
+            and getattr(_n250.targets[0], "id", "")
+            == "viejos"
+            and isinstance(_n250.value, _ast250.IfExp)]
+        self.assertEqual(len(_viejos250), 1)
+        self.assertEqual(
+            _ast250.unparse(_viejos250[0].value.body),
+            "[]")
+        _comp250 = _viejos250[0].value.orelse
+        self.assertIsInstance(_comp250, _ast250.ListComp)
+        self.assertEqual(
+            _ast250.unparse(
+                _comp250.generators[0].iter),
+            "os.listdir(RAIZ)")
+        self.assertEqual(
+            [_ast250.unparse(_i250)
+             for _i250 in _comp250.generators[0].ifs],
+            ["n.startswith('.ci-repo.old-')"])
+        _restaurar250 = [
+            _n250 for _n250 in _ast250.walk(_ast_prep250)
+            if isinstance(_n250, _ast250.If)
+            and "viejos.pop()" in _ast250.unparse(_n250)]
+        self.assertEqual(len(_restaurar250), 1)
+        _cuerpo250 = _restaurar250[0].body
+        self.assertEqual(
+            _ast250.unparse(_cuerpo250[1]),
+            "os.replace(os.path.join(RAIZ, "
+            "viejos.pop()), DESTINO)")
+        self.assertNotIn(
+            "rmtree", _ast250.unparse(_restaurar250[0]))
+        self.assertNotIn(
+            "unlink", _ast250.unparse(_restaurar250[0]))
+        _emp250 = _txt250("tools/empaquetar_tools_ios.py")
+        _ast_emp250 = _ast250.parse(_emp250)
+        _enospc250 = [
+            _n250 for _n250 in _ast250.walk(_ast_emp250)
+            if isinstance(_n250, _ast250.If)
+            and "ENOSPC" in _ast250.unparse(_n250.test)]
+        self.assertEqual(len(_enospc250), 1)
+        self.assertEqual(
+            _ast250.unparse(_enospc250[0].body[-1]),
+            "return 1")
+        _handler250 = [
+            _h250 for _h250 in _ast250.walk(
+                _ast_emp250)
+            if isinstance(_h250, _ast250.ExceptHandler)
+            and _enospc250[0] in _h250.body]
+        self.assertEqual(len(_handler250), 1)
+        self.assertEqual(
+            _ast250.unparse(_handler250[0].body[0]),
+            "parcial.unlink(missing_ok=True)")
+        self.assertEqual(
+            _ast250.unparse(_handler250[0].body[-1]),
+            "raise")
+        _orden250(
+            _emp250,
+            "parcial.unlink(missing_ok=True)",
+            "if e.errno in (errno.ENOSPC, "
+            "errno.EDQUOT):",
+            "parcial.replace(destino)",
+            "if _huella_python() != _huella_antes:",
+            "version_parcial.replace("
+            "salida / \"version.txt\")")
+
+        # 10-1: publicar no pulsa la cuenta cero.
+        # pulsar guarda cuentas[id] = 0 al soltar (la
+        # clave queda), asi que sin el 'where
+        # cuenta > 0' de las dos ramas el boton
+        # soltado seguiria pulsado; r248 solo afirmaba
+        # el for y el OR. Excluido (turbo apagado o
+        # macro en curso) y combo: en las dos ramas,
+        # mascara desde crucetaBits + macroBits y eje
+        # finito acotado a -1...1 antes de Int32.
+        _controles250 = _txt250(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _publicar250 = _seg250(
+            _controles250, "private func publicar() {",
+            "private func despertar() {")
+        self.assertEqual(
+            _publicar250.count("where cuenta > 0"), 2)
+        self.assertEqual(
+            _publicar250.count(
+                "if excluido(id) { return }"), 2)
+        self.assertEqual(
+            _publicar250.count(
+                'id.hasPrefix("combo:")'), 2)
+        _orden250(
+            _publicar250,
+            "var mascara: UInt64 = crucetaBits",
+            "for bits in macroBits.values "
+            "{ mascara |= bits }",
+            "guard valor.isFinite else { return 0 }",
+            "min(max(valor, -1), 1) * 32767",
+            "dm_touch_ext_set(")
+        self.assertIn(
+            "cuentas[id] = ahora",
+            _seg250(_controles250,
+                    "private func pulsar(_ id: String,",
+                    "private func arrancarTurbo("))
+
+        # 10-2: soltarTodo vacia todo el estado, no
+        # solo el que r249 afirmaba: sin vaciar
+        # macroEnCurso la macro no se relanzaria y el
+        # boton quedaria excluido de publicar para
+        # siempre, y sin turboApagado quedaria
+        # excluido hasta la siguiente pulsacion.
+        # Generacion, dedos, ejes y cruceta tambien.
+        _soltar_todo250 = _seg250(
+            _controles250, "private func soltarTodo() {",
+            "private func pulsar(_ id: String,")
+        for _vacia250 in (
+                "generacionSuelta += 1",
+                "dedosPuestos = 0",
+                "cuentas = [:]",
+                "enclavados = []",
+                "turboApagado = []",
+                "turboEnCurso = []",
+                "macroBits = [:]",
+                "macroEnCurso = []",
+                "macroTerminada = []",
+                "generaciones = [:]",
+                "ejeL = .zero",
+                "ejeR = .zero",
+                "crucetaBits = 0",
+                "centrosFlotantes = [:]",
+                "PuenteTactil.soltar()"):
+            self.assertIn(_vacia250, _soltar_todo250)
+
+        # 10-3: precedencia al pulsar y generacion
+        # compartida macro/turbo sin cancelarse: con
+        # macro no arranca turbo ni interruptor (si
+        # no, pararTurbo incrementaria la generacion
+        # y cortaria la macro), pararTurbo solo toca
+        # la generacion si habia turbo, lanzarMacro
+        # no se solapa y al terminar sin dedo puesto
+        # limpia macroEnCurso/Terminada.
+        _pulsar250 = _seg250(
+            _controles250,
+            "private func pulsar(_ id: String,",
+            "private func arrancarTurbo(")
+        _orden250(
+            _pulsar250,
+            "if abajo && antes == 0 {",
+            "let macro = elemento.macro",
+            "lanzarMacro(id, pasos: macro)",
+            "elemento.interruptor",
+            "} else if let elemento {")
+        self.assertEqual(
+            _pulsar250.count(
+                "arrancarTurbo(id, elemento: elemento)"),
+            2)
+        self.assertIn(
+            "guard turboEnCurso.remove(id) != nil "
+            "else { return }",
+            _seg250(_controles250,
+                    "private func pararTurbo(",
+                    "private func lanzarMacro("))
+        self.assertIn(
+            "guard !macroEnCurso.contains(id) "
+            "else { return }",
+            _seg250(_controles250,
+                    "private func lanzarMacro(",
+                    "private func pasoMacro("))
+        _paso250 = _seg250(
+            _controles250, "private func pasoMacro(",
+            "private func moverEje(")
+        _orden250(
+            _paso250,
+            "guard indice < pasos.count else {",
+            "macroBits[id] = nil",
+            "macroTerminada.insert(id)",
+            "if (cuentas[id] ?? 0) == 0 {",
+            "macroEnCurso.remove(id)")
+
+        # 10-4: deslizamiento entre botones de la
+        # cara: soltar el anterior antes de pulsar el
+        # destino y dueno actualizado entre medias
+        # (al reves, un destino igual al origen o un
+        # soltar tardio descontaria la pulsacion
+        # nueva), destino solo entre A/B/X/Y con grab
+        # 1,5 y empate estricto al primero. Limite
+        # declarado: dos dedos en el mismo punto
+        # exacto en touchesBegan siguen sin desempate
+        # posible (sin identidad estable en UITouch);
+        # el orden por posicion de r248 fija el resto.
+        _movidos250 = _seg250(
+            _controles250,
+            "override func touchesMoved(",
+            "override func touchesEnded(")
+        _orden250(
+            _movidos250,
+            '["A", "B", "X", "Y"].contains(dueno.id)',
+            "if distancia <= 1.5",
+            "&& distancia < destinoDistancia {",
+            "if (destino?.id ?? \"\") != dueno.id {",
+            "alPulsar(dueno.id, false)",
+            "duenos[clave] = (destino?.id ?? \"\", "
+            ".boton)",
+            "alPulsar(destino.id, true)")
+        self.assertEqual(
+            _movidos250.count(
+                '["A", "B", "X", "Y"].contains('), 2)
+
+        # 10-5: las tres tablas de bits casan. r247
+        # afirmaba bitsPulsaciones contra im_names,
+        # pero bits(id:) y bitsCombinadoSinCache
+        # tenian su propia tabla sin puerta: cambiar
+        # A por B en cualquiera pasaba. Home/capture/
+        # sticks/cruceta sin bit y alias del
+        # combinado (PLUS, minus con signo, flechas).
+        _esperado250 = {
+            "A": 0, "B": 1, "X": 2, "Y": 3,
+            "L3": 4, "R3": 5, "L": 6, "R": 7,
+            "ZL": 8, "ZR": 9}
+        _bits_id250 = {
+            n: int(s) for n, s in _re250.findall(
+                r'case "(\w+)": return 1 << (\d+)',
+                _seg250(_controles250,
+                        "static func bits(id: String,",
+                        "static func bitsPulsaciones("))}
+        self.assertEqual(
+            _bits_id250,
+            {**_esperado250, "mas": 10, "menos": 11})
+        self.assertIn(
+            'case "home", "capture", "stickL", '
+            '"stickR", "cruceta": return 0',
+            _controles250)
+        _bits_comb250 = {}
+        for _caso250 in _re250.finditer(
+                r'case ((?:"[^"]+"(?:, )?)+): '
+                r'mascara \|= 1 << (\d+)',
+                _seg250(_controles250,
+                        "private static func "
+                        "bitsCombinadoSinCache(",
+                        "static func combinadosSinSitio(")):
+            for _nombre250 in _re250.findall(
+                    r'"([^"]+)"', _caso250.group(1)):
+                _bits_comb250[_nombre250] = int(
+                    _caso250.group(2))
+        self.assertEqual(_bits_comb250, {
+            **_esperado250,
+            "PLUS": 10, "−": 11, "-": 11,
+            "MINUS": 11, "LEFT": 12, "←": 12,
+            "UP": 13, "↑": 13, "RIGHT": 14,
+            "→": 14, "DOWN": 15, "↓": 15})
+        # fin r250
+        # r251 frentes 09-10: atomicidad/crash-safety
+        # de herramientas (modo tras fsync, parcial
+        # huerfano de empaquetar, fsync de carpeta en
+        # copia/swap de pack, staging de preparar,
+        # temporales multichero) y multitactil (home
+        # en el mismo lote, segundo dedo sobre
+        # ocupado, orden moved/ended, cruce de dedos
+        # de la cara, invariante duenos/olvidados).
+        import re as _re251
+
+        def _txt251(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg251(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden251(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: copymode tras fsync re-fsyncado en las
+        # tres copias de reunir (reconstruido y arte
+        # no lo hacian: el modo 0600 del mkstemp
+        # podia resucitar tras un corte y perder el
+        # bit ejecutable; upstream/manifiesto si).
+        _reunir251 = _txt251("tools/ci_reunir_motor.py")
+        self.assertEqual(
+            _reunir251.count("os.fsync(_fd_cm)"), 3)
+        _orden251(
+            _seg251(_reunir251,
+                    "if destino in reconstruidos:",
+                    "propios += 1"),
+            "_copymode_sin_especiales(",
+            "os.fsync(_fd_cm)",
+            "if sha256(temporal) != digest:",
+            "os.replace(temporal, ruta)")
+        _orden251(
+            _seg251(_reunir251,
+                    "# Arte de mandos:",
+                    "_fd_dir = os.open("),
+            "_copymode_sin_especiales(fuente, temporal)",
+            "os.fsync(_fd_cm)",
+            "if sha256(temporal) != ARTE_SHA256:",
+            "os.replace(temporal, destino)")
+
+        # 09-2: parcial huerfano de empaquetar fuera
+        # bajo cerrojo, antes de reunir: un kill/corte
+        # dejaba tools.zip.parcial-<pid> en la carpeta
+        # que viaja y el pid nuevo no lo limpiaba.
+        _emp251 = _txt251(
+            "tools/empaquetar_tools_ios.py")
+        _orden251(
+            _emp251,
+            "atexit.register(_soltar_cerrojo)",
+            '("tools.zip.parcial-",',
+            '"version.txt.parcial-")):',
+            "_huerfano.unlink(missing_ok=True)",
+            "archivos, perfiles = reunir(upstream)")
+        self.assertIn(
+            "if _huerfano.is_dir()", _emp251)
+
+        # 09-3: pack fsynca la carpeta tras el rename
+        # de _copiar_seguro (escribir_lf ya lo hacia)
+        # y trabajo/ tras el swap de kit (el pendiente
+        # fsyncado sin el rename del kit perdia el
+        # kit entero; el sello solo impedia reusar
+        # uno equivocado).
+        _pack251 = _txt251("tools/pack_ios.py")
+        _orden251(
+            _seg251(_pack251,
+                    "def _copiar_seguro(",
+                    "def _sin_controles("),
+            "os.fsync(salida.fileno())",
+            "os.replace(parcial, destino)",
+            "os.fsync(fd_dir)")
+        _orden251(
+            _seg251(_pack251,
+                    "def poner_staging(",
+                    "def completar_patches("),
+            "escribir_lf(pendiente,",
+            "os.replace(trabajo / \"kit\", anterior)",
+            "os.replace(staging, trabajo / \"kit\")",
+            "_fsync_dir(trabajo)",
+            "# El kit nuevo ya está puesto:")
+
+        # 09-4: staging de preparar fsyncado de abajo
+        # arriba antes del intercambio, recuperacion
+        # de .old-* antes de limpiar obsoletos y
+        # atexit que retira el staging si muere a
+        # mitad; DESTINO intacto si hay errores.
+        _prep251 = _txt251("tools/preparar_ci_repo.py")
+        self.assertIn(
+            "atexit.register(shutil.rmtree, staging,",
+            _prep251)
+        _orden251(
+            _prep251,
+            "ci-repo/ recuperado de un intercambio",
+            'nombre.startswith((".ci-repo.tmp-",',
+            "staging = os.path.join(")
+        _orden251(
+            _prep251,
+            "ci-repo/ anterior intacto (staging descartado)",
+            "for _dp, _dn, _fn in os.walk(",
+            "topdown=False,",
+            "os.replace(DESTINO, viejo)",
+            "os.replace(staging, DESTINO)")
+
+        # 09-5: icono/proyecto escriben y fsyncan
+        # todos los temporales antes del primer
+        # replace: un corte entre replaces deja un
+        # conjunto mezclado pero cada archivo entero,
+        # y proyecto --check lo nombra caducado (sin
+        # sello de conjunto, regenerar lo rehace).
+        _icono251 = _txt251("tools/generar_icono.py")
+        _orden251(
+            _icono251,
+            "for ruta, datos in salidas.items():",
+            "os.fsync(f.fileno())",
+            "for ruta, temporal in temporales.items():",
+            "os.replace(temporal, ruta)")
+        _proy251 = _txt251(
+            "tools/generar_proyecto_motor.py")
+        _orden251(
+            _proy251,
+            "for p, c in salidas.items():",
+            "os.fsync(fh.fileno())",
+            "for p, temporal in temporales.items():",
+            "os.replace(temporal, p)")
+        self.assertIn('"caducado:', _proy251)
+
+        # 10-1: home en el mismo touchesBegan que
+        # otro dedo: soltarTodo corre a mitad del
+        # lote y el dedo posterior pulsaba tras la
+        # suelta, quedando puesto sin descuento al
+        # levantarse (ya olvidado). El resto del lote
+        # se olvida sin mandar; capture no corta.
+        _controles251 = _txt251(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _began251 = _seg251(
+            _controles251,
+            "override func touchesBegan(",
+            "override func touchesMoved(")
+        self.assertIn(
+            "for (posicion, toque) in "
+            "ordenados.enumerated()", _began251)
+        self.assertEqual(
+            _began251.count('control.id == "home"'), 1)
+        _orden251(
+            _began251,
+            "let accionYaPuesta =",
+            "alAccion(control.id)",
+            'if control.id == "home" {',
+            "for resto in ordenados",
+            ".dropFirst(posicion + 1)",
+            "ObjectIdentifier(resto))")
+
+        # 10-2: segundo dedo sobre stick/cruceta
+        # ocupado se consume sin caer al boton lejano
+        # en grab, al otro stick flotante ni a la
+        # camara; solo un control mas cercano que el
+        # ocupado manda.
+        _controlen251 = _seg251(
+            _controles251,
+            "private func controlEn(",
+            "private func sobreOcupado(")
+        _orden251(
+            _controlen251,
+            "var ocupadaDistancia:",
+            "ocupadaDistancia = min(",
+            "if let mejor, mejorDistancia "
+            "< ocupadaDistancia {",
+            "if ocupadaDistancia "
+            "!= .greatestFiniteMagnitude {",
+            "return nil",
+            "if flotantes {",
+            "if camaraDerecha,")
+
+        # 10-3: moved/ended en orden de posicion
+        # como began (r248): el cruce de dedos de la
+        # cara y los toques cortos L/R devueltos al
+        # juego no dependen del orden de hash del Set.
+        self.assertEqual(
+            _controles251.count("touches.sorted(by: {"), 3)
+        for _desde251, _hasta251 in (
+                ("override func touchesMoved(",
+                 "override func touchesEnded("),
+                ("private func soltar(",
+                 "private func bitsCruceta(")):
+            self.assertIn(
+                "return a.x != b.x ? a.x < b.x : a.y < b.y",
+                _seg251(_controles251,
+                        _desde251, _hasta251))
+
+        # 10-4: limite declarado del cruce de dedos
+        # de la cara: intercambiar A/B entre dos
+        # dedos re-pulsa el destino que queda a cero
+        # a mitad del lote y re-dispara macro/
+        # interruptor/turbo (antes == 0); suprimirlo
+        # exige lote en pulsar. La cuenta nunca baja
+        # de cero y pararTurbo solo al llegar a cero.
+        _pulsar251 = _seg251(
+            _controles251,
+            "private func pulsar(_ id: String,",
+            "private func arrancarTurbo(")
+        _orden251(
+            _pulsar251,
+            "let ahora = max(0, antes + (abajo ? 1 : -1))",
+            "if abajo && antes == 0 {",
+            "if !abajo && ahora == 0 {",
+            "if macroTerminada.contains(id) {")
+
+        # 10-5: duenos y olvidados disjuntos (alDedos
+        # suma ambos): began quita el olvidado antes
+        # de dar dueno, olvidar vacia duenos al
+        # pasarlos y soltar un olvidado no descuenta;
+        # la generacion swipe es monotona de la vista
+        # ante reuso de ObjectIdentifier.
+        _orden251(
+            _began251,
+            "olvidados.remove(clave)",
+            "duenos[clave] = (control.id, control.tipo)")
+        _orden251(
+            _seg251(_controles251,
+                    "func olvidarDuenos() {",
+                    "private func control("),
+            "olvidados.formUnion(duenos.keys)",
+            "duenos = [:]")
+        _orden251(
+            _seg251(_controles251,
+                    "private func soltar(",
+                    "private func bitsCruceta("),
+            "if olvidados.remove(clave) != nil { continue }",
+            "guard let dueno = duenos.removeValue(")
+        self.assertEqual(
+            _controles251.count(
+                "generacionSwipeGlobal += 1"), 1)
+        # fin r251
+        # r252 frentes 09-10: puertas r251 re-auditadas
+        # (huecos que la mutacion de r251 no probaba:
+        # segmento upstream solo por conteo, return del
+        # huerfano, destino del fsync de carpeta, fsync
+        # dentro del walk de staging, chmod/dir-fsync de
+        # icono/proyecto) y cuantizacion de controles
+        # (ejeC 32767, ejeDesde muerta/tope, cruceta
+        # 22,5/67,5, x/y importados, swipe ms).
+        import re as _re252
+
+        def _txt252(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg252(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden252(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: la copia upstream de reunir solo la
+        # cubria el conteo ==3 de r251: comentar su
+        # re-fsync y dejar la cadena en el comentario
+        # pasaba. Orden completo en su segmento, como
+        # reconstruido y arte.
+        _reunir252 = _txt252("tools/ci_reunir_motor.py")
+        self.assertEqual(
+            sum(1 for _l252 in _reunir252.splitlines()
+                if _l252.strip() == "os.fsync(_fd_cm)"), 3)
+        _orden252(
+            _seg252(_reunir252,
+                    "# copyfile pierde el bit ejecutable",
+                    "copiados += 1"),
+            "_copymode_sin_especiales(fuente, temporal)",
+            "os.fsync(_fd_cm)",
+            "if sha256(temporal) != digest:",
+            "os.replace(temporal, ruta)")
+
+        # 09-2: r251 ordenaba patron y unlink pero no
+        # el guarda de carpeta: return 1 -> pass dejaba
+        # la carpeta caer al unlink (traceback) y la
+        # puerta pasaba. is_dir sin symlink, error y
+        # return antes del unlink.
+        _orden252(
+            _seg252(_txt252(
+                        "tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "if _huerfano.is_dir()",
+            "and not _huerfano.is_symlink():",
+            "return 1",
+            "_huerfano.unlink(missing_ok=True)")
+
+        # 09-3: r251 ordenaba replace -> fsync(fd_dir)
+        # sin afirmar que fd_dir es la carpeta destino
+        # (abrir otra carpeta pasaba) ni el except
+        # tolerante del swap de kit.
+        _pack252 = _txt252("tools/pack_ios.py")
+        _orden252(
+            _seg252(_pack252,
+                    "def _copiar_seguro(",
+                    "def _sin_controles("),
+            "os.replace(parcial, destino)",
+            "fd_dir = os.open(destino.parent, os.O_RDONLY)",
+            "os.fsync(fd_dir)")
+        _orden252(
+            _seg252(_pack252,
+                    "def poner_staging(",
+                    "def completar_patches("),
+            "_fsync_dir(trabajo)",
+            "except OSError:\n            pass\n"
+            "        # El kit nuevo ya está puesto:")
+
+        # 09-4: r251 afirmaba topdown=False y los
+        # replace, pero no el fsync dentro del walk
+        # (quitarlo pasaba) ni el de la raiz del
+        # staging ni los de RAIZ tras cada rename del
+        # intercambio.
+        _prep252 = _txt252("tools/preparar_ci_repo.py")
+        _orden252(
+            _seg252(_prep252,
+                    "for _dp, _dn, _fn in os.walk(",
+                    "if check:"),
+            "topdown=False,",
+            "for _n in _fn + _dn:",
+            "os.open(os.path.join(_dp, _n), os.O_RDONLY)",
+            "os.fsync(_fd)",
+            "_fd = os.open(staging, os.O_RDONLY)")
+        _orden252(
+            _seg252(_prep252,
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "os.replace(DESTINO, viejo)",
+            "os.fsync(_fd_ap)",
+            "os.replace(staging, DESTINO)",
+            "os.fsync(_fd_nuevo)",
+            "os.fsync(_fd_raiz)")
+
+        # 09-5: r251 ordenaba fsync de temporales ->
+        # replace en icono/proyecto, sin el chmod
+        # antes del fsync (modo 0600 del mkstemp si
+        # chmod va tras el fsync, clase 09-1) ni el
+        # fsync de carpeta tras cada replace.
+        _orden252(
+            _seg252(_txt252("tools/generar_icono.py"),
+                    "for ruta, datos in salidas.items():",
+                    "except OSError as e:"),
+            "os.chmod(temporal, 0o644)",
+            "os.fsync(f.fileno())",
+            "for ruta, temporal in temporales.items():",
+            "os.replace(temporal, ruta)",
+            "_fd_dir = os.open(os.path.dirname(ruta),",
+            "os.fsync(_fd_dir)")
+        _orden252(
+            _seg252(_txt252(
+                        "tools/generar_proyecto_motor.py"),
+                    "for p, c in salidas.items():",
+                    "except OSError as e:"),
+            "os.chmod(temporal, 0o644)",
+            "os.fsync(fh.fileno())",
+            "for p, temporal in temporales.items():",
+            "os.replace(temporal, p)",
+            "_fd = os.open(os.path.dirname(p) or \".\",",
+            "os.fsync(_fd)")
+
+        # 10-1: ejeC cuantiza simetrico a +-32767
+        # (DM_STICK_MAX, axis_clamp del front) con
+        # clamp y NaN a cero antes de Int32; el front
+        # usa lrint (empate a par) y Swift .rounded()
+        # (empate alejandose): a lo sumo 1 LSB en el
+        # empate exacto, declarado sin grave.
+        _controles252 = _txt252(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden252(
+            _seg252(_controles252,
+                    "func ejeC(_ valor: CGFloat) -> Int32 {",
+                    "dm_touch_ext_set("),
+            "guard valor.isFinite else { return 0 }",
+            "Int32((min(max(valor, -1), 1) * 32767)"
+            ".rounded())")
+        _front252 = _txt252(
+            "engine/apple/front/DmGamepad.m")
+        self.assertIn(
+            "v > DM_STICK_MAX ? DM_STICK_MAX"
+            " : v < -DM_STICK_MAX ? -DM_STICK_MAX",
+            _front252)
+        self.assertIn(
+            "lrint(o.x * m * 32767)", _front252)
+
+        # 10-2: ejeDesde muerta 0,1 y tope 0,8 radios
+        # como K_DEAD/K_FULL del front, continuo en la
+        # muerta; guarda finita (r252): inf/inf daba
+        # eje NaN con knob NaN aunque ejeC publicara 0.
+        _orden252(
+            _seg252(_controles252,
+                    "private func ejeDesde(dx: CGFloat,",
+                    "private func moverSwipe("),
+            "let muerta = radio * 0.1",
+            "guard distancia.isFinite, radio.isFinite,",
+            "distancia > muerta, radio > 0",
+            "min((distancia - muerta)"
+            " / (radio * 0.8 - muerta), 1)")
+
+        # 10-3: cruceta 8 vias, muerta 0,25 y fronteras
+        # 22,5/67,5/112,5/157,5 estrictas: en la
+        # frontera exacta manda una sola direccion,
+        # identico a dpadAt del front (paridad).
+        _cruceta252 = _seg252(
+            _controles252,
+            "private func bitsCruceta(",
+            "private func moverStick(")
+        for _marca252 in (
+                "control.radio * 0.25",
+                "angulo > -67.5 && angulo < 67.5",
+                "angulo > 22.5 && angulo < 157.5",
+                "angulo > 112.5 || angulo < -112.5",
+                "angulo < -22.5 && angulo > -157.5"):
+            self.assertIn(_marca252, _cruceta252)
+        _dpad252 = _seg252(_front252, "- (uint64_t)dpadAt:",
+                           "- (CGPoint)knobOffset:")
+        for _marca252 in (
+                "* 0.25",
+                "a > -67.5 && a < 67.5",
+                "a > 22.5 && a < 157.5",
+                "a > 112.5 || a < -112.5",
+                "a < -22.5 && a > -157.5"):
+            self.assertIn(_marca252, _dpad252)
+
+        # 10-4: x/y importados 0...1 acotados al rango
+        # del editor/decode en normalizar (r252), sin
+        # cuantizar al paso 0,01 del deslizador: el
+        # arrastre libre es continuo y cuantizarlo
+        # moveria botones al reabrir.
+        _modelos252 = _txt252(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        _normalizar252 = _seg252(
+            _modelos252,
+            "mutating func normalizarRejillaEditor() {",
+            "static func nombreVisible(")
+        _orden252(
+            _normalizar252,
+            "elementos[indice].x = min(max(",
+            "? 0.5 : elementos[indice].x, 0.02), 0.98)",
+            "elementos[indice].y = min(max(",
+            "? 0.5 : elementos[indice].y, 0.04), 0.96)",
+            "elementos[indice].escala = alPasoEditor(")
+        self.assertNotIn(
+            "elementos[indice].x = alPasoEditor(",
+            _normalizar252)
+        self.assertNotIn(
+            "elementos[indice].y = alPasoEditor(",
+            _normalizar252)
+
+        # 10-5: swipe cuantiza por velocidad: ms
+        # acotado 4...60 (a 60/120 Hz el tope cae a la
+        # misma velocidad del dedo), magnitud a 1 y
+        # cero a los 60 ms; sensibilidad saneada
+        # 0,25...3 a paso 0,05. Sin zona muerta: un
+        # jitter de 1 pt a 120 Hz da eje ~0,22 (r60,
+        # sens 1) durante <=60 ms; la formula del
+        # original no esta en el arbol, sospecha
+        # declarada sin inventar zona muerta.
+        _orden252(
+            _seg252(_controles252,
+                    "private func moverSwipe(",
+                    "// Símbolos del front enlazado"),
+            "let ms = min(max((ahora - fechaAntes) * 1000, 4), 60)",  # r267 reconciliado: swipe en systemUptime (01-2, fragmento unico verificado en ControlesTactiles.swift)
+            "CGFloat(sensibilidad) * (1000.0 / 60.0)",
+            "if magnitud > 1 {",
+            "deadline: .now() + 0.06",
+            "self.alEje(control.id, .zero, nil)")
+        self.assertIn(
+            "defecto: 1.0, minimo: 0.25, maximo: 3)",
+            _modelos252)
+        # fin r252
+        # r253 frentes 09-10: puertas contra regresiones
+        # r252 (huecos que la mutacion de r252 no probaba:
+        # destino del fd_cm, startswith invertido del
+        # huerfano, replace dentro del try tolerante,
+        # fsync de la raiz del staging y aperturas RAIZ,
+        # write/flush antes del fsync) y presion de
+        # memoria/limites (arenas GL/VK, caches de
+        # controles, aviso de memoria, turbo/macro).
+        # Las sospechas arenas sin suelta (r249) y swipe
+        # sin zona muerta (r252) no se recuentan.
+        import re as _re253
+
+        def _txt253(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg253(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden253(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r252 ordenaba copymode -> fsync(_fd_cm)
+        # en las tres copias sin afirmar de que archivo
+        # es _fd_cm: abrir la fuente fsynca el origen y
+        # el modo del temporal queda sin persistir.
+        _reunir253 = _txt253("tools/ci_reunir_motor.py")
+        self.assertEqual(
+            sum(1 for _l253 in _reunir253.splitlines()
+                if _l253.strip()
+                == "_fd_cm = os.open(temporal, "
+                   "os.O_RDONLY)"), 3)
+        self.assertNotIn(
+            "_fd_cm = os.open(fuente", _reunir253)
+        self.assertEqual(
+            _reunir253.count("os.close(_fd_cm)"), 3)
+
+        # 09-2: r252 ordenaba patron -> guarda -> unlink
+        # sin afirmar el sentido del startswith: con
+        # "if not" se borraria todo lo demas de salida/
+        # y los parciales huerfanos quedarian.
+        _emp253 = _seg253(
+            _txt253("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "_comprobar_constantes()")
+        _orden253(
+            _emp253,
+            "if _huerfano.name.startswith(",
+            '("tools.zip.parcial-",',
+            '"version.txt.parcial-")):',
+            "if _huerfano.is_dir()",
+            "_huerfano.unlink(missing_ok=True)")
+        self.assertNotIn(
+            "if not _huerfano.name.startswith", _emp253)
+
+        # 09-3: r252 ordenaba replace -> open(destino.
+        # parent) -> fsync sin afirmar que el replace
+        # queda fuera del try tolerante: dentro, un
+        # fallo del rename se tragaria como el fsync.
+        # Y _fsync_dir podia abrir otra carpeta.
+        _pack253 = _txt253("tools/pack_ios.py")
+        _orden253(
+            _seg253(_pack253,
+                    "def _copiar_seguro(",
+                    "def _sin_controles("),
+            "os.replace(parcial, destino)",
+            "\n    try:\n        fd_dir = os.open("
+            "destino.parent, os.O_RDONLY)",
+            "os.fsync(fd_dir)",
+            "except OSError:\n        pass")
+        _orden253(
+            _seg253(_pack253,
+                    "def _fsync_dir(ruta):",
+                    "def _paseo("),
+            "fd = os.open(ruta, os.O_RDONLY)",
+            "os.fsync(fd)",
+            "os.close(fd)")
+
+        # 09-4: r252 ordenaba el walk hasta abrir la
+        # raiz del staging sin afirmar su fsync (el
+        # del walk ya casaba la marca) ni que los
+        # _fd_* del intercambio abren RAIZ.
+        _prep253 = _txt253("tools/preparar_ci_repo.py")
+        _walk253 = _seg253(
+            _prep253,
+            "for _dp, _dn, _fn in os.walk(",
+            "if check:")
+        self.assertEqual(
+            sum(1 for _l253 in _walk253.splitlines()
+                if _l253.strip() == "os.fsync(_fd)"), 2)
+        _swap253 = _seg253(
+            _prep253,
+            "# Intercambio sin destruir el anterior",
+            "def main(")
+        for _fd253 in ("_fd_ap", "_fd_nuevo", "_fd_rec",
+                       "_fd_raiz"):
+            self.assertEqual(
+                _swap253.count(
+                    f"{_fd253} = os.open(RAIZ, "
+                    "os.O_RDONLY)"), 1, _fd253)
+
+        # 09-5: r252 ordenaba chmod -> fsync ->
+        # replace sin el write/flush: fsyncar el
+        # temporal vacio o con el buffer sin volcar
+        # publica un archivo truncado tras un corte.
+        _orden253(
+            _seg253(_txt253("tools/generar_icono.py"),
+                    "for ruta, datos in salidas.items():",
+                    "except OSError as e:"),
+            "os.chmod(temporal, 0o644)",
+            "f.write(datos)",
+            "f.flush()",
+            "os.fsync(f.fileno())",
+            "os.replace(temporal, ruta)")
+        _orden253(
+            _seg253(_txt253(
+                        "tools/generar_proyecto_motor.py"),
+                    "for p, c in salidas.items():",
+                    "except OSError as e:"),
+            "os.chmod(temporal, 0o644)",
+            "fh.write(c)",
+            "fh.flush()",
+            "os.fsync(fh.fileno())",
+            "os.replace(temporal, p)")
+
+        # 10-1: arena GL, used+n envolvia con n cerca
+        # de SIZE_MAX (la guarda r47 deja pasar hasta
+        # SIZE_MAX-255): el pedido enorme cabia en el
+        # bloque actual y el llamante escribia fuera.
+        # Resta con used acotado, como best-fit.
+        _gl253 = _seg253(
+            _txt253("engine/apple/gfx/gl/hle_gl.m"),
+            "static id<MTLBuffer> arena_alloc(",
+            "// The last command buffer")
+        _orden253(
+            _gl253,
+            "if (n > SIZE_MAX - 255) die(",
+            "n = (n + 255) & ~(size_t)255;",
+            "if (used <= buf.length && n "
+            "<= buf.length - used) {")
+        self.assertNotIn("used + n <= buf.length",
+                         _gl253)
+
+        # 10-2: arena VK sin la guarda GL (align
+        # envolvia a un slab pequeno), used+align
+        # envolvia igual y el slab minimo de 256 KiB
+        # fallaba bajo presion saltando el draw/
+        # update/copia aunque el pedido fuese de
+        # 256 B: guarda, resta y reintento a la
+        # mitad hasta el pedido, como GL r243.
+        _vk253 = _seg253(
+            _txt253("engine/apple/gfx/vk/hle_vk.m"),
+            "static id<MTLBuffer> vk_arena_alloc(",
+            "static uint64_t g_enc_id;")
+        _orden253(
+            _vk253,
+            "if (n > SIZE_MAX - 255u) return nil;",
+            "size_t align = (n + 255u) "
+            "& ~(size_t)255u;",
+            "a->used <= a->buf.length && align "
+            "<= a->buf.length - a->used",
+            "if (b || sz <= align) break;",
+            "sz = sz / 2 > align ? sz / 2 : align;",
+            "if (!b) return nil;")
+        self.assertNotIn(
+            "a->used + align <= a->buf.length", _vk253)
+
+        # 10-3: caches de controles acotadas: bits de
+        # combinado 256 etiquetas de <=64 B soltada
+        # al aviso bajo su cerrojo; en el front la
+        # fuente cacheada son 4 tamanos con CFRelease
+        # al reemplazar y la imagen/sombra del menu
+        # una sola cada una (no crecen por layout).
+        _controles253 = _txt253(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden253(
+            _seg253(_controles253,
+                    "static func soltarCachesPresion() {",
+                    "static func bitsCombinado("),
+            "cerrojoBitsCombinado.lock()",
+            "cacheBitsCombinado.removeAll()",
+            "cerrojoBitsCombinado.unlock()")
+        self.assertIn(
+            "guard texto.utf8.prefix(65).count <= 64",
+            _controles253)
+        self.assertIn(
+            "if cacheBitsCombinado.count < 256 {",
+            _controles253)
+        _front253 = _txt253(
+            "engine/apple/front/DmGamepad.m")
+        for _marca253 in (
+                "static CTFontRef cached[4];",
+                "cachedNext = (cachedNext + 1) & 3;",
+                "if (cached[slot]) CFRelease(cached[slot]);",
+                "static UIImage *menuImg;",
+                "static CGPathRef menuShadow;"):
+            self.assertEqual(
+                _front253.count(_marca253), 1, _marca253)
+        self.assertEqual(
+            _front253.count("_faceCacheTouch = nil"), 2)
+
+        # 10-4: aviso de memoria unico en la raiz,
+        # suelta asignador y caches puras y anota al
+        # final; el alivio es de todas las zonas en
+        # puente y plat, y la cache de la sonda JIT
+        # es una estructura fija con motivo de 160 B
+        # (no crece por sondeo ni retiene paginas).
+        _app253 = _txt253(
+            "ios/PeanutsIOS/PeanutsIOSApp.swift")
+        self.assertEqual(
+            _app253.count(
+                "didReceiveMemoryWarningNotification"),
+            1)
+        _orden253(
+            _seg253(_app253,
+                    "didReceiveMemoryWarningNotification",
+                    ".onAppear {"),
+            "PuenteMotor.soltarPresionMemoria()",
+            "JuegoCatalogo.soltarCachesBusqueda()",
+            "AjustesView.soltarCachesPresion()",
+            "BibliotecaView.soltarCachesPresion()",
+            "ModKits.soltarCachesPresion()",
+            "ModsYTrucosAplicados"
+            ".soltarCachesPresion()",
+            "GeometriaTactil.soltarCachesPresion()",
+            "AmiiboBase.soltarCachesPresion()",
+            "pn_arranque_nota($0)")
+        _puente253 = _txt253(
+            "engine/puente/PeanutsMotor.c")
+        self.assertEqual(
+            _puente253.count(
+                "malloc_zone_pressure_relief(NULL, 0)"),
+            1)
+        self.assertEqual(
+            _txt253("engine/apple/plat/plat_apple.c")
+            .count(
+                "malloc_zone_pressure_relief(NULL, 0)"),
+            1)
+        self.assertIn(
+            "static pn_motor_sonda_t g_sonda_cache;",
+            _puente253)
+        self.assertIn(
+            "static char g_sonda_cache_motivo[160];",
+            _puente253)
+
+        # 10-5: turbo/macro acotados en memoria y en
+        # temporizadores: turbo <=30/s y macro <=32
+        # pasos de <=10 s en decode e importacion, y
+        # una sola cadena asyncAfter por boton (la
+        # macro no se re-dispara en curso y el turbo
+        # se registra al arrancar para pararlo).
+        _modelos253 = _txt253(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        for _marca253 in (
+                "turbo = min(30 * turboSegundos, max(0,",
+                ".prefix(32))",
+                "mantiene = min(10_000, max(10,",
+                "pausa = min(10_000, max(0,"):
+            self.assertEqual(
+                _modelos253.count(_marca253), 1,
+                _marca253)
+        _pnc253 = _txt253(
+            "ios/PeanutsIOS/FormatoPncV2.swift")
+        self.assertIn("0, 30 * segundos,", _pnc253)
+        self.assertIn("1 a 32 pasos", _pnc253)
+        self.assertEqual(
+            _controles253.count(
+                "guard !macroEnCurso.contains(id) "
+                "else { return }"), 1)
+        self.assertEqual(
+            _controles253.count(
+                "turboEnCurso.insert(id)"), 1)
+        self.assertEqual(
+            _controles253.count(
+                "guard turboEnCurso.remove(id) != nil "
+                "else { return }"), 1)
+        # fin r253
+        # r254 frentes 09-10: puertas contra regresiones
+        # r253 (huecos que la mutacion de r253 no probaba:
+        # copymode tras el fsync en reconstruido/arte,
+        # unlink del huerfano condicionado, close fd_dir
+        # y except dentro de _fsync_dir, walk sobre
+        # DESTINO y fsync de la recuperacion, mkstemp
+        # fuera de la carpeta y registro en temporales)
+        # y multitactil/limites de controles (id vacio,
+        # dos dedos en un boton, ocupado stick/cruceta,
+        # geometria acotada, diccionarios por dedo).
+        # Las sospechas swipe sin zona muerta (r252) y
+        # cruce de dedos de la cara (r251) no se
+        # recuentan.
+        import re as _re254
+
+        def _txt254(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg254(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden254(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r253 afirmaba que _fd_cm abre el temporal
+        # en las tres copias, pero solo la upstream
+        # ordenaba copymode antes del fsync (r252): en
+        # reconstruido y arte, copymode tras el fsync
+        # resucitaba el modo 0600 del mkstemp tras un
+        # corte y pasaba. Orden completo en ambas.
+        _reunir254 = _txt254("tools/ci_reunir_motor.py")
+        _orden254(
+            _seg254(_reunir254,
+                    "if destino in reconstruidos:",
+                    "propios += 1"),
+            "_copymode_sin_especiales(",
+            "temporal)",
+            "_fd_cm = os.open(temporal, os.O_RDONLY)",
+            "os.fsync(_fd_cm)",
+            "os.close(_fd_cm)",
+            "if sha256(temporal) != digest:",
+            "os.replace(temporal, ruta)")
+        _orden254(
+            _seg254(_reunir254,
+                    "# Arte de mandos:",
+                    "_fd_dir = os.open(os.path.dirname(destino)"),
+            "_copymode_sin_especiales(fuente, temporal)",
+            "_fd_cm = os.open(temporal, os.O_RDONLY)",
+            "os.fsync(_fd_cm)",
+            "os.close(_fd_cm)",
+            "if sha256(temporal) != ARTE_SHA256:",
+            "os.replace(temporal, destino)")
+
+        # 09-2: r253 ordenaba startswith -> patrones ->
+        # is_dir -> unlink sin la exactitud de guarda y
+        # borrado: una conjuncion extra en la guarda o
+        # condicionar el unlink a is_file dejaba el
+        # parcial enlace colgante/FIFO en salida/ y
+        # pasaba. Guarda y unlink exactos, sin condicion.
+        _emp254 = _seg254(
+            _txt254("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "_comprobar_constantes()")
+        self.assertIn(
+            "if _huerfano.is_dir() \\\n"
+            "                    and not "
+            "_huerfano.is_symlink():",
+            _emp254)
+        self.assertNotIn(
+            "or not _huerfano.is_symlink", _emp254)
+        self.assertIn(
+            "\n            _huerfano.unlink"
+            "(missing_ok=True)\n",
+            _emp254)
+
+        # 09-3: r253 ordenaba replace -> try/open ->
+        # fsync -> except sin el close del fd_dir (una
+        # fuga por copia, EMFILE en un pack grande) ni
+        # que _fsync_dir no trague su fsync: con except
+        # dentro, los llamantes no tolerantes (arbol e
+        # importacion) perdian el error en silencio.
+        _pack254 = _txt254("tools/pack_ios.py")
+        self.assertIn(
+            "    try:\n"
+            "        fd_dir = os.open(destino.parent, "
+            "os.O_RDONLY)\n"
+            "        try:\n"
+            "            os.fsync(fd_dir)\n"
+            "        finally:\n"
+            "            os.close(fd_dir)\n"
+            "    except OSError:\n"
+            "        pass",
+            _seg254(_pack254,
+                    "def _copiar_seguro(",
+                    "def _sin_controles("))
+        _fsyncdir254 = _seg254(
+            _pack254, "def _fsync_dir(ruta):",
+            "def _paseo(")
+        self.assertIn(
+            "    fd = os.open(ruta, os.O_RDONLY)\n"
+            "    try:\n"
+            "        os.fsync(fd)\n"
+            "    finally:\n"
+            "        os.close(fd)",
+            _fsyncdir254)
+        self.assertNotIn("except", _fsyncdir254)
+
+        # 09-4: r253 contaba los fsync del walk sin
+        # afirmar sobre que carpeta camina: walk sobre
+        # DESTINO fsyncaba el arbol viejo y el staging
+        # nuevo entraba sin persistir. Y la recuperacion
+        # del intercambio abria RAIZ sin afirmar su
+        # fsync tras el rename de vuelta ni los close.
+        _prep254 = _txt254("tools/preparar_ci_repo.py")
+        self.assertIn(
+            "os.walk(\n"
+            "            staging, topdown=False,\n"
+            "            onerror=_walk_error_preparar):",
+            _prep254)
+        _swap254 = _seg254(
+            _prep254,
+            "# Intercambio sin destruir el anterior",
+            "def main(")
+        _orden254(
+            _swap254,
+            "os.replace(viejo, DESTINO)",
+            "_fd_rec = os.open(RAIZ, os.O_RDONLY)",
+            "os.fsync(_fd_rec)",
+            "os.close(_fd_rec)",
+            "raise")
+        for _fd254 in ("_fd_ap", "_fd_nuevo", "_fd_rec",
+                       "_fd_raiz"):
+            self.assertEqual(
+                _swap254.count(f"os.close({_fd254})"), 1,
+                _fd254)
+
+        # 09-5: r253 ordenaba chmod -> write -> flush ->
+        # fsync -> replace sin donde nace el temporal ni
+        # su registro: mkstemp fuera de la carpeta
+        # destino rompe la atomicidad del replace
+        # (EXDEV entre sistemas) y sin temporales[...]
+        # el segundo bucle no publica nada.
+        _orden254(
+            _seg254(_txt254("tools/generar_icono.py"),
+                    "for ruta, datos in salidas.items():",
+                    "except OSError as e:"),
+            "fd, temporal = tempfile.mkstemp(",
+            "dir=os.path.dirname(ruta),",
+            "temporales[ruta] = temporal",
+            "os.chmod(temporal, 0o644)")
+        _orden254(
+            _seg254(_txt254(
+                        "tools/generar_proyecto_motor.py"),
+                    "temporales = {}\n    try:\n"
+                    "        for p, c in salidas.items():",
+                    "except OSError as e:"),
+            "fd, temporal = tempfile.mkstemp(",
+            "dir=os.path.dirname(p) or \".\",",
+            "temporales[p] = temporal",
+            "os.chmod(temporal, 0o644)")
+
+        # 10-1: id vacio guardado = centinela «fuera de
+        # la cara» de la vista: el elemento vivo (su
+        # etiqueta pulsa) contaba al bajar y al soltar
+        # no descontaba, combinado pulsado sin dedo, y
+        # deslizar a la cara tampoco lo descontaba.
+        # Al decodificar, UUID nuevo como las demas
+        # filas; el centinela sigue siendo solo de la
+        # vista.
+        _modelos254 = _txt254(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        _orden254(
+            _seg254(_modelos254,
+                    "let idDecodificado =",
+                    "etiqueta = DisposicionTactil"),
+            # r255 (10-1): idFilaGuardado, no el
+            # ternario con truncado a 128.
+            "id = idFilaGuardado(idDecodificado)")
+        self.assertNotIn(
+            "id = textoAcotado(idDecodificado, "
+            "maximo: 128)",
+            _modelos254)
+        _controles254 = _txt254(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertEqual(
+            _controles254.count(
+                "duenos[clave] = (destino?.id ?? \"\", "
+                ".boton)"), 1)
+
+        # 10-2: dos dedos en el mismo boton cuentan, no
+        # se pisan: macro/interruptor/turbo solo en la
+        # transicion 0->1 y parar solo al volver a 0
+        # (salvo enclavado, que sigue repitiendo). Sin
+        # esto el segundo dedo re-disparaba la macro o
+        # desenclavaba el interruptor y el primer dedo
+        # en levantarse paraba el turbo del otro.
+        _pulsar254 = _seg254(
+            _controles254,
+            "private func pulsar(_ id: String,",
+            "private func arrancarTurbo(")
+        _orden254(
+            _pulsar254,
+            "let antes = cuentas[id] ?? 0",
+            "let ahora = max(0, antes + "
+            "(abajo ? 1 : -1))",
+            "cuentas[id] = ahora",
+            "if abajo && antes == 0 {",
+            "lanzarMacro(id, pasos: macro)",
+            "if !abajo && ahora == 0 {",
+            "if !enclavados.contains(id) {\n"
+            "                pararTurbo(id)")
+
+        # 10-3: stick/cruceta ocupado tiene un solo
+        # dueno: un boton estrictamente mas cercano que
+        # el ocupado manda, en empate o mas lejos el
+        # dedo se consume y no cae a la zona flotante
+        # del otro stick ni a la camara (la palma sobre
+        # un stick no agarra el otro).
+        _controlen254 = _seg254(
+            _controles254,
+            "private func controlEn(_ p: CGPoint)",
+            "private func sobreOcupado(")
+        _orden254(
+            _controlen254,
+            "ocupadaDistancia = min(",
+            "if let mejor, mejorDistancia "
+            "< ocupadaDistancia {",
+            "if ocupadaDistancia "
+            "!= .greatestFiniteMagnitude {\n"
+            "            return nil",
+            "if flotantes {",
+            "if camaraDerecha, let derecho = "
+            "control(\"stickR\")")
+
+        # 10-4: geometria de controles acotada en las
+        # dos vias (decode y rejilla del editor/import):
+        # escala 0,5-4, tamano global 0,6-2,5, factor
+        # de pantalla <=1,4, base 46/62 y grab del
+        # original 1,3/1,4/1,5 con denominador >=1: el
+        # radio mayor posible es finito (62*4*2,5*1,4/2)
+        # y el menor no divide por cero ni por NaN.
+        for _marca254 in (
+                "defecto: 1.0, minimo: 0.5, maximo: 4)",
+                "elementos[indice].escala = "
+                "alPasoEditor(\n"
+                "                elementos[indice].escala,\n"
+                "                minimo: 0.5, maximo: 4, "
+                "paso: 0.1)",
+                "defecto: 1.0, minimo: 0.6, maximo: 2.5)",
+                "espaciado, minimo: 0.6, maximo: 2.5,"):
+            self.assertIn(_marca254, _modelos254)
+        for _marca254 in (
+                "min(max(corta / 360, 1), 1.4)",
+                "|| elemento.id == \"cruceta\" ? 62 : 46",
+                "control.tipo == .cruceta ? 1.3",
+                "? 1.4 : 1.5",
+                "/ max(control.semiancho ?? "
+                "control.radio, 1)",
+                "/ max(control.radio, 1))"):
+            self.assertIn(_marca254, _controles254)
+
+        # 10-5: diccionarios por dedo acotados por los
+        # dedos reales y vaciados al soltar/olvidar:
+        # cada entrada nace en touchesBegan y muere en
+        # soltar (duenos/inicios/fechas/swipe) u
+        # olvidarDuenos los limpia todos; cuentas y
+        # generaciones van por id de elemento/pildora,
+        # topados al decodificar (239+17 y 128).
+        for _marca254 in (
+                "if olvidados.remove(clave) != nil "
+                "{ continue }",
+                "guard let dueno = duenos.removeValue"
+                "(forKey: clave)",
+                "let inicio = inicios.removeValue"
+                "(forKey: clave)",
+                "let inicioFecha = iniciosFecha"
+                ".removeValue(",
+                "ultimoSwipe[clave] = nil",
+                "generacionSwipe[clave] = nil"):
+            self.assertEqual(
+                _controles254.count(_marca254), 1,
+                _marca254)
+        _orden254(
+            _seg254(_controles254,
+                    "func olvidarDuenos() {",
+                    "private func control(_ id: String)"),
+            "olvidados.formUnion(duenos.keys)",
+            "duenos = [:]",
+            "inicios = [:]",
+            "iniciosFecha = [:]",
+            "ultimoSwipe = [:]",
+            "generacionSwipe = [:]")
+        self.assertIn(".prefix(239))", _modelos254)
+        self.assertIn("maximo: 128) { texto in",
+                      _modelos254)
+        # fin r254
+        # r255 frentes 09-10: puertas contra regresiones
+        # r252-r254 (huecos que la mutacion de esas
+        # rondas no probaba: return del sha corrupto,
+        # break del huerfano, raise de la copia segura,
+        # guarda de recuperacion y borrado del viejo,
+        # salida de error de icono/proyecto) y gemelos
+        # de cuantizacion/presion/multitactil r252-r254
+        # (id truncado, clamp de ejes del front, topes
+        # de llamantes de arena, accion/face con dos
+        # dedos, arena llena GL/VK). Las sospechas
+        # swipe sin zona muerta (r252), cruce de dedos
+        # de la cara (r251) y arenas sin suelta al aviso
+        # (r249) no se recuentan.
+        import re as _re255
+
+        def _txt255(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg255(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden255(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r252-r254 ordenaban copymode -> fsync
+        # -> sha -> replace en las tres copias de
+        # reunir sin afirmar la salida del sha que no
+        # casa: return 1 -> pass publicaba la copia
+        # corrupta con el error impreso y pasaba.
+        _reunir255 = _txt255("tools/ci_reunir_motor.py")
+        _orden255(
+            _seg255(_reunir255,
+                    "if destino in reconstruidos:",
+                    "propios += 1"),
+            "if sha256(temporal) != digest:",
+            "reconstrucción corrupta",
+            "return 1",
+            "os.replace(temporal, ruta)")
+        _orden255(
+            _seg255(_reunir255,
+                    "# copyfile pierde el bit ejecutable",
+                    "copiados += 1"),
+            "if sha256(temporal) != digest:",
+            "copia corrupta: {destino}",
+            "return 1",
+            "os.replace(temporal, ruta)")
+        _orden255(
+            _seg255(_reunir255,
+                    "# Arte de mandos:",
+                    "_fd_dir = os.open("
+                    "os.path.dirname(destino)"),
+            "if sha256(temporal) != ARTE_SHA256:",
+            "copia corrupta: {ARTE_DESTINO}",
+            "return 1",
+            "os.replace(temporal, destino)")
+
+        # 09-2: r252-r254 afirmaban patron, guarda de
+        # carpeta y unlink exactos del huerfano sin
+        # que el bucle recorra todos: un break tras
+        # el primer unlink dejaba los demas parciales
+        # en salida/ para entrar en la IPA y pasaba.
+        _emp255 = _seg255(
+            _txt255("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "archivos, perfiles = reunir(upstream)")
+        _orden255(
+            _emp255,
+            "\n            _huerfano.unlink"
+            "(missing_ok=True)\n",
+            "_comprobar_constantes()")
+        self.assertNotIn("break", _emp255)
+        self.assertNotIn("continue", _emp255)
+
+        # 09-3: r252-r254 afirmaban el replace y el
+        # fsync de carpeta tolerante de _copiar_seguro
+        # sin la propagacion del fallo: raise -> pass
+        # en el except que limpia el parcial tragaba
+        # la copia fallida y el llamante daba el
+        # destino por copiado, y pasaba.
+        _orden255(
+            _seg255(_txt255("tools/pack_ios.py"),
+                    "def _copiar_seguro(",
+                    "def _sin_controles("),
+            "os.replace(parcial, destino)",
+            "except BaseException:",
+            "parcial.unlink(missing_ok=True)",
+            "\n        raise\n",
+            "try:\n        fd_dir = os.open("
+            "destino.parent, os.O_RDONLY)")
+
+        # 09-4: r252-r254 afirmaban los fsync del
+        # intercambio de preparar sin la guarda de
+        # recuperacion ni el borrado del anterior:
+        # invertir el not restauraba solo si DESTINO
+        # existia (sin restaurar cuando faltaba) y
+        # quitar el rmtree dejaba un .ci-repo.old-*
+        # por ejecucion, y ambas pasaban.
+        _swap255 = _seg255(
+            _txt255("tools/preparar_ci_repo.py"),
+            "# Intercambio sin destruir el anterior",
+            "def main(")
+        _orden255(
+            _swap255,
+            "and not os.path.lexists(DESTINO):",
+            "os.replace(viejo, DESTINO)",
+            "_rmtree_o_aviso(viejo, "
+            "\"el ci-repo anterior\")",
+            "os.unlink(viejo)",
+            "_fd_raiz = os.open(RAIZ, os.O_RDONLY)")
+        self.assertNotIn(
+            "and os.path.lexists(DESTINO)", _swap255)
+
+        # 09-5: r252-r254 ordenaban mkstemp -> chmod
+        # -> write -> flush -> fsync -> replace en
+        # icono/proyecto sin la salida de error: el
+        # segmento acababa en el except, y sys.exit/
+        # SystemExit -> pass imprimia el sha/las
+        # fuentes como si hubiera escrito, con el
+        # icono/proyecto viejo y CI verde, y pasaba.
+        _orden255(
+            _seg255(_txt255("tools/generar_icono.py"),
+                    "for ruta, datos in salidas.items():",
+                    "print(\"icono sha256"),
+            "os.replace(temporal, ruta)",
+            "except OSError as e:",
+            "sys.exit(f\"icono: no se pudo "
+            "escribir: \"",
+            "\n    finally:\n        for temporal "
+            "in temporales.values():",
+            "os.unlink(temporal)")
+        _orden255(
+            _seg255(_txt255(
+                        "tools/generar_proyecto_motor.py"),
+                    "temporales = {}\n    try:\n"
+                    "        for p, c in salidas.items():",
+                    "print(len(fs)"),
+            "os.replace(temporal, p)",
+            "except OSError as e:",
+            "raise SystemExit(",
+            "proyecto: no se pudo escribir",
+            "\n    finally:\n        for temporal "
+            "in temporales.values():",
+            "os.unlink(temporal)")
+
+        # 10-1: gemelo del id vacio r254 y de
+        # idFilaGuardado r227: truncar el id del
+        # elemento a 128 bytes resucitaba el vacio
+        # (un grafema de mas de 128 corta a «», el
+        # centinela que no descuenta al soltar) y
+        # colisionaba dos ids que solo difieren tras
+        # el byte 128 (sinDuplicados tiraba la
+        # segunda fila). Vacio o largo: UUID nuevo.
+        _modelos255 = _txt255(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        self.assertIn(
+            "id = idFilaGuardado(idDecodificado)",
+            _seg255(_modelos255,
+                    "let idDecodificado =",
+                    "etiqueta = DisposicionTactil"))
+        self.assertNotIn(
+            "textoAcotado(idDecodificado, maximo: 128)",
+            _modelos255)
+        _orden255(
+            _seg255(_modelos255,
+                    "private func idFilaGuardado",
+                    "// MARK: - Mando táctil"),
+            "!id.isEmpty",
+            "id.utf8.prefix(129).count <= 128",
+            "return UUID().uuidString",
+            "return id")
+
+        # 10-2: gemelo de cuantizacion r252 en el
+        # front: los ejes ext se acotan a +-32767 al
+        # entrar (axis_clamp), el teclado es resta de
+        # banderas 0/1 por DM_STICK_MAX (nunca
+        # -32768 ni doble) y las magnitudes que
+        # eligen fuente van en int64 (32767^2*2 no
+        # envuelve). Sin grave.
+        _front255 = _txt255(
+            "engine/apple/front/DmGamepad.m")
+        self.assertEqual(
+            _front255.count(
+                "lx = axis_clamp(lx); "
+                "ly = axis_clamp(ly); "
+                "rx = axis_clamp(rx); "
+                "ry = axis_clamp(ry);"), 1)
+        for _marca255 in (
+                "(g_kbd_d - g_kbd_a) * DM_STICK_MAX",
+                "(g_kbd_w - g_kbd_s) * DM_STICK_MAX",
+                "(int64_t)lx * lx + (int64_t)ly * ly",
+                "(int64_t)elx * elx + "
+                "(int64_t)ely * ely",
+                "(int64_t)rx * rx + (int64_t)ry * ry",
+                "(int64_t)erx * erx + "
+                "(int64_t)ery * ery"):
+            self.assertIn(_marca255, _front255)
+
+        # 10-3: gemelo de presion r253 en los
+        # llamantes de la arena GL: el count guest se
+        # topa a 128 MiB de indices antes de
+        # dimensionar (count*6*4+16 no envuelve ni
+        # pide 48 GiB), el malloc de conversion se
+        # comprueba y blk_buffer copia con resta
+        # acotada sobre ceros. Sin grave.
+        _gl255 = _txt255("engine/apple/gfx/gl/hle_gl.m")
+        _orden255(
+            _seg255(_gl255,
+                    "static void draw_arrays(",
+                    "static void draw_elements_span("),
+            "if (count > (128u << 20) / 24)",
+            "arena_alloc((size_t)count * 6 * 4 + 16")
+        _orden255(
+            _seg255(_gl255,
+                    "static void draw_elements_span(",
+                    "static void draw_elements("),
+            "if (count > (128u << 20) / "
+            "(conv ? 24 : 4))",
+            "arena_alloc((size_t)count * 4 * "
+            "(conv ? 6 : 1) + 16",
+            "if (!tmp)")
+        _orden255(
+            _seg255(_gl255,
+                    "static id<MTLBuffer> blk_buffer(",
+                    "static inline void cb_keep_sampler("),
+            "len = usize ? (usize < xsize - off "
+            "? usize : xsize - off) : xsize - off",
+            "memset(dst, 0, bsize)",
+            "memcpy(dst, (const uint8_t *)"
+            "xmb.contents + off, len)")
+
+        # 10-4: gemelo multitactil r254: el segundo
+        # dedo sobre home/capture no re-dispara la
+        # accion (queda de dueno y al levantarse no
+        # hace nada) y deslizar en la cara transfiere
+        # solo entre botones de la cara con las
+        # cuentas (soltar el anterior si no es el
+        # centinela vacio, pulsar el destino). Sin
+        # grave.
+        _controles255 = _txt255(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden255(
+            _seg255(_controles255,
+                    "override func touchesBegan(",
+                    "override func touchesMoved("),
+            "let accionYaPuesta = "
+            "control.tipo == .accion",
+            "&& ocupado(control.id)",
+            "if !accionYaPuesta {",
+            "alAccion(control.id)")
+        _orden255(
+            _seg255(_controles255,
+                    "override func touchesMoved(",
+                    "override func touchesEnded("),
+            "[\"A\", \"B\", \"X\", \"Y\"]"
+            ".contains(control.id)",
+            "if !dueno.id.isEmpty {",
+            "alPulsar(dueno.id, false)",
+            "duenos[clave] = "
+            "(destino?.id ?? \"\", .boton)",
+            "alPulsar(destino.id, true)")
+
+        # 10-5: gemelo de presion r253 con la arena
+        # llena: VK sin hueco ni completado devuelve
+        # un buffer dedicado sin registrar (no pisa
+        # un slab en vuelo; el command buffer de
+        # Metal retiene lo que referencia) y GL, con
+        # los 64 en vuelo, avisa y reusa el siguiente
+        # al actual en vez de morir. Sin grave nuevo;
+        # la suelta al aviso sigue declarada (r249).
+        _orden255(
+            _seg255(_txt255(
+                        "engine/apple/gfx/vk/hle_vk.m"),
+                    "static id<MTLBuffer> "
+                    "vk_arena_alloc(",
+                    "static uint64_t g_enc_id;"),
+            "k = vacio >= 0 ? vacio : menor;",
+            "if (!b) return nil;",
+            "if (k >= 0) { g_vk_arena[k].buf = b;")
+        _orden255(
+            _seg255(_gl255,
+                    "static id<MTLBuffer> arena_alloc(",
+                    "// The last command buffer"),
+            "transient memory: all 64 blocks "
+            "in flight",
+            "k = (g_cur_arena + 1) % 64;",
+            "if (!buf) die(")
+        # fin r255
+        # r256 frentes 09-10: puertas contra regresiones
+        # r255 (huecos que la mutacion de r255 no probaba:
+        # finally que borra el temporal de reunir, return
+        # tras el unlink del huerfano, bloque except exacto
+        # de la copia segura, guarda de borrado del viejo
+        # en preparar, break/return al publicar icono/
+        # proyecto) y precision numerica/cuantizacion de
+        # controles/memoria/JIT (stick companion truncado,
+        # guarda de la arena sin las paginas rtld, codigos
+        # S2 al mas cercano, deadzone radial y pixel
+        # tactil, alias guest alineado a pagina). Las
+        # sospechas swipe sin zona muerta (r252) y cruce
+        # de dedos de la cara (r251) no se recuentan.
+        import re as _re256
+
+        def _txt256(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg256(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden256(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r255 ordenaba sha -> error -> return 1 ->
+        # replace en las tres copias de reunir sin el
+        # finally que retira el temporal: unlink -> pass
+        # o invertir el lexists dejaba el .reunir-* (con
+        # la copia corrupta si el sha no casaba) en la
+        # raiz y pasaba. Bloque finally exacto en las
+        # tres, con su sangria.
+        _reunir256 = _txt256("tools/ci_reunir_motor.py")
+        self.assertIn(
+            "                finally:\n"
+            "                    if os.path.lexists(temporal):\n"
+            "                        os.unlink(temporal)\n",
+            _seg256(_reunir256,
+                    "if destino in reconstruidos:",
+                    "propios += 1"))
+        for _desde256, _hasta256 in (
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            self.assertIn(
+                "        finally:\n"
+                "            if os.path.lexists(temporal):\n"
+                "                os.unlink(temporal)\n",
+                _seg256(_reunir256, _desde256, _hasta256))
+
+        # 09-2: r255 prohibia break/continue tras el
+        # unlink del huerfano, pero un return tras el
+        # primer unlink (o un raise/SystemExit) dejaba
+        # los demas parciales en salida/ igual y pasaba:
+        # el unico return del segmento es el de la
+        # guarda de carpeta y no hay salida por
+        # excepcion.
+        _emp256 = _seg256(
+            _txt256("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "_comprobar_constantes()")
+        self.assertEqual(_emp256.count("return"), 1)
+        for _salida256 in ("raise", "SystemExit",
+                           "sys.exit"):
+            self.assertNotIn(_salida256, _emp256)
+
+        # 09-3: r255 ordenaba replace -> except ->
+        # unlink -> raise -> try del fsync en
+        # _copiar_seguro sin la forma exacta del except:
+        # un return antes del raise (raise inalcanzable)
+        # o el except OSError interior a raise (el fallo
+        # de limpieza tapaba el original) pasaban.
+        # Bloque except entero exacto.
+        self.assertIn(
+            "    except BaseException:\n"
+            "        try:\n"
+            "            parcial.unlink(missing_ok=True)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        raise\n",
+            _seg256(_txt256("tools/pack_ios.py"),
+                    "def _copiar_seguro(",
+                    "def _sin_controles("))
+
+        # 09-4: r255 ordenaba guarda de recuperacion ->
+        # replace de vuelta -> rmtree -> unlink -> fsync
+        # de RAIZ sin la guarda del borrado: invertir
+        # el is not None, isdir -> isfile o el and del
+        # islink a or dejaba el .ci-repo.old-* sin
+        # borrar (o lo borraba por la via equivocada)
+        # y pasaba. Guarda y elif exactos en orden.
+        _orden256(
+            _seg256(_txt256("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "\n    if viejo is not None:\n"
+            "        if os.path.isdir(viejo) \\\n"
+            "                and not os.path.islink(viejo):",
+            "_rmtree_o_aviso(viejo, "
+            "\"el ci-repo anterior\")",
+            "        elif os.path.lexists(viejo):",
+            "            os.unlink(viejo)",
+            "_fd_raiz = os.open(RAIZ, os.O_RDONLY)")
+
+        # 09-5: r255 ordenaba replace -> except ->
+        # salida de error -> finally -> unlink en
+        # icono/proyecto sin que el bucle de publicacion
+        # recorra todas las salidas: un break/return
+        # tras el primer replace publicaba solo la
+        # primera, imprimia el sha/las fuentes como si
+        # hubiera escrito todo y pasaba.
+        for _rel256, _desde256, _hasta256 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _segpub256 = _seg256(
+                _txt256(_rel256), _desde256, _hasta256)
+            for _salida256 in ("break", "continue",
+                               "return"):
+                self.assertNotIn(
+                    _salida256, _segpub256,
+                    f"{_rel256}: {_salida256}")
+
+        # 10-1: el stick companion truncaba hacia cero
+        # ((int32_t)(x * DM_STICK_MAX)): sesgo al centro
+        # de hasta 1 LSB, 0,99999 daba 32766 y un eje de
+        # 0,9 LSB daba 0, contra ejeC/front/deadzone/
+        # DM_KEYS, que cuantizan al mas cercano. lrintf
+        # en los dos ejes, con su include.
+        _peanuts256 = _txt256(
+            "engine/peanuts/peanuts/peanuts.c")
+        self.assertEqual(
+            _peanuts256.count("#include <math.h>"), 1)
+        _vpad256 = _seg256(_peanuts256,
+                           "static void rt_pad_stick(",
+                           "static void rt_log(")
+        self.assertIn(
+            "g_vpad[stick * 2] = (int32_t)lrintf("
+            "x * DM_STICK_MAX); "
+            "g_vpad[stick * 2 + 1] = (int32_t)lrintf("
+            "y * DM_STICK_MAX);", _vpad256)
+        self.assertNotIn("(int32_t)(x * DM_STICK_MAX)",
+                         _vpad256)
+        self.assertNotIn("(int32_t)(y * DM_STICK_MAX)",
+                         _vpad256)
+
+        # 10-2: la guarda de desborde de la arena del
+        # loader contaba ARENA_TAIL pero el camino hook
+        # suma ademas las 3 paginas del rtld: un total
+        # al limite envolvia la reserva compartida a
+        # unas pocas paginas con el fin del arena
+        # envuelto. La guarda resta tambien 3*RTLD_PAGE
+        # antes de reservar por cualquiera de las vias.
+        _orden256(
+            _seg256(_txt256("engine/peanuts/host/loader.c"),
+                    "static void arena_reserve(",
+                    "// An NRO (nro.tsv"),
+            "if (span > SIZE_MAX - ARENA_TAIL "
+            "- 3 * RTLD_PAGE - total)",
+            "plat_mem_reserve_shared(3 * RTLD_PAGE "
+            "+ total + ARENA_TAIL)",
+            "mmap(NULL, total + ARENA_TAIL, PROT_NONE")
+
+        # 10-3: codigos de vibracion Switch 2 al mas
+        # cercano, no truncados: amplitud 0..1 a
+        # 0..1023 y frecuencia logaritmica eligen entre
+        # el codigo truncado y el siguiente el de valor
+        # mas proximo (como el codificador de la
+        # consola), con NaN/fuera de rango acotado
+        # antes, y el tope de suma 0,98 escala las dos
+        # bandas juntas. Sin grave.
+        _s2256 = _seg256(
+            _txt256("engine/apple/host/switch2_proto.h"),
+            "static inline uint16_t s2_freq_code(",
+            "// A game's vibration")
+        for _marca256 in (
+                "if (!(hz >= 9.935f)) hz = 9.935f; "
+                "if (hz > 16034.f) hz = 16034.f;",
+                "fabsf(s2_freq_hz((uint16_t)(c + 1)) - hz) "
+                "< fabsf(s2_freq_hz((uint16_t)c) - hz) "
+                "? c + 1 : c",
+                "if (!(a > 0.f)) a = 0.f; "
+                "if (a > 1.f) a = 1.f;",
+                "int c = (int)(a * 1023.f); "
+                "if (c > 0x3FE) return 0x3FF;",
+                "fabsf((float)(c + 1) / 1023.f - a) "
+                "< fabsf((float)c / 1023.f - a) "
+                "? c + 1 : c",
+                "float sum = *low + *high, k = sum > 1.f "
+                "? 0.98f / sum : 0.98f;"):
+            self.assertIn(_marca256, _s2256)
+
+        # 10-4: deadzone radial del mando fisico y pixel
+        # tactil: en la frontera r == dz el eje es 0 y
+        # fuera se reescala (r-dz)/((1-dz)r) en double
+        # (hypotf envolvia), cada eje acotado a +-1
+        # antes de lrintf a +-32767; la coordenada
+        # tactil [0,1) cae en su pixel por suelo
+        # (v*(hi+1) truncado, 1 o mas al borde hi, NaN
+        # a 0), no redondeada al pixel vecino. Sin grave.
+        _dz256 = _seg256(
+            _txt256("engine/apple/host/stick_deadzone.h"),
+            "static inline void stick_deadzone_apply_f(",
+            "// Normalized axes")
+        for _marca256 in (
+                "double r = hypot((double)x, (double)y);",
+                "if (r <= dz) { *ox = *oy = 0.f; return; }",
+                "double k = (r - dz) / ((1.0 - dz) * r);",
+                "*ox = (float)fmax(-1.0, fmin(1.0, x * k));",
+                "*oy = (float)fmax(-1.0, fmin(1.0, y * k));"):
+            self.assertIn(_marca256, _dz256)
+        self.assertIn(
+            "*ox = (int32_t)lrintf(rx * DM_STICK_MAX);",
+            _txt256("engine/apple/host/stick_deadzone.h"))
+        self.assertIn(
+            "static int32_t clampi(float v, int hi) { "
+            "if (!(v > 0)) return 0; "
+            "if (v >= 1) return hi; "
+            "return (int32_t)(v * (float)(hi + 1)); }",
+            _txt256("engine/peanuts/host/hle_touch.c"))
+
+        # 10-5: alias guest cuantizado a pagina: el
+        # tamano de DM_ALIAS_SIZE exige multiplo de
+        # pagina y suelo de 256 MB sin envolver la
+        # reserva, y el recorte iOS alinea el hueco
+        # hacia abajo a pagina con el mismo suelo, la
+        # reserva cayendo lo mismo que el alias. Sin
+        # grave.
+        _alias256 = _seg256(
+            _txt256("engine/peanuts/host/guest_layout.h"),
+            "static inline guest_alias_t guest_alias(",
+            "// SDK 0.12.17 constructs")
+        for _marca256 in (
+                "v < GL_ALIAS_MIN || (v & (pg - 1)) ||",
+                "v > UINT64_MAX - (reserve - profile_alias)",
+                "uint64_t room = GL_IOS_RESERVE_MAX > rest "
+                "? GL_IOS_RESERVE_MAX - rest : 0;",
+                "if (pg && !(pg & (pg - 1))) "
+                "room &= ~(pg - 1);",
+                "r.alias = room < GL_ALIAS_MIN "
+                "? GL_ALIAS_MIN : room;",
+                "r.reserve = reserve - profile_alias "
+                "+ r.alias;"):
+            self.assertIn(_marca256, _alias256)
+        # fin r256
+        # r257 frentes 09-10: puertas contra regresiones
+        # r256 (huecos que la mutacion de r256 no probaba:
+        # temporal reasignado al destino antes del finally,
+        # unlink del huerfano tragado o reasignado, return o
+        # parcial reasignado antes del replace de la copia
+        # segura, viejo anulado o return antes de borrarlo,
+        # temporales podados a mitad de publicar) y
+        # atomicidad/orden de controles/memoria/JIT (foto
+        # HID rasgada con latch repetido, sello dirty tras
+        # publicar el estado, orden multitactil, icache tras
+        # escribir codigo, heap publicado tras abrir).
+        # Sospechas swipe sin zona muerta (r252) y cruce de
+        # dedos de la cara (r251) no se recuentan.
+        import re as _re257
+
+        def _txt257(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg257(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden257(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r256 afirmaba el finally exacto de las
+        # tres copias de reunir sin que temporal siga
+        # siendo el temporal: temporal = ruta/destino
+        # tras el replace hacia que el finally borrara
+        # el destino publicado y dejara el temporal, y
+        # un unlink extra del destino tambien pasaba.
+        _reunir257 = _txt257("tools/ci_reunir_motor.py")
+        for _desde257, _hasta257, _dest257 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1", "temporal = ruta"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1", "temporal = ruta"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)",
+                 "temporal = destino")):
+            _segcop257 = _seg257(
+                _reunir257, _desde257, _hasta257)
+            self.assertEqual(
+                _segcop257.count("os.unlink"), 1,
+                _desde257)
+            self.assertNotIn(_dest257, _segcop257)
+
+        # 09-2: r256 contaba return y prohibia raise/
+        # SystemExit en el bucle de huerfanos sin que el
+        # unlink sea efectivo: envolverlo en try/except
+        # pass tragaba el fallo y dejaba el parcial en
+        # salida/, y reasignar _huerfano borraba otro
+        # archivo dejando el parcial, y un touch tras el
+        # unlink lo recreaba vacio antes de reunir.
+        _emp257 = _seg257(
+            _txt257("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "_comprobar_constantes()")
+        for _mal257 in ("try:", "except", "_huerfano =",
+                        ".touch(", ".open(", "write_bytes"):
+            self.assertNotIn(_mal257, _emp257)
+
+        # 09-3: r256 afirmaba el except exacto de
+        # _copiar_seguro sin que se llegue al replace:
+        # un return tras el fsync daba la copia por
+        # hecha sin publicar, y parcial = destino hacia
+        # el replace un no-op con el destino viejo y el
+        # parcial en pie, y ambas pasaban. Sin return en
+        # la funcion y una sola asignacion de cada uno.
+        _pack257 = _seg257(
+            _txt257("tools/pack_ios.py"),
+            "def _copiar_seguro(",
+            "def _sin_controles(")
+        self.assertEqual(_pack257.count("return"), 0)
+        self.assertEqual(_pack257.count("parcial ="), 1)
+        self.assertEqual(_pack257.count("destino ="), 1)
+
+        # 09-4: r256 ordenaba la guarda de borrado del
+        # viejo en preparar sin que se llegue a ella:
+        # viejo = None tras el intercambio o un return 0
+        # antes de la guarda dejaba un .ci-repo.old-*
+        # por ejecucion con salida de exito, y pasaban.
+        # Un solo return (el final) y viejo asignado
+        # solo al nacer y al apartar el anterior.
+        _swap257 = _seg257(
+            _txt257("tools/preparar_ci_repo.py"),
+            "# Intercambio sin destruir el anterior",
+            "def main(")
+        self.assertEqual(_swap257.count("return"), 1)
+        self.assertEqual(_swap257.count("viejo ="), 2)
+        self.assertEqual(
+            _swap257.count("viejo = None"), 1)
+
+        # 09-5: r256 prohibia break/continue/return al
+        # publicar icono/proyecto sin que el diccionario
+        # siga entero: temporales.pop/clear dentro del
+        # bucle de replace (RuntimeError tras el primer
+        # publicado, o finally sin nada que retirar) o
+        # recortar la lista a [:1] publicaba solo la
+        # primera salida y pasaba.
+        for _rel257, _desde257, _hasta257 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _segpub257 = _seg257(
+                _txt257(_rel257), _desde257, _hasta257)
+            for _mal257 in ("temporales.pop",
+                            "temporales.clear",
+                            "[:1]", "islice"):
+                self.assertNotIn(
+                    _mal257, _segpub257,
+                    f"{_rel257}: {_mal257}")
+
+        # 10-1: botones, latch y ejes HID se publicaban
+        # como atomicos sueltos: una lectura entre el
+        # exchange de botones y el fetch_or del latch
+        # veia la pulsacion y la siguiente la repetia
+        # desde el latch ya soltada, y los ejes podian
+        # ser de la tupla anterior a los botones.
+        # Publicar (4 vias) y fotografiar (fill, raw,
+        # cheats) bajo g_hid_mu; keys_sync y DM_REC
+        # quedan fuera del mutex.
+        _hid257 = _txt257("engine/peanuts/host/hle_hid.c")
+        self.assertEqual(
+            _hid257.count(
+                "pthread_mutex_lock(&g_hid_mu)"), 7)
+        self.assertEqual(
+            _hid257.count(
+                "pthread_mutex_unlock(&g_hid_mu)"), 7)
+        _orden257(
+            _seg257(_hid257, "void dm_input_set(",
+                    "void dm_pad_set_player("),
+            "pthread_mutex_lock(&g_hid_mu)",
+            "atomic_exchange(&g_btn, buttons)",
+            "atomic_fetch_or(&g_latch, buttons & ~old)",
+            "atomic_store(&g_axes, pack(lx, ly, rx, ry))",
+            "pthread_mutex_unlock(&g_hid_mu)")
+        _orden257(
+            _seg257(_hid257, "static void fill(",
+                    "// the companion runtime"),
+            "keys_sync()",
+            "pthread_mutex_lock(&g_hid_mu)",
+            "atomic_exchange(&g_latch, 0)",
+            "atomic_exchange(&g_sc_latch, 0)",
+            "pthread_mutex_unlock(&g_hid_mu)",
+            "rec_read(")
+
+        # 10-2: el close dirty publicaba PG_PROT (o
+        # PG_NONE si re-proteger fallaba) antes de
+        # sellar la pagina cambiada en open, y el
+        # protect fallido igual: un chequeo en la
+        # ventana veia la generacion vieja y daba por
+        # limpia una pagina cambiada, con la textura
+        # vieja ese fotograma. Sello aun en BUSY, antes
+        # de publicar el estado final, en los 4 sitios.
+        _dirty257 = _txt257(
+            "engine/apple/gfx/nvn/nvn_dirty.c")
+        self.assertNotIn("PG_NONE); stamp_page", _dirty257)
+        _orden257(
+            _seg257(_dirty257, "void nvn_dirty_close(void)",
+                    "void nvn_dirty_open"),
+            "int difiere = page_hash(",
+            "if (difiere) { stamp_page(r, g_open[k].p);",
+            "atomic_store(&r->state[g_open[k].p], PG_PROT);",
+            "} else {\n                "
+            "stamp_page(r, g_open[k].p);",
+            "atomic_store(&r->state[g_open[k].p], PG_NONE);")
+        self.assertIn(
+            "else { stamp_page(r, k); watch_signal(r, k, 0); "
+            "atomic_store(&r->state[k], PG_NONE); }",
+            _dirty257)
+        self.assertIn(
+            "else { stamp_page(r, p); watch_signal(r, p, 0); "
+            "atomic_store(&r->state[p], PG_NONE); }",
+            _dirty257)
+
+        # 10-3: orden multitactil entero: began, moved
+        # y soltar ordenan por posicion (x, luego y) y
+        # ended/cancelled comparten soltar, con esFin
+        # solo en ended (el toque corto devuelto al
+        # juego no sale de una cancelacion). En empate
+        # exacto de posicion el control elegido es el
+        # mismo y el eje/bits no dependen del dueno.
+        # Sin grave.
+        _controles257 = _txt257(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertEqual(
+            _controles257.count("touches.sorted(by:"), 3)
+        self.assertEqual(
+            _controles257.count(
+                "return a.x != b.x ? a.x < b.x : a.y < b.y"),
+            3)
+        _orden257(
+            _controles257,
+            "override func touchesEnded(",
+            "soltar(touches, esFin: true)",
+            "override func touchesCancelled(",
+            "soltar(touches, esFin: false)",
+            "private func soltar(_ touches: Set<UITouch>, "
+            "esFin: Bool)")
+
+        # 10-4: JIT/codigo escrito se invalida tras
+        # escribir y antes de soltar la vista: cheats
+        # memcpy por el alias -> icache, permiso de
+        # proceso mprotect RX -> icache solo si hay
+        # ejecucion, y unmap de vista guard -> icache
+        # -> release. Sin grave.
+        _orden257(
+            _seg257(_txt257(
+                        "engine/peanuts/host/hle_cheats.c"),
+                    "static void main_write_pages(",
+                    "// Read len bytes"),
+            "dm_guest_write_prepare(",
+            "memcpy(g_alias ? g_alias + (size_t)off",
+            "if (code) plat_icache_invalidate(")
+        _svc257 = _txt257("engine/peanuts/host/hle_svc.c")
+        _orden257(
+            _seg257(_svc257, "static uint32_t process_perm(",
+                    "int svc_thread("),
+            "if (mprotect((void *)(uintptr_t)addr, size,",
+            "if (perm & 4) plat_icache_invalidate(")
+        _orden257(
+            _seg257(_svc257, "dm_hook_guard(m, src -",
+                    "void svc_hook_views_check(void)"),
+            "plat_icache_invalidate("
+            "(void *)(uintptr_t)src, size)",
+            "if (guest_release(dst, dst + size) < 0)")
+
+        # 10-5: heap guest publicado tras abrir y
+        # retirado antes de soltar: crecer hace
+        # guest_open + mprotect RW antes de publicar
+        # g_heap_cur (con el fallo sin publicar), y
+        # encoger publica el tamano menor antes de
+        # guest_release, todo bajo g_map_lock; MapMemory
+        # mprotect -> prepare -> memcpy -> registro
+        # bajo el mismo cerrojo. Sin grave.
+        _orden257(
+            _seg257(_svc257, "case 0x01: {  // SetHeapSize",
+                    "case 0x02:"),
+            "pthread_mutex_lock(&g_map_lock);",
+            "dm_gfx_guest_open((void *)lo, hi - lo); "
+            "rc = mprotect((void *)lo, hi - lo, "
+            "PROT_READ | PROT_WRITE);",
+            "size_t was = g_heap_cur; g_heap_cur = size;",
+            "(void)guest_release((uintptr_t)g_heap + size, "
+            "(uintptr_t)g_heap + was);",
+            "if (rc) { int err = errno;",
+            "g_heap_cur = size;\n"
+            "        pthread_mutex_unlock(&g_map_lock);")
+        _orden257(
+            _seg257(_svc257, "case 0x04: {  // MapMemory",
+                    "case 0x05:"),
+            "pthread_mutex_lock(&g_map_lock);",
+            "if (mprotect((void *)lo, hi - lo, "
+            "PROT_READ | PROT_WRITE)) {",
+            "dm_guest_write_prepare((void *)lo, hi - lo);",
+            "memcpy((void *)dst, (void *)src, size);",
+            "map_add(dst, size, src, 0x0B /*MappedMemory*/);\n"
+            "        pthread_mutex_unlock(&g_map_lock);")
+        # fin r257
+        # r258 frentes 09-10: puertas contra regresiones
+        # r257 (huecos que la mutacion de r257 no probaba:
+        # temporal reasignado con str(), huerfano renombrado
+        # en vez de borrado, parcial/destino y viejo
+        # intercambiados por tupla, publicacion que salta la
+        # primera salida con [1:]) y cuantizacion/limites de
+        # controles/memoria/JIT (eje que envuelve al
+        # empaquetar, heap no multiplo de pagina, pagina host
+        # no potencia de dos en el JIT, DM_REC en centesimas/
+        # milesimas, MapPhysicalMemory por paginas cambiadas).
+        # Sospechas swipe sin zona muerta (r252) y cruce de
+        # dedos de la cara (r251) no se recuentan.
+        import re as _re258
+
+        def _txt258(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg258(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden258(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r257 contaba os.unlink y prohibia
+        # "temporal = ruta/destino" sin que temporal siga
+        # siendo el temporal: temporal = str(ruta) tras el
+        # replace hacia que el finally borrara el destino
+        # publicado, y un Path(ruta).unlink() extra no
+        # contaba como os.unlink. Una sola asignacion de
+        # temporal (la del mkstemp) y un solo .unlink(.
+        _reunir258 = _txt258("tools/ci_reunir_motor.py")
+        for _desde258, _hasta258, _n258 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1", 1),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1", 0),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)", 1)):
+            _segcop258 = _seg258(
+                _reunir258, _desde258, _hasta258)
+            self.assertEqual(
+                _segcop258.count("temporal ="), _n258,
+                _desde258)
+            self.assertEqual(
+                _segcop258.count(".unlink("), 1,
+                _desde258)
+            self.assertNotIn("os.remove", _segcop258)
+
+        # 09-2: r257 prohibia reasignar/recrear el
+        # huerfano sin que se borre: renombrarlo a .bak
+        # antes del unlink dejaba el parcial en salida/
+        # con otro nombre y el unlink missing_ok era un
+        # no-op. Sin rename/replace/move en el bucle.
+        _emp258 = _seg258(
+            _txt258("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "_comprobar_constantes()")
+        for _mal258 in (".rename(", "os.replace",
+                        "os.rename", "shutil.move"):
+            self.assertNotIn(_mal258, _emp258)
+        self.assertEqual(
+            _emp258.count("_huerfano.unlink"), 1)
+
+        # 09-3: r257 exigia cero return y una asignacion
+        # de parcial y de destino en _copiar_seguro sin
+        # que sigan siendo los suyos: parcial, _ =
+        # destino, parcial no contiene "parcial =" ni un
+        # segundo "destino =" y el replace(destino,
+        # destino) era un no-op con el destino viejo y
+        # el parcial en pie. Sin tupla y
+        # un solo replace(parcial, destino).
+        _pack258 = _seg258(
+            _txt258("tools/pack_ios.py"),
+            "def _copiar_seguro(",
+            "def _sin_controles(")
+        self.assertIsNone(_re258.search(
+            r"\b(parcial|destino)\s*,\s*"
+            r"(_|parcial|destino)\s*=", _pack258))
+        self.assertEqual(
+            _pack258.count("os.replace(parcial, destino)"),
+            1)
+
+        # 09-4: r257 contaba return y asignaciones de
+        # viejo en preparar sin que viejo siga vivo:
+        # viejo, _ = None, viejo no contiene "viejo =" ni
+        # "viejo = None" y dejaba el .ci-repo.old-* por
+        # ejecucion con salida de exito. Sin tupla ni del.
+        _swap258 = _seg258(
+            _txt258("tools/preparar_ci_repo.py"),
+            "# Intercambio sin destruir el anterior",
+            "def main(")
+        self.assertIsNone(_re258.search(
+            r"\bviejo\s*,\s*(_|\w+)\s*=", _swap258))
+        self.assertNotIn("del viejo", _swap258)
+
+        # 09-5: r257 prohibia pop/clear/[:1]/islice al
+        # publicar icono/proyecto sin que se publiquen
+        # todas: recorrer temporales.items()[1:] saltaba
+        # la primera salida (el finally borraba su
+        # temporal) imprimiendo el sha/las fuentes, y
+        # del temporales[ruta] en el bucle era el pop de
+        # r257 con otra sintaxis. Cabecera exacta y sin
+        # recorte ni del ni next(iter.
+        for _rel258, _desde258, _hasta258, _cab258 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256",
+                 "for ruta, temporal in "
+                 "temporales.items():"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)",
+                 "for p, temporal in "
+                 "temporales.items():")):
+            _segpub258 = _seg258(
+                _txt258(_rel258), _desde258, _hasta258)
+            self.assertEqual(
+                _segpub258.count(_cab258), 1, _rel258)
+            for _mal258 in ("[1:]", "del temporales",
+                            "next(iter", ".popitem"):
+                self.assertNotIn(
+                    _mal258, _segpub258,
+                    f"{_rel258}: {_mal258}")
+
+        # 10-1: pack() truncaba el eje a uint16 sin
+        # acotar: 40000 salia -25536 y -40000 salia 25536,
+        # signo dado la vuelta a plena inclinacion si una
+        # fuente pasa de +-32767. Saturar en la frontera
+        # comun de las cuatro fuentes, como axis_clamp.
+        _hid258 = _txt258("engine/peanuts/host/hle_hid.c")
+        self.assertIn(
+            "static int32_t pack_axis(int32_t v) "
+            "{ return v > 32767 ? 32767 : "
+            "v < -32767 ? -32767 : v; }", _hid258)
+        self.assertEqual(_hid258.count("pack_axis("), 5)
+        self.assertNotIn("(uint16_t)lx", _hid258)
+
+        # 10-2: SetHeapSize aceptaba un tamano no
+        # multiplo de pagina guest (4 KiB) y g_heap_cur
+        # quedaba desalineado: QueryMemory daba heap y
+        # span libre desalineados y encoger soltaba desde
+        # un borde parcial. InvalidSize antes del OOM,
+        # como map_arguments/MapPhysicalMemory.
+        _svc258 = _txt258("engine/peanuts/host/hle_svc.c")
+        _orden258(
+            _seg258(_svc258, "case 0x01: {  // SetHeapSize",
+                    "case 0x02:"),
+            "if (size & 0xfff) { regs[0] = 0xCA01; "
+            "return 0; }",
+            "if (size > g_heap_cap)")
+
+        # 10-3: la pagina host del JIT salia de
+        # getpagesize() crudo en process_view/perm y
+        # plat_page_size solo guardaba <= 0: una pagina
+        # no potencia de dos torcia toda mascara pg-1
+        # (vista/permiso JIT) como ya guardaba nvn_dirty.
+        self.assertIn(
+            "return ps > 0 && !(ps & (ps - 1)) "
+            "? (size_t)ps : 16384;",
+            _txt258("engine/apple/plat/plat_apple.c"))
+        for _desde258, _hasta258 in (
+                ("static uint32_t process_view(",
+                 "void svc_hook_views_check(void)"),
+                ("static uint32_t process_perm(",
+                 "int svc_thread(")):
+            _segjit258 = _seg258(
+                _svc258, _desde258, _hasta258)
+            self.assertIn("plat_page_size()", _segjit258)
+            self.assertNotIn("getpagesize()", _segjit258)
+
+        # 10-4: DM_REC cuantiza al mas cercano y acota:
+        # ejes en centesimas por lrint con tope +-100 y
+        # tactil en milesimas con NaN/fuera a 0/1000, y
+        # rec_keys escribe %.2f/%.3f, lo que DM_KEYS lee
+        # de vuelta exacto. Sin grave.
+        _orden258(
+            _seg258(_hid258, "static void rec_read(",
+                    "static void rec_touch("),
+            "long q = lrint(a[i] * 100.0 / DM_STICK_MAX);",
+            "q < -100 ? -100 : q > 100 ? 100 : q",
+            "!(g_rec_tx > 0) ? 0 : g_rec_tx >= 1 ? 1000 : "
+            "(int32_t)lrintf(g_rec_tx * 1000)")
+        _keys258 = _seg258(
+            _hid258, "static int rec_keys(",
+            "static void rec_step(")
+        for _marca258 in ('"L%.2f/%.2f"', '"R%.2f/%.2f"',
+                          '"T%.3fx%.3f"'):
+            self.assertIn(_marca258, _keys258)
+
+        # 10-5: MapPhysicalMemory cuantiza a pagina
+        # guest y cuenta solo paginas cambiadas: addr y
+        # tamano multiplos de 4 KiB dentro del alias, el
+        # limite de pool cobra alias_unmapped*4096 (no el
+        # tamano pedido) y al desmapear el borde host solo
+        # se suelta si ningun vecino logico sigue vivo.
+        # Sin grave.
+        _orden258(
+            _seg258(_svc258, "case 0x2C: case 0x2D: {",
+                    "case 0x26:"),
+            "if (!size || ((a | size) & 0xfff) || "
+            "!memory_contains((uintptr_t)g_alias, "
+            "g_alias_cap, a, size))",
+            "int64_t need = alias_unmapped(off, size) "
+            "* 4096;",
+            "if (need && need > room)",
+            "if ((lo - mlo) / 4096 != (uint64_t)"
+            "alias_unmapped(mlo - (uintptr_t)g_alias, "
+            "lo - mlo)) mlo += pg;",
+            "if ((mhi - hi) / 4096 != (uint64_t)"
+            "alias_unmapped(hi - (uintptr_t)g_alias, "
+            "mhi - hi)) mhi -= pg;",
+            "alias_pages(off, size, commit) * 4096")
+        # fin r258
+        # r259 frentes 09-10: puertas contra regresiones
+        # r258 (huecos que la mutacion de r258 no probaba:
+        # temporal/viejo reasignados con walrus, huerfano
+        # renombrado con Path.replace, parcial anulado por
+        # tupla con segundo nombre libre, temporales
+        # recortado por comprension de diccionario) y
+        # presion de memoria en controles/memoria/JIT
+        # (historiales HID que devolvian 0 si malloc fallaba
+        # pudiendo entregar 16 de pila, teclado/debug con
+        # calloc en cada lectura, DM_KEYS=@ duplicado con
+        # strdup, foto JIT sin memoria, MapPhysicalMemory
+        # con mprotect rechazado). Sospechas swipe sin zona
+        # muerta (r252) y cruce de dedos de la cara (r251)
+        # no se recuentan.
+        import re as _re259
+
+        def _txt259(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg259(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden259(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # 09-1: r258 contaba asignaciones "temporal =" y
+        # ".unlink(" sin que temporal siga siendo el
+        # temporal: (temporal := ruta) tras el replace no
+        # contiene "temporal =" y el finally borraba el
+        # destino publicado, y pasaba. Sin walrus, tupla,
+        # for ni del sobre temporal en las tres copias.
+        _reunir259 = _txt259("tools/ci_reunir_motor.py")
+        for _desde259, _hasta259 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _segcop259 = _seg259(
+                _reunir259, _desde259, _hasta259)
+            self.assertIsNone(_re259.search(
+                r"\btemporal\s*(:=|\+=|-=)", _segcop259),
+                _desde259)
+            self.assertIsNone(_re259.search(
+                r"\btemporal\s*,\s*\w+\s*=",
+                _segcop259), _desde259)
+            self.assertIsNone(_re259.search(
+                r"\bfor\s+temporal\s+in\b",
+                _segcop259), _desde259)
+            self.assertNotIn(
+                "del temporal", _segcop259, _desde259)
+
+        # 09-2: r258 prohibia .rename/os.replace/os.rename/
+        # shutil.move en el bucle de huerfanos sin que el
+        # parcial se borre: _huerfano.replace(...bak) es el
+        # rename de r258 con la API de Path y dejaba el
+        # parcial en salida/ con otro nombre, y pasaba.
+        _emp259 = _seg259(
+            _txt259("tools/empaquetar_tools_ios.py"),
+            "for _huerfano in salida.iterdir():",
+            "_comprobar_constantes()")
+        for _mal259 in (".replace(", "shutil.copy",
+                        "os.link", ".write_text("):
+            self.assertNotIn(_mal259, _emp259)
+
+        # 09-3: r258 prohibia la tupla de parcial/destino
+        # solo con segundo nombre _, parcial o destino:
+        # parcial, _x = destino, parcial no casaba y el
+        # replace(destino, destino) era un no-op con el
+        # destino viejo y el parcial en pie, y pasaba.
+        # Sin tupla con parcial/destino en ningun lado,
+        # walrus, for ni del.
+        _pack259 = _seg259(
+            _txt259("tools/pack_ios.py"),
+            "def _copiar_seguro(",
+            "def _sin_controles(")
+        self.assertIsNone(_re259.search(
+            r"\b(parcial|destino)\s*,\s*\w+\s*=",
+            _pack259))
+        self.assertIsNone(_re259.search(
+            r"\b\w+\s*,\s*(parcial|destino)\s*=",
+            _pack259))
+        self.assertIsNone(_re259.search(
+            r"\b(parcial|destino)\s*:=", _pack259))
+        self.assertIsNone(_re259.search(
+            r"\bfor\s+(parcial|destino)\s+in\b",
+            _pack259))
+
+        # 09-4: r258 prohibia la tupla que empieza por
+        # viejo y del viejo sin que viejo siga vivo:
+        # (viejo := None) tras el intercambio no contiene
+        # "viejo =" ni tupla y dejaba un .ci-repo.old-*
+        # por ejecucion con salida de exito, y pasaba.
+        _swap259 = _seg259(
+            _txt259("tools/preparar_ci_repo.py"),
+            "# Intercambio sin destruir el anterior",
+            "def main(")
+        self.assertIsNone(_re259.search(
+            r"\bviejo\s*(:=|\+=)", _swap259))
+        self.assertIsNone(_re259.search(
+            r"\b\w+\s*,\s*viejo\s*=", _swap259))
+        self.assertIsNone(_re259.search(
+            r"\bfor\s+viejo\s+in\b", _swap259))
+
+        # 09-5: r258 exigia la cabecera exacta del bucle
+        # de replace y prohibia [1:]/del/next(iter/popitem
+        # sin que se publiquen todas: recortar temporales
+        # por comprension (sin el primer elemento) antes
+        # del bucle saltaba la primera salida imprimiendo
+        # el sha/las fuentes, y pasaba. Una sola asignacion
+        # de temporales (la inicial) y sin enumerate de el.
+        for _rel259, _desde259, _hasta259, _n259 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256", 0),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)", 1)):
+            _segpub259 = _seg259(
+                _txt259(_rel259), _desde259, _hasta259)
+            self.assertEqual(
+                _segpub259.count("temporales ="), _n259,
+                _rel259)
+            self.assertNotIn(
+                "enumerate(temporales", _segpub259,
+                _rel259)
+
+        # 10-1: bajo presion, malloc del historial entero
+        # (n hasta 1024) en states/six_states fallaba y se
+        # devolvian 0 estados aunque el historial real es
+        # de 16 y cabe en pila. Fallback a esos 16.
+        _hid259 = _txt259("engine/peanuts/host/hle_hid.c")
+        for _desde259, _hasta259 in (
+                ("static int states(",
+                 "InitializeNpad"),
+                ("static int six_states(",
+                 "GetSixAxisSensorHandles")):
+            _seghid259 = _seg259(
+                _hid259, _desde259, _hasta259)
+            self.assertIn(
+                "if (!host) { host = stack_host; "
+                "n = 16; }", _seghid259, _desde259)
+            self.assertNotIn(
+                "if (!host) return 0", _seghid259,
+                _desde259)
+
+        # 10-2: teclado/debug hacian calloc en cada
+        # lectura, tambien con n<=16 (states/six ya usan
+        # pila): bajo presion fallaba y devolvia 0, y en
+        # caliente era churn por fotograma (Silksong lee
+        # el debug pad cada fotograma). Pila hasta 16 y
+        # fallback a 16 si calloc falla.
+        for _desde259, _hasta259 in (
+                ("GetKeyboardStates", "GetKeyCodeMap"),
+                ("GetDebugPadStates",
+                 "FinalizeSensorFusion")):
+            _seghid259 = _seg259(
+                _hid259, _desde259, _hasta259)
+            self.assertIn(
+                "uint8_t stack_host[16 *", _seghid259,
+                _desde259)
+            self.assertIn(
+                "host = stack_host; n = 16;",
+                _seghid259, _desde259)
+            self.assertNotIn(
+                "if (!host) return 0", _seghid259,
+                _desde259)
+            self.assertIn(
+                "if (host != stack_host) free(host);",
+                _seghid259, _desde259)
+
+        # 10-3: el texto de DM_KEYS=@ (hasta 64 MiB) ya
+        # era un buffer propio y keys_parse lo duplicaba
+        # con strdup: el pico de arranque era el doble
+        # bajo presion. Parseo sobre el buffer dado; solo
+        # la via de entorno duplica.
+        self.assertEqual(
+            _hid259.count("strdup(spec)"), 1)
+        self.assertIn(
+            "keys_parse_buf(text); free(text);",
+            _hid259)
+        self.assertNotIn("keys_parse(text)", _hid259)
+        _orden259(
+            _hid259,
+            "static void keys_parse_buf(char *buf) {",
+            "static void keys_parse(const char *spec) {",
+            "keys_parse_buf(text); free(text);")
+
+        # 10-4: foto JIT sin memoria: la foto previa de la
+        # vista writable de main se toma antes de mapear
+        # el alias, sin foto no hay vista (0xCE01, no una
+        # vista sin guard) y si el alias falla la foto se
+        # libera. Sin grave.
+        _svc259 = _txt259("engine/peanuts/host/hle_svc.c")
+        _orden259(
+            _seg259(_svc259, "static uint32_t process_view(",
+                    "void svc_hook_views_check(void)"),
+            "uint8_t *before = blen ? malloc(blen) : NULL;",
+            "if (blen && !before) {",
+            "no host memory for the hook guard "
+            "snapshot",
+            "if (before) memcpy(before,",
+            "if (plat_mem_alias_at(",
+            "(void)guest_release(dst, dst + size); "
+            "free(before);")
+
+        # 10-5: MapPhysicalMemory bajo presion: el limite
+        # de pool cobra solo paginas cambiadas y un
+        # mprotect rechazado responde LimitReached con los
+        # bits alias aun sin poner (el SDK libera y
+        # reintenta); al desmapear los bits van primero y
+        # el expuesto solo se limpia si la pagina vuelve
+        # cero de verdad. Sin grave.
+        _orden259(
+            _seg259(_svc259, "case 0x2C: case 0x2D: {",
+                    "case 0x26:"),
+            "int64_t need = alias_unmapped(off, size) "
+            "* 4096;",
+            "if (need && need > room)",
+            "if (mprotect((void *)mlo, mhi - mlo, "
+            "PROT_READ | PROT_WRITE)) {",
+            'maps_red("MapPhysicalMemory mprotect"',
+            "unmap_d = alias_pages(off, size, 0) * 4096;",
+            "if (guest_release(mlo, mhi) == 1) {",
+            "if (commit && changed) "
+            "alias_initialize(off, size);")
+        # fin r259
+        # r260 frentes 09-10: puertas contra regresiones
+        # r256-r259 (hueco comun que su mutacion no probaba:
+        # la asignacion anotada x: T = ... y el desempaquetado
+        # [x] = [...] reasignan temporal/_huerfano/parcial/
+        # destino/viejo/temporales sin contener "x =", walrus,
+        # tupla, for ni del) y gemelos de cuantizacion/
+        # presion/atomicidad (pagina host cruda fuera del JIT,
+        # foto de cheats sin la fuente scripted, DM_KEYS y
+        # DM_REC bajo presion en silencio, historiales tactil/
+        # gestos sin asignacion). Sospechas swipe sin zona
+        # muerta (r252) y cruce de dedos de la cara (r251) no
+        # se recuentan.
+        import re as _re260
+
+        def _txt260(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg260(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden260(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar260(seg, var, donde):
+            # Anotada, desempaquetado en lista/tupla, estrella,
+            # with/except/import as y aumentado no +=/-= (esos
+            # ya los prohibian r256-r259 donde tocaba).
+            for _pat260 in (
+                    rf"\b{var}\s*:\s*[^=\n]+=",
+                    rf"[\[(]\s*{var}\s*[\],)]\s*=",
+                    rf"\*\s*{var}\s*,",
+                    rf"\b{var}\s*,\s*\*\w*\s*=",
+                    rf"\bas\s+{var}\b",
+                    rf"\b{var}\s*(\*=|/=|//=|%=|&=|\|=|"
+                    rf"\^=|<<=|>>=)"):
+                self.assertIsNone(
+                    _re260.search(_pat260, seg),
+                    f"{donde}: {_pat260}")
+
+        # 09-1: r256-r259 afirmaban el finally exacto de las
+        # tres copias de reunir y contaban "temporal ="/walrus/
+        # tupla/for/del sin que temporal siga siendo el
+        # temporal: temporal: str = ruta/destino tras el
+        # replace (o [temporal] = [ruta]) hacia que el finally
+        # borrara el destino publicado y dejara el temporal, y
+        # pasaba en las tres.
+        _reunir260 = _txt260("tools/ci_reunir_motor.py")
+        for _desde260, _hasta260 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar260(
+                _seg260(_reunir260, _desde260, _hasta260),
+                "temporal", _desde260)
+
+        # 09-2: r256-r259 contaban return/_huerfano.unlink y
+        # prohibian reasignar con "_huerfano =", renombrar y
+        # recrear el huerfano sin que se borre el parcial:
+        # _huerfano: Path = salida / "otro" antes del unlink
+        # borraba otro archivo y dejaba el parcial en salida/
+        # para entrar en la IPA, y pasaba.
+        _sin_reasignar260(
+            _seg260(_txt260("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r256-r259 exigian cero return, una asignacion
+        # de parcial y de destino y sin tupla/walrus/for en
+        # _copiar_seguro sin que sigan siendo los suyos:
+        # parcial: Path = destino (o [destino] = [parcial])
+        # hacia el replace un no-op con el destino viejo y el
+        # parcial en pie, y pasaba.
+        _pack260 = _seg260(_txt260("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar260(_pack260, "parcial", "copia segura")
+        _sin_reasignar260(_pack260, "destino", "copia segura")
+
+        # 09-4: r256-r259 ordenaban la guarda de borrado del
+        # viejo en preparar y contaban return/"viejo =" sin
+        # tupla/walrus/for sin que viejo siga vivo:
+        # viejo: object = None (o [viejo] = [None]) tras el
+        # intercambio dejaba un .ci-repo.old-* por ejecucion
+        # con salida de exito, y pasaba.
+        _sin_reasignar260(
+            _seg260(_txt260("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r256-r259 prohibian break/pop/clear/[1:]/
+        # comprension al publicar icono/proyecto y contaban
+        # "temporales =" sin que se publiquen todas:
+        # temporales: dict = {} (o [temporales] = [{}]) antes
+        # del bucle de replace no publicaba ninguna salida
+        # imprimiendo el sha/las fuentes, y pasaba.
+        for _rel260, _desde260, _hasta260 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar260(
+                _seg260(_txt260(_rel260), _desde260,
+                        _hasta260),
+                "temporales", _rel260)
+
+        # 10-1: gemelos de r258 (10-3): las vias JIT ya
+        # usaban plat_page_size (potencia de dos o 16384),
+        # pero mem_init, guest_release, alias_initialize,
+        # regions, crecer el heap, MapMemory y
+        # MapPhysicalMemory sacaban la pagina de
+        # getpagesize crudo: <=0 se casteaba a un size_t
+        # enorme y una pagina no potencia de dos torcia toda
+        # mascara pg-1 de heap/alias. Ningun getpagesize
+        # queda en el archivo; nueve plat_page_size.
+        _svc260 = _txt260("engine/peanuts/host/hle_svc.c")
+        self.assertNotIn("getpagesize()", _svc260)
+        self.assertEqual(_svc260.count("plat_page_size()"), 9)
+
+        # 10-2: foto gemela incompleta: fill y dm_pad_raw
+        # componen el jugador 1 con teclado/tactil, scripted,
+        # companion y mandos bajo g_hid_mu, pero
+        # dm_cheats_keys omitia la fuente scripted: un combo
+        # de cheat tecleado por DM_KEYS/DM_CTL (botones o
+        # direccion de stick) nunca disparaba el cheat,
+        # contra "ORs every input source" de hle_cheats.c.
+        _hid260 = _txt260("engine/peanuts/host/hle_hid.c")
+        _orden260(
+            _seg260(_hid260, "uint64_t dm_cheats_keys(void) {",
+                    "// GetNpadStates"),
+            "pthread_mutex_lock(&g_hid_mu);",
+            "atomic_load(&g_btn) | "
+            "atomic_load(&g_sc_btn) | "
+            "atomic_load(&g_cp_btn)",
+            "uint64_t k = atomic_load(&g_axes), "
+            "sc = atomic_load(&g_sc_axes), "
+            "cp = atomic_load(&g_cp_axes);",
+            "pick(pick(pick(a[i], ax(k, i)), "
+            "ax(sc, i)), ax(cp, i))",
+            "pthread_mutex_unlock(&g_hid_mu);")
+
+        # 10-3: DM_KEYS bajo presion en silencio, gemelo de
+        # la via de archivo (loguea) y de DM_CTL (loguea): el
+        # strdup del entorno fallaba y los pasos no corrian
+        # sin decirlo, y un realloc de step_add fallido se
+        # decia "more than KEY_STEPS" aunque hubiera 64
+        # pasos, con el resto descartado igual.
+        self.assertIn("if (!n) return -1;", _hid260)
+        self.assertIn(
+            'LOG("[RED] DM_KEYS: no memory for %d steps, '
+            'the rest is dropped", g_nsteps + 1);', _hid260)
+        _orden260(
+            _seg260(_hid260,
+                    "static void keys_parse(const char *spec) {",
+                    "// DM_KEYS=@<file>"),
+            "char *buf = strdup(spec);",
+            'LOG("[RED] DM_KEYS: no memory for the step '
+            'list; not run"); return;',
+            "keys_parse_buf(buf); free(buf);")
+
+        # 10-4: DM_REC bajo presion en silencio, gemelo de
+        # su tope de 16 MiB (descarta y lo dice una vez): el
+        # realloc del texto fallaba y rec_step devolvia sin
+        # log, perdiendo pasos de la grabacion sin que el
+        # log dijera que la grabacion ya no era entera.
+        _orden260(
+            _seg260(_hid260, "static void rec_step(",
+                    "static void rec_frame_done("),
+            "char *b = realloc(g_rec_buf, cap);",
+            'LOG("[RED] DM_REC: no memory for the '
+            'recording text; later steps are dropped"); '
+            'return;',
+            "memcpy(g_rec_buf + g_rec_len, line, "
+            "(size_t)n);")
+
+        # 10-5: historiales tactil/gestos, gemelos de los
+        # HID de r259 (10-1/10-2), sin asignacion que pueda
+        # fallar bajo presion: gestos compone 16 en pila y
+        # tactil en static host/packed bajo su mutex, ambos
+        # capados a 16 y entregados de una vez. Sin grave.
+        _touch260 = _txt260("engine/peanuts/host/hle_touch.c")
+        _gest260 = _seg260(_touch260,
+                           "int gesture_fill(void *out, int n,",
+                           "// GetTouchScreenStates")
+        self.assertIn("gesture_state host[16];", _gest260)
+        self.assertIn(
+            "int k = g_gw < 16 ? (int)g_gw : 16; "
+            "if (k > n) k = n;", _gest260)
+        self.assertNotIn("malloc", _gest260)
+        self.assertNotIn("calloc", _gest260)
+        _orden260(
+            _seg260(_touch260,
+                    "int touch_history(void *s, int N, int n,",
+                    "\n    if (!ok) TOUCH_LOG"),
+            "if (n > TOUCH_HIST) n = TOUCH_HIST;",
+            "static uint8_t host[TOUCH_HIST]"
+            "[0x10 + 0x28 * 16];",
+            "static uint8_t packed[TOUCH_HIST * "
+            "(0x10 + 0x28 * 16)];",
+            "int ok = !plat_mem_write("
+            "(uint64_t)(uintptr_t)s, packed, "
+            "sz * (size_t)n);",
+            "pthread_mutex_unlock(&g_th_mu);")
+        self.assertNotIn(
+            "malloc",
+            _seg260(_touch260,
+                    "int touch_history(void *s, int N, int n,",
+                    "\n    if (!ok) TOUCH_LOG"))
+        # fin r260
+        # r261 frentes 09-10: puertas contra regresiones
+        # r260 (hueco comun que su mutacion no probaba: el
+        # desempaquetado en lista con segundo elemento
+        # [x, _] = [...], el for con destino en lista, el
+        # match/case que captura y la anotada en varias
+        # lineas reasignan temporal/_huerfano/parcial/
+        # destino/viejo/temporales sin contener "x =",
+        # walrus, tupla, for x, del ni las formas de r260)
+        # y controles/memoria/JIT/multitactil/limites
+        # (pagina host cruda en cheats y probe, cortes a
+        # 1024 mudos en six/teclado/debug, limites
+        # multitactil de 16 huecos y limites JIT de
+        # process_view/perm). Sospechas swipe sin zona
+        # muerta (r252) y cruce de dedos de la cara
+        # (r251) no se recuentan.
+        import re as _re261
+
+        def _txt261(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg261(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden261(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar261(seg, var, donde):
+            # Lista/tupla destino con la variable dentro
+            # (con o sin segundo elemento/estrella), for y
+            # with/as con destino en lista, match/case que
+            # captura, anotada en varias lineas, tupla con
+            # un lado en lista y aumentado +=/-=.
+            for _pat261 in (
+                    rf"[\[(][^\n=]*\b{var}\b[^\n=]*"
+                    rf"[\])]\s*=(?!=)",
+                    rf"\bfor\s+[\[(][^\n]*\b{var}\b",
+                    rf"\bas\s+[\[(][^\n]*\b{var}\b",
+                    rf"\bcase\b[^\n]*\b{var}\b",
+                    rf"\b{var}\s*,\s*[\[(]",
+                    rf"[\[(][^\n]*[\])]\s*,\s*{var}\b"
+                    rf"[^\n]*=(?!=)",
+                    rf"\b{var}\s*(\+=|-=)"):
+                self.assertIsNone(
+                    _re261.search(_pat261, seg),
+                    f"{donde}: {_pat261}")
+            self.assertIsNone(
+                _re261.search(
+                    rf"\b{var}\s*:\s*[^=]{{0,80}}?"
+                    rf"[\])]\s*=(?!=)",
+                    seg, _re261.DOTALL),
+                f"{donde}: anotada multilinea {var}")
+
+        # 09-1: r260 prohibia la anotada y [temporal] =
+        # en las tres copias de reunir sin que temporal
+        # siga siendo el temporal: [temporal, _] =
+        # [ruta, None] tras el replace (o match/case que
+        # captura, o for [temporal] en el arte) hacia
+        # que el finally borrara el destino publicado y
+        # dejara el .reunir-*, y pasaba en las tres.
+        _reunir261 = _txt261("tools/ci_reunir_motor.py")
+        for _desde261, _hasta261 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar261(
+                _seg261(_reunir261, _desde261, _hasta261),
+                "temporal", _desde261)
+
+        # 09-2: r260 prohibia _huerfano anotado/en lista
+        # sin que se borre el parcial: match que captura
+        # _huerfano a otro camino antes del unlink
+        # borraba otro archivo y dejaba el parcial en
+        # salida/ para entrar en la IPA, y pasaba.
+        _sin_reasignar261(
+            _seg261(_txt261("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r260 prohibia parcial/destino anotados
+        # o en lista de uno en la copia segura sin que
+        # sigan siendo los suyos: [parcial, _] =
+        # [destino, None] (o for [destino] en
+        # [[parcial]]) hacia el replace un no-op con el
+        # destino viejo y el parcial en pie, y pasaba.
+        _pack261 = _seg261(_txt261("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar261(_pack261, "parcial", "copia segura")
+        _sin_reasignar261(_pack261, "destino", "copia segura")
+
+        # 09-4: r260 prohibia viejo anotado/en lista en
+        # preparar sin que viejo siga vivo: la anotada
+        # en varias lineas viejo: (object) = None tras
+        # el intercambio no casaba con [^=\n]+ de r260
+        # y dejaba un .ci-repo.old-* por ejecucion con
+        # salida de exito, y pasaba.
+        _sin_reasignar261(
+            _seg261(_txt261("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r260 prohibia temporales anotado/en
+        # lista de uno al publicar icono/proyecto sin
+        # que se publiquen todas: [temporales, _] =
+        # [{}, None] (o for [temporales] en [[{}]])
+        # antes del bucle de replace no publicaba
+        # ninguna salida imprimiendo el sha/las
+        # fuentes, y pasaba.
+        for _rel261, _desde261, _hasta261 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar261(
+                _seg261(_txt261(_rel261), _desde261,
+                        _hasta261),
+                "temporales", _rel261)
+
+        # 10-1: pagina host cruda en cheats, gemela de
+        # r258 (10-3)/r260 (10-1) fuera del SVC:
+        # alias_setup sacaba la pagina de sysconf y
+        # main_rx_end/el parche de modulo de
+        # getpagesize crudo, con <=0 casteado a una
+        # mascara enorme y una pagina no potencia de
+        # dos torciendo el alias writable, el fin del
+        # texto RX y el borde del parche. Ninguna
+        # pagina cruda queda; tres plat_page_size.
+        _cheats261 = _txt261(
+            "engine/peanuts/host/hle_cheats.c")
+        self.assertNotIn("getpagesize", _cheats261)
+        self.assertNotIn("sysconf(_SC_PAGESIZE)",
+                         _cheats261)
+        self.assertEqual(
+            _cheats261.count("plat_page_size()"), 3)
+
+        # 10-2: pagina host cruda en probe, gemela de
+        # 10-1 en la otra via JIT: restaurar la
+        # instruccion original, plantar el brk y el
+        # watch sacaban la pagina de getpagesize crudo
+        # y un <=0/no potencia de dos torcia la mascara
+        # y el mprotect de la pagina de codigo. Tres
+        # plat_page_size y ninguna cruda.
+        _probe261 = _txt261("engine/peanuts/host/probe.c")
+        self.assertNotIn("getpagesize", _probe261)
+        self.assertEqual(
+            _probe261.count("plat_page_size()"), 3)
+
+        # 10-3: cortes a 1024 mudos, gemelos del de
+        # GetNpadStates (r190) y SetSupportedNpadIdType
+        # (r255): six/teclado/debug capaban n a 1024 en
+        # silencio y el guest que pedia mas recibia
+        # 1024 sin que el log dijera que su historial
+        # no era el pedido. Log acotado como npad.
+        _hid261 = _txt261("engine/peanuts/host/hle_hid.c")
+        for _marca261 in (
+                'HID_LOG("[RED] hid six-axis states: '
+                '%d states asked, only 1024 written", n)',
+                'HID_LOG("[RED] hid GetKeyboardStates: '
+                '%d states asked, only 1024 written", n)',
+                'HID_LOG("[RED] hid GetDebugPadStates: '
+                '%d states asked, only 1024 written", n)'):
+            self.assertIn(_marca261, _hid261)
+
+        # 10-4: limites multitactil enteros: el front
+        # compone como mucho 16 puntos con id de hueco
+        # unico y el extTap solo entra con n < 16 en un
+        # hueco libre; el host descarta id >= 16
+        # logueado y gestos toma 4 puntos sin consumir
+        # el pend del quinto. Sin grave.
+        _orden261(
+            _seg261(_txt261("engine/apple/front/DmGamepad.m"),
+                    "- (void)pushGame {",
+                    "- (void)extTapX:"),
+            "dm_touch t[16]; int n = 0;",
+            "for (int i = 0; i < 16; i++) { "
+            "UITouch *gt = _game[i];",
+            "t[n++] = (dm_touch){(uint32_t)i, "
+            "(float)p.x, (float)p.y};",
+            "if (_extTapOn && n < 16) {",
+            "int hueco = 15; BOOL libre = !_game[hueco];",
+            "t[n++] = (dm_touch){(uint32_t)hueco,",
+            "dm_touch_set(t, n);")
+        _touch261 = _txt261(
+            "engine/peanuts/host/hle_touch.c")
+        self.assertIn(
+            "if (id >= 16) { TOUCH_LOG(", _touch261)
+        self.assertIn(
+            "if ((g_gf[id].down || g_gf[id].pend) "
+            "&& g->n < 4)", _touch261)
+
+        # 10-5: limites JIT de process_view/perm:
+        # destino/origen y tamano multiplos de 4 KiB,
+        # tamano no cero dentro del modulo, vista
+        # alineada a pagina host y con tope de vistas,
+        # y permiso solo 1/3/5 (nunca RWX) en el modulo
+        # hook, con icache tras mprotect si ejecuta.
+        # Sin grave.
+        _svc261 = _txt261("engine/peanuts/host/hle_svc.c")
+        _orden261(
+            _seg261(_svc261,
+                    "static uint32_t process_view(",
+                    "void svc_hook_views_check(void)"),
+            "if ((dst | src) & 0xfff) return 0xCC01;",
+            "if (!size || (size & 0xfff)) return 0xCA01;",
+            "memory_contains((uintptr_t)m->base, "
+            "m->size, src, size)",
+            "g_npmap == MAX_PMAP",
+            "(dst | src | size) & (pg - 1)")
+        _orden261(
+            _seg261(_svc261,
+                    "static uint32_t process_perm(",
+                    "int svc_thread("),
+            "if (!size || (size & 0xfff)) return 0xCA01;",
+            "if (perm != 1 && perm != 3 && perm != 5) "
+            "return 0xD801;",
+            "if (!m->hook)",
+            "if (mprotect((void *)(uintptr_t)addr, size,",
+            "if (perm & 4) plat_icache_invalidate(")
+        # fin r261
+        # r262 frentes 09-10: puertas contra regresiones
+        # r261 (hueco comun que su mutacion no probaba: el
+        # desempaquetado en lista partido en varias lineas,
+        # la tupla pelada con resto tras la variable o tras
+        # estrella, el for/as/case con destino en lista
+        # partido, la anotada multilinea sin corchete que la
+        # cierre, def/class que sombrea, temporales vaciado
+        # con __init__ y el for plano en comprension
+        # reasignan temporal/_huerfano/parcial/destino/
+        # viejo/temporales sin contener las formas de
+        # r256-r261) y precision/cuantizacion de controles/
+        # memoria/JIT (punto medio de gestos truncado, poll
+        # de Joy-Con suelto a 1/256, sello del parche de
+        # modulo cuantizado a pagina host y no a 16 KiB,
+        # cuantizacion de stick/haptica al cercano y
+        # cuantizacion de memoria a pagina guest/host).
+        # Sospechas swipe sin zona muerta (r252) y cruce de
+        # dedos de la cara (r251) no se recuentan.
+        import re as _re262
+
+        def _txt262(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg262(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden262(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar262(seg, var, donde, tupla2=0,
+                              for_plano=0):
+            # Lista/tupla destino partida en varias lineas,
+            # for/as/case con destino partido, tupla pelada
+            # con la variable primera con resto complejo,
+            # tercera o tras estrella, anotada multilinea
+            # sin corchete, def/class que sombrea, vaciado
+            # con __init__, aumentado @= y del. La tupla
+            # pelada con la variable segunda y el for plano
+            # se cuentan: fd, temporal = mkstemp y el for
+            # de _huerfano son legitimos una vez.
+            _cls262 = r"[\s\w,\*\[\]\(\)]"
+            for _pat262 in (
+                    rf"[\[(]{_cls262}{{0,80}}?\b{var}\b"
+                    rf"{_cls262}{{0,80}}?[\])]\s*=(?!=)",
+                    rf"\bfor\s+[\[(]{_cls262}{{0,80}}?"
+                    rf"\b{var}\b",
+                    rf"\bas\s+[\[(]{_cls262}{{0,80}}?"
+                    rf"\b{var}\b",
+                    rf"\bcase\b{_cls262}{{0,80}}?\b{var}\b",
+                    rf"(?:^|[;:])[ \t]*{var}\s*,"
+                    rf"[^\n=]*=(?!=)",
+                    rf"(?:^|[;:])[ \t]*(?:\*?\w+\s*,\s*)"
+                    rf"{{2,}}\*?{var}\b[^\n=]*=(?!=)",
+                    rf"(?:^|[;:])[ \t]*\*\w+\s*,\s*"
+                    rf"{var}\b[^\n=]*=(?!=)",
+                    rf"(?:^|[;:])[ \t]*\*?\w+\s*,\s*"
+                    rf"{var}\s*,[^\n=]*=(?!=)",
+                    rf"\b{var}\s*:[^=\n;]{{0,40}}?\n"
+                    rf"[^=;]{{0,40}}?=(?!=)",
+                    rf"^[ \t]*(?:def|class)\s+{var}\b",
+                    rf"\b{var}\.__init__\s*\(",
+                    rf"\b{var}\s*@=",
+                    rf"\bdel\s+{var}\b"):
+                self.assertIsNone(
+                    _re262.search(_pat262, seg,
+                                  _re262.DOTALL
+                                  | _re262.MULTILINE),
+                    f"{donde}: {_pat262}")
+            self.assertEqual(
+                len(_re262.findall(
+                    rf"(?:^|[;:])[ \t]*\w+\s*,\s*"
+                    rf"{var}\s*=(?!=)",
+                    seg, _re262.MULTILINE)),
+                tupla2, f"{donde}: tupla segunda {var}")
+            self.assertEqual(
+                len(_re262.findall(
+                    rf"\bfor\s+{var}\s+in\b", seg)),
+                for_plano, f"{donde}: for plano {var}")
+
+        # 09-1: r261 prohibia [temporal, _] = en una linea
+        # en las tres copias de reunir sin que temporal
+        # siga siendo el temporal: partido en dos lineas
+        # (o _, temporal, _x, _y = None, ruta, None, None
+        # tras el replace, o la comprension con destino en
+        # lista partido) hacia que el
+        # finally borrara el destino publicado y dejara
+        # el .reunir-*, y pasaba en las tres.
+        _reunir262 = _txt262("tools/ci_reunir_motor.py")
+        for _desde262, _hasta262, _n262 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1", 1),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1", 0),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)", 1)):
+            _sin_reasignar262(
+                _seg262(_reunir262, _desde262, _hasta262),
+                "temporal", _desde262, tupla2=_n262)
+
+        # 09-2: r261 prohibia el match/case en una linea
+        # sin que se borre el parcial: _, _huerfano, _x,
+        # _y = None, salida / "otro", None, None (o el
+        # case partido) antes
+        # del unlink borraba otro archivo y dejaba el
+        # parcial en salida/ para entrar en la IPA, y
+        # pasaba.
+        _sin_reasignar262(
+            _seg262(_txt262("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano", for_plano=1)
+
+        # 09-3: r261 prohibia el for con destino en lista
+        # en una linea en la copia segura sin que parcial/
+        # destino sigan siendo los suyos: for [ partido
+        # con parcial en la linea siguiente sobre
+        # [[destino]] hacia el replace un no-op con el
+        # destino viejo y el parcial en pie, y pasaba.
+        _pack262 = _seg262(_txt262("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar262(_pack262, "parcial",
+                          "copia segura")
+        _sin_reasignar262(_pack262, "destino",
+                          "copia segura")
+
+        # 09-4: r261 prohibia la anotada multilinea con
+        # corchete en preparar sin que viejo siga vivo:
+        # viejo: object | con barra de continuacion y
+        # None = None en la linea siguiente (o el case
+        # partido) tras el
+        # intercambio dejaba un .ci-repo.old-* por
+        # ejecucion con salida de exito, y pasaba.
+        _sin_reasignar262(
+            _seg262(_txt262("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r261 prohibia temporales en lista de dos
+        # al publicar icono/proyecto sin que se publiquen
+        # todas: temporales.__init__() antes del bucle de
+        # replace (o def temporales, o la tupla pelada
+        # con resto) no publicaba ninguna salida
+        # imprimiendo el sha/las fuentes, y pasaba.
+        for _rel262, _desde262, _hasta262 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar262(
+                _seg262(_txt262(_rel262), _desde262,
+                        _hasta262),
+                "temporales", _rel262)
+
+        # 10-1: punto medio de gestos truncado: sumar y
+        # dividir una vez (r133) aun truncaba hacia abajo,
+        # sesgo de hasta 1 px en mx/my con el umbral de
+        # pinch en 0,5 px, y dist dividia cada termino.
+        # Redondeo al entero cercano y una division final.
+        _touch262 = _txt262(
+            "engine/peanuts/host/hle_touch.c")
+        self.assertIn(
+            "g->mx = (g->mx + g->n / 2) / g->n; "
+            "g->my = (g->my + g->n / 2) / g->n;",
+            _touch262)
+        self.assertIn("if (g->n) g->dist /= (float)g->n;",
+                      _touch262)
+        self.assertNotIn("g->mx /= g->n", _touch262)
+        self.assertNotIn(") / (float)g->n;", _touch262)
+
+        # 10-2: poll de Joy-Con suelto cuantizado a
+        # 1/256: un movimiento menor no se republicaba y
+        # el juego leia un eje con error de hasta ~128
+        # unidades de stick, mas grueso que el sensor de
+        # 12 bits. A 1/1024 el error baja a ~32.
+        _poll262 = _seg262(
+            _txt262("engine/apple/front/DmGamepad.m"),
+            "joy_poll_state now = { m,",
+            "NSValue *key =")
+        self.assertIn("fminf(4.f, lx)) * 1024)", _poll262)
+        self.assertIn("fminf(4.f, ly)) * 1024)", _poll262)
+        self.assertNotIn("256", _poll262)
+
+        # 10-3: sello del parche de modulo cuantizado a
+        # pagina host: el loader sella texto y parche a
+        # 16 KiB en toda plataforma (main_rx_end y
+        # module_data_query ya lo fuerzan) y cheat_write
+        # redondeaba patch_off a la pagina host; con
+        # pagina de 4 KiB po quedaba por encima del sello
+        # y una escritura permitida caia sobre RX sellado
+        # (SIGBUS en el memcpy). Suelo de 16 KiB: dos
+        # sitios con el suelo, main y modulo.
+        _cheats262 = _txt262(
+            "engine/peanuts/host/hle_cheats.c")
+        self.assertEqual(
+            _cheats262.count(
+                "if (pg < 0x4000) pg = 0x4000;"), 2)
+
+        # 10-4: cuantizacion de stick e haptica al
+        # cercano: zona muerta radial en double con
+        # hipot y reescalado, clamp a -1..1 y lrintf a
+        # DM_STICK_MAX; frecuencia y amplitud Switch 2
+        # truncadas y luego el codigo mas cercano de los
+        # dos. Sin grave.
+        _dz262 = _txt262(
+            "engine/apple/host/stick_deadzone.h")
+        _orden262(
+            _dz262,
+            "double r = hypot((double)x, (double)y);",
+            "double k = (r - dz) / ((1.0 - dz) * r);",
+            "*ox = (float)fmax(-1.0, fmin(1.0, x * k));",
+            "*ox = (int32_t)lrintf(rx * DM_STICK_MAX);",
+            "*oy = (int32_t)lrintf(ry * DM_STICK_MAX);")
+        _s2262 = _txt262(
+            "engine/apple/host/switch2_proto.h")
+        self.assertIn(
+            "fabsf(s2_freq_hz((uint16_t)(c + 1)) - hz) <",
+            _s2262)
+        self.assertIn(
+            "fabsf((float)(c + 1) / 1023.f - a) <",
+            _s2262)
+
+        # 10-5: cuantizacion de memoria a pagina: heap,
+        # MapPhysicalMemory y map_arguments rechazan
+        # tamanos no multiplos de 4 KiB antes de tocar el
+        # bitmap de paginas guest, y guest_release suelta
+        # solo el interior en paginas host completas
+        # (bordes parciales quedan, return 0). Sin grave.
+        _svc262 = _txt262("engine/peanuts/host/hle_svc.c")
+        self.assertIn(
+            "if (size & 0xfff) { regs[0] = 0xCA01; "
+            "return 0; }", _svc262)
+        self.assertIn(
+            "if (!size || ((a | size) & 0xfff)", _svc262)
+        self.assertEqual(
+            _svc262.count(
+                "e = (off + n + 0xFFF) >> 12"), 2)
+        self.assertIn(
+            "lo = (lo + pg - 1) & ~(pg - 1); "
+            "hi &= ~(pg - 1);", _svc262)
+        _orden262(
+            _seg262(_svc262,
+                    "static uint32_t map_arguments(",
+                    "static int map_source_busy("),
+            "if ((dst | src) & 0xfff) return 0xCC01;",
+            "if (!size || (size & 0xfff)) return 0xCA01;",
+            "if (size > UINT64_MAX - src")
+        # fin r262
+        # r263 frentes 09-10: puertas contra regresiones
+        # r262 (hueco comun que su mutacion no probaba: la
+        # estrella al final en for, el for con tupla pelada,
+        # la lista destino partida con subindice entre
+        # comillas, el case de diccionario partido, la
+        # anotada larga sin corchete, del entre parentesis
+        # y el mutador no enlazado o por getattr reasignan
+        # o vacian temporal/_huerfano/parcial/destino/
+        # viejo/temporales sin contener las formas de
+        # r256-r262) y presion de memoria/limites de
+        # controles (calloc de leavePair mudo, region no
+        # guardada por falta de memoria fuera del alcance,
+        # registro de bloques Unreal que no crece en
+        # silencio, carga de changed de cheats muda bajo
+        # presion y colas de controles acotadas). Sospechas
+        # swipe sin zona muerta (r252) y cruce de dedos de
+        # la cara (r251) no se recuentan.
+        import re as _re263
+
+        def _txt263(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg263(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden263(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar263(seg, var, donde):
+            # Estrella al final (asignacion o for), for con
+            # tupla pelada (tambien en comprension), lista
+            # destino partida con comillas o punto tras la
+            # variable, case partido de cualquier forma,
+            # anotada de cualquier longitud, del entre
+            # parentesis, mutador no enlazado
+            # (dict.clear(temporales), type(x).clear(x)) y
+            # getattr(var, ...) que vacia sin reasignar.
+            for _pat263 in (
+                    rf"(?:^|[;:])[ \t]*"
+                    rf"(?:\*?\w+\s*,\s*)+\*{var}\b"
+                    rf"[^=\n]*=(?!=)",
+                    rf"\bfor\s+(?:\*?\w+\s*,\s*)+\*{var}\b",
+                    rf"\bfor\s+{var}\s*,",
+                    rf"\bfor\s+(?:\*?\w+\s*,\s*)+{var}\b",
+                    rf"[\[(][^\]=]{{0,120}}?\b{var}\b"
+                    rf"[^\]=]{{0,120}}?[\"'.]"
+                    rf"[^=]{{0,120}}?[\])]\s*=(?!=)",
+                    rf"\bcase\b.{{0,120}}?\b{var}\b",
+                    rf"\b{var}\s*:[^=;]{{0,200}}?=(?!=)",
+                    rf"\bdel\s*\(\s*{var}\b",
+                    rf"\b(?:dict|list|set)\s*\.\s*"
+                    rf"(?:clear|__init__|pop|popitem|"
+                    rf"update|setdefault)\s*\(\s*{var}\b",
+                    rf"\btype\s*\(\s*{var}\s*\)\s*\.\s*"
+                    rf"(?:clear|__init__|pop|popitem|"
+                    rf"update|setdefault)\s*\(",
+                    rf"\bgetattr\s*\(\s*{var}\s*,"):
+                self.assertIsNone(
+                    _re263.search(_pat263, seg,
+                                  _re263.DOTALL
+                                  | _re263.MULTILINE),
+                    f"{donde}: {_pat263}")
+
+        # 09-1: r262 prohibia la lista partida y la tupla
+        # con resto en las tres copias de reunir sin que
+        # temporal siga siendo el temporal: for _, *temporal
+        # en [[None, ruta]] tras el replace (o la lista
+        # partida con PARCHES["k"] de segundo destino en
+        # upstream) hacia que el finally levantara TypeError
+        # sobre la lista y dejara el .reunir-*, y pasaba en
+        # las tres.
+        _reunir263 = _txt263("tools/ci_reunir_motor.py")
+        for _desde263, _hasta263 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar263(
+                _seg263(_reunir263, _desde263, _hasta263),
+                "temporal", _desde263)
+
+        # 09-2: r262 prohibia la tupla con resto y el for
+        # plano contado sin que se borre el parcial: for
+        # _huerfano, _x en [(salida / "otro", None)] antes
+        # del unlink borraba otro archivo y dejaba el
+        # parcial en salida/ para entrar en la IPA, y
+        # pasaba.
+        _sin_reasignar263(
+            _seg263(_txt263("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r262 prohibia el for con destino partido en
+        # la copia segura sin que parcial/destino sigan
+        # siendo los suyos: match {"k": destino} con el case
+        # de diccionario partido capturando parcial hacia el
+        # replace un no-op con el destino viejo y el parcial
+        # en pie, y pasaba.
+        _pack263 = _seg263(_txt263("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar263(_pack263, "parcial",
+                          "copia segura")
+        _sin_reasignar263(_pack263, "destino",
+                          "copia segura")
+
+        # 09-4: r262 prohibia la anotada multilinea corta en
+        # preparar sin que viejo siga vivo: la anotada larga
+        # sin corchete (mas de 40 antes de la barra) o del
+        # (viejo) tras el intercambio dejaba un
+        # .ci-repo.old-* por ejecucion con salida de exito
+        # o NameError en la guarda, y pasaba.
+        _sin_reasignar263(
+            _seg263(_txt263("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r262 prohibia temporales.__init__() al
+        # publicar icono/proyecto sin que se publiquen
+        # todas: dict.clear(temporales) (o
+        # dict.__init__(temporales), o getattr(temporales,
+        # "clear")()) antes del bucle de replace no
+        # publicaba ninguna salida imprimiendo el sha/las
+        # fuentes, y pasaba.
+        for _rel263, _desde263, _hasta263 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar263(
+                _seg263(_txt263(_rel263), _desde263,
+                        _hasta263),
+                "temporales", _rel263)
+
+        # 10-1: calloc de leavePair mudo bajo presion: sin
+        # memoria para el pad nuevo se volvia en silencio y
+        # el gesto SL+SR ya estaba marcado hecho, asi que el
+        # Joy-Con seguia en la pareja sin decir por que ni
+        # reintentar hasta soltar. Log una vez, como el OOM
+        # de attachPad.
+        _s2263 = _txt263(
+            "engine/apple/host/pad_switch2_apple.m")
+        _orden263(
+            _seg263(_s2263, "- (void)leavePair {",
+                    "- (void)joinPadOf:"),
+            "s2_pad *p = calloc(1, sizeof *p);",
+            "out of memory, it stays in the pair",
+            "p->alone = 1;")
+        self.assertNotIn(
+            "s2_pad *p = calloc(1, sizeof *p); "
+            "if (!p) return;", _s2263)
+
+        # 10-2: region no guardada por falta de memoria
+        # fuera del alcance: si el realloc de la tabla de
+        # regiones fallaba, la region se perdia y alias_room
+        # sobreestimaba el hueco, asi que el tope de
+        # StandardAllocator/Unreal podia pedir una reserva
+        # que ya no cabia y abortar. El alcance de la no
+        # guardada se recuerda saturado a la region alias.
+        _svc263 = _txt263("engine/peanuts/host/hle_svc.c")
+        self.assertIn("static uint64_t g_rgn_reach;",
+                      _svc263)
+        _orden263(
+            _seg263(_svc263, "static void region_got(",
+                    "static void region_free("),
+            "int kept = g_nrgn < g_rgn_cap;",
+            "if (reach > g_rgn_reach) "
+            "g_rgn_reach = reach;",
+            "pthread_mutex_unlock(&g_rgn_lock);")
+        _orden263(
+            _seg263(_svc263, "static uint64_t alias_room(",
+                    "static void stdalloc_init("),
+            "g_rgn[i].off + g_rgn[i].size > reach",
+            "if (g_rgn_reach > reach) reach = g_rgn_reach;",
+            "return g_alias_cap > reach")
+
+        # 10-3: registro de bloques Unreal que no crece en
+        # silencio: el log de falta de memoria solo salia si
+        # aun no habia tabla; al fallar el crecimiento los
+        # bloques nuevos quedaban fuera y dm_ue_heap_owns
+        # los rechazaba (MapMemory del stack, obj_made) sin
+        # decir la causa. Log una vez tambien al crecer.
+        _ue263 = _txt263(
+            "engine/peanuts/host/hle_uemalloc.c")
+        self.assertIn(
+            "no memory to grow the live-block registry",
+            _ue263)
+        self.assertNotIn(
+            "no memory for the live-block registry",
+            _ue263)
+
+        # 10-4: carga de changed de cheats muda bajo
+        # presion: el tope de runs y el realloc fallido
+        # rechazaban las escrituras de codigo sin log, el
+        # unico rechazo mudo de changed_load (archivo
+        # ilegible, BUILD_ID y runs malos si lo dicen).
+        _cheats263 = _txt263(
+            "engine/peanuts/host/hle_cheats.c")
+        _orden263(
+            _seg263(_cheats263,
+                    "static void changed_load(void) {",
+                    "// The first changed run"),
+            "has too many changed runs: "
+            "code writes are refused",
+            "uint32_t (*grown)[2] = realloc(g_changed,",
+            "no memory for the changed runs of %s: "
+            "code writes are refused",
+            "g_changed_state = 1;")
+
+        # 10-5: limites de controles enteros: la cola
+        # haptica guarda 8 estados por jugador con el ultimo
+        # pisando la cola (el cero final siempre llega) y
+        # drena como mucho 8 por bloque; los logs de Joy-Con
+        # suelto retienen 64 claves y el pendiente de
+        # arranque es uno por mando y generacion, retirado
+        # al drenar. Sin grave.
+        _hap263 = _txt263(
+            "engine/apple/host/haptics_apple.m")
+        self.assertIn("#define HAPTIC_PENDING_MAX 8",
+                      _hap263)
+        _orden263(
+            _seg263(_hap263,
+                    "static void apply_drain(int p) {",
+                    "static void add_engine("),
+            "for (int i = 0; i < HAPTIC_PENDING_MAX; i++)",
+            "if (g_pending_n[p] < HAPTIC_PENDING_MAX)",
+            "g_pending[p][HAPTIC_PENDING_MAX - 1] = s;",
+            "if (schedule) dispatch_async(queue, "
+            "^{ apply_drain(p); });")
+        _pad263 = _txt263(
+            "engine/apple/front/DmGamepad.m")
+        self.assertIn(
+            "if (logged_n >= 64 || buttons.count > 64) "
+            "return;", _pad263)
+        self.assertIn(
+            "if (described.count >= 64) return;",
+            _pad263)
+        self.assertIn("joy_pending[key] = @(joy_gen);",
+                      _pad263)
+        self.assertIn(
+            "[joy_pending removeObjectForKey:key];",
+            _pad263)
+        # fin r263
+        # r264 frentes 09-10: puertas contra regresiones
+        # r263 (hueco comun que su mutacion no probaba: el
+        # for/comprension con primer destino complejo
+        # (subindice) y la variable despues, el del con la
+        # variable segunda, el case partido largo que
+        # captura tras mas de 120 caracteres, la anotada
+        # de mas de 200 y el mutador por __getattribute__/
+        # __get__/vars reasignan o vacian temporal/
+        # _huerfano/parcial/destino/viejo/temporales sin
+        # contener las formas de r256-r263; el walrus ya
+        # caia por la anotada de r263) y multitactil/
+        # limites de controles (swipe y cruceta con
+        # geometria no finita, distancia NaN en
+        # controlEn, segundo dedo y limpieza de dedos).
+        # Sospechas swipe sin zona muerta (r252) y cruce
+        # de dedos de la cara (r251) no se recuentan.
+        import re as _re264
+
+        def _txt264(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg264(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden264(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar264(seg, var, donde):
+            # For/comprension con primer destino complejo
+            # (subindice/atributo) y la variable despues
+            # (con o sin estrella), del con la variable
+            # en cualquier posicion, anotada de cualquier
+            # longitud, case partido de cualquier longitud
+            # que captura y mutador indirecto
+            # (__getattribute__, dict.clear.__get__,
+            # vars(dict)["clear"]) que vacia sin reasignar.
+            for _pat264 in (
+                    rf"\bfor\s+[^:\n]*?,\s*\*?{var}\b",
+                    rf"\bdel\b[^=\n;]*\b{var}\b",
+                    rf"\b{var}\s*:[^=;]*?=(?!=)",
+                    rf"\bcase\b[^;]{{0,1000}}?\b{var}\b"
+                    rf"[^;]{{0,200}}?:",
+                    rf"\b{var}\s*\.\s*__getattribute__\s*\(",
+                    rf"\b__getattribute__\s*\(\s*{var}\b",
+                    rf"\bvars\s*\([^)]*\)\s*\[[^\]]*\]"
+                    rf"\s*\(\s*{var}\b",
+                    rf"\b(?:dict|list|set)\s*\.\s*"
+                    rf"(?:clear|__init__|pop|popitem|"
+                    rf"update|setdefault)\s*\.\s*"
+                    rf"__get__\s*\(\s*{var}\b"):
+                self.assertIsNone(
+                    _re264.search(_pat264, seg,
+                                  _re264.DOTALL
+                                  | _re264.MULTILINE),
+                    f"{donde}: {_pat264}")
+
+        # 09-1: r263 prohibia la estrella al final y el
+        # for con tupla pelada en las tres copias de
+        # reunir sin que temporal siga siendo el
+        # temporal: for _d["k"], temporal in [(None,
+        # ruta)] tras el replace (o la comprension con
+        # subindice en arte, o el for con estrella tras
+        # subindice en upstream) hacia que el finally
+        # exacto de r256 borrara el destino publicado y
+        # dejara el .reunir-*, y pasaba en las tres.
+        _reunir264 = _txt264("tools/ci_reunir_motor.py")
+        for _desde264, _hasta264 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar264(
+                _seg264(_reunir264, _desde264, _hasta264),
+                "temporal", _desde264)
+
+        # 09-2: r263 prohibia el for con tupla pelada y
+        # del (_huerfano) sin que se borre el parcial:
+        # for _d["k"], _huerfano in [(None, salida /
+        # "otro")] (o del _x, _huerfano) antes del
+        # unlink borraba otro archivo o dejaba el
+        # parcial en salida/ para entrar en la IPA, y
+        # pasaba.
+        _sin_reasignar264(
+            _seg264(_txt264("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r263 prohibia el case de diccionario
+        # partido corto en la copia segura sin que
+        # parcial/destino sigan siendo los suyos: del
+        # _x, parcial (o un case partido con mas de 120
+        # caracteres antes de capturar parcial) hacia
+        # el replace un NameError o un no-op con el
+        # destino viejo y el parcial en pie, y pasaba.
+        _pack264 = _seg264(_txt264("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar264(_pack264, "parcial",
+                          "copia segura")
+        _sin_reasignar264(_pack264, "destino",
+                          "copia segura")
+
+        # 09-4: r263 prohibia la anotada de hasta 200
+        # caracteres y del (viejo) en preparar sin que
+        # viejo siga vivo: la anotada de mas de 200 (o
+        # del _x, viejo) tras el intercambio dejaba un
+        # .ci-repo.old-* por ejecucion con salida de
+        # exito o NameError en la guarda, y pasaba.
+        _sin_reasignar264(
+            _seg264(_txt264("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r263 prohibia el mutador no enlazado y
+        # getattr(temporales, ...) al publicar icono/
+        # proyecto sin que se publiquen todas:
+        # temporales.__getattribute__("clear")() (o
+        # dict.clear.__get__(temporales)(), o
+        # vars(dict)["clear"](temporales)) antes del
+        # bucle de replace no publicaba ninguna salida
+        # imprimiendo el sha/las fuentes, y pasaba.
+        for _rel264, _desde264, _hasta264 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar264(
+                _seg264(_txt264(_rel264), _desde264,
+                        _hasta264),
+                "temporales", _rel264)
+
+        # 10-1: swipe con geometria no finita: ejeDesde
+        # ya guardaba el eje NaN (r252), pero moverSwipe
+        # no: sensibilidad o radio no finitos daban eje
+        # NaN (magnitud NaN no pasa de 1 y no se
+        # normaliza), ejeC lo publicaba a cero y el
+        # knob/ejeR != .zero lo contaban inclinado.
+        _ct264 = _txt264(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden264(
+            _seg264(_ct264,
+                    "private func moverSwipe(",
+                    "// Simbolos del front"
+                    if "// Simbolos del front" in _ct264
+                    else "@_silgen_name"),
+            "max(control.radio, 1))",
+            "if !eje.x.isFinite || !eje.y.isFinite {",
+            "eje = .zero",
+            "let magnitud = hypot(eje.x, eje.y)",
+            "alEje(control.id, eje, nil)")
+
+        # 10-2: cruceta con radio no finito o no
+        # positivo: el centro muerto no saltaba (hypot
+        # < NaN es falso) y atan2(0, 0) = 0 pulsaba
+        # derecha con el dedo en el centro. Guarda de
+        # radio/distancia finitos antes del angulo.
+        _orden264(
+            _seg264(_ct264,
+                    "private func bitsCruceta(",
+                    "private func moverStick("),
+            "let distancia = hypot(dx, dy)",
+            "guard control.radio.isFinite, "
+            "control.radio > 0,",
+            "distancia >= control.radio * 0.25",
+            "let angulo = atan2(-dy, dx)")
+        self.assertNotIn(
+            "if hypot(dx, dy) < control.radio * 0.25",
+            _ct264)
+
+        # 10-3: distancia no finita en controlEn entera:
+        # centro/radio/semiancho NaN dan distancia NaN,
+        # que no pasa ningun grab (boton/cruceta/stick
+        # 1,5/1,3/1,4, flotante 2,5) ni gana al ocupado,
+        # y la camara solo entra en la mitad derecha
+        # con el stick libre. Sin grave.
+        _orden264(
+            _seg264(_ct264,
+                    "private func controlEn(",
+                    "private func sobreOcupado("),
+            "if distancia <= grab && "
+            "distancia < mejorDistancia {",
+            "if ocupadaDistancia != "
+            ".greatestFiniteMagnitude {",
+            "if distancia <= 2.5",
+            "!ocupado(derecho.id), "
+            "p.x >= bounds.width / 2 {")
+
+        # 10-4: segundo dedo entero: la accion ya puesta
+        # no se re-dispara, el stick/cruceta ocupado se
+        # consume como olvidado y las cuentas solo
+        # disparan macro/interruptor/turbo al pasar de
+        # 0 a 1 y paran al volver a 0, asi que dos dedos
+        # en un boton ni re-disparan ni sueltan antes de
+        # tiempo. Sin grave.
+        for _marca264 in (
+                "let accionYaPuesta = "
+                "control.tipo == .accion",
+                "if !accionYaPuesta {",
+                "olvidados.insert("
+                "ObjectIdentifier(toque))",
+                "if abajo && antes == 0 {",
+                "if !abajo && ahora == 0 {",
+                "let ahora = max(0, antes + "
+                "(abajo ? 1 : -1))"):
+            self.assertIn(_marca264, _ct264)
+
+        # 10-5: limites y limpieza de dedos enteros: al
+        # soltar se retiran dueno/inicio/fecha/swipe/
+        # generacion y el olvidado no descuenta; la
+        # cuenta es duenos + olvidados; el panel
+        # companion capa los dedos a 10 ids libres y el
+        # fin desconocido no manda. Sin grave.
+        _orden264(
+            _seg264(_ct264,
+                    "private func soltar(_ touches: "
+                    "Set<UITouch>, esFin: Bool) {",
+                    "private func bitsCruceta("),
+            "if olvidados.remove(clave) != nil "
+            "{ continue }",
+            "duenos.removeValue(forKey: clave)",
+            "inicios.removeValue(forKey: clave)",
+            "generacionSwipe[clave] = nil",
+            "alDedos(duenos.count + olvidados.count)")
+        _enj264 = _txt264("ios/PeanutsIOS/EnJuego.swift")
+        self.assertIn("(0..<10).first(where:", _enj264)
+        self.assertIn(
+            "dedos.removeValue(forKey: clave)", _enj264)
+        # fin r264
+        # r265 frentes 09-10: puertas contra regresiones
+        # r262-r264 (hueco comun que su mutacion no
+        # probaba: el identificador Unicode que NFKC
+        # normaliza al nombre de la variable, el for con
+        # slice o subindice partido antes de la variable
+        # (el colon/nueva linea cortaba el patron de
+        # r264), la tupla pelada con atributo complejo
+        # alrededor de la variable, el case con punto y
+        # coma dentro de la cadena clave y partido largo
+        # (mas de 120 caracteres, el tope de r263), el
+        # del con
+        # subindice partido, global/nonlocal y
+        # globals().update(nombre=...) y el mutador por
+        # __class__/methodcaller/__delitem__/alias de
+        # dict.clear reasignan o vacian temporal/
+        # _huerfano/parcial/destino/viejo/temporales sin
+        # contener las formas de r256-r264) y
+        # verificacion de las correcciones de producto
+        # 10 de r262-r264 (gesto/poll, sello de parche,
+        # logs OOM, alcance de regiones y geometria
+        # finita). Sospechas swipe sin zona muerta
+        # (r252) y cruce de dedos de la cara (r251) no
+        # se recuentan.
+        import re as _re265
+        import unicodedata as _ud265
+
+        def _txt265(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg265(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden265(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar265(seg, var, donde):
+            # Identificador que NFKC normaliza a var con
+            # otra grafia (Python lo liga a la misma
+            # variable local), for/comprension con primer
+            # destino complejo con slice o partido y la
+            # variable despues, tupla pelada con atributo
+            # complejo antes y resto despues de la
+            # variable, case que captura tras un punto y
+            # coma en cadena, del con subindice partido,
+            # global/nonlocal, globals/locals/vars con
+            # update o subindice por nombre y mutador
+            # por __class__/methodcaller/__delitem__ o
+            # alias sin llamar de dict.clear y gemelos.
+            for _ident265 in _re265.findall(
+                    r"[^\W\d]\w*", seg):
+                self.assertFalse(
+                    _ident265 != var and
+                    _ud265.normalize(
+                        "NFKC", _ident265) == var,
+                    f"{donde}: grafia NFKC de {var}")
+            _tgt265 = (
+                r"(?:\*?[^\s,;=()\[\]{}]+"
+                r"(?:\.[^\s,;=()\[\]{}]+|\[[^\]]*\])?"
+                r"\s*,\s*)")
+            for _pat265 in (
+                    rf"\bfor\s+{_tgt265}+\*?{var}\b",
+                    rf"(?:^|[;:])[ \t]*{_tgt265}+"
+                    rf"\*?{var}\s*,\s*[^\n=]*=(?!=)",
+                    rf"\bcase\b.{{0,1000}}?\b{var}\b"
+                    rf".{{0,200}}?:",
+                    rf"\bdel\s+{_tgt265}+{var}\b",
+                    rf"\b(?:global|nonlocal)\b[^\n;]*"
+                    rf"\b{var}\b",
+                    rf"\b(?:globals|locals|vars)\s*"
+                    rf"\(\s*\)\s*(?:\.\s*update\s*\(\s*"
+                    rf"{var}\s*=|\[\s*[\"']{var}[\"']"
+                    rf"\s*\]\s*=)",
+                    rf"\b{var}\s*\.\s*__class__\s*\.\s*"
+                    rf"(?:clear|__init__|pop|popitem|"
+                    rf"__delitem__)\s*\(",
+                    rf"\b{var}\s*\.\s*__delitem__\s*\(",
+                    rf"\b(?:dict|list|set)\s*\.\s*"
+                    rf"__delitem__\s*\(\s*{var}\b",
+                    r"\bmethodcaller\s*\(",
+                    r"\boperator\s*\.\s*(?:methodcaller|"
+                    r"delitem|setitem)\s*\(",
+                    r"\b\w+\s*=\s*(?:dict|list|set)\s*"
+                    r"\.\s*(?:clear|__init__|pop|"
+                    r"popitem|__delitem__)\b"
+                    r"(?!\s*\()"):
+                self.assertIsNone(
+                    _re265.search(_pat265, seg,
+                                  _re265.DOTALL
+                                  | _re265.MULTILINE),
+                    f"{donde}: {_pat265}")
+
+        # 09-1: r262-r264 prohibian la lista partida, la
+        # estrella, el for tras subindice y el mutador
+        # indirecto en las tres copias de reunir sin que
+        # temporal siga siendo el temporal: la grafia
+        # Unicode NFKC de temporal asignada a ruta tras
+        # el replace (o el for con slice _d[1:2] antes
+        # de temporal en upstream, o la tupla pelada
+        # con atributos complejos alrededor en arte)
+        # hacia que el finally exacto de r256 borrara
+        # el destino publicado y dejara el .reunir-*,
+        # y pasaba en las tres.
+        _reunir265 = _txt265("tools/ci_reunir_motor.py")
+        for _desde265, _hasta265 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar265(
+                _seg265(_reunir265, _desde265, _hasta265),
+                "temporal", _desde265)
+
+        # 09-2: r262-r264 prohibian la tupla con resto,
+        # el for con tupla pelada y el del segundo sin
+        # que se borre el parcial: el case de
+        # diccionario partido largo con punto y coma
+        # en la clave
+        # capturando _huerfano (o su grafia NFKC, o el
+        # for con slice antes) antes del unlink
+        # borraba otro archivo y dejaba el parcial en
+        # salida/ para entrar en la IPA, y pasaba.
+        _sin_reasignar265(
+            _seg265(_txt265("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r262-r264 prohibian el for partido, el
+        # case de diccionario y el del segundo en la
+        # copia segura sin que parcial/destino sigan
+        # siendo los suyos: el del con subindice
+        # partido antes de parcial (o la grafia NFKC
+        # de destino, o la tupla con atributos
+        # complejos alrededor de parcial) hacia el
+        # replace un NameError o un no-op con el
+        # destino viejo y el parcial en pie, y pasaba.
+        _pack265 = _seg265(_txt265("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar265(_pack265, "parcial",
+                          "copia segura")
+        _sin_reasignar265(_pack265, "destino",
+                          "copia segura")
+
+        # 09-4: r262-r264 prohibian la anotada larga y
+        # el del segundo en preparar sin que viejo
+        # siga vivo: el case partido largo con punto y
+        # coma en la clave capturando viejo (o su grafia NFKC, o
+        # el for con slice antes) tras el intercambio
+        # dejaba un .ci-repo.old-* por ejecucion con
+        # salida de exito o NameError en la guarda, y
+        # pasaba.
+        _sin_reasignar265(
+            _seg265(_txt265("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r262-r264 prohibian el mutador no
+        # enlazado, por getattr y por __getattribute__/
+        # __get__/vars al publicar icono/proyecto sin
+        # que se publiquen todas: temporales.__class__
+        # .clear(temporales) en icono (o
+        # operator.methodcaller("clear")(temporales)
+        # en proyecto, o el bucle con __delitem__ en
+        # icono) antes del bucle de replace no
+        # publicaba ninguna salida imprimiendo el
+        # sha/las fuentes, y pasaba.
+        for _rel265, _desde265, _hasta265 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar265(
+                _seg265(_txt265(_rel265), _desde265,
+                        _hasta265),
+                "temporales", _rel265)
+
+        # 10-1: correccion r262 (10-1) entera: los
+        # puntos se acotan al panel y a 4 antes de
+        # sumar (sin desbordar mx/my), el punto medio
+        # redondea al cercano y dist divide una vez
+        # al final, antes del angulo. Sin grave.
+        _touch265 = _txt265(
+            "engine/peanuts/host/hle_touch.c")
+        _orden265(
+            _seg265(_touch265,
+                    "static void gesture_read(",
+                    "static void gesture_sample("),
+            "g->n < 4",
+            "clampi(g_gf[id].x, 1279)",
+            "clampi(g_gf[id].y, 719)",
+            "g->mx = (g->mx + g->n / 2) / g->n;",
+            "if (g->n) g->dist /= (float)g->n;",
+            "g->angle = atan2f(")
+
+        # 10-2: correccion r262 (10-2) entera: los
+        # cuatro ejes se sanean a finito antes de
+        # comparar magnitudes (un NaN vivo no centra
+        # el stick si el de perfil si marca) y el
+        # poll acota a +-4 antes de lroundf a 1/1024
+        # en los dos ejes. Sin grave.
+        _pad265 = _txt265(
+            "engine/apple/front/DmGamepad.m")
+        _orden265(
+            _seg265(_pad265,
+                    "static BOOL pad_lone_state(",
+                    "static BOOL pad_usable("),
+            "if (!isfinite(x1)) x1 = 0;",
+            "if (!isfinite(y1)) y1 = 0;",
+            "if (!isfinite(x2)) x2 = 0;",
+            "if (!isfinite(y2)) y2 = 0;",
+            "x2 * x2 + y2 * y2 > x1 * x1 + y1 * y1")
+        _orden265(
+            _seg265(_pad265, "joy_poll_state now = { m,",
+                    "NSValue *key ="),
+            "lroundf(fmaxf(-4.f, fminf(4.f, lx)) "
+            "* 1024)",
+            "lroundf(fmaxf(-4.f, fminf(4.f, ly)) "
+            "* 1024)")
+
+        # 10-3: correccion r262 (10-3) entera: el
+        # parche de modulo se redondea al suelo de
+        # 16 KiB y el rechazo mira el fin de la
+        # escritura (off + len > po, y el solape con
+        # la key page), no solo su inicio, asi una
+        # escritura a caballo del sello no cae sobre
+        # RX sellado. Sin grave.
+        _cheats265 = _txt265(
+            "engine/peanuts/host/hle_cheats.c")
+        _orden265(
+            _seg265(_cheats265,
+                    "if (w.kind == WH_MODULE) {",
+                    "if (w.kind == WH_MAIN"),
+            "if (pg < 0x4000) pg = 0x4000;",
+            "uint64_t po = w.mod->patch_off >= 0 ?",
+            "& ~(uint64_t)(pg - 1)",
+            "off < m_data || (off < kp1 && "
+            "off + len > kp0) || off + len > po")
+
+        # 10-4: correcciones r263 (10-1, 10-3, 10-4)
+        # enteras: leavePair dice el OOM una vez y
+        # vuelve antes de marcar alone; el registro
+        # Unreal dice el crecimiento fallido y no
+        # inserta sin hueco; changed_load dice el
+        # tope y el realloc y solo marca listo tras
+        # comprobar el BUILD_ID. Sin grave.
+        _s2265 = _txt265(
+            "engine/apple/host/pad_switch2_apple.m")
+        _orden265(
+            _seg265(_s2265, "- (void)leavePair {",
+                    "- (void)joinPadOf:"),
+            "s2_pad *p = calloc(1, sizeof *p);",
+            "out of memory, it stays in the pair",
+            "p->alone = 1; old->alone = 1;")
+        _ue265 = _txt265(
+            "engine/peanuts/host/hle_uemalloc.c")
+        _orden265(
+            _seg265(_ue265, "static void blocks_put(",
+                    "static void blocks_drop("),
+            "no memory to grow the live-block "
+            "registry",
+            "if (g_blocks && (g_blocks_n + 1) * 2 "
+            "<= g_blocks_cap)")
+        _orden265(
+            _seg265(_cheats265,
+                    "static void changed_load(void) {",
+                    "// The first changed run"),
+            "has too many changed runs: "
+            "code writes are refused",
+            "no memory for the changed runs of %s: "
+            "code writes are refused",
+            "if (!have_bid || strcasecmp(bid, "
+            "g_main_mod->build_id))",
+            "g_changed_state = 1;")
+
+        # 10-5: correcciones r263 (10-2) y r264
+        # (10-1, 10-2) enteras: el alcance no guardado
+        # satura a la capacidad alias sin desbordar y
+        # alias_room descuenta tambien el margen de
+        # regiones futuras; la cruceta exige distancia
+        # finita y el swipe anula el eje no finito
+        # antes de la magnitud. Sin grave.
+        _svc265 = _txt265("engine/peanuts/host/hle_svc.c")
+        _orden265(
+            _seg265(_svc265, "static void region_got(",
+                    "static void region_free("),
+            "int kept = g_nrgn < g_rgn_cap;",
+            "reach = t_rgn_size >= g_alias_cap - off "
+            "? g_alias_cap : off + t_rgn_size;",
+            "if (reach > g_rgn_reach) "
+            "g_rgn_reach = reach;")
+        _orden265(
+            _seg265(_svc265,
+                    "static uint64_t alias_room(void) {",
+                    "static void stdalloc_init("),
+            "if (g_rgn_reach > reach) "
+            "reach = g_rgn_reach;",
+            "g_alias_cap > reach + STDALLOC_LATER")
+        _ct265 = _txt265(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden265(
+            _seg265(_ct265,
+                    "private func bitsCruceta(",
+                    "private func moverStick("),
+            "let distancia = hypot(dx, dy)",
+            "guard control.radio.isFinite, "
+            "control.radio > 0,",
+            "distancia.isFinite,",
+            "distancia >= control.radio * 0.25",
+            "let angulo = atan2(-dy, dx)")
+        _orden265(
+            _seg265(_ct265,
+                    "private func moverSwipe(",
+                    "// Simbolos del front"
+                    if "// Simbolos del front" in _ct265
+                    else "@_silgen_name"),
+            "if !eje.x.isFinite || !eje.y.isFinite {",
+            "eje = .zero",
+            "let magnitud = hypot(eje.x, eje.y)",
+            "alEje(control.id, eje, nil)")
+        # fin r265
+        # r266 frentes 09-10: puertas contra regresiones
+        # r265 (hueco comun que su mutacion no probaba: la
+        # anotada o el aumentado con la variable entre
+        # parentesis, el case partido con mas de 1000
+        # caracteres antes de capturar, el del partido
+        # entre parentesis y el mutador por __dict__ de
+        # la clase, vars(type(...)), __import__ o alias
+        # de operator reasignan, borran o vacian temporal/
+        # _huerfano/parcial/destino/viejo/temporales sin
+        # contener las formas de r256-r265) y precision/
+        # cuantizacion de controles (stick tactil Swift y
+        # del front, zona muerta radial fisica, calibracion
+        # Switch 2 y panel/gesto). Sospechas swipe sin zona
+        # muerta (r252) y cruce de dedos de la cara (r251)
+        # no se recuentan.
+        import re as _re266
+
+        def _txt266(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg266(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden266(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar266(seg, var, donde):
+            # Anotada/aumentado con la variable entre
+            # parentesis, case partido largo que captura,
+            # del partido entre parentesis y mutador por
+            # __dict__/vars(type)/__import__/alias de
+            # operator (methodcaller/delitem/setitem).
+            for _pat266 in (
+                    rf"\(+\s*{var}\s*\)+\s*"
+                    rf"(?::(?:[^\n=\[\]]|\[[^\]]*\])"
+                    rf"{{0,200}})?"
+                    rf"(?:[+\-*/%@&|^]=|<<=|>>=|//=|"
+                    rf"\*\*=|=(?!=))",
+                    rf"\bcase\b.{{0,4000}}?\b{var}\b"
+                    rf".{{0,400}}?:",
+                    rf"(?:^|[;:])[ \t]*del\b[^;]"
+                    rf"{{0,300}}?\b{var}\b",
+                    r"__dict__\s*\[\s*[\"'](?:clear|"
+                    r"__init__|pop|popitem|__delitem__)"
+                    rf"[\"']\s*\]\s*\(\s*{var}\b",
+                    r"\bvars\s*\(\s*(?:type\s*\(\s*"
+                    rf"{var}\s*\)|dict|list|set)\s*\)"
+                    r"\s*\[\s*[\"'](?:clear|__init__|"
+                    r"pop|popitem|__delitem__)[\"']"
+                    rf"\s*\]\s*\(\s*{var}\b",
+                    r"\bfrom\s+operator\s+import\b"
+                    r"[^\n]*\b(?:methodcaller|delitem|"
+                    r"setitem)\b",
+                    r"\b__import__\s*\("):
+                self.assertIsNone(
+                    _re266.search(_pat266, seg,
+                                  _re266.DOTALL
+                                  | _re266.MULTILINE),
+                    f"{donde}: {_pat266}")
+
+        # 09-1: r256-r265 prohibian la grafia NFKC, el
+        # for con slice y la tupla de atributos en las
+        # tres copias de reunir sin que temporal siga
+        # siendo el temporal: la anotada entre parentesis
+        # (temporal): str = ruta tras el replace (o el
+        # aumentado (temporal) += en upstream, o la
+        # anotada en arte) hacia que el finally exacto de
+        # r256 borrara el destino publicado y dejara el
+        # .reunir-*, y pasaba en las tres.
+        _reunir266 = _txt266("tools/ci_reunir_motor.py")
+        for _desde266, _hasta266 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar266(
+                _seg266(_reunir266, _desde266, _hasta266),
+                "temporal", _desde266)
+
+        # 09-2: r256-r265 prohibian el case largo con
+        # punto y coma y la grafia NFKC sin que se borre
+        # el parcial: el case partido con mas de 1000
+        # caracteres antes de capturar _huerfano (o su
+        # anotada entre parentesis) antes del unlink
+        # borraba otro archivo y dejaba el parcial en
+        # salida/ para entrar en la IPA, y pasaba.
+        _sin_reasignar266(
+            _seg266(_txt266("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r256-r265 prohibian el del partido, la
+        # grafia NFKC y la tupla de atributos en la copia
+        # segura sin que parcial/destino sigan siendo los
+        # suyos: el del partido entre parentesis antes de
+        # parcial (o la anotada entre parentesis de
+        # destino) hacia el replace un NameError o un
+        # no-op con el destino viejo y el parcial en pie,
+        # y pasaba.
+        _pack266 = _seg266(_txt266("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar266(_pack266, "parcial",
+                          "copia segura")
+        _sin_reasignar266(_pack266, "destino",
+                          "copia segura")
+
+        # 09-4: r256-r265 prohibian el case largo con
+        # punto y coma y el for con slice en preparar sin
+        # que viejo siga vivo: el case partido con mas de
+        # 1000 caracteres capturando viejo (o su anotada
+        # entre parentesis, o el del partido) tras el
+        # intercambio dejaba un .ci-repo.old-* por
+        # ejecucion con salida de exito o NameError en la
+        # guarda, y pasaba.
+        _sin_reasignar266(
+            _seg266(_txt266("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r256-r265 prohibian el mutador por
+        # __class__/methodcaller/__delitem__/alias al
+        # publicar icono/proyecto sin que se publiquen
+        # todas: type(temporales).__dict__["clear"]
+        # (temporales) en icono (o el alias de operator
+        # methodcaller/delitem, o vars(type(...)) o
+        # __import__("operator").delitem en proyecto)
+        # antes del bucle de replace no publicaba ninguna
+        # salida imprimiendo el sha/las fuentes, y pasaba.
+        for _rel266, _desde266, _hasta266 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar266(
+                _seg266(_txt266(_rel266), _desde266,
+                        _hasta266),
+                "temporales", _rel266)
+
+        # 10-1: precision del stick tactil Swift: zona
+        # muerta 0,1 radios con limite continuo a cero,
+        # magnitud lineal hasta 1 a 0,8 radios y capada
+        # despues, vector unitario por magnitud, y ejeC
+        # acota a +-1 antes de cuantizar a 32767 con
+        # redondeo al cercano (tope exacto +-32767, sin
+        # -32768). Sin grave.
+        _ct266 = _txt266(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden266(
+            _seg266(_ct266, "private func ejeDesde(",
+                    "private func moverSwipe("),
+            "let muerta = radio * 0.1",
+            "distancia > muerta, radio > 0",
+            "let magnitud = min((distancia - muerta) "
+            "/ (radio * 0.8 - muerta), 1)",
+            "dx / distancia * magnitud")
+        _orden266(
+            _seg266(_ct266, "func ejeC(",
+                    "dm_touch_ext_set("),
+            "guard valor.isFinite else { return 0 }",
+            "min(max(valor, -1), 1) * 32767).rounded()")
+
+        # 10-2: precision del stick del front: el knob se
+        # acota al radio, la zona muerta es 0,1 radios,
+        # la magnitud crece de 0 a 1 a 0,8 radios y queda
+        # capada (fmin) antes de repartirla por el vector
+        # unitario o/d, y lrint cuantiza a 32767 (tope
+        # exacto a plena inclinacion). Sin grave.
+        _pad266 = _txt266(
+            "engine/apple/front/DmGamepad.m")
+        _orden266(
+            _seg266(_pad266, "- (CGPoint)knobOffset:",
+                    "// ---- Touch ----"),
+            "if (d > R) { CGFloat scale = R / d;")
+        _orden266(
+            _seg266(_pad266, "int32_t ax[4] = {0};",
+                    "uint64_t old_face"),
+            "dz = R * K_DEAD",
+            "d <= dz) continue",
+            "CGFloat m = fmin((d - dz) / "
+            "(R * K_FULL - dz), 1) / d;",
+            "lrint(o.x * m * 32767)",
+            "lrint(-o.y * m * 32767)")
+
+        # 10-3: cuantizacion de la zona muerta fisica: el
+        # porcentaje entero 0..50 pasa a fraccion /100,
+        # dentro de dz el eje es cero, fuera el recorrido
+        # restante se reescala a 0..1 con (1-dz) en el
+        # denominador (a plena inclinacion llega a 1, la
+        # esquina cuadrada se acota por eje) y lrintf
+        # cuantiza a DM_STICK_MAX. Sin grave.
+        _dz266 = _txt266(
+            "engine/apple/host/stick_deadzone.h")
+        _orden266(
+            _dz266,
+            "v >= 0 && v <= STICK_DEADZONE_MAX",
+            "pct / 100.0f",
+            "if (r <= dz) { *ox = *oy = 0.f; return; }",
+            "double k = (r - dz) / ((1.0 - dz) * r);",
+            "*ox = (float)fmax(-1.0, fmin(1.0, x * k));",
+            "*ox = (int32_t)lrintf(rx * DM_STICK_MAX);",
+            "*oy = (int32_t)lrintf(ry * DM_STICK_MAX);")
+
+        # 10-4: precision de calibracion Switch 2: el
+        # crudo de 12 bits menos el centro float (exacto
+        # en float) se divide por el recorrido de su lado
+        # (max si positivo, min si negativo, sin recorrido
+        # a cero) antes de la zona muerta radial y de
+        # cuantizar con lrintf a DM_STICK_MAX. Sin grave.
+        _s2266 = _txt266(
+            "engine/apple/host/switch2_proto.h")
+        _orden266(
+            _seg266(_s2266,
+                    "static inline void s2_cal_apply_dead(",
+                    "// Player LED patterns"),
+            "float sx = (float)rawx - c->cx, "
+            "sy = (float)rawy - c->cy;",
+            "float tx = sx >= 0 ? c->maxx : c->minx, "
+            "ty = sy >= 0 ? c->maxy : c->miny;",
+            "float nx = tx > 0 ? sx / tx : 0, "
+            "ny = ty > 0 ? sy / ty : 0;",
+            "stick_deadzone_apply_f(nx, ny, dead, x, y);")
+        _orden266(
+            _seg266(_s2266, "#define STICK(i, side, dev",
+                    "#undef STICK"),
+            "s2_cal_apply_dead(cal_, rx_, ry_,",
+            "st[i] = (int32_t)lrintf(x * DM_STICK_MAX);",
+            "st[(i) + 1] = (int32_t)lrintf(y * "
+            "DM_STICK_MAX);")
+
+        # 10-5: cuantizacion del panel y del gesto:
+        # clampi mapea [0,1) a pixeles con suelo sobre
+        # hi+1 (0,5 cae en el pixel central 640/360 y el
+        # borde en 1279/719, monotono), el punto medio
+        # redondea al cercano y el pinch exige mas de
+        # 0,5 px de cambio de dist con escala cociente.
+        # Sin grave.
+        _touch266 = _txt266(
+            "engine/peanuts/host/hle_touch.c")
+        _orden266(
+            _seg266(_touch266, "static int32_t clampi(",
+                    "static void gesture_sample("),
+            "if (!(v > 0)) return 0; if (v >= 1) "
+            "return hi;",
+            "return (int32_t)(v * (float)(hi + 1));",
+            "g->mx = (g->mx + g->n / 2) / g->n;",
+            "if (g->n) g->dist /= (float)g->n;")
+        _orden266(
+            _seg266(_touch266,
+                    "static void gesture_sample(",
+                    "int gesture_fill"),
+            "fabsf(g.dist - g_glast.dist) > 0.5f",
+            "s.scale = g_glast.dist > 0 ? "
+            "g.dist / g_glast.dist : 1;")
+        # fin r266
+        # r267 frentes 09-10: puertas contra regresiones
+        # r266 (hueco comun que su mutacion no probaba: la
+        # asignacion o el aumentado con continuacion de
+        # barra invertida antes del operador, plano o con
+        # la variable entre parentesis, el def/class que
+        # sombrea sin anclar a inicio de linea (async def
+        # o def tras "if True:" en la misma linea) y el
+        # mutador por descriptor __get__ tras __dict__ o
+        # vars(dict), el alias import operator as _op con
+        # delitem y importlib.import_module reasignan o
+        # vacian temporal/_huerfano/parcial/destino/viejo/
+        # temporales sin contener las formas de
+        # r256-r266) y atomicidad multitactil (conjunto
+        # entero bajo g_tl, foto y consumo de Start/End,
+        # gestos, historial y publicacion del front de
+        # una vez). Sospechas swipe sin zona muerta (r252)
+        # y cruce de dedos de la cara (r251) no se
+        # recuentan.
+        import re as _re267
+
+        def _txt267(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg267(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden267(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar267(seg, var, donde):
+            # Asignacion/aumentado con barra de
+            # continuacion antes del operador (plano o
+            # entre parentesis), def/class que sombrea en
+            # cualquier posicion (async def, tras ":"),
+            # mutador por __get__ tras __dict__/vars y
+            # delitem/setitem pelado o con alias de
+            # operator/importlib.
+            for _pat267 in (
+                    rf"\(?\s*\b{var}\s*\)?\s*\\\n\s*"
+                    rf"(?:[+\-*/%@&|^]=|<<=|>>=|//=|"
+                    rf"\*\*=|=(?!=))",
+                    rf"\b(?:async\s+def|def|class)\s+"
+                    rf"{var}\b",
+                    r"__dict__\s*\[\s*[\"'](?:clear|"
+                    r"__init__|pop|popitem|__delitem__)"
+                    r"[\"']\s*\]\s*\.\s*__get__\s*\(\s*"
+                    rf"{var}\b",
+                    r"\bvars\s*\(\s*(?:type\s*\(\s*"
+                    rf"{var}\s*\)|dict|list|set)\s*\)"
+                    r"\s*\[\s*[\"'](?:clear|__init__|"
+                    r"pop|popitem|__delitem__)[\"']\s*\]"
+                    r"\s*\.\s*__get__\s*\(\s*"
+                    rf"{var}\b",
+                    rf"\b(?:delitem|setitem)\s*\(\s*"
+                    rf"{var}\b",
+                    r"\bimport\s+operator\b",
+                    r"\bimport_module\s*\("):
+                self.assertIsNone(
+                    _re267.search(_pat267, seg,
+                                  _re267.DOTALL
+                                  | _re267.MULTILINE),
+                    f"{donde}: {_pat267}")
+
+        # 09-1: r256-r266 prohibian la anotada entre
+        # parentesis y el def anclado a inicio de linea
+        # en las tres copias de reunir sin que temporal
+        # siga siendo el temporal: temporal con barra de
+        # continuacion y "= ruta" en la linea siguiente
+        # tras el replace (o el aumentado entre
+        # parentesis partido por la barra en upstream, o
+        # "if True: def temporal" en arte) hacia que el
+        # finally exacto de r256 borrara el destino
+        # publicado o levantara TypeError y dejara el
+        # .reunir-*, y pasaba en las tres.
+        _reunir267 = _txt267("tools/ci_reunir_motor.py")
+        for _desde267, _hasta267 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar267(
+                _seg267(_reunir267, _desde267, _hasta267),
+                "temporal", _desde267)
+
+        # 09-2: r256-r266 prohibian el case partido largo
+        # y la anotada entre parentesis sin que se borre
+        # el parcial: "if True: def _huerfano" (o su
+        # asignacion con barra de continuacion a otro
+        # camino) antes del unlink borraba nada o otro
+        # archivo y dejaba el parcial en salida/ para
+        # entrar en la IPA, y pasaba.
+        _sin_reasignar267(
+            _seg267(_txt267("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r256-r266 prohibian el del partido y la
+        # anotada entre parentesis en la copia segura
+        # sin que parcial/destino sigan siendo los
+        # suyos: parcial con barra de continuacion y
+        # "= destino" (o async def destino) hacia el
+        # replace un no-op con el destino viejo y el
+        # parcial en pie o un TypeError, y pasaba.
+        _pack267 = _seg267(_txt267("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar267(_pack267, "parcial",
+                          "copia segura")
+        _sin_reasignar267(_pack267, "destino",
+                          "copia segura")
+
+        # 09-4: r256-r266 prohibian el case partido largo
+        # y la anotada entre parentesis en preparar sin
+        # que viejo siga vivo: viejo con barra de
+        # continuacion y "= None" (o async def viejo)
+        # tras el intercambio dejaba un .ci-repo.old-*
+        # por ejecucion con salida de exito o TypeError
+        # en la guarda, y pasaba.
+        _sin_reasignar267(
+            _seg267(_txt267("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r256-r266 prohibian el mutador por
+        # __dict__/vars(type)/__import__/alias de
+        # operator al publicar icono/proyecto sin que se
+        # publiquen todas: dict.__dict__["clear"] con
+        # .__get__(temporales) en icono (o vars(dict)
+        # con .__get__, o import operator as _op con
+        # _op.delitem en bucle, o importlib.import_module
+        # ("operator").delitem en proyecto) antes del
+        # bucle de replace no publicaba ninguna salida
+        # imprimiendo el sha/las fuentes, y pasaba.
+        for _rel267, _desde267, _hasta267 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar267(
+                _seg267(_txt267(_rel267), _desde267,
+                        _hasta267),
+                "temporales", _rel267)
+
+        # 10-1: atomicidad del conjunto multitactil: el
+        # front empuja el conjunto entero y touch_apply
+        # lo aplica de una vez bajo g_tl (vistos, vista
+        # de gestos con pend y tabla de dedos en el
+        # mismo cerrojo, y el levantado de los no vistos
+        # antes de soltarlo): una lectura entre dedos
+        # nunca ve medio conjunto ni un levantado a
+        # medias. Sin grave.
+        _touch267 = _txt267(
+            "engine/peanuts/host/hle_touch.c")
+        _orden267(
+            _seg267(_touch267,
+                    "static void touch_apply(",
+                    "void dm_touch_set("),
+            "pthread_mutex_lock(&g_tl);",
+            "seen[id] = 1;",
+            "if (!g_gf[id].down) g_gf[id].pend = 1;",
+            "g_f[id].again = 1;",
+            "if (!seen[id] && g_f[id].st == F_DOWN) "
+            "g_f[id].st = F_LIFTED;",
+            "pthread_mutex_unlock(&g_tl);")
+
+        # 10-2: atomicidad de la foto tactil: se compone
+        # en host bajo g_tl anotando la transicion de
+        # cada dedo, se entrega fuera del cerrojo y
+        # Start/End solo se consumen al re-tomarlo si el
+        # dedo no cambio entretanto (st/reported/again/
+        # again_down iguales): un dedo que se mueve
+        # durante la entrega guest no pierde su Start ni
+        # su End. Sin grave.
+        _orden267(
+            _seg267(_touch267, "int touch_fill_n(",
+                    "int touch_fill("),
+            "pthread_mutex_lock(&g_tl);",
+            "tr[ntr++] =",
+            "pthread_mutex_unlock(&g_tl);",
+            "plat_mem_write((uint64_t)(uintptr_t)out, "
+            "host,")
+        _orden267(
+            _seg267(_touch267,
+                    "if (plat_mem_write("
+                    "(uint64_t)(uintptr_t)out, host,",
+                    "int touch_fill("),
+            "pthread_mutex_lock(&g_tl);",
+            "g_f[id].again_down != tr[i].again_down) "
+            "continue;",
+            "if (tr[i].attr & 1) g_f[id].reported = 1;",
+            "pthread_mutex_unlock(&g_tl);")
+
+        # 10-3: atomicidad de gestos: muestrear y copiar
+        # el historial de 16 entradas ocurren bajo el
+        # mismo g_tl y la entrega guest va fuera: la
+        # muestra que entra en el historial y la copia
+        # que sale son la misma generacion, sin una
+        # entrada a medio escribir entre medias. Sin
+        # grave.
+        _orden267(
+            _seg267(_touch267, "int gesture_fill(",
+                    "// GetTouchScreenStates"),
+            "pthread_mutex_lock(&g_tl);",
+            "gesture_sample(now_ns);",
+            "host[i] = g_gr[(g_gw - 1 - (uint64_t)i) "
+            "% 16];",
+            "pthread_mutex_unlock(&g_tl);",
+            "plat_mem_write((uint64_t)(uintptr_t)out, "
+            "host, 0x60 * (size_t)k)")
+
+        # 10-4: atomicidad del historial tactil: leer la
+        # entrada nueva, copiar las n pedidas,
+        # empaquetarlas y entregarlas de una vez ocurre
+        # bajo g_th_mu (la escritura guest incluida): dos
+        # lecturas guest no se pisan el host/packed
+        # static ni ven el anillo a medio rotar. Sin
+        # grave.
+        _orden267(
+            _seg267(_touch267, "int touch_history(",
+                    "\n}\n"),
+            "pthread_mutex_lock(&g_th_mu);",
+            "read(cur, N); g_th_w++;",
+            "memcpy(packed + sz * (size_t)i, host[i], "
+            "sz);",
+            "int ok = !plat_mem_write("
+            "(uint64_t)(uintptr_t)s, packed, "
+            "sz * (size_t)n);",
+            "pthread_mutex_unlock(&g_th_mu);")
+
+        # 10-5: publicacion multitactil del front de una
+        # vez: pushGame compone los 16 huecos y el
+        # extTap en un array local y lo empuja con un
+        # solo dm_touch_set(t, n), y la tupla ext
+        # (botones y cuatro ejes) se guarda entera bajo
+        # g_mu antes de publish(): el host nunca ve un
+        # dedo sin el otro ni botones de una generacion
+        # con ejes de otra. Sin grave.
+        _pad267 = _txt267(
+            "engine/apple/front/DmGamepad.m")
+        _push267 = _seg267(_pad267, "- (void)pushGame {",
+                           "- (void)extTapX:")
+        _orden267(
+            _push267,
+            "dm_touch t[16]; int n = 0;",
+            "if (_extTapOn && n < 16) {",
+            "dm_touch_set(t, n);")
+        self.assertEqual(
+            _push267.count("dm_touch_set(t, n);"), 1)
+        self.assertIn(
+            "pthread_mutex_lock(&g_mu);",
+            _seg267(_pad267, "void dm_touch_ext_set(",
+                    "g_ext_btn = buttons;"))
+        _orden267(
+            _seg267(_pad267, "g_ext_btn = buttons;",
+                    "static BOOL ext_clear_locked("),
+            "g_ext_btn = buttons;",
+            "g_ext_rx = rx; g_ext_ry = ry;",
+            "pthread_mutex_unlock(&g_mu);",
+            "publish();")
+        # fin r267
+        # r268 frentes 09-10: puertas contra regresiones
+        # r267 (hueco comun que su mutacion no probaba:
+        # comentario dentro del parentesis antes del
+        # operador, barra de continuacion antes de la
+        # morsa o de los dos puntos de la anotada y tras
+        # la palabra clave def/class/for/as/nonlocal, y
+        # mutador por getattr de la clase, __dict__.get,
+        # clave concatenada, alias en tupla/anotado y
+        # from importlib import import_module as alias
+        # reasignan o vacian temporal/_huerfano/parcial/
+        # destino/viejo/temporales sin contener las
+        # formas de r256-r267) y presion de memoria y
+        # limites de controles (pila de deshacer, caches
+        # de mando, haptica, macro/turbo y tablas
+        # tactiles fijas). Sospechas swipe sin zona
+        # muerta (r252) y cruce de dedos de la cara
+        # (r251) no se recuentan.
+        import re as _re268
+
+        def _txt268(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg268(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden268(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar268(seg, var, donde):
+            # Comentario en el parentesis, barra antes de
+            # := o de la anotada, barra tras palabra
+            # clave y mutador indirecto por getattr de
+            # la clase/__dict__.get/clave concatenada/
+            # alias en tupla o anotado/importlib alias.
+            for _pat268 in (
+                    rf"\(+\s*{var}(?:[ \t]*#[^\n]*\n\s*)+"
+                    rf"\)+\s*(?::[^=\n]*)?"
+                    rf"(?:[+\-*/%@&|^]=|<<=|>>=|//=|"
+                    rf"\*\*=|=(?!=))",
+                    rf"\(?\s*\b{var}\s*\\\n\s*"
+                    rf"(?::=|:(?!=))",
+                    rf"\b(?:def|class|for|as|nonlocal|"
+                    rf"global)\s*\\\n\s*{var}\b",
+                    rf"\basync\s*\\\n\s*def\s+{var}\b",
+                    rf"\bfor\s*\\\n[^\n:]*\b{var}\b",
+                    rf"\bgetattr\s*\(\s*(?:dict|list|set|"
+                    rf"type\s*\(\s*{var}\s*\)|{var}\s*\.\s*"
+                    rf"__class__)\s*,",
+                    r"__dict__\s*\.\s*get\s*\(",
+                    r"\bvars\s*\([^)]*\)\s*\.\s*get\s*\(",
+                    r"(?:__dict__|\bvars\s*\([^)]*\))\s*"
+                    r"\[\s*(?:f[\"']|[\"'][^\"']*[\"']\s*\+)",
+                    r"(?:\(|,\s*\)|\b\w+\s*:[^=\n]*=|"
+                    r"=\s*\()\s*(?:dict|list|set)\s*\.\s*"
+                    r"(?:clear|__init__|pop|popitem|"
+                    r"__delitem__)\b(?!\s*\()",
+                    r"\bfrom\s+importlib\s+import\b"
+                    r"[^\n]*\bimport_module\b",
+                    r"\bimport\s+importlib\b"):
+                self.assertIsNone(
+                    _re268.search(_pat268, seg,
+                                  _re268.DOTALL
+                                  | _re268.MULTILINE),
+                    f"{donde}: {_pat268}")
+
+        # 09-1: r256-r267 prohibian la barra antes del
+        # operador y el def en cualquier posicion en
+        # las tres copias de reunir sin que temporal
+        # siga siendo el temporal: "(temporal # x" y
+        # ") = ruta" tras el replace (o la morsa o la
+        # anotada partidas por la barra en upstream, o
+        # "def \" y "temporal" en arte) hacia que el
+        # finally exacto de r256 borrara el destino
+        # publicado o levantara TypeError y dejara el
+        # .reunir-*, y pasaba en las tres.
+        _reunir268 = _txt268("tools/ci_reunir_motor.py")
+        for _desde268, _hasta268 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar268(
+                _seg268(_reunir268, _desde268, _hasta268),
+                "temporal", _desde268)
+
+        # 09-2: r256-r267 prohibian el def en linea y
+        # la barra antes del operador sin que se borre
+        # el parcial: "for \" y "_huerfano in [otro]:"
+        # (o el comentario en el parentesis antes del
+        # "=") antes del unlink borraba otro archivo
+        # y dejaba el parcial en salida/ para entrar
+        # en la IPA, y pasaba.
+        _sin_reasignar268(
+            _seg268(_txt268("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r256-r267 prohibian la barra antes del
+        # operador y el async def en la copia segura
+        # sin que parcial/destino sigan siendo los
+        # suyos: el comentario en el parentesis de
+        # parcial (o "import os as \" y "destino")
+        # hacia el replace un no-op con el destino
+        # viejo y el parcial en pie o un TypeError, y
+        # pasaba.
+        _pack268 = _seg268(_txt268("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar268(_pack268, "parcial",
+                          "copia segura")
+        _sin_reasignar268(_pack268, "destino",
+                          "copia segura")
+
+        # 09-4: r256-r267 prohibian la barra antes del
+        # operador y el async def en preparar sin que
+        # viejo siga vivo: el comentario en el
+        # parentesis (o la anotada partida por la
+        # barra antes de los dos puntos) tras el
+        # intercambio
+        # dejaba un .ci-repo.old-* por ejecucion con
+        # salida de exito, y pasaba.
+        _sin_reasignar268(
+            _seg268(_txt268("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r256-r267 prohibian el mutador por
+        # __get__/alias/import_module al publicar
+        # icono/proyecto sin que se publiquen todas:
+        # getattr(dict, "clear")(temporales) en icono
+        # (o dict.__dict__.get("clear") con __get__, o
+        # la clave concatenada, o el alias en tupla
+        # "(_c,) = (dict.clear,)", o from importlib
+        # import import_module as alias en proyecto)
+        # antes del bucle de replace no publicaba
+        # ninguna salida imprimiendo el sha/las
+        # fuentes, y pasaba.
+        for _rel268, _desde268, _hasta268 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar268(
+                _seg268(_txt268(_rel268), _desde268,
+                        _hasta268),
+                "temporales", _rel268)
+
+        # 10-1: presion de memoria del editor de
+        # controles: la pila de deshacer guarda como
+        # mucho 50 fotos de la disposicion por las dos
+        # vias (cambio continuo y foto expresa), cada
+        # foto acotada por los elementos de la
+        # disposicion, y se vacia al cambiar de juego:
+        # editar sin parar no acumula disposiciones
+        # sin cota bajo presion. Sin grave.
+        _ct268 = _txt268(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertEqual(
+            _ct268.count("if pilaDeshacer.count > 50 {"),
+            2)
+        self.assertEqual(
+            _ct268.count("pilaDeshacer.removeFirst()"), 2)
+        _orden268(
+            _seg268(_ct268, "pilaDeshacer.append(antes)",
+                    "ultimaFotoDeshacer ="),
+            "pilaDeshacer.append(antes)",
+            "if pilaDeshacer.count > 50 {",
+            "pilaDeshacer.removeFirst()")
+        _orden268(
+            _seg268(_ct268,
+                    "pilaDeshacer.append("
+                    "disposicion.wrappedValue)",
+                    "ultimaFotoDeshacer ="),
+            "pilaDeshacer.append("
+            "disposicion.wrappedValue)",
+            "if pilaDeshacer.count > 50 {",
+            "pilaDeshacer.removeFirst()")
+
+        # 10-2: limites de las caches de mando del
+        # front: claves de merge en anillo de 16,
+        # categoria Joy-Con en anillo de 8, log de
+        # primeros botones y descripcion acotados a
+        # 64 claves cortas, y el estado merge se borra
+        # al irse el mando: conectar mandos sin parar
+        # no hace crecer ninguna tabla. Sin grave.
+        _pad268 = _txt268(
+            "engine/apple/front/DmGamepad.m")
+        _orden268(
+            _pad268, "static const void *ptrs[16];",
+            "next = (next + 1) & 15;",
+            "[g_merge_states removeObjectForKey:k]",
+            "static NSString *cats[8], *needles[8];",
+            "if (logged_n >= 64 || "
+            "buttons.count > 64) return;",
+            "if (described.count >= 64) return;")
+
+        # 10-3: limites de la haptica tactil: como
+        # mucho 4 pasos por pulsacion (espera acotada
+        # a 300 ms y fuerza a 1-100), un asyncAfter
+        # por paso y generadores reutilizados por
+        # estilo (ligero/medio/fuerte): pulsar sin
+        # parar no encola pasos ni generadores sin
+        # cota, y la generacion tira los viejos.
+        # Sin grave.
+        _mod268 = _txt268(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        _orden268(
+            _mod268, "if salida.count == 4 { break }",
+            "espera: min(300, max(0, Int(espera)))")
+        _orden268(
+            _ct268, "generadores[estilo.rawValue] = nuevo",
+            "guard mia == generacion,")
+
+        # 10-4: limites de macro/turbo: macro de como
+        # mucho 32 pasos que pulsan algo, mantiene y
+        # pausa acotados a 10 s, turbo a 30
+        # pulsaciones por segundo y una sola cadena
+        # pendiente por boton que soltarTodo cancela
+        # vaciando cuentas/generaciones/centros: bajo
+        # presion no quedan temporizadores ni
+        # diccionarios por boton creciendo. Sin grave.
+        _orden268(
+            _mod268, "mantiene = min(10_000, max(10,",
+            "turbo = min(30 * turboSegundos, max(0,",
+            ".prefix(32))")
+        _orden268(
+            _ct268, "cuentas = [:]", "generaciones = [:]",
+            "centrosFlotantes = [:]")
+
+        # 10-5: tablas tactiles fijas bajo presion:
+        # dedos, vista de gestos e historial de gestos
+        # de 16, historial tactil TOUCH_HIST de 16 con
+        # la cuenta recortada, id pasado de la tabla
+        # descartado y sin asignacion dinamica en
+        # hle_touch.c; en la vista Swift cada dedo
+        # borra su entrada al levantarse. Sin grave.
+        _touch268 = _txt268(
+            "engine/peanuts/host/hle_touch.c")
+        _orden268(
+            _touch268,
+            "static struct { int st, reported, again, "
+            "again_down; float x, y, ax, ay; } g_f[16];",
+            "if (id >= 16)",
+            "static gesture_state g_gr[16];",
+            "enum { TOUCH_HIST = 16 };",
+            "if (n > TOUCH_HIST) n = TOUCH_HIST;")
+        for _sin268 in ("malloc", "calloc", "realloc"):
+            self.assertNotIn(_sin268, _touch268)
+        _orden268(
+            _ct268,
+            "if olvidados.remove(clave) != nil "
+            "{ continue }",
+            "generacionSwipe[clave] = nil")
+        # fin r268
+        # r269 frentes 09-10: puertas contra regresiones
+        # r268 (hueco comun que su mutacion no probaba:
+        # comentario antes de la morsa o tras la coma de
+        # la tupla entre parentesis, barra de
+        # continuacion antes de la coma o del in del
+        # for, for con comentario en el parentesis antes
+        # del nombre, y mutador por clave calculada tras
+        # __dict__/vars, alias en lista/diccionario y
+        # eval/exec con cadena concatenada reasignan o
+        # vacian temporal/_huerfano/parcial/destino/
+        # viejo/temporales sin contener las formas de
+        # r256-r268) y limites multitactiles (ids del
+        # companion, huecos del front, maximo guest,
+        # un dueno por stick/cruceta/accion y dedos
+        # esperando fin). Sospechas swipe sin zona
+        # muerta (r252) y cruce de dedos de la cara
+        # (r251) no se recuentan.
+        import re as _re269
+
+        def _txt269(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg269(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden269(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar269(seg, var, donde):
+            # Comentario antes de la morsa o tras la
+            # coma de la tupla, barra antes de la coma
+            # o del in, for con comentario en el
+            # parentesis, clave calculada tras
+            # __dict__/vars, alias en contenedor y
+            # eval/exec.
+            for _pat269 in (
+                    rf"\b{var}(?:[ \t]*#[^\n]*\n\s*)+:=",
+                    rf"\(\s*{var}\s*,"
+                    rf"(?:[ \t]*#[^\n]*\n\s*)+"
+                    rf"[^)]*\)\s*=(?!=)",
+                    rf"\bfor\s*\(\s*"
+                    rf"(?:#[^\n]*\n\s*)+{var}\b",
+                    rf"\b{var}\s*\\\n\s*,",
+                    rf"\bfor\s+{var}\s*\\\n\s*in\b",
+                    r"(?:__dict__|\bvars\s*\([^)]*\))"
+                    r"\s*\[\s*(?![\"'\]])",
+                    r"(?:\[|\{[^}\n]*:)\s*"
+                    r"(?:dict|list|set)\s*\.\s*"
+                    r"(?:clear|__init__|pop|popitem|"
+                    r"__delitem__)\b(?!\s*\()",
+                    r"\b(?:eval|exec)\s*\("):
+                self.assertIsNone(
+                    _re269.search(_pat269, seg,
+                                  _re269.DOTALL
+                                  | _re269.MULTILINE),
+                    f"{donde}: {_pat269}")
+
+        # 09-1: r256-r268 prohibian el comentario en el
+        # parentesis antes del operador y la barra
+        # antes de la morsa en las tres copias de
+        # reunir sin que temporal siga siendo el
+        # temporal: "(temporal # x" y ":= ruta" tras
+        # el replace (o la barra antes de la coma en
+        # upstream, o la tupla con comentario tras la
+        # coma en arte) hacia que el finally exacto
+        # de r256 borrara el destino publicado o
+        # dejara el .reunir-*, y pasaba en las tres.
+        _reunir269 = _txt269("tools/ci_reunir_motor.py")
+        for _desde269, _hasta269 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar269(
+                _seg269(_reunir269, _desde269, _hasta269),
+                "temporal", _desde269)
+
+        # 09-2: r256-r268 prohibian la barra tras el
+        # for sin que se borre el parcial: "for
+        # _huerfano \" y "in [otro]:" (o el for con
+        # comentario en el parentesis antes del
+        # nombre) antes del unlink borraba otro
+        # archivo y dejaba el parcial en salida/ para
+        # entrar en la IPA, y pasaba.
+        _sin_reasignar269(
+            _seg269(_txt269("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r256-r268 prohibian el comentario en
+        # el parentesis antes del operador en la
+        # copia segura sin que parcial/destino sigan
+        # siendo los suyos: la barra antes de la coma
+        # de parcial (o la morsa con comentario de
+        # destino) hacia el replace un no-op con el
+        # destino viejo y el parcial en pie o un
+        # TypeError, y pasaba.
+        _pack269 = _seg269(_txt269("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar269(_pack269, "parcial",
+                          "copia segura")
+        _sin_reasignar269(_pack269, "destino",
+                          "copia segura")
+
+        # 09-4: r256-r268 prohibian el comentario en
+        # el parentesis antes del operador en
+        # preparar sin que viejo siga vivo: la morsa
+        # con comentario (o la barra antes de la
+        # coma) tras el intercambio dejaba un
+        # .ci-repo.old-* por ejecucion con salida de
+        # exito, y pasaba.
+        _sin_reasignar269(
+            _seg269(_txt269("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r256-r268 prohibian el mutador por
+        # getattr/clave concatenada/alias en tupla al
+        # publicar icono/proyecto sin que se publiquen
+        # todas: la clave calculada con chr tras
+        # __dict__ en icono (o el alias en lista, o
+        # eval con cadena concatenada, o el alias en
+        # diccionario y exec en proyecto) antes del
+        # bucle de replace no publicaba ninguna
+        # salida imprimiendo el sha/las fuentes, y
+        # pasaba.
+        for _rel269, _desde269, _hasta269 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar269(
+                _seg269(_txt269(_rel269), _desde269,
+                        _hasta269),
+                "temporales", _rel269)
+
+        # 10-1: limite de dedos del panel companion:
+        # id libre mas bajo de 0..<10 sin repetir el
+        # de otro dedo puesto, sin id libre el dedo
+        # nuevo no entra y el movimiento de un dedo
+        # no registrado se descarta: ningun dedo
+        # comparte id ni entra pasado el limite del
+        # runtime. Sin grave.
+        _enj269 = _txt269("ios/PeanutsIOS/EnJuego.swift")
+        _orden269(
+            _enj269,
+            "guard let libre = (0..<10).first"
+            "(where: { candidato in",
+            "!dedos.values.contains "
+            "{ $0.id == Int32(candidato) }",
+            "return   // movimiento de un dedo "
+            "no registrado",
+            "dedos[clave] = (id, punto)")
+
+        # 10-2: huecos de dedo del front: el extTap
+        # sin hueco libre de los 16 se descarta (y
+        # cancela el anterior) en vez de aparecer
+        # tarde, y gameBegin solo acepta en un hueco
+        # de _game[16] quedando C_OUTSIDE si estan
+        # llenos: nunca entra un dedo 17 ni pisa el
+        # hueco de otro. Sin grave.
+        _orden269(
+            _txt269("engine/apple/front/DmGamepad.m"),
+            "if (!huecoLibre) { _extTapOn = NO; "
+            "_extTapGen++; return; }",
+            "for (int i = 0; i < 16; i++) "
+            "if (!_game[i]) { _game[i] = t;")
+
+        # 10-3: maximo guest de touch_fill_n acotado
+        # a 1..16 antes de componer en el host de
+        # 0x10 + 0x28 * 16, transiciones en tr[16] y
+        # barrido de ids 0..16 con k < max: un max
+        # gigante del guest no desborda el buffer ni
+        # entrega mas dedos que la tabla. Sin grave.
+        _orden269(
+            _txt269("engine/peanuts/host/hle_touch.c"),
+            "if (max < 1) max = 1; "
+            "else if (max > 16) max = 16;",
+            "uint8_t host[0x10 + 0x28 * 16];",
+            "tr[16]; int ntr = 0;",
+            "for (int id = 0; id < 16 && k < max; "
+            "id++) {")
+
+        # 10-4: un dueno por stick/cruceta/accion en
+        # la vista Swift: el ocupado se consume sin
+        # caer a otro control, el flotante y la
+        # camara exigen !ocupado y la accion ya
+        # puesta no se re-dispara (cuatro consultas
+        # ocupado(control.id)): el segundo dedo o la
+        # palma no roban el control ni duplican la
+        # accion. Sin grave.
+        _ct269 = _txt269(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertEqual(
+            _ct269.count("ocupado(control.id)"), 4)
+        _orden269(
+            _ct269,
+            "|| control.tipo == .cruceta) "
+            "&& ocupado(control.id) {",
+            "&& !ocupado(control.id)",
+            "let accionYaPuesta = "
+            "control.tipo == .accion")
+
+        # 10-5: dedos esperando fin del companion:
+        # soltar por generacion pasa las claves a
+        # esperandoFin y vacia dedos de una vez, y
+        # cada fin fisico retira su clave (una sola
+        # via): el conjunto no crece entre sesiones
+        # de dedos ni retiene el scroll tras
+        # levantarse todos. Sin grave.
+        self.assertEqual(
+            _enj269.count(
+                "esperandoFin.remove"
+                "(ObjectIdentifier(toque))"), 1)
+        _orden269(
+            _enj269, "esperandoFin.formUnion(dedos.keys)",
+            "if !dedos.isEmpty { dedos = [:] }",
+            "esperandoFin.remove"
+            "(ObjectIdentifier(toque))")
+        # fin r269
+        # r270 frentes 09-10: puertas contra regresiones
+        # r269 (hueco comun que su mutacion no probaba:
+        # comentario tras la coma de la lista destino
+        # -r269 solo la tupla entre parentesis-, barra
+        # de continuacion antes del cierre de la lista
+        # o el parentesis, alias de tipo "type var ="
+        # que liga la variable sin def/class, for con
+        # comentario tras la coma y la variable segunda
+        # o lista destino comentada, y mutador por
+        # alias en conjunto, globals()/locals() por
+        # nombre y compile pelado reasignan o vacian
+        # temporal/_huerfano/parcial/destino/viejo/
+        # temporales sin contener las formas de
+        # r256-r269) y memoria/JIT de plat_apple
+        # (lectura/escritura guest, region, alias,
+        # reserva/icache y pagina/huella). Sospechas
+        # swipe sin zona muerta (r252) y cruce de
+        # dedos de la cara (r251) no se recuentan.
+        import re as _re270
+
+        def _txt270(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg270(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden270(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar270(seg, var, donde):
+            # Comentario tras la coma de la lista, barra
+            # antes del cierre, alias de tipo, for con
+            # comentario y variable segunda o en lista,
+            # alias de mutador en conjunto, vaciado por
+            # globals()/locals() por nombre y compile.
+            for _pat270 in (
+                    rf"\[\s*{var}\s*,"
+                    rf"(?:[ \t]*#[^\n]*\n\s*)+"
+                    rf"[^\]]{{0,200}}\]\s*=(?!=)",
+                    rf"[\[(]\s*{var}\s*\\\n\s*[\])]\s*"
+                    rf"(?::[^=\n]*)?"
+                    rf"(?:[+\-*/%@&|^]=|<<=|>>=|//=|"
+                    rf"\*\*=|=(?!=))",
+                    rf"(?<![\w.])type\s+{var}\s*(?:\[|=)",
+                    rf"\bfor\s*[\[(][^\n]*,"
+                    rf"(?:[ \t]*#[^\n]*\n\s*)+{var}\b",
+                    rf"\bfor\s*\[\s*{var}"
+                    rf"(?:[ \t]*#[^\n]*\n\s*)+\]",
+                    r"\{\s*(?:dict|list|set)\s*\.\s*"
+                    r"(?:clear|__init__|pop|popitem|"
+                    r"__delitem__)\b(?!\s*\()",
+                    rf"\b(?:globals|locals)\s*\(\s*\)\s*"
+                    rf"\[\s*[\"']{var}[\"']\s*\]\s*\.\s*"
+                    rf"(?:clear|pop|popitem|__delitem__|"
+                    rf"__init__)\s*\(",
+                    r"(?<![\w.])compile\s*\("):
+                self.assertIsNone(
+                    _re270.search(_pat270, seg,
+                                  _re270.DOTALL
+                                  | _re270.MULTILINE),
+                    f"{donde}: {_pat270}")
+
+        # 09-1: r256-r269 prohibian el comentario tras
+        # la coma de la tupla en las tres copias de
+        # reunir sin que temporal siga siendo el
+        # temporal: la lista con comentario tras la
+        # coma en reconstruido (o la barra antes del
+        # cierre en upstream, o el alias de tipo en
+        # arte) hacia que el finally exacto de r256
+        # borrara el destino publicado o dejara el
+        # .reunir-*, y pasaba en las tres.
+        _reunir270 = _txt270("tools/ci_reunir_motor.py")
+        for _desde270, _hasta270 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar270(
+                _seg270(_reunir270, _desde270, _hasta270),
+                "temporal", _desde270)
+
+        # 09-2: r256-r269 prohibian el for con
+        # comentario en el parentesis antes del nombre
+        # sin que se borre el parcial: el for con
+        # comentario tras la coma y _huerfano segundo
+        # (o en lista destino comentada) antes del
+        # unlink borraba otro archivo y dejaba el
+        # parcial en salida/ para entrar en la IPA,
+        # y pasaba.
+        _sin_reasignar270(
+            _seg270(_txt270("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+
+        # 09-3: r256-r269 prohibian la barra antes de
+        # la coma en la copia segura sin que parcial/
+        # destino sigan siendo los suyos: la lista con
+        # comentario tras la coma de parcial (o el
+        # alias de tipo de destino) hacia el replace
+        # un no-op con el destino viejo y el parcial
+        # en pie o un TypeError, y pasaba.
+        _pack270 = _seg270(_txt270("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar270(_pack270, "parcial",
+                          "copia segura")
+        _sin_reasignar270(_pack270, "destino",
+                          "copia segura")
+
+        # 09-4: r256-r269 prohibian la morsa comentada
+        # en preparar sin que viejo siga vivo: la
+        # lista con comentario tras la coma (o la
+        # barra antes del cierre) tras el intercambio
+        # dejaba un .ci-repo.old-* por ejecucion con
+        # salida de exito, y pasaba.
+        _sin_reasignar270(
+            _seg270(_txt270("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+
+        # 09-5: r256-r269 prohibian el alias de
+        # mutador en lista/diccionario y eval/exec al
+        # publicar icono/proyecto sin que se publiquen
+        # todas: el alias en conjunto, el vaciado por
+        # globals() por nombre o compile pelado en
+        # icono (o locals() en proyecto) antes del
+        # bucle de replace no publicaba ninguna
+        # salida imprimiendo el sha/las fuentes, y
+        # pasaba.
+        for _rel270, _desde270, _hasta270 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar270(
+                _seg270(_txt270(_rel270), _desde270,
+                        _hasta270),
+                "temporales", _rel270)
+
+        # 10-1: lectura/escritura guest de plat_apple:
+        # leer nada es exito, out/src nulos con len y
+        # addr+len que envuelve se rechazan, la
+        # lectura exige got == len y la escritura va
+        # por trozos de 1 GiB sin truncar el contador
+        # de 32 bits. Sin grave.
+        _plat270 = _txt270("engine/apple/plat/plat_apple.c")
+        _orden270(
+            _plat270,
+            "if (!len) return 0;",
+            "if (!out) return -1;",
+            "got == len",
+            "if (len && !src) return -1;",
+            "len > 0x40000000u ? 0x40000000u",
+            "addr += trozo; p += trozo; len -= trozo;")
+        self.assertEqual(
+            _plat270.count(
+                "if (len > UINT64_MAX - addr) return -1;"),
+            2)
+
+        # 10-2: region guest: el puerto del objeto se
+        # suelta siempre y la direccion se comprueba
+        # sin sumar a+n (addr < a o addr - a >= n)
+        # antes de publicar inicio/tamano/proteccion.
+        # Sin grave.
+        _orden270(
+            _plat270,
+            "mach_port_deallocate(mach_task_self(), obj)",
+            "addr < a || addr - a >= n",
+            "if (prot) *prot =")
+
+        # 10-3: alias JIT: addr/at nulos o len cero no
+        # mapean nada, y si vm_protect deniega tras el
+        # remap (tambien con OVERWRITE en alias_at) se
+        # desmapea en vez de dejar un alias silencioso
+        # o memoria con la proteccion equivocada.
+        # Sin grave.
+        _orden270(
+            _plat270,
+            "if (!addr || !len) return NULL;",
+            "if (!at || !addr || !len) return -1;",
+            "VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE",
+            "hueco que faulta, no alias silencioso")
+        self.assertGreaterEqual(
+            _plat270.count("vm_deallocate(mach_task_self(), dst,"),
+            2)
+
+        # 10-4: reserva compartida e icache: tamano
+        # cero no es exito, MAP_FAILED sale NULL, la
+        # invalidacion con p nulo o len cero no toca
+        # nada y la reserva inaccesible se desmapea
+        # si vm_protect(VM_PROT_NONE) deniega.
+        # Sin grave.
+        _orden270(
+            _plat270,
+            "return p == MAP_FAILED ? NULL : p;",
+            "if (!p || !len) return;",
+            "sys_icache_invalidate(p, len);",
+            "VM_PROT_NONE) != KERN_SUCCESS) {",
+            "vm_deallocate(mach_task_self(), a, (vm_size_t)size);")
+
+        # 10-5: pagina y huella: getpagesize no
+        # positivo o no potencia de dos cae a 16384
+        # (mascaras pg-1 del JIT enteras) y la huella
+        # fisica satura en INT64_MAX en vez de
+        # castearse a negativo como error. Sin grave.
+        _orden270(
+            _plat270,
+            "int ps = getpagesize();",
+            "ps > 0 && !(ps & (ps - 1)) ? (size_t)ps : 16384;",
+            "info.phys_footprint > (uint64_t)INT64_MAX",
+            "? INT64_MAX : (int64_t)info.phys_footprint;")
+        # fin r270
+        # r271 frentes 01-10: verificacion r270 +
+        # regresiones por copias viejas. Puertas de
+        # producto (lan capabilities r257 perdida,
+        # extern "C" gemelos, float hex nup/dbfz,
+        # foco al quitar paso) y formas de reasignar
+        # que r256-r270 no contenian: captura de
+        # match/case, as de with/except/import, del,
+        # starred y global/nonlocal reasignan o
+        # borran temporal/_huerfano/parcial/destino/
+        # viejo/temporales sin las formas anteriores.
+        import re as _re271
+
+        def _txt271(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _seg271(texto, desde, hasta):
+            i = texto.index(desde)
+            return texto[i:texto.index(hasta, i)]
+
+        def _orden271(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        def _sin_reasignar271(seg, var, donde):
+            for _pat271 in (
+                    rf"\bcase\b[^:\n]*\b{var}\b"
+                    rf"[^:\n]*:",
+                    rf"\bas\s+{var}\b",
+                    rf"\bdel\s+{var}\b",
+                    rf"\*\s*{var}\s*[,\]]\s*"
+                    rf"(?:[+\-*/%@&|^]=|=(?!=))",
+                    rf"\b(?:global|nonlocal)\s+"
+                    rf"(?:\w+\s*,\s*)*{var}\b"):
+                self.assertIsNone(
+                    _re271.search(_pat271, seg,
+                                  _re271.DOTALL
+                                  | _re271.MULTILINE),
+                    f"{donde}: {_pat271}")
+
+        _reunir271 = _txt271("tools/ci_reunir_motor.py")
+        for _desde271, _hasta271 in (
+                ("if destino in reconstruidos:",
+                 "propios += 1"),
+                ("# copyfile pierde el bit ejecutable",
+                 "copiados += 1"),
+                ("# Arte de mandos:",
+                 "_fd_dir = os.open("
+                 "os.path.dirname(destino)")):
+            _sin_reasignar271(
+                _seg271(_reunir271, _desde271, _hasta271),
+                "temporal", _desde271)
+        _sin_reasignar271(
+            _seg271(_txt271("tools/empaquetar_tools_ios.py"),
+                    "for _huerfano in salida.iterdir():",
+                    "_comprobar_constantes()"),
+            "_huerfano", "huerfano")
+        _pack271 = _seg271(_txt271("tools/pack_ios.py"),
+                           "def _copiar_seguro(",
+                           "def _sin_controles(")
+        _sin_reasignar271(_pack271, "parcial",
+                          "copia segura")
+        _sin_reasignar271(_pack271, "destino",
+                          "copia segura")
+        _sin_reasignar271(
+            _seg271(_txt271("tools/preparar_ci_repo.py"),
+                    "# Intercambio sin destruir el anterior",
+                    "def main("),
+            "viejo", "preparar")
+        for _rel271, _desde271, _hasta271 in (
+                ("tools/generar_icono.py",
+                 "for ruta, datos in salidas.items():",
+                 "print(\"icono sha256"),
+                ("tools/generar_proyecto_motor.py",
+                 "temporales = {}\n    try:\n"
+                 "        for p, c in salidas.items():",
+                 "print(len(fs)")):
+            _sin_reasignar271(
+                _seg271(_txt271(_rel271), _desde271,
+                        _hasta271),
+                "temporales", _rel271)
+
+        # 04-1: answer_ok exige capabilities array de
+        # strings con udp-roster/1 (r257 04-2,
+        # restaurada; la copia vieja lo perdio y el
+        # cierre r270 bajo los contadores).
+        _lan271 = _txt271(
+            "engine/apple/host/lan_discovery.m")
+        _orden271(
+            _lan271,
+            'caps = d[@"capabilities"]',
+            "[caps isKindOfClass:NSArray.class]",
+            '[caps containsObject:@"udp-roster/1"]',
+            "for (id c in caps)",
+            "[c isKindOfClass:NSString.class]",
+            "caps_ok = 0; break;",
+            "return caps_ok")
+        # 01-1/02-1: extern "C" en los gemelos
+        # front.h (apple/host y peanuts/host) y
+        # nvn_capture.h de peanuts, como sus copias
+        # de r264/r270.
+        for _rel271 in (
+                "engine/apple/host/front.h",
+                "engine/peanuts/host/front.h",
+                "engine/peanuts/gfx/nvn/nvn_capture.h"):
+            self.assertEqual(
+                _txt271(_rel271).count('extern "C" {'),
+                1, _rel271)
+        # 04-3: DM_NUP_DISK_MB hex rechazado.
+        _nup271 = _txt271(
+            "engine/peanuts/host/nup_image.h")
+        _orden271(
+            _nup271,
+            'getenv("DM_NUP_DISK_MB")',
+            "hx[0] == '0'",
+            "!hex ? strtod(mb, &end) : 64",
+            "if (hex) end = (char *)mb;")
+        # 04-4: forma dbfz y vivos CS_* sin hex ni
+        # inf/nan/basura al guest.
+        _dbfz271 = _txt271(
+            "engine/peanuts/mods/dbfz/dbfz_aspect.c")
+        _orden271(
+            _dbfz271,
+            "static int float_hex_text",
+            "float_hex_text(e)) return 0;",
+            "float_hex_text(end + 1)) return 0;",
+            "isfinite(v_)",
+            "DBFZ_LIVE(\"DM_DBFZ_COVER\"")
+        self.assertEqual(
+            _dbfz271.count("strtof(e, NULL)"), 0)
+        # 07-3: quitar paso foto + foco a Deshacer.
+        _ctrl271 = _txt271(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        _orden271(
+            _seg271(_ctrl271,
+                    'Button("Quitar paso',
+                    'Button("Añadir paso")'),
+            "fotoDeshacer()",
+            "lista.remove(at: indice)",
+            "focoDeshacer = true")
+        # fin r271
+        # r272 frentes 01-10: compilacion/enlace
+        # (simbolos, aridad, etiquetas Swift, extern
+        # "C", duplicados) + verificacion r271.
+        # Puertas: size_t es UInt en los typealias
+        # @convention(c) dlsym (05-2/05-3/08-3, gemelo
+        # de r123-08.15/r124-05.4), extern "C" en
+        # peanuts_local.h y en la cola de
+        # declaraciones de nvn_obj.h (05-3/02-3), y
+        # romfs_image.h compilable en C++ tras
+        # msl_image.h/peanuts_nsp.h (02-2).
+        import re as _re272
+
+        def _txt272(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+
+        def _orden272(texto, *marcas):
+            pos = [texto.index(m) for m in marcas]
+            self.assertEqual(
+                pos, sorted(pos),
+                f"orden roto: {list(zip(marcas, pos))}")
+
+        # Ningun typealias @convention(c) con Int pelado:
+        # en la C ABI eso es size_t (UInt) o int
+        # (Int32); Int coincidia en registro en 64 bits
+        # pero no es la firma exacta.
+        for _swift272 in sorted(
+                (RAIZ / "ios/PeanutsIOS").glob("*.swift")):
+            _t272 = _swift272.read_text(
+                encoding="utf-8", errors="replace")
+            for _m272 in _re272.finditer(
+                    r"typealias Fn\w+ = @convention\(c\)"
+                    r"[^\n]*(?:\n[^\n]*?)?->[^\n]*",
+                    _t272):
+                self.assertIsNone(
+                    _re272.search(
+                        r"(?<![A-Za-z0-9_])Int"
+                        r"(?![A-Za-z0-9_])", _m272.group(0)),
+                    f"{_swift272.name}: {_m272.group(0)}")
+        for _rel272, _firma272 in (
+                ("ios/PeanutsIOS/AmiiboBase.swift",
+                 "(UnsafeMutablePointer<CChar>?, UInt) -> UInt"),
+                ("ios/PeanutsIOS/LocalRed.swift",
+                 "(UnsafeMutablePointer<CChar>?, UInt) -> UInt"),
+                ("ios/PeanutsIOS/ConstructorJuego.swift",
+                 "UnsafeRawPointer?, "
+                 "UnsafeMutablePointer<CChar>?, UInt) -> Int32"),
+                ("ios/PeanutsIOS/ConstructorJuego.swift",
+                 "UnsafeMutablePointer<CChar>?, UInt) -> UInt")):
+            self.assertIn(_firma272, _txt272(_rel272))
+        # peanuts_local.h: guarda alrededor de los
+        # nxhost_* que Swift busca por dlsym.
+        _local272 = _txt272(
+            "engine/peanuts/peanuts/peanuts_local.h")
+        _orden272(
+            _local272,
+            'extern "C" {   /* r272 (05-3)',
+            "nxhost_peanuts_local_room",
+            "nxhost_peanuts_local_hosts",
+            "}   /* r272 (05-3) */",
+            "static inline size_t pn_local_ipv4_at")
+        # nvn_obj.h: guarda en la cola de declaraciones
+        # (nvn_capture.h lo incluye antes de la suya).
+        _obj272 = _txt272(
+            "engine/peanuts/gfx/nvn/nvn_obj.h")
+        _orden272(
+            _obj272,
+            'extern "C" {   /* r272 (02-3)',
+            "void gpb_exec(const uint8_t *handle);",
+            "void nvn_serial_floor(uint64_t s);",
+            "}   /* r272 (02-3) */")
+        self.assertTrue(
+            _obj272.rstrip().endswith("#endif"))
+        # romfs_image.h en C++: casts de calloc/malloc
+        # y pool/next_child declaradas antes del goto.
+        _romfs272 = _txt272(
+            "engine/peanuts/host/romfs_image.h")
+        for _marca272 in (
+                "m = (romfs_img *)calloc(1, sizeof *m)",
+                "m->e = (img_ent *)malloc((size_t)isz)",
+                "uint64_t ioff, isz, n, pool = 0, "
+                "next_child = 1;",
+                "pool = isz - n * sizeof(img_ent);"):
+            self.assertIn(_marca272, _romfs272)
+        self.assertNotIn(
+            "uint64_t pool = isz", _romfs272)
+        # fin r272
+        # r273: exito falso/retornos ignorados.
+        # excluirDeCopia no devuelve true sin marcar
+        # (07-1), lineaEntorno no apunta a base vieja
+        # si sincronizar falla (06-1), rollbacks Mii/
+        # imagen/entradas verificados (06-2/06-3/08-1),
+        # PackerBackend mira escribir_archivo y el
+        # borrado de fuentes (08-2/08-3).
+        def _txt273(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _vent273 = _txt273(
+            "ios/PeanutsIOS/VentanaJuego.swift")
+        self.assertIn(
+            "return (try? mutable.setResourceValues(",
+            _vent273)
+        self.assertNotIn(
+            "try? mutable.setResourceValues(valores)",
+            _vent273)
+        _mii273 = _txt273(
+            "ios/PeanutsIOS/MiiCharInfo.swift")
+        self.assertIn(
+            "if let miis, !sincronizarBase(miis) "
+            "{ return nil }", _mii273)
+        self.assertIn("let repuesto = (binAnterior",
+                      _mii273)
+        self.assertIn("_ = borrarSoloArchivo(destino)",
+                      _mii273)
+        _app273 = _txt273(
+            "ios/PeanutsIOS/PeanutsIOSApp.swift")
+        self.assertIn(
+            "anterior.count) != anterior", _app273)
+        _ctor273 = _txt273(
+            "ios/PeanutsIOS/ConstructorJuego.swift")
+        self.assertIn(
+            "entradasPrevias.count)", _ctor273)
+        self.assertIn(
+            "_ = borrarSoloArchivo(rutaEntradas)",
+            _ctor273)
+        _pack273 = _txt273(
+            "engine/puente/PackerBackend.c")
+        self.assertIn(
+            "if (escribir_archivo(ruta, "
+            "version_bundle) != 0)", _pack273)
+        self.assertIn(
+            "if (borrar_directorio(fuentes) != 0 "
+            "&& existe(fuentes))", _pack273)
+        # fin r273
+        # r274: privacidad/redaccion/registro.
+        # URL/texto web, ruta de captura, spec fs
+        # dumps/NUP/RomFS, fuente compartida, nombre/
+        # UID de audio input, DM_AUDIO_DUMP sin «:»,
+        # carpeta companion, rutas mk8, fs unmount y
+        # DM_PROBE_HEAPNAME en las dos listas.
+        def _txt274(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _puente274 = _txt274(
+            "ios/PeanutsIOS/PuenteMotor.swift")
+        for _marca274 in (
+                "(web: the page asked for )",
+                "(web: (?:alert|confirm|prompt) panel",
+                "(front end: screenshot saved to",
+                "(fs dumps )",
+                "(fs RomFS image )",
+                "(shared font read short: )",
+                "(audio input: device=",
+                "(DM_AUDIO_DUMP cannot open )",
+                "(companion: the save folder is the",
+                "(mk8 cups: could not write )",
+                "(fs unmount ",
+                '"DM_PROBE_HEAPNAME"]'):
+            self.assertIn(_marca274, _puente274)
+        _inter274 = _txt274(
+            "ios/PeanutsIOS/Interruptores.swift")
+        self.assertIn(
+            '"DM_PROBE_HEAPNAME", // r274 (10-1)',
+            _inter274)
+        # fin r274
+        # r275: accesibilidad/navegacion/foco. Toast y
+        # handoff anunciados, progreso modal con foco,
+        # fuentes escaladas (arranque/no preparado/
+        # tarjeta de mando), caja web oculta a
+        # VoiceOver y modal al mostrarse, tarjeta de
+        # mando modal con foco y accion por defecto
+        # en el editor tactil.
+        def _txt275(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _front275 = _txt275(
+            "engine/apple/front/front_ios.m")
+        for _marca275 in (
+                "UIAccessibilityAnnouncementNotification, text);",
+                "g_prog.accessibilityViewIsModal = YES;",
+                "prog_foco_puesto = YES;",
+                "scaledFontForFont:[UIFont "
+                "systemFontOfSize:17] "
+                "maximumPointSize:34"):
+            self.assertIn(_marca275, _front275)
+        self.assertEqual(
+            _front275.count(
+                "UIAccessibilityAnnouncementNotification"),
+            2)
+        _vent275 = _txt275(
+            "ios/PeanutsIOS/VentanaJuego.swift")
+        self.assertIn(
+            "etiqueta.adjustsFontForContentSizeCategory"
+            " = true", _vent275)
+        _web275 = _txt275(
+            "engine/apple/host/web_apple.m")
+        self.assertIn(
+            "self.accessibilityElementsHidden = h;",
+            _web275)
+        self.assertIn(
+            "self.accessibilityViewIsModal = !h;",
+            _web275)
+        _pad275 = _txt275(
+            "engine/apple/front/DmGamepad.m")
+        self.assertIn(
+            "scrim.accessibilityViewIsModal = YES;",
+            _pad275)
+        self.assertIn(
+            "maximumPointSize:size * 1.6", _pad275)
+        _tactil275 = _txt275(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertIn(
+            ".accessibilityAction(.default) {",
+            _tactil275)
+        # fin r275
+        # r276: energia/termica/ritmo. Trucos sin sondeo
+        # presentando ni inactivos, watchdog de audio sin
+        # despertares sin salidas, renderer audren parado
+        # en cond, BGTask de kits con red requerida y
+        # reintentos con tolerancia.
+        def _txt276(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _trucos276 = _txt276(
+            "engine/peanuts/host/hle_cheats.c")
+        self.assertIn(
+            "250000000ull - (now - present)", _trucos276)
+        self.assertIn(
+            "usleep(100000); continue;", _trucos276)
+        _audio276 = _txt276(
+            "engine/apple/host/hle_audio.c")
+        self.assertIn("dormir_ms = 500;", _audio276)
+        self.assertIn(
+            "if (activo || dormir_ms < WD_TICK_MS)",
+            _audio276)
+        _audren276 = _txt276(
+            "engine/peanuts/host/hle_audren_svc.c")
+        self.assertIn(
+            "pthread_cond_wait(&r->espera_cv", _audren276)
+        self.assertEqual(
+            _audren276.count(
+                "pthread_cond_broadcast(&r->espera_cv)"),
+            2)
+        _feed276 = _txt276("ios/PeanutsIOS/FeedKits.swift")
+        self.assertIn(
+            "requiresNetworkConnectivity = true", _feed276)
+        self.assertEqual(
+            _feed276.count(
+                "tolerance: .milliseconds(250))"), 2)
+        # fin r276
+        # r277: entrada artesanal/parsing no fiable.
+        # Guardas de profundidad con suelo en cero
+        # (plist y feed), env GPB exacto, direccion
+        # Bluetooth del Mac exacta y lado fake sin
+        # sscanf %u.
+        def _txt277(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _ajustes277 = _txt277(
+            "ios/PeanutsIOS/AjustesGlobales.swift")
+        self.assertIn("r277 (07-2)", _ajustes277)
+        self.assertIn(
+            "profundidad = max(0, profundidad - 1)",
+            _ajustes277)
+        _feed277 = _txt277("ios/PeanutsIOS/FeedKits.swift")
+        self.assertIn("r277 (08-1)", _feed277)
+        self.assertIn(
+            "profundidad = max(0, profundidad - 1)",
+            _feed277)
+        _gpb277 = _txt277(
+            "engine/apple/gpb/gpb_metal_shim.c")
+        self.assertIn(
+            "[RED] DM_GPB_ESPERAS no es 0/1", _gpb277)
+        self.assertIn(
+            "DM_GPB_ESPERA_MS no es un entero positivo",
+            _gpb277)
+        _pad277 = _txt277(
+            "engine/apple/host/pad_switch2_apple.m")
+        self.assertIn("r277 (10-2)", _pad277)
+        self.assertNotIn("sscanf(addr,", _pad277)
+        _shim277 = _txt277(
+            "engine/peanuts/peanuts/rt/shim/"
+            "shim_readback.cpp")
+        self.assertIn("r277 (03-5)", _shim277)
+        self.assertNotIn("sscanf(spec,", _shim277)
+        # fin r277
+        # r278: idempotencia/doble ejecucion. Los
+        # temporales huerfanos de put (amiibo) y de
+        # Format (Miis) se barren antes de crear el
+        # siguiente, como save_sync r246; Format en
+        # serie bajo su mutex.
+        def _txt278(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _amiibo278 = _txt278(
+            "engine/peanuts/peanuts/peanuts_amiibo.c")
+        self.assertIn("r278 (06-1)", _amiibo278)
+        self.assertEqual(
+            _amiibo278.count(
+                "sweep_stale_put_temps(dir, name);"), 1)
+        self.assertLess(
+            _amiibo278.index(
+                "sweep_stale_put_temps(dir, name);"),
+            _amiibo278.index("int fd = mkstemp(tmp);"))
+        self.assertIn(
+            "S_ISREG(st.st_mode) && unlink(path)",
+            _amiibo278)
+        _mii278 = _txt278(
+            "engine/peanuts/host/hle_mii.c")
+        self.assertIn("r278 (06-2)", _mii278)
+        self.assertEqual(
+            _mii278.count(
+                "sweep_stale_mii_temps(path);"), 1)
+        self.assertLess(
+            _mii278.index(
+                "sweep_stale_mii_temps(path);"),
+            _mii278.index("int fd = mkstemp(tmp);"))
+        self.assertIn(
+            "S_ISREG(st.st_mode) && unlink(full)",
+            _mii278)
+        self.assertEqual(
+            _mii278.count(
+                "pthread_mutex_lock(&g_mii_format_mu)"), 1)
+        self.assertEqual(
+            _mii278.count(
+                "pthread_mutex_unlock(&g_mii_format_mu)"), 3)
+        # fin r278
+        # r279: idioma/region/formato espanol. La
+        # extension BCP-47 no es region en el lector
+        # C, las listas de region cubren Caribe y
+        # microestados europeos, ningun aviso de
+        # partidas lleva el error crudo del sistema,
+        # y los conteos que pasan de 999 van con
+        # miles como el resto de la UI.
+        def _txt279(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _front279 = _txt279(
+            "engine/apple/front/front_adaptador.m")
+        self.assertIn("r279 (01-3)", _front279)
+        self.assertIn(
+            '"Jugadores necesarios: {min}\\n"',
+            _front279)
+        self.assertNotIn("{min} jugadores", _front279)
+        _oe279 = _txt279("engine/peanuts/host/hle_oe.c")
+        self.assertIn("r279 (04-1)", _oe279)
+        self.assertEqual(
+            _oe279.count(
+                "if (part > 0 && len == 1) break;"), 1)
+        self.assertEqual(
+            _oe279.count("if (len == 1) break;"), 1)
+        self.assertIn("r279 (04-2)", _oe279)
+        for _region279 in ('"jm"', '"ht"', '"sr"',
+                           '"ad"', '"mc"'):
+            self.assertIn(_region279, _oe279)
+        _partidas279 = _txt279(
+            "ios/PeanutsIOS/PartidasMods.swift")
+        self.assertIn("r279 (06-1)", _partidas279)
+        self.assertNotIn(
+            "error.localizedDescription", _partidas279)
+        self.assertIn(
+            '"No se ha importado nada: "', _partidas279)
+        self.assertIn(
+            '"No se ha tocado la partida viva: "',
+            _partidas279)
+        self.assertIn("r279 (06-2)", _partidas279)
+        self.assertNotIn("resto(s)", _partidas279)
+        self.assertIn(
+            'textoCantidad(noRetirados,', _partidas279)
+        _modkits279 = _txt279("ios/PeanutsIOS/ModKits.swift")
+        self.assertIn("r279 (08-1)", _modkits279)
+        self.assertIn(
+            "numeroEspanol(bajados)", _modkits279)
+        self.assertIn(
+            "numeroEspanol(fallidos)", _modkits279)
+        _pagina279 = _txt279(
+            "ios/PeanutsIOS/PaginaJuego.swift")
+        self.assertIn("r279 (07-1)", _pagina279)
+        self.assertIn(
+            "numeroEspanol(constructor.enCola)",
+            _pagina279)
+        self.assertNotIn(
+            '"En cola: \\(constructor.enCola)"',
+            _pagina279)
+        _vistas279 = _txt279("ios/PeanutsIOS/Vistas.swift")
+        self.assertEqual(
+            _vistas279.count(
+                "numeroEspanol(constructor.enCola)"), 2)
+        self.assertNotIn(
+            "en cola: \\(constructor.enCola)",
+            _vistas279)
+        # fin r279
+        # r280: orden temporal/carreras. El sello se lee
+        # antes que now (hid/cheats), las esperas cortas
+        # del core lock y la pausa van en monotono, y el
+        # timeout de conexion Switch 2 solo vence su
+        # propia sesion.
+        def _txt280(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _hid280 = _txt280(
+            "engine/peanuts/host/hle_hid.c")
+        self.assertIn("r280 (04-1)", _hid280)
+        self.assertLess(
+            _hid280.index(
+                "uint64_t mode_cambio = "
+                "atomic_load(&g_mode_change_ns);"),
+            _hid280.index(
+                "now_ns() - mode_cambio"))
+        self.assertNotIn(
+            "now_ns() - atomic_load(&g_mode_change_ns)",
+            _hid280)
+        _cheats280 = _txt280(
+            "engine/peanuts/host/hle_cheats.c")
+        self.assertIn("r280 (05-1)", _cheats280)
+        self.assertEqual(
+            _cheats280.count(
+                "uint64_t present2 = "
+                "atomic_load(&g_present_ns);"), 1)
+        self.assertNotIn(
+            "now_ns() - atomic_load(&g_present_ns)",
+            _cheats280)
+        _thr280 = _txt280(
+            "engine/peanuts/host/hle_thread.c")
+        self.assertIn("r280 (10-1)", _thr280)
+        self.assertNotIn("CLOCK_REALTIME", _thr280)
+        self.assertEqual(
+            _thr280.count(
+                "wait_cv_init(&t->pcv);"), 2)
+        self.assertEqual(
+            _thr280.count(
+                "plat_cond_timedwait_mono("
+                "&g_core_lk[c].c"), 1)
+        self.assertEqual(
+            _thr280.count(
+                "plat_cond_timedwait_mono(&t->pcv"), 1)
+        _pad280 = _txt280(
+            "engine/apple/host/pad_switch2_apple.m")
+        self.assertIn("r280 (10-2)", _pad280)
+        self.assertEqual(
+            _pad280.count("if (t == s &&"), 1)
+        # fin r280
+        # r281: aliasing/limites extremos. numeroEspanol
+        # sin abs (Int.min), el zip PNC acota el total
+        # antes de escribir (inicio del central en
+        # UInt32) y el escaneo ptr satura lo a 0.
+        def _txt281(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _modelos281 = _txt281(
+            "ios/PeanutsIOS/Modelos.swift")
+        self.assertIn("r281 (07-1)", _modelos281)
+        self.assertEqual(
+            _modelos281.count(
+                "String(n.magnitude)"), 1)
+        self.assertNotIn(
+            "String(abs(n))", _modelos281)
+        _pnc281 = _txt281(
+            "ios/PeanutsIOS/FormatoPncV2.swift")
+        self.assertIn("r281 (10-1)", _pnc281)
+        self.assertEqual(
+            _pnc281.count(
+                "<= Int(UInt32.max) - salida.count"),
+            1)
+        self.assertEqual(
+            _pnc281.count(
+                "<= Int(UInt32.max) - nombre.count"),
+            1)
+        self.assertEqual(
+            _pnc281.count("- nombre.count - 30"), 1)
+        self.assertEqual(
+            _pnc281.count("- 46 else"), 1)
+        _peanuts281 = _txt281(
+            "engine/peanuts/peanuts/peanuts.c")
+        self.assertIn("r281 (05-1)", _peanuts281)
+        self.assertEqual(
+            _peanuts281.count(
+                "range > hi ? 0 : hi - range"), 1)
+        self.assertNotIn(
+            'scan_new("u64", 0, hi - range',
+            _peanuts281)
+        # fin r281
+        # r282: rollback/teardown/atomicidad. El conjunto
+        # de fuentes (miimodel/avatar) se intercambia
+        # apartando el viejo a .old y reponiendolo si el
+        # rename falla, con el .tmp vaciado antes; las
+        # fuentes se apartan a .old antes de renombrar y
+        # vuelven si el conjunto no queda entero; ningun
+        # temporal predecible se abre con fopen("wb")
+        # (enlace plantado); la extraccion .nup va a un
+        # mkstemp hermano y solo renombra al final; los
+        # records mk8 igual.
+        def _txt282(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _nx282 = _txt282(
+            "engine/peanuts/peanuts/import/nximport.c")
+        for _marca282 in ("r282 (06-1)", "r282 (06-2)",
+                          "r282 (06-3)", "r282 (06-4)"):
+            self.assertIn(_marca282, _nx282)
+        self.assertEqual(
+            _nx282.count("font_clear_flat(tmp)"), 2)
+        self.assertEqual(
+            _nx282.count("rename(aside, dir)"), 2)
+        self.assertEqual(
+            _nx282.count("rename(dir, aside)"), 1)
+        self.assertEqual(
+            _nx282.count("backed[i] = 1"), 1)
+        self.assertEqual(
+            _nx282.count("placed[i] = 1"), 1)
+        self.assertEqual(
+            _nx282.count("if (backed[i]) rename(old, path)"),
+            1)
+        self.assertEqual(
+            _nx282.count("O_EXCL | O_NOFOLLOW"), 3)
+        self.assertEqual(_nx282.count("mkstemp(tmp)"), 1)
+        self.assertEqual(
+            _nx282.count("rename(tmp, x->out)"), 1)
+        self.assertNotIn('fopen(p, "wb")', _nx282)
+        self.assertNotIn('fopen(path, "wb")', _nx282)
+        self.assertNotIn(
+            "open(x->out, O_WRONLY | O_CREAT | O_TRUNC",
+            _nx282)
+        self.assertNotIn("unlink(x->out)", _nx282)
+        _mk8282 = _txt282(
+            "engine/peanuts/mods/ctgp/mk8_cups.c")
+        self.assertIn("r282 (05-1)", _mk8282)
+        self.assertEqual(_mk8282.count("mkstemp(tmp)"), 1)
+        self.assertNotIn('fopen(tmp, "wb")', _mk8282)
+        self.assertNotIn('"%s.tmp", path', _mk8282)
+        # fin r282
+        # r283: compatibilidad/migracion. Configuracion,
+        # ajustes y disposicion presentes pero sin ninguna
+        # clave conocida ({}) lanzan en vez de decodificar
+        # a defectos y ganar al .bak (o pisar la
+        # disposicion del jugador en la importacion
+        # legada); ajustes presente manda su juicio en
+        # EstadoGuardado, como la superficie de r262.
+        def _txt283(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _mod283 = _txt283("ios/PeanutsIOS/Modelos.swift")
+        self.assertIn("r283 (01-1)", _mod283)
+        self.assertIn("r283 (06-1)", _mod283)
+        self.assertEqual(
+            _mod283.count('"configuración sin claves"'), 1)
+        self.assertEqual(
+            _mod283.count('"ajustes sin claves"'), 1)
+        self.assertEqual(
+            _mod283.count(
+                "ClavesAnteriores.allCases.contains"), 1)
+        self.assertNotIn(
+            "decodeTolerante(AjustesApp.self", _mod283)
+        _sup283 = _txt283(
+            "ios/PeanutsIOS/ModelosSuperficie.swift")
+        self.assertIn("r283 (10-1)", _sup283)
+        self.assertEqual(
+            _sup283.count('"disposición sin claves"'), 1)
+        _app283 = _txt283("ios/PeanutsIOS/PeanutsIOSApp.swift")
+        self.assertIn("r283 (06-1)", _app283)
+        self.assertEqual(
+            _app283.count(
+                "AjustesApp.self, forKey: .ajustes"), 1)
+        self.assertNotIn(
+            "decodeTolerante(AjustesApp.self", _app283)
+        # fin r283
+        # r284: mostrado vs aplicado. El deslizador del
+        # panel se aplica como opacidad (100 % = opaco),
+        # no como transparencia; y el registro en el
+        # juego nombra la version real 0.2.3-1, como
+        # Ajustes y la pagina del juego.
+        def _txt284(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _enj284 = _txt284("ios/PeanutsIOS/EnJuego.swift")
+        self.assertIn("r284 (05-1)", _enj284)
+        self.assertEqual(
+            _enj284.count('"Opacidad del panel"'), 2)
+        self.assertNotIn("Transparencia del panel", _enj284)
+        self.assertNotIn('Text("Transparencia")', _enj284)
+        self.assertEqual(
+            _enj284.count("Peanuts Native iOS 0.2.3-1"), 2)
+        self.assertNotIn(
+            "Peanuts Native iOS 0.2.3\n", _enj284)
+        # fin r284
+        # r286: determinismo. Estado y JSON compartido
+        # del Mii con claves ordenadas: sin sortedKeys
+        # los diccionarios salian en orden de hash por
+        # arranque y la huella por bytes de r257/r260
+        # no casaba tras reabrir.
+        def _txt286(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _app286 = _txt286("ios/PeanutsIOS/PeanutsIOSApp.swift")
+        self.assertIn("r286 (01-1)", _app286)
+        self.assertEqual(
+            _app286.count(
+                "codificador.outputFormatting = [.sortedKeys]"), 1)
+        self.assertIn("codificador.encode(estado)", _app286)
+        self.assertNotIn("JSONEncoder().encode(estado)", _app286)
+        _mii286 = _txt286("ios/PeanutsIOS/UsuariosMii.swift")
+        self.assertIn("r286 (01-2)", _mii286)
+        self.assertEqual(
+            _mii286.count(
+                "codificador.outputFormatting = [.sortedKeys]"), 1)
+        self.assertIn("codificador.encode(copia)", _mii286)
+        self.assertNotIn("JSONEncoder().encode(copia)", _mii286)
+        # fin r286
+        # r287: cuotas agregadas/caches. La cuota
+        # de direcciones no suma dos veces la misma
+        # clave en carrera; varianteEnv y overlays
+        # no cachean entradas gigantes (tope de
+        # entradas sin tope de bytes); el aviso de
+        # presion suelta Local y overlays.
+        def _txt287(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _aj287 = _txt287(
+            "ios/PeanutsIOS/AjustesGlobales.swift")
+        self.assertIn("r287 (01-1)", _aj287)
+        self.assertEqual(
+            _aj287.count(
+                "Self.cacheDireccion[clave] == nil"), 1)
+        _loc287 = _txt287("ios/PeanutsIOS/LocalRed.swift")
+        self.assertIn("r287 (05-1)", _loc287)
+        self.assertIn("bytesValores <= 8192", _loc287)
+        self.assertIn("r287 (09-1)", _loc287)
+        self.assertEqual(
+            _loc287.count(
+                "static func soltarCachesPresion()"), 1)
+        self.assertIn("cacheHashSucia = false", _loc287)
+        _ven287 = _txt287(
+            "ios/PeanutsIOS/VentanaJuego.swift")
+        self.assertIn("r287 (07-1)", _ven287)
+        self.assertIn(
+            "+ resultado.variantes.count <= 8192",
+            _ven287)
+        self.assertEqual(
+            _ven287.count(
+                "static func soltarCachesPresion()"), 1)
+        _app287 = _txt287(
+            "ios/PeanutsIOS/PeanutsIOSApp.swift")
+        self.assertIn("r287 (09-1)", _app287)
+        self.assertEqual(
+            _app287.count(
+                "LocalRed.soltarCachesPresion()"), 1)
+        self.assertEqual(
+            _app287.count(
+                "RutasJuego.soltarCachesPresion()"), 1)
+        # fin r287
+        # r288: reloj/fechas/tiempo. La ultima copia
+        # sin fecha no se pinta como ano 1 y el
+        # refresco del anuncio corre en common.
+        def _txt288(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _enj288 = _txt288("ios/PeanutsIOS/EnJuego.swift")
+        self.assertIn("r288 (07-1)", _enj288)
+        self.assertEqual(
+            _enj288.count(
+                "ultima.fecha == .distantPast"), 1)
+        self.assertIn(
+            "Última copia: sin fecha", _enj288)
+        _loc288 = _txt288("ios/PeanutsIOS/LocalRed.swift")
+        self.assertIn("r288 (06-1)", _loc288)
+        self.assertEqual(
+            _loc288.count("forMode: .common"), 1)
+        self.assertIn("temporizadorAnuncio?.tolerance = 0.5",
+                      _loc288)
+        # fin r288
+        # r289: valores frontera/vacios/cero. La forma
+        # importada con lado infinito/NaN/cero/negativo
+        # no gana a la pantalla apaisada real.
+        def _txt289(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _pnc289 = _txt289("ios/PeanutsIOS/FormatoPncV2.swift")
+        self.assertIn("r289 (03-1)", _pnc289)
+        self.assertEqual(
+            _pnc289.count(
+                "ancho.isFinite, alto.isFinite,"), 1)
+        self.assertIn("ancho > 0, alto > 0", _pnc289)
+        # fin r289
+        # r290: entorno/capacidades. DM_RUMBLE se
+        # reaplica al arrancar cada partida y el
+        # vivo no lo descarta por dedup obsoleto.
+        def _txt290(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _fro290 = _txt290("engine/apple/front/front_ios.m")
+        self.assertEqual(_fro290.count("r290 (07-1)"), 2)
+        self.assertEqual(
+            _fro290.count(
+                'front_env_01("DM_RUMBLE", '
+                'getenv("DM_RUMBLE"), 1)'), 1)
+        self.assertEqual(
+            _fro290.count("dm_haptics_set_enabled(on);"), 1)
+        # fin r290
+        # r291: presion recursos/degradacion. Sin
+        # hilo poll GPB no anuncia esperas activas.
+        def _txt291(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _gpb291 = _txt291(
+            "engine/apple/gpb/gpb_metal_shim.c")
+        self.assertEqual(_gpb291.count("r291 (03-1)"), 1)
+        self.assertEqual(
+            _gpb291.count(
+                "[RED] esperas GPU: sin hilo poll, "
+                "desactivadas"), 1)
+        self.assertEqual(
+            _gpb291.count("if (pthread_detach(th))"), 1)
+        self.assertNotIn(
+            'hueco("esperas: sin hilo poll', _gpb291)
+        # fin r291
+        # r292: fallo parcial/recuperacion. Self que
+        # deja de ser escribible al publicar el decoder
+        # se deshace entero (hilos, impl, hueco MD_MAX),
+        # como el gemelo peanuts r146.
+        def _txt292(rel):
+            return (RAIZ / rel).read_text(
+                encoding="utf-8", errors="replace")
+        _mov292 = _txt292(
+            "engine/apple/host/hle_movie.c")
+        self.assertEqual(_mov292.count("r292 (04-1)"), 2)
+        self.assertEqual(
+            _mov292.count(
+                "decoder self %p stopped being writable"), 1)
+        self.assertEqual(
+            _mov292.count(
+                "md_deshacer_sin_publicar(d, 1, md32_tok)"), 1)
+        self.assertEqual(
+            _mov292.count(
+                "md_deshacer_sin_publicar(d, 0, md32_tok)"), 1)
+        # fin r292
+        # r293: retornos ignorados/contratos. Pack o
+        # trabajo archivo/enlace no se encola; lock CV
+        # de AVC comprobado como el gemelo AV1 r123.
+        _ctor293 = _txt292(
+            "ios/PeanutsIOS/ConstructorJuego.swift")
+        self.assertEqual(_ctor293.count("r293 (01-1)"), 1)
+        self.assertEqual(
+            _ctor293.count(
+                "RutasJuego.packSinEnlaces(pack)"), 2)
+        self.assertEqual(
+            _ctor293.count(
+                "es un enlace simbólico: no se ha "), 1)
+        _avc293 = _txt292(
+            "engine/peanuts/host/hle_movie_avc.c")
+        self.assertEqual(_avc293.count("r293 (04-2)"), 1)
+        self.assertEqual(
+            _avc293.count(
+                "CVReturn lk = CVPixelBufferLockBaseAddress"),
+            1)
+        self.assertEqual(
+            _avc293.count(
+                "AVC picture cannot be locked"), 1)
+        # fin r293
+        # r294: compilación/enlace. weak_import sin
+        # definición garantizada necesita -U (CI #110):
+        # hook oe sin implementar, cola NVN no compilada
+        # en iOS, depth-bounds y libcompression.
+        _gen294 = _txt292("tools/generar_proyecto_motor.py")
+        for _s294 in ("dm_oe_push_exit_request",
+                      "nvn_queue_wait_range",
+                      "mtl_depth_bounds_hw",
+                      "compression_encode_buffer",
+                      "compression_decode_buffer"):
+            self.assertEqual(
+                _gen294.count(f'"{_s294}"'), 1, _s294)
+        self.assertEqual(_gen294.count("r294:"), 1)
+        _sdk294 = _txt292(
+            "engine/peanuts/host/hle_sdk16.c")
+        self.assertEqual(
+            _sdk294.count(
+                "weak_import)) void "
+                "dm_oe_push_exit_request"), 1)
+        # fin r294
+        # r295: éxito falso. Error de readdir no es fin
+        # de listado en mover árbol, vaciar .tmp de
+        # fuentes ni fusionar flags companion.
+        _dir295 = _txt292(
+            "engine/peanuts/peanuts/import/nx_direct.c")
+        self.assertEqual(_dir295.count("r295 (06-1)"), 1)
+        self.assertEqual(
+            _dir295.count(
+                'nx_err("cannot list %s: %s", src, '
+                "strerror(errno)); rc = -1"), 1)
+        _imp295 = _txt292(
+            "engine/peanuts/peanuts/import/nximport.c")
+        self.assertEqual(_imp295.count("r295 (06-2)"), 1)
+        self.assertEqual(
+            _imp295.count(
+                'strcmp(e->d_name, ".") && '
+                'strcmp(e->d_name, "..")'), 1)
+        _pea295 = _txt292(
+            "engine/peanuts/peanuts/peanuts.c")
+        self.assertEqual(_pea295.count("r295 (06-3)"), 1)
+        self.assertEqual(
+            _pea295.count(
+                "could not be listed whole"), 1)
+        # fin r295
+        # r296: privacidad/redaccion. Guion/spec/
+        # mapa/fecha del jugador en ambas listas
+        # de ocultacion (registro y env.txt).
+        _pue296 = _txt292(
+            "ios/PeanutsIOS/PuenteMotor.swift")
+        _int296 = _txt292(
+            "ios/PeanutsIOS/Interruptores.swift")
+        self.assertEqual(_pue296.count("r296 (02-1)"), 1)
+        self.assertEqual(_int296.count("r296 (02-2)"), 1)
+        for _k296 in ("DM_OE_SCRIPT", "DM_ASPECT_PLAN",
+                      "DM_FPSLOCKER_PLAN",
+                      "DM_OPTION_PATCHES", "DM_PAD_MAP",
+                      "DM_SW2_MAP", "DM_TIME",
+                      "DM_FIXED_TIME"):
+            self.assertIn(f'"{_k296}"', _pue296, _k296)
+            self.assertIn(f'"{_k296}"', _int296, _k296)
+        # fin r296
+        # r297: accesibilidad/navegacion.
+        # Caratula decorativa en su origen,
+        # fondo de la previa oculto y
+        # combinado ya anadido con rasgo.
+        _vis297 = _txt292(
+            "ios/PeanutsIOS/Vistas.swift")
+        _enj297 = _txt292(
+            "ios/PeanutsIOS/EnJuego.swift")
+        _con297 = _txt292(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertEqual(_vis297.count("r297 (05-1)"), 1)
+        self.assertEqual(_enj297.count("r297 (05-2)"), 1)
+        self.assertEqual(_con297.count("r297 (06-1)"), 1)
+        self.assertIn(
+            "Oculta aqui, ningun uso la resucita",
+            _vis297)
+        self.assertIn(
+            "fondo del lienzo del editor (r96)",
+            _enj297)
+        self.assertIn(
+            "Ordenar/Vista de Biblioteca",
+            _con297)
+        # fin r297
+        # r298: energia/termica/ritmo. Hilo DM_REC
+        # cortado, timer de tiempo jugado en pausa,
+        # sondeo del constructor esperando permiso y
+        # poll tactil sin nada que decidir.
+        _hid298 = _txt292(
+            "engine/peanuts/host/hle_hid.c")
+        _mod298 = _txt292(
+            "ios/PeanutsIOS/Modelos.swift")
+        _con298 = _txt292(
+            "ios/PeanutsIOS/ConstructorJuego.swift")
+        _tac298 = _txt292(
+            "ios/PeanutsIOS/ControlesTactiles.swift")
+        self.assertEqual(_hid298.count("r298 (04-1)"), 1)
+        self.assertEqual(_mod298.count("r298 (06-1)"), 1)
+        self.assertEqual(_con298.count("r298 (08-1)"), 1)
+        self.assertEqual(_tac298.count("r298 (10-1)"), 1)
+        self.assertIn(
+            "if (!atomic_load(&g_rec_on)) return NULL",
+            _hid298)
+        self.assertIn(
+            "temporizador.fireDate = .distantFuture",
+            _mod298)
+        self.assertIn("esperando el permiso del kit",
+                      _con298)
+        self.assertIn("private var sondeoRapido: Bool",
+                      _tac298)
+        # fin r298
+        # r299: entrada artesanal/parsing. Alto de
+        # ventana con signo/blanco, buf sin inicializar
+        # en render scale largo, e2 indeterminado en el
+        # marcador de cache, writes amiibo con ceros a
+        # la izquierda y float hex / repeticion exacta
+        # en el script de entrada.
+        _loa299 = _txt292(
+            "engine/peanuts/host/loader.c")
+        _fs299 = _txt292(
+            "engine/peanuts/host/hle_fs.c")
+        _ami299 = _txt292(
+            "ios/PeanutsIOS/AmiiboBase.swift")
+        _hid299 = _txt292(
+            "engine/peanuts/host/hle_hid.c")
+        self.assertEqual(_loa299.count("r299 (01-1)"), 1)
+        self.assertEqual(_loa299.count("r299 (02-1)"), 1)
+        self.assertEqual(_fs299.count("r299 (04-1)"), 1)
+        self.assertEqual(_ami299.count("r299 (06-1)"), 1)
+        self.assertEqual(_hid299.count("r299 (10-1)"), 1)
+        self.assertEqual(_hid299.count("r299 (10-2)"), 1)
+        self.assertIn("int alto_digito = sep", _loa299)
+        self.assertIn('const char *hx = fits ? buf : "";',
+                      _loa299)
+        self.assertIn("char *e1, *e2 = ln;", _fs299)
+        self.assertIn("resto.drop(while:", _ami299)
+        self.assertIn("if (hid_float_hex(s)) return 0;",
+                      _hid299)
+        self.assertIn("hid_float_hex(e2)", _hid299)
+        self.assertIn(
+            "if (errno || e2 == r + 1 || *e2 || rv < 1)",
+            _hid299)
+        # fin r299
+        # r300: idempotencia/doble ejecucion. Log con un
+        # solo dup2 dentro dado por abierto entero en el
+        # reintento, bg del guion OE sumando dos veces al
+        # contador grafico (o restando el del fondo real)
+        # y watch de probe sin hilo de armado que el
+        # reintento en vivo nunca rearmaba.
+        _arr300 = _txt292(
+            "engine/puente/ArranqueHost.c")
+        _oe300 = _txt292(
+            "engine/peanuts/host/hle_oe.c")
+        _pr300 = _txt292(
+            "engine/peanuts/host/probe.c")
+        self.assertEqual(_arr300.count("r300 (01-1)"), 1)
+        self.assertEqual(_oe300.count("r300 (04-1)"), 1)
+        self.assertEqual(_pr300.count("r300 (04-2)"), 1)
+        self.assertIn("static int flujo1, flujo2;", _arr300)
+        self.assertIn("if (flujo1 && flujo2) {", _arr300)
+        self.assertIn("flujo1 = d1 >= 0;", _arr300)
+        self.assertIn(
+            "if (atomic_exchange(&nivel, on) == on) return;",
+            _oe300)
+        self.assertIn("static int hook_puesto;", _pr300)
+        self.assertIn(
+            "g_wat = 0; g_wlen = 0; g_wpg = 0; g_wpsz = 0;",
+            _pr300)
+        # fin r300
+        # r301: idioma/region/formato. La caja del juego
+        # autocorregia segun el idioma del telefono y
+        # aceptaba texto bajo el minimo del applet;
+        # rumble/gyro sin recorte env.txt (r140) y
+        # DM_MIC_GAIN/DM_VSYNC_HZ sin coma decimal (r21).
+        _fro301 = _txt292(
+            "engine/apple/front/front_ios.m")
+        _sdk301 = _txt292(
+            "engine/peanuts/host/hle_sdk16.c")
+        _aud301 = _txt292(
+            "engine/apple/host/audio_input.c")
+        _hap301 = _txt292(
+            "engine/apple/host/haptics_apple.m")
+        _sw2301 = _txt292(
+            "engine/apple/host/pad_switch2_apple.m")
+        self.assertEqual(_fro301.count("r301 (01-1)"), 1)
+        self.assertEqual(_fro301.count("r301 (01-2)"), 1)
+        self.assertEqual(_sdk301.count("r301 (02-1)"), 1)
+        self.assertEqual(_aud301.count("r301 (04-1)"), 1)
+        self.assertEqual(_hap301.count("r301 (10-1)"), 1)
+        self.assertEqual(_sw2301.count("r301 (10-2)"), 1)
+        self.assertIn(
+            "f.autocorrectionType = "
+            "UITextAutocorrectionTypeNo;", _fro301)
+        self.assertIn(
+            "f.autocapitalizationType = "
+            "UITextAutocapitalizationTypeNone;", _fro301)
+        self.assertIn(
+            "extern int g_swkbd_min_chars;", _fro301)
+        self.assertIn(
+            "if (min_chars <= 0 || text.length >= "
+            "(NSUInteger)min_chars) break;", _fro301)
+        self.assertIn("Mínimo %d caracteres", _fro301)
+        self.assertIn(
+            "if (!punto && cm >= 0) buf[cm] = '.';", _sdk301)
+        self.assertIn(
+            "if (!punto && cm >= 0) buf[cm] = '.';", _aud301)
+        self.assertIn(
+            'char buf[32]; snprintf(buf, sizeof buf, '
+            '"%.*s", (int)en, e);', _hap301)
+        self.assertIn(
+            'snprintf(buf, sizeof buf, "%.*s", '
+            "(int)en, e);", _sw2301)
+        self.assertIn("else if (*src)", _sw2301)
+        # fin r301
+        # r302: orden temporal/carreras. Un teclado que
+        # llega con una tecla ya mantenida no genera
+        # evento por ella: tras instalar la escucha se
+        # relee el mapa, como tras menu/texto/foco.
+        _dm302 = _txt292(
+            "engine/apple/front/DmGamepad.m")
+        self.assertEqual(_dm302.count("r302 (01-1)"), 1)
+        self.assertEqual(_dm302.count(
+            "if (now && kbd_changed) [self kbdReread];"), 1)
+        _kc302 = _dm302[
+            _dm302.index("- (void)keyboardChanged:"):
+            _dm302.index("- (void)keyboardTextChanged:")]
+        self.assertLess(
+            _kc302.index("keyChangedHandler = ^"),
+            _kc302.index(
+                "if (now && kbd_changed) [self kbdReread];"))
+        self.assertLess(
+            _kc302.index(
+                "if (now && kbd_changed) [self kbdReread];"),
+            _kc302.index("[self updateControlsVisibility];"))
+        # fin r302
         # preparar --solo-marcas existe y no crea cerrojo:
         # main con argv desconocido sigue saliendo 2 sin tocar.
         from tools import preparar_ci_repo as preparar
