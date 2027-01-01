@@ -5834,7 +5834,7 @@ class PruebasIOS(unittest.TestCase):
                 ("dotnet --list-sdks", 1),
                 ("dotnet --version", 3),
                 ("\"$DOTNET_ROOT/dotnet\" workload install "
-                 "mobile-librarybuilder-net10", 1),
+                 "mobile-librarybuilder", 1),
                 ("\"$DOTNET_ROOT/dotnet\" workload restore "
                  "dmsh_xlate_ios.csproj", 1),
                 ("\"$DOTNET_ROOT/dotnet\" workload list", 1),

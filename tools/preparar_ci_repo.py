@@ -2661,7 +2661,7 @@ def _main(check=False, solo_marcas=False):
             ("rustup target add aarch64-apple-ios", 1,
              "target iOS de kits fijado"),
             ("\"$DOTNET_ROOT/dotnet\" workload install "
-             "mobile-librarybuilder-net10", 1,
+             "mobile-librarybuilder", 1,
              "workload NativeAOT fijado"),
             ("\"$DOTNET_ROOT/dotnet\" workload restore "
              "dmsh_xlate_ios.csproj", 1,
