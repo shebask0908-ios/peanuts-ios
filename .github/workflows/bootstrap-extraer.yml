@@ -1,0 +1,37 @@
+name: bootstrap-extraer
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  extraer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          echo "0cf39dfc7e9039feec06790925a1b16909c9440b0824a9559387986cf9130a51  ci-repo-r318.zip" | sha256sum -c -
+          mkdir -p /tmp/tree
+          unzip -q ci-repo-r318.zip -d /tmp/tree
+          N=$(find /tmp/tree -type f | wc -l)
+          echo "archivos extraidos: $N"
+          test "$N" -gt 100
+          test -d /tmp/tree/ios
+          test -d /tmp/tree/engine
+          test -d /tmp/tree/tools
+          test -f /tmp/tree/README.md
+          test -f /tmp/tree/.github/workflows/ios.yml
+          W=$(find /tmp/tree/.github/workflows -type f | wc -l)
+          echo "workflows en zip: $W"
+          test "$W" -eq 1
+          mkdir -p /tmp/wf
+          cp -a .github/workflows/. /tmp/wf/
+          git rm -r -q .
+          cp -a /tmp/tree/. .
+          mv .github/workflows/ios.yml ios-nuevo.yml
+          mkdir -p .github/workflows
+          cp -a /tmp/wf/. .github/workflows/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "r318: extraer ci-repo-r318.zip en la raiz"
+          git push
