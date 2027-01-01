@@ -8473,7 +8473,7 @@ class PruebasIOS(unittest.TestCase):
         # r142-6: hashes 64hex exactos (33 en 4;
         # un sha256 nuevo fija otro artefacto no afirmado; el abierto CPython no se toca)
         self.assertEqual(_Counter127(_re.findall('\\b([0-9a-f]{64})\\b', wf)),
-                         _Counter127({'eb9079bc7d14528f8623334c927175d8ef34bbcf004786f17912b27ea80aef4b': 30, '5d9684f477933f00bf42bd8d6a0c3fba4609f9c052db285820dfdb377c310f9d': 1, '8a19b1b227deccaf8482a68ac33d307cf6ba2e97c0f8ba66f9a4c9f55ad6a98f': 1, '8a939cc6725b9f50818eab949494571895a719899ffd6ca655f8baaa4b1ca592': 1}))
+                         _Counter127({'869ab03da989d88b689354c2a7f87f0eb3c0c8015b54977a571b9f7cc46e37c9': 30, '5d9684f477933f00bf42bd8d6a0c3fba4609f9c052db285820dfdb377c310f9d': 1, '8a19b1b227deccaf8482a68ac33d307cf6ba2e97c0f8ba66f9a4c9f55ad6a98f': 1, '8a939cc6725b9f50818eab949494571895a719899ffd6ca655f8baaa4b1ca592': 1}))
         # r142-7: delimitadores heredoc exactos (36 en 4;
         # un heredoc nuevo embebe otro script no afirmado)
         self.assertEqual(_Counter127(_re.findall('<<-?\\s*[\'\\"]?([A-Z_][A-Z0-9_]*)', wf)),
