@@ -1,10 +1,11 @@
-# Guardia PATH/env de CI, deduplicada (ronda 36).
+# Familias por patron + props MSBuild (ronda 34)
+# HOME/workspace/temp antes que PATH
+# PATH normalizado + ancestros + .git/config (ronda 34)
 # Marcadores: .editorconfig cargo.toml .config.js .config/git/config
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
   /bin/echo "ERROR: tools/guardia_ci.sh se carga desde el workflow, no se ejecuta suelto"
   exit 2
 fi
-# HOME/workspace/temp antes que PATH (ronda 29): la
 HOGAR=$(/usr/bin/python3 -I -S -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
 [ "$HOME" = "$HOGAR" ] || { echo "ERROR: HOME=$HOME != $HOGAR (config de herramientas y caché redirigidas por el entorno)"; exit 1; }
 case "$GITHUB_WORKSPACE" in "$HOME"/work/*) REL_WS=${GITHUB_WORKSPACE#"$HOME"/work/};; *) REL_WS=;; esac
@@ -15,31 +16,21 @@ case "${PWD#"$GITHUB_WORKSPACE"}" in /*/*/*) echo "ERROR: PWD=$PWD demasiado baj
 case "${TMPDIR:-}" in ''|/var/folders/*|/private/var/folders/*) ;; *) echo "ERROR: TMPDIR=$TMPDIR fuera de /var/folders (temporales en carpeta plantada)"; exit 1;; esac
 # Ronda 41: el prefijo solo no basta, /var/folders/../../tmp/x
 case "/${TMPDIR:-}/" in */../*) echo "ERROR: TMPDIR=$TMPDIR con .. sale de /var/folders (temporales en carpeta plantada)"; exit 1;; esac
-# File-commands del runner por valor (ronda 45): un
 for V in GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT GITHUB_STATE GITHUB_STEP_SUMMARY GITHUB_EVENT_PATH; do
   case "${!V:-}" in ''|"$RUNNER_TEMP"/*) ;; *) echo "ERROR: $V=${!V} fuera de RUNNER_TEMP (file-command redirigido por el entorno)"; exit 1;; esac
   case "/${!V:-}/" in */../*) echo "ERROR: $V=${!V} con .. sale de RUNNER_TEMP (file-command redirigido)"; exit 1;; esac
 done
-# RUNNER_* por valor (ronda 46): solo RUNNER_TEMP se
 case "${RUNNER_WORKSPACE:-}" in ''|"${GITHUB_WORKSPACE%/*}") ;; *) echo "ERROR: RUNNER_WORKSPACE=$RUNNER_WORKSPACE != ${GITHUB_WORKSPACE%/*} (workspace del runner redirigido)"; exit 1;; esac
 case "${RUNNER_TOOL_CACHE:-}" in ''|"$HOME"/hostedtoolcache) ;; *) echo "ERROR: RUNNER_TOOL_CACHE=$RUNNER_TOOL_CACHE != $HOME/hostedtoolcache (tool cache plantada)"; exit 1;; esac
 case "${RUNNER_OS:-}" in ''|macOS) ;; *) echo "ERROR: RUNNER_OS=$RUNNER_OS != macOS (plataforma falseada por el entorno)"; exit 1;; esac
 case "${RUNNER_ARCH:-}" in ''|ARM64) ;; *) echo "ERROR: RUNNER_ARCH=$RUNNER_ARCH != ARM64 (arquitectura falseada por el entorno)"; exit 1;; esac
 case "${RUNNER_ENVIRONMENT:-}" in ''|github-hosted) ;; *) echo "ERROR: RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT != github-hosted (entorno falseado)"; exit 1;; esac
-# Alias Azure y URLs de la API por valor (ronda 47):
 case "${AGENT_TOOLSDIRECTORY:-}" in ''|"$HOME"/hostedtoolcache) ;; *) echo "ERROR: AGENT_TOOLSDIRECTORY=$AGENT_TOOLSDIRECTORY != $HOME/hostedtoolcache (tool cache plantada por alias)"; exit 1;; esac
 case "${AGENT_TEMPDIRECTORY:-}" in ''|"$RUNNER_TEMP") ;; *) echo "ERROR: AGENT_TEMPDIRECTORY=$AGENT_TEMPDIRECTORY != $RUNNER_TEMP (temp plantado por alias)"; exit 1;; esac
 case "${GITHUB_API_URL:-}" in ''|https://api.github.com) ;; *) echo "ERROR: GITHUB_API_URL=$GITHUB_API_URL != https://api.github.com (API desviada por el entorno)"; exit 1;; esac
 case "${GITHUB_SERVER_URL:-}" in ''|https://github.com) ;; *) echo "ERROR: GITHUB_SERVER_URL=$GITHUB_SERVER_URL != https://github.com (servidor desviado por el entorno)"; exit 1;; esac
 case "${GITHUB_GRAPHQL_URL:-}" in ''|https://api.github.com/graphql) ;; *) echo "ERROR: GITHUB_GRAPHQL_URL=$GITHUB_GRAPHQL_URL != https://api.github.com/graphql (API desviada por el entorno)"; exit 1;; esac
 # r305: el runner macos-26 legitimo trae PATH con carpetas
-# de HOME/hostedtoolcache/pipx/Mono/Android y config de
-# usuario preinstalada; rechazarlo todo tumbaba la CI sin
-# correr codigo nuestro. Neutralizar, no confiar: PATH se
-# reconstruye solo con rutas conocidas de herramientas
-# (sistema, brew, dotnet, cargo, Xcode) y el resto se
-# descarta y se registra; una carpeta plantada en
-# workspace/temp/HOME desconocido deja de resolver.
 PEANUTS_PATH_ORIGINAL=$PATH
 export PEANUTS_PATH_ORIGINAL
 PATH="$HOME/.cargo/bin:$HOME/.dotnet:$HOME/.dotnet/tools:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/local/share/dotnet:/opt/homebrew/share/dotnet:/opt/homebrew/opt/dotnet/libexec:/Library/Apple/usr/bin:/System/Cryptexes/App/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/local/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/bin:/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/appleinternal/bin"
@@ -51,20 +42,14 @@ case ":$PEANUTS_PATH_ORIGINAL:" in
 esac
 export PATH
 hash -r
-# PATH normalizado + ancestros + .git/config (ronda 34):
 # Ronda 73: lista de apps compartida (auto-imports,
-# sufijos, ancestros, config, env y barrido Xcode
-# salen de aqui; antes repetida seis veces).
 APPS_GUARDIA="knip lefthook renovate rspack rolldown parcel swc vitest jest trivy grype syft selenium karma jasmine cucumber protractor testcafe nightwatch wdio kustomize helmfile goreleaser spectral sinon enzyme tape qunit chromatic percy backstop happo argos codacy qodana veracode istanbul bugsnag rollbar honeybadger airbrake raygun logrocket fullstory amplitude mixpanel launchdarkly statsig splitio optimizely growthbook flagsmith configcat unleash flipt devcycle eppo vwo abtasty kameleoon heapio segmentio rudderstack snowplow matomo piwik clicky chartbeat parsely comscore nielsen quantcast umami fathom pirsch goatcounter ackee shynet tinylytics webalizer awstats simpleanalytics counterdev countly hotjar mouseflow luckyorange smartlook inspectlet crazyegg sessioncam quantummetric contentsquare medallia qualtrics survicate trackjs loggly papertrail splunk scalyr axiom betterstack highlight openreplay mparticle tealium dynamicyield hubspot marketo pardot eloqua braze iterable customerio onesignal pushwoosh airship clevertap moengage intercom zendesk freshdesk helpscout chatwoot mailchimp sendgrid mailgun postmark sparkpost klaviyo activecampaign drift crisp olark smartsupp livechat tawkto gosquared userlike helpshift kayako deskpro groovehq statuspage pagerduty opsgenie victorops xmatter incidentio rootly firehydrant blameless alertops squadcast ilert pipedrive closeio freshsales zoho insightly nutshell sugarcrm vtenext odoo erpnext attio capsulecrm gusto rippling deel hibob personio factorialhr workable greenhouse leverhq ashbyhq smartrecruiters bamboohr quickbooks xero freshbooks waveapps sageintacct netsuite dynamics365 sapconcur expensify ramp brex relay docusign pandadoc hellosign dropboxsign adobesign signnow eversign rightsignature signaturit yousign scrivle anvilapi"
 guardia_path() {
   /usr/bin/python3 -I -S - "$APPS_GUARDIA" <<'PYEOF'
 import os, stat, sys
 apps = sys.argv[1].split()
 # r122-4: errores sin tope de guardado ni de impresion
-# (PATH/temp con millones de entradas plantadas, cada
-# una con nombre largo, inundaban RAM y log; gemelo de
 # r121-1/2/3, que no llego a la guardia). Guardar 1000
-# ya acotados a 300, contar el total, imprimir 100.
 class _Errores(list):
     def __init__(self):
         super().__init__(); self.total = 0
@@ -556,7 +541,6 @@ for _rel in (
             errores.append(
                 f"config de usuario presente: {ruta} "
                 f"(no apartable: {_e305})")
-# Override de rustup en HOME (ronda 47): la config de
 ruta_rustup = os.path.join(hogar, ".rustup", "settings.toml")
 if os.path.lexists(ruta_rustup):
     ajustes = _leer_config(ruta_rustup)  # r122-5
@@ -604,15 +588,12 @@ else:
                                       "pager", "askpass", "editor",
                                       "worktreeconfig")):
             errores.append(f".git/config con clave que ejecuta o redirige: {linea.strip()}")
-# Plantados tras el checkout (ronda 38): el barrido de
 for ruta_g in (os.path.join(gitdir, "info", "attributes"),
                os.path.join(gitdir, "objects", "info",
                             "alternates")):
     if os.path.lexists(ruta_g):
         errores.append(f"configuración git plantada: {ruta_g}")
 # r306: actions/checkout crea .git/config.worktree legitimo;
-# se acepta solo regular y sin claves que ejecuten/redirijan,
-# mismo barrido que .git/config.
 ruta_wt = os.path.join(gitdir, "config.worktree")
 if os.path.lexists(ruta_wt):
     cfg_wt = _leer_config(ruta_wt)
@@ -654,7 +635,6 @@ if len(stdlib_g) < 100:
         elif os.path.isfile(os.path.join(
                 ruta_stdlib, nombre, "__init__.py")):
             stdlib_g.add(nombre)
-# Caja (ronda 50): en APFS JSON.py/Json.PY y
 stdlib_baja = {n.casefold() for n in stdlib_g}
 # Ronda 51: tools/tests es el start dir de unittest
 for carpeta in (ws, ws + "/ios", ws + "/tools",
@@ -675,7 +655,6 @@ for carpeta in (ws, ws + "/ios", ws + "/tools",
                     e.casefold() == "__init__.py"
                     for e in os.listdir(ruta_s)))):
             errores.append(f"sombra de la stdlib plantada tras el checkout: {carpeta}/{nombre}")
-# Enlaces en temp, bytecode y logs enlace (ronda 35).
 for nombre in os.listdir(temp):
     ruta_t = os.path.join(temp, nombre)
     if os.path.islink(ruta_t) or not (os.path.isfile(ruta_t) or os.path.isdir(ruta_t)):
@@ -710,16 +689,20 @@ else
 fi
 unset -f guardia_path
 unset PEANUTS_PATH_ORIGINAL
-# Herramientas del paso resueltas fuera del workspace/temp
 for T in $GUARDIA_HERRAMIENTAS; do
   R=$(command -v "$T" || true)
   case "$R" in "$GITHUB_WORKSPACE"/*|"$RUNNER_TEMP"/*|/tmp/*|/private/tmp/*|"")
     echo "ERROR: herramienta $T resuelve a $R" | tee -a "${GUARDIA_LOG:-build.log}"; exit 1;; esac
 done
-# Toolchain/CA/proxy/cmake/make/zip/MSBuild por entorno
 case "${CARGO_HOME:-}" in ''|"$HOME"/.cargo) ;; *) echo "ERROR: CARGO_HOME=$CARGO_HOME != $HOME/.cargo (config/credenciales cargo plantadas)"; exit 1;; esac
 case "${RUSTUP_HOME:-}" in ''|"$HOME"/.rustup) ;; *) echo "ERROR: RUSTUP_HOME=$RUSTUP_HOME != $HOME/.rustup (toolchain plantado)"; exit 1;; esac
 case "${DOTNET_ROOT:-}" in ''|"$HOME"/.dotnet|/usr/local/share/dotnet|/opt/homebrew/share/dotnet|/opt/homebrew/opt/dotnet/libexec) ;; *) echo "ERROR: DOTNET_ROOT=$DOTNET_ROOT fuera de las rutas de instalación conocidas (redirige dotnet)"; exit 1;; esac
+# r308: runner trae DOTNET_MULTILEVEL_LOOKUP; afirmar 0 (solo
+# típicos del runner: neutralizar (unset), no confiar.
+case "${DOTNET_MULTILEVEL_LOOKUP:-}" in ''|0) ;; *) echo "ERROR: DOTNET_MULTILEVEL_LOOKUP=$DOTNET_MULTILEVEL_LOOKUP != 0"; exit 1;; esac
+export DOTNET_MULTILEVEL_LOOKUP=0
+for V in DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO DOTNET_SKIP_FIRST_TIME_EXPERIENCE HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_ANALYTICS; do case "${!V:-}" in ''|1) ;; *) echo "ERROR: $V=${!V} != 1"; exit 1;; esac; done; unset V
+unset HOMEBREW_PREFIX HOMEBREW_CELLAR HOMEBREW_REPOSITORY POWERSHELL_DISTRIBUTION_CHANNEL VCPKG_INSTALLATION_ROOT PIPX_HOME PIPX_BIN_DIR GRADLE_HOME DEVELOPER_DIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME AZURE_EXTENSION_DIR CONDA CONDA_PREFIX CONDA_DEFAULT_ENV PYTHON_ROOT_DIR Python_ROOT_DIR NODE_PATH NODE_OPTIONS JAVA_HOME JDK_HOME JRE_HOME M2_HOME MAVEN_HOME ANT_HOME ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME ANDROID_NDK_ROOT GOROOT GOPATH SWIFTLY_HOME_DIR RUSTUP_TOOLCHAIN CARGO_TARGET_DIR
 # IPHONEOS_DEPLOYMENT_TARGET por valor (ronda 41): el patrón
 case "${IPHONEOS_DEPLOYMENT_TARGET:-}" in ''|26.0) ;; *) echo "ERROR: IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET != 26.0 (pisa el minos afirmado)"; exit 1;; esac
 # r114-1: los pines de entorno del workflow (preparar
@@ -728,8 +711,6 @@ case "${IPHONEOS_DEPLOYMENT_TARGET:-}" in ''|26.0) ;; *) echo "ERROR: IPHONEOS_D
 # miraban, asi que un env de paso podia cambiar locale
 # (sort/grep -i), shell de herramientas o zona horaria con
 # la guardia verde. Y al reves: BASH_ENV="" fijado por el
-# workflow caia en el patron de abajo y tumbaba cada paso
-# con guardia; se afirma vacio y se exime en el bucle.
 case "${BASH_ENV:-}" in '') ;; *) echo "ERROR: BASH_ENV=$BASH_ENV != vacio (bash lo carga al arrancar cada paso)"; exit 1;; esac
 case "${LANG:-}" in ''|en_US.UTF-8) ;; *) echo "ERROR: LANG=$LANG != en_US.UTF-8 (locale no fijado)"; exit 1;; esac
 case "${LC_ALL:-}" in ''|en_US.UTF-8) ;; *) echo "ERROR: LC_ALL=$LC_ALL != en_US.UTF-8 (locale no fijado)"; exit 1;; esac
@@ -744,10 +725,9 @@ for V in ENV ZDOTDIR CC CXX CPPFLAGS CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS TOOLCHAIN
     if [ -n "$GUARDIA_LOG" ]; then echo "ERROR: $V en el entorno $GUARDIA_MSG" | tee -a "$GUARDIA_LOG"; else echo "ERROR: $V en el entorno $GUARDIA_MSG"; fi; exit 1
   fi
 done
-# Familias por patron + props MSBuild (ronda 34):
 shopt -s nocasematch
 for V in $(compgen -e); do
-  case "$V" in DOTNET_ROOT|DOTNET_CLI_TELEMETRY_OPTOUT|DOTNET_NOLOGO|DOTNET_SKIP_FIRST_TIME_EXPERIENCE|CARGO_HOME|RUSTUP_HOME|HOMEBREW_NO_AUTO_UPDATE|HOMEBREW_NO_ANALYTICS|LC_ALL|IPHONEOS_DEPLOYMENT_TARGET|BASH_ENV|BASHOPTS|SHELLOPTS) continue;; esac
+  case "$V" in DOTNET_ROOT|DOTNET_MULTILEVEL_LOOKUP|DOTNET_CLI_TELEMETRY_OPTOUT|DOTNET_NOLOGO|DOTNET_SKIP_FIRST_TIME_EXPERIENCE|CARGO_HOME|RUSTUP_HOME|HOMEBREW_NO_AUTO_UPDATE|HOMEBREW_NO_ANALYTICS|LC_ALL|IPHONEOS_DEPLOYMENT_TARGET|BASH_ENV|BASHOPTS|SHELLOPTS) continue;; esac
   case "$V" in DOTNET_*|CARGO_*|RUSTUP_*|RUSTC_*|CMAKE_*|GIT_*|PYTHON*|HOMEBREW_*|OPENSSL_*|NODE_*|PERL*|RUBY*|DYLD_*|LD_*|XDG_*|LC_*|SSL_*|CURL_*|WGET*|NuGet*|MSBUILD*|Ilc*|Restore*|CustomBefore*|CustomAfter*|Configuration|Platform|OutDir|LangVersion|Nullable|Optimize|Deterministic|PathMap|ContinuousIntegrationBuild|TreatWarningsAsErrors|NoWarn|PeanutsSrc|RyuSrc|AppleMinOSVersion|Publish*|Trim*|UseAppHost|Invariant*|ServerGarbageCollection|TieredCompilation|ReadyToRun*|CC_*|CXX_*|CFLAGS_*|CXXFLAGS_*|CPPFLAGS_*|LDFLAGS_*|OBJCFLAGS_*|OBJCXXFLAGS_*|PIP_*|AR_*|RANLIB_*|CRATE_CC_*|BINDGEN_*|LIBCLANG_PATH|PKG_CONFIG_*|RUSTC|RUSTDOC|CARGO|CPP|CROSS_COMPILE|COMPILER_PATH|SYSROOT|ARCHFLAGS|DEVELOPER_*|TOOLCHAIN_*|DT_*|*_DEPLOYMENT_TARGET|LLVM_*|CLANG_*|SWIFT_*|ASAN_*|UBSAN_*|TSAN_*|LSAN_*|MSAN_*|FTP_*|DotNetRoot|Linker*|Native*|Target*|Runtime*|Assembly*|Package*|Source*|Repository*|Enable*|Generate*|Append*|Embed*|Define*|Debug*|Warning*|Analysis*|CodeAnalysis*|NETCore*|SupportedOS*|EventSource*|Metadata*|StackTrace*|Autorelease*|Interop*|AotCompilerPath|CrossCompile*|ObjCopy*|Strip*|Symbol*|COMPlus_*|COREHOST_*|CORECLR_*|CCACHE_*|SCCACHE_*|DISTCC_*|TAR_*|ICECC_*|Project*|Import*|Csc*|Vbc*|Fsc*|ResGen*|SGen*|Microsoft*|Roslyn*|Artifacts*|Include*|Exclude*|Sign*|Default*|Output*|Additional*|Allow*|Framework*|Known*|Bundled*|Mono*|Workload*|UseSharedCompilation|UseArtifactsOutput|UseSystemResourceKeys|IsPublishable|IsPackable|StartupObject|DocumentationFile|CompilerResponseFile|ALToolPath|LCToolPath|Win32Resource|DelaySign|PublicSign|Features|RunAnalyzers|RunAnalyzersDuringBuild|*DependsOn|Skip*|Disable*|Sdk*|Global*|Emit*|Produce*|Reference*|FSharp*|Implicit*|CentralPackage*|GCC_*|SWIFTPM_*|UseWPF|UseWindowsForms|UseMaui|UseDefaultManifest|RunPostBuildEvent|RunPreBuildEvent|SearchPaths|LockFilePath|ContentTargetFolders|BuildOutputTargetFolder|TreatWarningsNotAsErrors|SpecificWarningsAsErrors|VSToolsPath|VsInstallRoot|DevEnvDir|ExtensionSdkDir|CheckEolWorkloads|OBJC_*|NSZombie*|NSDebug*|CFLog*|INPUT_*|STATE_*|BUNDLE_*|BUNDLER_*|Malloc*|MTL_*|METAL_*|NSUnbufferedIO|NSDeallocateZombies|NSHangOnUncaughtException|CFFIXED_USER_HOME|CFPREFERENCES_*|CFNETWORK_*|HOST_*|ASMFLAGS_*|ASFLAGS_*|FFLAGS_*|FCFLAGS_*|RCFLAGS_*|UV_*|NPM_CONFIG_*|YARN_*|PNPM_*|COREPACK_*|GOFLAGS|GOPROXY|GOSUMDB|GOPRIVATE|GONOSUMDB|GONOSUMCHECK|GO111MODULE|GOCACHE|GOMODCACHE|CONAN_*|VCPKG_*|MESON_*|NINJA_*|BAZEL_*|GRADLE_*|DOCKER_*|BUILDKIT_*|AWS_*|AZURE_*|GOOGLE_*|GCP_*|SSH_*|GPG_*|KRB5_*|TZDIR|RES_OPTIONS|HOSTALIASES|TERMINFO|TERMCAP|HOST|OUT_DIR|OPT_LEVEL|PROFILE|NUM_JOBS|DEP_*|MAKE|CTEST_*|CPACK_*|POETRY_*|PDM_*|DENO_*|BUN_*|MAVEN_OPTS|MAVEN_ARGS|MAVEN_CONFIG|ANT_OPTS|LESS|MORE|MANOPT|KUBECONFIG|GOENV|GOTOOLCHAIN|GOWORK|GOTMPDIR|JAVA_OPTS|CLASSPATH|BISON|FLEX|READELF|ADDR2LINE|OBJC|OBJCXX|F77|M2C|PC|INSTALL_PROGRAM|INSTALL_DATA|TERMINFO_DIRS|LESSKEY|MANPATH|GH_CONFIG_DIR|GH_HOST|LUA_*|TCLLIBPATH|JULIA_*|ANSIBLE_*|TF_*|HELM_*|VAULT_*|KUBECTL_*|CLOUDSDK_*|OCI_*|PODMAN_*|FLY_*|NETLIFY_*|VERCEL_*|SUPABASE_*|HEROKU_*|RAILWAY_*|RENDER_*|DIGITALOCEAN_*|LINODE_*|HCLOUD_*|OPENAI_*|ANTHROPIC_*|HF_*|SUDO_ASKPASS|CGO_*|GOOS|GOARCH|GODEBUG|GOEXPERIMENT|GOBIN|COMPOSER_*|PHPRC|PHP_INI_SCAN_DIR|GROOVY_*|SCALA_*|KOTLIN_*|SBT_*|MILL_*|ERL_*|ELIXIR_*|GHC_*|CABAL_*|STACK_*|OPAM*|OCAML*|NIMBLE_*|CRYSTAL_*|ZIG_*|R_*|OCTAVE_*|MATLAB*|COHERE_*|MISTRAL_*|GROQ_*|TOGETHER_*|REPLICATE_*|OPENROUTER_*|DEEPSEEK_*|XAI_*|GEMINI_*|HUGGINGFACE_*|PULUMI_*|SENTRY_*|DATADOG_*|NEW_RELIC_*|GRAFANA_*|DATABASE_URL|REDIS_URL|MONGODB_*|PGHOST|PGPORT|PGUSER|PGPASSWORD|PGDATABASE|PGSSLMODE|MYSQL_*|SQLITE_*|FFREPORT|MAGICK_*|GREP_OPTIONS|SOCKS_PROXY|RSYNC_PROXY|GNUTLS_*|JAVAC|JAVA|JAR|INSTALL_SCRIPT|TANGLE|WEAVE|CTANGLE|CWEAVE|TEX|PDFTEX|DVIPS|MAKEINDEX|BIBTEX|GFORTRAN|DMD|LDC|GDC|NIM|CRYSTAL|ZIG|CF_*|OS_ACTIVITY_*|OS_LOG_*|LIBDISPATCH_*|PYENV_*|RBENV_*|NODENV_*|JENV_*|ASDF_*|VOLTA_*|FNM_*|MISE_*|DIRENV_*|CONDA_*|MAMBA_*|NIX_*|GUIX_*|SPACK_*|CUDA_*|HIP_*|ROCM_*|VULKAN_*|VK_*|MESA_*|LIBGL_*|EGL_*|SDL_*|QT_*|GTK_*|GDK_*|FONTCONFIG_*|AV_LOG_*|WINE*|PROTON_*|DBUS_*|CLOUDFLARE_*|FASTLY_*|FIREBASE_*|POSTHOG_*|SNOWFLAKE_*|CLICKHOUSE_*|ELASTIC*|OPENSEARCH_*|KAFKA_*|RABBITMQ_*|AMQP_*|ETCD*|CONSUL_*|NOMAD_*|CEREBRAS_*|FIREWORKS_*|PERPLEXITY_*|ELEVENLABS_*|LANGSMITH_*|WANDB_*|MLFLOW_*|TORCH_*|JAX_*|XLA_*|NLSPATH|LOCPATH|INPUTRC|HISTFILE|PROMPT_COMMAND|PS4|RVM_*|SWIFTLY_*|TUIST_*|FASTLANE_*|COCOAPODS_*|CARTHAGE_*|FLUTTER_*|DART_*|PUB_*|MICROMAMBA_*|PIXI_*|HATCH_*|RYE_*|SETUPTOOLS_*|TWINE_*|NVM_*|ZSH_*|FISH_*|POWERSHELL_*|RUST_*|ASPNETCORE_*|SOLUTION_*|SolutionDir|SolutionName|SolutionPath|APPLICATION_*|DIRECTORY_*|MANAGE_*|BASE_*|INTERMEDIATE_*|ROOT_*|EXTRA_*|DMSH_*|OTHER_*|INFOPLIST_*|CODE_SIGN_*|DEVELOPMENT_TEAM|PROVISIONING_*|PRODUCT_*|EXECUTABLE_*|WRAPPER_*|ARCHS|VALID_ARCHS|SUPPORTED_PLATFORMS|EXCLUDED_ARCHS|ONLY_ACTIVE_ARCH|*_SEARCH_PATHS|ASSETCATALOG_*|*_FOLDER_PATH|DERIVED_*|BUILT_PRODUCTS_DIR|OBJROOT|SYMROOT|DSTROOT|SRCROOT|TEMP_DIR|BUILD_DIR|CONFIGURATION_*|PLATFORM_*|SDK_*|GO386|GOARM|GOAMD64|GOMIPS*|GOPPC64|GORISCV64|GOWASM|GOMAXPROCS|GOMEMLIMIT|GOGC|GOTRACEBACK|GOCOVERDIR|GOFIPS140|GOHOSTOS|GOHOSTARCH|UseRIDGraph|UseNuGet*|UseLockFile|UsePackageDownload|UseReferenceAssembly|UseCentralPackage*|KRB5CCNAME|TCL_*|TK_*|NSAutorelease*|SANITIZER_*|NO_PROXY|INFOPATH|FORCE_COLOR|CLICOLOR*|NO_COLOR|COLORTERM|CHROME_*|CHROMIUM_*|ELECTRON_*|VSCODE_*|PLAYWRIGHT_*|PUPPETEER_*|CYPRESS_*|EXECIGNORE|BASH_LOADABLES_PATH|GOAUTH|GOCACHEPROG|GOVCS|GOINSECURE|GOTELEMETRY*|SDKMAN_*|MINT_*|PACKER_*|RSYNC_CONNECT_PROG|BROWSER|JDK_HOME|JRE_HOME|MAVEN_HOME|ANT_HOME|M2_HOME|OMP_*|KMP_*|GIO_*|ANGLE_*|MVK_*|OPENCL_*|OCL_*|__CF_USER_TEXT_ENCODING|NSShow*|BREW_*|PIPENV_*|VIRTUALENV_*|WORKON_HOME|FPATH|PSModulePath|ASKPASS|LOCALDOMAIN|SSLEAY_CONF|ZSTD_*|LZ4_*|MAKE_TERMOUT|MAKE_TERMERR|MATCH_*|GYM_*|SCAN_*|PILOT_*|DELIVER_*|CERT_*|SIGH_*|SNAP_*|FRAMEIT_*|PRECHECK_*|DANGER_*|SONAR_*|CODECOV_*|CHEF_*|PUPPET_*|SALT_*|VAGRANT_*|BUILDAH_*|SKOPEO_*|GITLAB_*|CIRCLE_*|TRAVIS_*|JENKINS_*|BUILDKITE_*|DRONE_*|TEAMCITY_*|TRANSFORMERS_*|TOKENIZERS_*|MKL_*|OPENBLAS_*|SCUDO_OPTIONS|HWASAN_*|DFSAN_*|G_SLICE|G_DEBUG|PANGO_*|CAIRO_*|DISPLAY|XAUTHORITY|RUSTFMT|CLIPPY_*|MIRI_*|PHP_*|SWIFTC|CLANG|GCC|METAL|METALLIB|OTOOL|LIPO|DSYMUTIL|CODESIGN|PLUTIL|DITTO|XCRUN|XCODEBUILD|GPERF|RPCGEN|MIG|REZ|DOCC|TAPI|LLDB|OBJCOPY|SIZE|STRINGS|OBJDUMP|INSTALL|PREFIX|LIBDIR|INCLUDEDIR|BINDIR|MANDIR|DATADIR|SYSCONFDIR|SBINDIR|LIBEXECDIR|LINTFLAGS|COFLAGS|SCCSFLAGS|GETFLAGS|GH_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|ACTIONS_ID_TOKEN_REQUEST_URL|ACTIONS_ID_TOKEN_REQUEST_TOKEN|IPHONEOS_*|TVOS_*|WATCHOS_*|VISIONOS_*|XROS_*|MACOSX_*|SWIFT|CMAKE|NINJA|MESON|BAZEL|GRADLE|MVN|ANT|SBT|GO|NODE|NPM|YARN|PNPM|BUN|DENO|GEM|POD|BREW|JQ|FFMPEG|SQLITE3|XCODEGEN|CARTHAGE|FASTLANE|TUIST|MINT|CURL|WGET|GIT|DOCKER|PODMAN|KUBECTL|HELM|TERRAFORM|ANSIBLE|VAULT|OPENSSL|GPG|SSH|RSYNC|DOTNET|MSBUILD|BASH|SH|ZSH|FISH|KSH|CSH|TCSH|NU|ELVISH|XONSH|TAR|ZIP|KOTLINC|HOSTCC|HOSTCXX|IFS|BASH_ENV|SHELLOPTS|BASHOPTS|PS1|PS2|GEM_HOME|GEM_PATH|XCODEGEN_*|__XPC_DYLD_*|ACTIONS_RUNTIME_TOKEN|GUNZIP|BUNZIP2|UNXZ|GTAR|GNUTAR|CPIO|PAX|BASH_XTRACEFD|PS0|GEMRC|JVM_OPTS|BUILDCACHE_*|XCCACHE_*|XCODE_INSTALL_*|XCODES_*|PS3|HGRCPATH|PSQLRC|UNZIPOPT|ANT_ARGS|PIPX_*|TURBO_*|NX_*|LERNA_*|RUSH_*|WRANGLER_*|GCLOUD_*|DOCTL_*|FLYCTL_*|SWIFTFORMAT_*|SWIFTLINT_*|SWIFTGEN_*|MOCKOLO_*|PERIPHERY_*|XCPRETTY_*|XCBEAUTIFY_*|MONGO_*|REDIS_*|FCEDIT|HGEDITOR|SVN_EDITOR|GREP_COLOR|GREP_COLORS|MODULEPATH|BIOME_*|ESLINT_*|PRETTIER_*|STYLELINT_*|OXLINT_*|VITE_*|WEBPACK_*|ROLLUP_*|ESBUILD_*|BABEL_*|TAILWIND_*|POSTCSS_*|DAGGER_*|EARTHLY_*|SKAFFOLD_*|TILT_*|SHELLCHECK_*|HADOLINT_*|ACTIONLINT_*|GITLEAKS_*|SEMGREP_*|CODEQL_*|BUF_*|PRISMA_*|SUDO_EDITOR|SELECTED_EDITOR|SYSTEMD_PAGER|DELTA_PAGER|BAT_PAGER|GH_PAGER|GLAB_PAGER|PSQL_PAGER|VIMINIT|EXINIT|MYVIMRC|GVIMINIT|EMACSLOADPATH|SSH_ASKPASS|SSH_ASKPASS_REQUIRE|GPG_TTY|PINENTRY_USER_DATA|ICEAUTHORITY|KRB5_CONFIG|RANDFILE|CURL_HOME|WGETRC|LESSCHARSET|PYTHONSTARTUP|PYTHONBREAKPOINT|RUBYOPT|MPV_HOME|LESSHISTFILE|LESSEDIT|LESSSECURE|REDISCLI_HISTFILE|CVSEDITOR|SVN_DIFF|CVS_RSH|CVSROOT|RCSINIT|DIFF_EXTERNAL|FZF_DEFAULT_OPTS|FZF_DEFAULT_COMMAND|SKIM_DEFAULT_OPTIONS|HELIX_RUNTIME|PSQL_HISTORY|IRBRC|PRYRC|HISTCONTROL|HISTSIZE|HISTFILESIZE|SAVEHIST|FIGNORE|MAILCHECK|TIMEFORMAT|COMP_WORDBREAKS|HISTIGNORE|HISTTIMEFORMAT|GDBHISTFILE|PGPASSFILE|REDISCLI_AUTH|LLDB_DEBUGSERVER_PATH|XCODE_DEFAULT_TOOLCHAIN|WAYLAND_DISPLAY|IPYTHONDIR|JUPYTER_CONFIG_DIR|JUPYTER_DATA_DIR|MPLCONFIGDIR|NUMBA_CACHE_DIR|GOPATH|SCREENRC|TMUX_TMPDIR|BYOBU_CONFIG_DIR|PASSWORD_STORE_DIR|MINIKUBE_HOME|STARSHIP_CONFIG|ZELLIJ_CONFIG_DIR|WEZTERM_CONFIG_FILE|KITTY_CONFIG_DIRECTORY|ATUIN_CONFIG_DIR|ALACRITTY_*|GHOSTTY_*|FOOT_*|CONTOUR_*|WARP_*|TABBY_*|HYPER_*|ITERM_*|NVIM_*|NEOVIM_*|KITTY_*|WEZTERM_*|ZELLIJ_*|STARSHIP_*|ATUIN_*|EMACS_*|HELIX_*|TMUX_*|BYOBU_*|ZED_*|OHMYZSH_*|PREZTO_*|ANTIGEN_*|ZINIT_*|FISHER_*|POWERLEVEL9K_*|SPACESHIP_*|LIQUIDPROMPT_*|BASH_IT_*|CODEWHISPERER_*|ZOXIDE_*|MCFLY_*|HSTR_*|BROOT_*|YAZI_*|NNN_*|EZA_*|LAZYGIT_*|DUF_*|DUST_*|BTM_*|GLANCES_*|BANDWHICH_*|GREX_*|XPLR_*|RANGER_*|VIFM_*|PUEUE_*|FZF_*|BAT_*|DELTA_*|RIPGREP_*|LF_*|JQ_*|FD_*|SKIM_*|PROCS_*|GUM_*|CHOOSE_*|PASTEL_*|GOPING_*|TRIPPY_*|CURLIE_*|HTTPPIE_*|NAVI_*|XH_*)
     echo "ERROR: $V en el entorno pisa herramientas/compilacion por patron" | tee -a "${GUARDIA_LOG:-build.log}"; exit 1;;
   esac
@@ -756,12 +736,9 @@ for V in $(compgen -e); do
   done
 done
 shopt -u nocasematch
-# Config global de git neutralizada (ronda 34): la
 printf '[safe]\n\tdirectory = %s\n[core]\n\tattributesFile = /dev/null\n\texcludesFile = /dev/null\n\thooksPath = /dev/null\n\tfsmonitor = false\n' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/gitconfig-global" || exit 1
 export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/gitconfig-global" GIT_CONFIG_SYSTEM=/dev/null PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-# Python sin site (ronda 34): python3 plano y hasta
 python3() { command python3 -S "$@"; }
-# Ronda 57: barrido Xcode solo Generar/Compilar
 barrido_xcode() {
   shopt -s nocasematch
   for V in $(compgen -e); do
