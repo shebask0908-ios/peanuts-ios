@@ -519,11 +519,21 @@ for _rel in (
         try:
             os.makedirs(os.path.dirname(destino),
                         exist_ok=True)
-            if os.path.islink(os.path.join(
-                    temp, "peanuts-config-apartada")):
+            _a = os.path.join(temp, "peanuts-config-apartada")
+            for _p in _rel.split("/")[:-1]:
+                if os.path.islink(_a):
+                    raise OSError("apartada es enlace")
+                _a = os.path.join(_a, _p)
+            if os.path.islink(_a):
                 raise OSError("apartada es enlace")
-            if os.path.lexists(destino):
-                raise OSError("destino ya existe")
+            # r317 idempotente: dotnet recrea NuGet.Config entre
+            # pasadas; destino previo no tumba, sufijo libre.
+            _b, _n = destino, 1
+            while os.path.lexists(destino):
+                _n += 1
+                if _n > 1000:
+                    raise OSError("sin destino libre")
+                destino = f"{_b}.{_n}"
             os.rename(ruta, destino)
             print("config de usuario apartada: "
                   f"{ruta} -> {destino}")
@@ -691,10 +701,7 @@ export DOTNET_MULTILEVEL_LOOKUP=0
 for V in DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO DOTNET_SKIP_FIRST_TIME_EXPERIENCE HOMEBREW_NO_AUTO_UPDATE HOMEBREW_NO_ANALYTICS HOMEBREW_NO_INSTALL_CLEANUP; do case "${!V:-}" in ''|1) ;; *) echo "ERROR: $V=${!V} != 1"; exit 1;; esac; done; unset V
 case "${PEANUTS_SHA:-}" in ''|075173975b2d06fda1cf72c465c8d3d70d5a3538) ;; *) echo "ERROR: PEANUTS_SHA pisado por el entorno"; exit 1;; esac
 case "${NXNATIVE_SHA:-}" in ''|67b5e6d21c2100f9362bf4fde9692e05b6276059) ;; *) echo "ERROR: NXNATIVE_SHA pisado por el entorno"; exit 1;; esac
-# r310 de raiz: lista blanca, toda env no necesaria se
-# neutraliza (unset) en vez de una a una (el runner suma
-# HOMEBREW_NO_INSTALL_CLEANUP y las que vengan). Quedan
-# solo las afirmadas y las que usan los pasos.
+# r310: lista blanca env, resto unset.
 for V in $GUARDIA_EXTRA; do if [ -n "${!V+x}" ]; then echo "ERROR: $V en el entorno $GUARDIA_MSG" | tee -a "${GUARDIA_LOG:-build.log}"; exit 1; fi; done
 for V in $(compgen -e); do case "$V" in
 HOME|PATH|PWD|TMPDIR|USER|LOGNAME|GITHUB_WORKSPACE|GITHUB_ENV|GITHUB_STEP_SUMMARY|RUNNER_TEMP|PEANUTS_SHA|NXNATIVE_SHA|CARGO_HOME|RUSTUP_HOME|DOTNET_ROOT|DOTNET_MULTILEVEL_LOOKUP|DOTNET_CLI_TELEMETRY_OPTOUT|DOTNET_NOLOGO|DOTNET_SKIP_FIRST_TIME_EXPERIENCE|HOMEBREW_NO_AUTO_UPDATE|HOMEBREW_NO_ANALYTICS|HOMEBREW_NO_INSTALL_CLEANUP|IPHONEOS_DEPLOYMENT_TARGET|BASH_ENV|BASHOPTS|SHELLOPTS|LANG|LC_ALL|SHELL|TZ|LANGUAGE|GUARDIA_LOG|GUARDIA_HERRAMIENTAS|GUARDIA_EXTRA|GUARDIA_MSG) ;;
@@ -703,12 +710,7 @@ esac; done; unset V
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 CI=true GITHUB_ACTIONS=true TERM=dumb
 # IPHONEOS_DEPLOYMENT_TARGET por valor (ronda 41): el patrón
 case "${IPHONEOS_DEPLOYMENT_TARGET:-}" in ''|26.0) ;; *) echo "ERROR: IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET != 26.0 (pisa el minos afirmado)"; exit 1;; esac
-# r114-1: los pines de entorno del workflow (preparar
-# _pines_run) no se afirmaban por valor aqui: LC_ALL estaba
-# exento con cualquier valor y LANG/SHELL/TZ/LANGUAGE ni se
-# miraban, asi que un env de paso podia cambiar locale
-# (sort/grep -i), shell de herramientas o zona horaria con
-# la guardia verde. Y al reves: BASH_ENV="" fijado por el
+# r114-1: pines env afirmados por valor.
 case "${BASH_ENV:-}" in '') ;; *) echo "ERROR: BASH_ENV=$BASH_ENV != vacio (bash lo carga al arrancar cada paso)"; exit 1;; esac
 case "${LANG:-}" in ''|en_US.UTF-8) ;; *) echo "ERROR: LANG=$LANG != en_US.UTF-8 (locale no fijado)"; exit 1;; esac
 case "${LC_ALL:-}" in ''|en_US.UTF-8) ;; *) echo "ERROR: LC_ALL=$LC_ALL != en_US.UTF-8 (locale no fijado)"; exit 1;; esac
