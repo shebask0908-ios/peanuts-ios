@@ -1699,11 +1699,12 @@ def _main(check=False, solo_marcas=False):
             f"{n_unset}/{n_run} bloques run desactivan "
             "ACTIONS_RUNTIME_TOKEN en su tercera línea "
             "(código de terceros con token de artefactos/" "caché del run)")
-    if wf.count('rm -rf "$HOME/.rustup/toolchains"') != 1:
+    if wf.count('rm -rf "$HOME/.rustup/toolchains"') != 5:
         problemas_wf.append(
-            "sin la purga de ~/.rustup/toolchains antes de "
-            "instalar/guardar la caché (toolchain plantado "
-            "por brew se guardaba bajo la clave exacta)")
+            "purga de ~/.rustup/toolchains != x5 (antes de "
+            "instalar/guardar la caché y al descartar un "
+            "restaurado no usable en Identidad: toolchain "
+            "plantado o de otra version no se ejecuta)")
     if wf.count('for CFG in "$HOME/.cargo/config.toml"') != 3:
         problemas_wf.append(
             "guardia de config de cargo en HOME != x3 "
@@ -2377,7 +2378,7 @@ def _main(check=False, solo_marcas=False):
         ('../../build.log', 'rustup',
          'RUSTUP_TOOLCHAIN CARGO_TARGET_DIR',
          'redirige rustup/cargo'),
-        ('../../build.log', 'cargo rustc python3',
+        ('../../build.log', 'cargo rustc rustup python3',
          'RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER '
          'RUSTC RUSTUP_TOOLCHAIN CARGO_TARGET_DIR CC CXX '
          'AR CFLAGS CXXFLAGS LDFLAGS',
@@ -2656,8 +2657,10 @@ def _main(check=False, solo_marcas=False):
              "GraphQL de GitHub fijado por valor")))
     _marcas(48, (
             ("rustup toolchain install 2>&1 | tee -a "
-             "../../build.log", 1,
-             "toolchain de kits desde rust-toolchain.toml"),
+             "../../build.log", 3,
+             "toolchain de kits desde rust-toolchain.toml "
+             "(rellenar con un reintento y reinstalar en "
+             "Tests si Identidad purgo el restaurado)"),
             ("rustup target add aarch64-apple-ios", 1,
              "target iOS de kits fijado"),
             ("\"$DOTNET_ROOT/dotnet\" workload install "
@@ -2682,8 +2685,9 @@ def _main(check=False, solo_marcas=False):
              "--check", 1,
              "proyecto generado al dia en CI"),
             ("sh tools/preparar_packer_ios.sh "
-             "upstream/peanuts-native", 1,
-             "preparar el packer desde el upstream fijado"),
+             "upstream/peanuts-native", 2,
+             "preparar el packer desde el upstream fijado "
+             "con un reintento de descarga/cache"),
             ("MTL_*|METAL_*|NSUnbufferedIO", 1,
              "Metal/Foundation fuera de la verificacion " "por entorno"),
             ("dotnet-tools.json", 3,
