@@ -2630,13 +2630,13 @@ def _main(check=False, solo_marcas=False):
              "fetch del commit peanuts fijado"),
             ('fetch -q --depth 1 origin "$NXNATIVE_SHA"', 1,
              "fetch del commit nxnative fijado"),
-            ("DMSH_NATIVE_LIB=Static dotnet publish " "dmsh_xlate_ios.csproj -c Release "
+            ("DMSH_NATIVE_LIB=Static \"$DOTNET_ROOT/dotnet\" publish " "dmsh_xlate_ios.csproj -c Release "
              "-r ios-arm64", 1,
              "publish NativeAOT estatico del traductor"),
-            ("DMSH_NATIVE_LIB=Shared dotnet publish " "dmsh_xlate_ios.csproj -c Release "
+            ("DMSH_NATIVE_LIB=Shared \"$DOTNET_ROOT/dotnet\" publish " "dmsh_xlate_ios.csproj -c Release "
              "-r ios-arm64", 1,
              "publish NativeAOT compartido del traductor"),
-            ("DMSH_NATIVE_LIB=Shared dotnet publish " "dmsh_xlate_ios.csproj -c Release "
+            ("DMSH_NATIVE_LIB=Shared \"$DOTNET_ROOT/dotnet\" publish " "dmsh_xlate_ios.csproj -c Release "
              "-r osx-arm64", 1,
              "publish del traductor de verificacion macOS"),
             ("codesign --force --sign - --identifier "
@@ -2660,10 +2660,10 @@ def _main(check=False, solo_marcas=False):
              "toolchain de kits desde rust-toolchain.toml"),
             ("rustup target add aarch64-apple-ios", 1,
              "target iOS de kits fijado"),
-            ("dotnet workload install "
+            ("\"$DOTNET_ROOT/dotnet\" workload install "
              "mobile-librarybuilder-net10", 1,
              "workload NativeAOT fijado"),
-            ("dotnet workload restore "
+            ("\"$DOTNET_ROOT/dotnet\" workload restore "
              "dmsh_xlate_ios.csproj", 1,
              "restore de workload del traductor"),
             ("xcodegen generate 2>&1 | tee -a "
