@@ -2553,7 +2553,7 @@ def _main(check=False, solo_marcas=False):
              "''|26.0)", 1,
              "deployment legítimo 26.0 por valor, no por "
              "presencia (falso rojo r39 en 10 pasos)"),
-            ("|LC_ALL|IPHONEOS_DEPLOYMENT_TARGET|BASH_ENV) continue",  # r123-2
+            ("|LC_ALL|IPHONEOS_DEPLOYMENT_TARGET|BASH_ENV|BASHOPTS|SHELLOPTS) continue",  # r123-2
              1, "allowlist del deployment afirmado por valor"),
             ("|XCODE_XCCONFIG_FILE|", 1,
              "xcconfig entero por entorno en Generar/Compilar"),
