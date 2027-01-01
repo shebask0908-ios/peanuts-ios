@@ -221,7 +221,9 @@ static unsafe class DmshXlateEntradaIos
         // override el base hacia WriteAsync + WriteLineAsync en dos
         // llamadas Seguro y, si el destino se disponia entre ambas,
         // quedaba la linea sin salto (o el salto sin linea).
-        public override Task WriteLineAsync(char[] buffer) { WriteLine(buffer); return Task.CompletedTask; }
+        // r315: TextWriter no declara WriteLineAsync(char[]) virtual
+        // (CS0506 en CI r314); metodo propio, sin override.
+        public Task WriteLineAsync(char[] buffer) { WriteLine(buffer); return Task.CompletedTask; }
         public override Task WriteLineAsync(string s) { WriteLine(s); return Task.CompletedTask; }
         public override Task WriteLineAsync(char[] buffer, int index, int count)
         {
