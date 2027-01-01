@@ -3493,10 +3493,12 @@ class PruebasIOS(unittest.TestCase):
         self.assertEqual(
             _re.findall(r"(?m)^    runs-on: (\S+)", wf),
             ["macos-26", "macos-26"])
-        self.assertIn("grep -q '^Xcode 26\\.'", wf)
-        self.assertIn(
-            "xcrun --sdk iphoneos --show-sdk-version "
-            "| grep -q '^26\\.'", wf)
+        # r311: sin pipe a grep -q (broken pipe con
+        # pipefail); captura y case.
+        self.assertEqual(wf.count("XCODE_VER=$(xcodebuild -version)"), 2)
+        self.assertEqual(wf.count('case "$XCODE_VER" in "Xcode 26."*)'), 2)
+        self.assertEqual(wf.count("SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)"), 2)
+        self.assertNotIn("xcodebuild -version | grep", wf)
         # r126-9: referencias de expresion resuelven:
         # steps.<id> entre los id definidos (unicos),
         # env.<var> en el env raiz y sin inputs/secrets/
@@ -4575,13 +4577,13 @@ class PruebasIOS(unittest.TestCase):
              "tools/verificar_ipa.py"])
         # r128-5: xcrun inventario exacto (20 con la
         # forma lista ["xcrun", "dyld_info"]).
-        self.assertEqual(wf.count("xcrun"), 20)
+        self.assertEqual(wf.count("xcrun"), 19)
         self.assertEqual(
             _Counter127(_re.findall(
                 r"xcrun (?:--sdk iphoneos |-sdk iphoneos )?"
                 r"([a-z_]+|--show-sdk-version)", wf)),
             _Counter127({"vtool": 8,
-                         "--show-sdk-version": 4,
+                         "--show-sdk-version": 3,
                          "metal": 1, "codesign": 1,
                          "dyld_info": 1, "assetutil": 1,
                          "libtool": 1, "ld": 1,
@@ -4630,7 +4632,7 @@ class PruebasIOS(unittest.TestCase):
         self.assertEqual(
             set(_re.findall(r"(?<!sys\.)\bexit (\d+)", wf)),
             {"1"})
-        self.assertEqual(wf.count("exit 1"), 247)
+        self.assertEqual(wf.count("exit 1"), 248)
         self.assertEqual(wf.count("|| true"), 26)
         # r128-8: download-artifact forma exacta y
         # nombre cruzado con el upload dmsh.
@@ -5791,7 +5793,7 @@ class PruebasIOS(unittest.TestCase):
  '-cxF': 1,
  '-hoE': 4,
  '-iqx': 1,
- '-q': 20,
+ '-q': 16,
  '-qE': 1,
  '-qF': 6,
  '-qv': 1,
@@ -6124,7 +6126,8 @@ class PruebasIOS(unittest.TestCase):
         # cambia lo que se cuenta o se afirma.
         self.assertEqual(_Counter127(_re.findall(
             r"\bprintf\s+('[^']*')", wf)),
-            _Counter127({"'%s'": 2, "'\\n'": 35}))
+            _Counter127({"'%s'": 2, "'\\n'": 35,
+                         '\'{"sdk":{"version":"10.0.405","rollForward":"disable"}}\\n\'': 1}))
         self.assertEqual(wf.count('printf("%p\\n"'), 1)
         # r132-3: sort/uniq formas exactas: sort -u
         # deduplica simbolos antes de contarlos y
@@ -6204,12 +6207,12 @@ class PruebasIOS(unittest.TestCase):
         self.assertEqual(_Counter127(_re.findall(
             r"\[ (-[a-zA-Z]) ", wf)),
             _Counter127({'-L': 2,
- '-d': 2,
+ '-d': 3,
  '-e': 2,
  '-f': 43,
- '-n': 15,
+ '-n': 16,
  '-s': 4,
- '-x': 1,
+ '-x': 2,
  '-z': 7}))
         self.assertEqual(_Counter127(_re.findall(
             r"\[ [^\]]*? (-eq|-ne|-lt|-gt|-le|-ge) ",
@@ -6252,8 +6255,8 @@ class PruebasIOS(unittest.TestCase):
         # sin que ninguna puerta lo notara.
         self.assertEqual(_Counter127(_re.findall(
             r"\bexit (\d+)", wf)),
-            _Counter127({'1': 247}))
-        self.assertEqual(wf.count('echo "ERROR'), 281)
+            _Counter127({'1': 248}))
+        self.assertEqual(wf.count('echo "ERROR'), 282)
         # r132-11: playerIndex/luces de mando exactos:
         # setter unico en pad_apple.h y 2 chequeos
         # Unset en DmGamepad; cambiar el indice
@@ -6463,7 +6466,7 @@ class PruebasIOS(unittest.TestCase):
         # perder un *) deja pasar un valor no afirmado.
         self.assertEqual(_Counter127(_re.findall(
             r"\b(case|esac)\b", wf)),
-            _Counter127({'case': 118, 'esac': 116}))
+            _Counter127({'case': 122, 'esac': 120}))
         self.assertEqual(_Counter127(_re.findall(
             r'\bcase (\S+) in\b', wf)),
             _Counter127({'"$1"': 1,
@@ -6472,11 +6475,13 @@ class PruebasIOS(unittest.TestCase):
              '"$TOOLCHAINS"': 2,
              '"$V"': 2,
              '"$f"': 1,
-             '"$m"': 2}))
+             '"$m"': 2,
+             '"$XCODE_VER"': 2,
+             '"$SDK_VER"': 2}))
         self.assertEqual(
             (wf.count(";;"), wf.count(";&"),
              len(_re.findall(r"(?m)^\s*\*\)", wf))),
-            (157, 0, 5))
+            (165, 0, 5))
         # r133-2: bucles for-in del workflow por
         # variable (203 en 59 nombres, sin for (( )):
         # un bucle nuevo recorre una lista no afirmada
@@ -6493,6 +6498,7 @@ class PruebasIOS(unittest.TestCase):
              'PAR': 2,
              'PIEZA': 1,
              'PIEZA_PESO': 2,
+             'R': 1,
              'S': 10,
              'V': 2,
              '_': 5,
@@ -6598,11 +6604,11 @@ class PruebasIOS(unittest.TestCase):
                 "GITHUB_OUTPUT")},
             {'GITHUB_OUTPUT': 0, 'GITHUB_PATH': 0,
              'GITHUB_STEP_SUMMARY': 2,
-             'GITHUB_WORKSPACE': 122, 'RUNNER_TEMP': 127})
+             'GITHUB_WORKSPACE': 123, 'RUNNER_TEMP': 127})
         self.assertEqual(_Counter127(_re.findall(
             r"\$(HOME|TMPDIR|PWD|OLDPWD|SHELL|PATH|USER)\b",
             wf)),
-            _Counter127({'HOME': 32, 'TMPDIR': 3}))
+            _Counter127({'HOME': 33, 'TMPDIR': 3, 'PATH': 1}))
         # r133-7: return/break/continue del workflow
         # exactos (return 31 + return 0 x1, break 11,
         # continue 45): un continue nuevo salta una
@@ -6611,8 +6617,7 @@ class PruebasIOS(unittest.TestCase):
             _a + (" " + _b if _b else "")
             for _a, _b in _re.findall(
                 r"\b(return|break|continue)\b ?(\d*)", wf)),
-            _Counter127({'break': 11, 'continue': 45,
-                         'return': 31, 'return 0': 1}))
+            _Counter127({'continue': 45, 'return': 31, 'break': 12, 'return 0': 1}))
         # r133-8: mv/cmp unicos y ausencias exactas:
         # mv recoloca la pieza dmsh y cmp cruza
         # root_keys; sin chmod/ln/curl/wget/unzip/
@@ -6635,14 +6640,14 @@ class PruebasIOS(unittest.TestCase):
         # una puerta sin cambiar ningun conteo previo.
         self.assertEqual(_Counter127(_re.findall(
             r"\b(if|then|elif|else|fi)\b", wf)),
-            _Counter127({'if': 482, 'else': 93, 'then': 50, 'fi': 45, 'elif': 43}))
+            _Counter127({'if': 483, 'else': 93, 'then': 51, 'fi': 46, 'elif': 43}))
         # r133-10: operadores &&/|| del workflow
         # exactos (|| true en r131-9 es subconjunto):
         # un || nuevo traga el fallo de una puerta y
         # un && nuevo la salta si lo anterior falla.
         self.assertEqual(_Counter127(_re.findall(
             r"(&&|\|\|)", wf)),
-            _Counter127({'&&': 58, '||': 222}))
+            _Counter127({'||': 219, '&&': 59}))
         # r133-11: sockets POSIX por archivo (ssl recv/
         # send/setsockopt SO_NOSIGPIPE, lan htons/ntohl;
         # accept es callback y recv de web es JS; sin
@@ -6792,7 +6797,7 @@ class PruebasIOS(unittest.TestCase):
         # terminar o saltar la condicion afirmada.
         self.assertEqual(_Counter127(_re.findall(
             r"\b(while|until|select|do|done)\b", wf)),
-            _Counter127({'do': 50, 'done': 50, 'while': 11}))
+            _Counter127({'do': 51, 'done': 51, 'while': 11}))
         # r134-2: clases POSIX [[:space:]] exactas: los
         # [[ x21 de r132-7 son clases en patrones
         # grep, no test [[ ]] bash (]] x24 = 21
@@ -6826,46 +6831,8 @@ class PruebasIOS(unittest.TestCase):
         # $() nuevo ejecuta lo no inventariado.
         self.assertEqual(_Counter127(_re.findall(
             r"\$\(\s*([A-Za-z_][\w.-]*)", wf)),
-            _Counter127({'AppleMinOSVersion': 1,
-             'BUILT_PRODUCTS_DIR': 2,
-             'Configuration': 1,
-             'DMSH_NATIVE_LIB': 2,
-             'DefaultItemExcludes': 1,
-             'DefineConstants': 1,
-             'ExtraDefineConstants': 2,
-             'MSBuildThisFileDirectory': 3,
-             'NativeLib': 1,
-             'PeanutsSrc': 5,
-             'RuntimeIdentifier': 2,
-             'RyuSrc': 3,
-             'SRCROOT': 48,
-             'WarningsAsErrors': 1,
-             'ar': 2,
-             'awk': 1,
-             'basename': 4,
-             'builtin': 70,
-             'cat': 6,
-             'comm': 2,
-             'command': 1,
-             'compgen': 2,
-             'dirname': 4,
-             'dotnet': 3,
-             'echo': 6,
-             'find': 7,
-             'git': 5,
-             'grep': 11,
-             'head': 3,
-             'lipo': 3,
-             'ls': 5,
-             'nm': 2,
-             'otool': 2,
-             'printf': 2,
-             'python3': 2,
-             'stat': 11,
-             'strings': 1,
-             'xcodegen': 1,
-             'xcrun': 7}))
-        self.assertEqual(wf.count("$("), 333)
+            _Counter127({'builtin': 70, 'head': 3, 'xcodebuild': 2, 'xcrun': 9, 'xcodegen': 1, 'command': 1, 'git': 5, 'python3': 2, 'grep': 11, 'cat': 6, 'SRCROOT': 48, 'BUILT_PRODUCTS_DIR': 2, 'ls': 5, 'printf': 2, 'compgen': 2, 'stat': 11, 'strings': 1, 'find': 7, 'nm': 2, 'lipo': 3, 'comm': 2, 'basename': 4, 'dirname': 4, 'echo': 6, 'awk': 1, 'otool': 2, 'RuntimeIdentifier': 2, 'AppleMinOSVersion': 1, 'DMSH_NATIVE_LIB': 2, 'NativeLib': 1, 'WarningsAsErrors': 1, 'MSBuildThisFileDirectory': 3, 'PeanutsSrc': 5, 'RyuSrc': 3, 'Configuration': 1, 'DefaultItemExcludes': 1, 'DefineConstants': 1, 'ExtraDefineConstants': 2, 'dotnet': 3, 'ar': 2}))
+        self.assertEqual(wf.count("$("), 337)
         # r134-5: posicionales $0-$9/$?/$# exactos, sin
         # $@/$*/$$/$!: son los argumentos de fallo
         # y de las funciones del workflow; uno
@@ -6881,7 +6848,7 @@ class PruebasIOS(unittest.TestCase):
         # funcion nueva puede secuestrar comandos.
         self.assertEqual(_Counter127(_re.findall(
             r"\b(local|export|readonly|declare|typeset)\b", wf)),
-            _Counter127({'export': 4, 'local': 8}))
+            _Counter127({'local': 9, 'export': 6}))
         self.assertEqual(_re.findall(
             r"(?m)^\s*([A-Za-z_]\w*)\(\)\s*\{", wf),
             ["fallo"])
@@ -7126,104 +7093,7 @@ class PruebasIOS(unittest.TestCase):
         # apuntar a otra ruta del runner en silencio.
         self.assertEqual(_Counter127(_re.findall(
             r"\$([A-Za-z_]\w*)", wf)),
-            _Counter127({'A': 3,
-             'AMIIBO_UPSTREAM': 4,
-             'APP': 37,
-             'ARQS': 3,
-             'BARRIDOS': 3,
-             'BASE_F': 2,
-             'BIN': 31,
-             'BOOT_A': 4,
-             'BOOT_DEF': 4,
-             'BUILD': 3,
-             'CAR': 2,
-             'CARGO_HOME': 6,
-             'CFG': 21,
-             'CTYPES_PY': 2,
-             'DEFINIDOS': 6,
-             'DLSYM_SWIFT': 2,
-             'DUP': 2,
-             'ENT': 6,
-             'ESPERADO': 2,
-             'EXPORTADOS': 6,
-             'F': 48,
-             'FALTAN_PY': 4,
-             'FIRMAS': 3,
-             'FUENTE_UPSTREAM': 4,
-             'FW': 2,
-             'FW_F': 1,
-             'GITHUB_ENV': 7,
-             'GITHUB_STEP_SUMMARY': 2,
-             'GITHUB_WORKSPACE': 121,
-             'GLOBAL_PACKAGES': 3,
-             'HOME': 32,
-             'INIT_TAM': 1,
-             'K': 4,
-             'LINEA': 7,
-             'M': 5,
-             'MIN': 3,
-             'MINOS': 5,
-             'N': 9,
-             'NENT': 3,
-             'NF': 8,
-             'NO_REG': 2,
-             'NXNATIVE_SHA': 3,
-             'N_CAP': 1,
-             'N_CAP_LIB': 1,
-             'N_CTYPES': 3,
-             'N_DLSYM': 3,
-             'N_DLSYM_SITIOS': 3,
-             'N_INIT': 3,
-             'N_LINKMAP': 3,
-             'N_METAL': 6,
-             'N_PACK': 2,
-             'N_PY': 3,
-             'N_PY_EMB': 3,
-             'N_SRC': 3,
-             'N_TOOLCHAINS': 4,
-             'N_TREE': 2,
-             'O': 4,
-             'P': 3,
-             'PACK': 22,
-             'PACK_VER': 3,
-             'PAR': 2,
-             'PEANUTS_SHA': 3,
-             'PESO_APP': 3,
-             'PIEZA': 2,
-             'PIEZA_PESO': 2,
-             'PLATAFORMA': 5,
-             'PLIST': 31,
-             'PNK': 4,
-             'PN_SPV_USO': 2,
-             'PYC': 4,
-             'RC_PRUEBAS': 2,
-             'REINTRODUCIDOS': 2,
-             'RESTO': 3,
-             'RUNNER_TEMP': 126,
-             'RUSTUP_HOME': 6,
-             'S': 22,
-             'SEC': 6,
-             'SEG': 2,
-             'STEM_F': 1,
-             'TAM': 2,
-             'TAM_IPA': 5,
-             'TMPDIR': 3,
-             'TOOLCHAINS': 15,
-             'TOTAL': 3,
-             'TREE': 3,
-             'V': 7,
-             'VECES': 2,
-             'VERSION': 3,
-             'XCODEGEN_VERSION': 2,
-             '_': 4,
-             '_CATEGORY_': 1,
-             'a': 7,
-             'b': 1,
-             'd': 4,
-             'encontrado': 2,
-             'f': 16,
-             'm': 12,
-             'sha': 4}))
+            _Counter127({'GITHUB_ENV': 7, 'F': 48, 'RUNNER_TEMP': 126, 'd': 4, 'PYC': 4, 'XCODE_VER': 5, 'SDK_VER': 5, 'XCODEGEN_VERSION': 2, 'GITHUB_WORKSPACE': 122, 'PEANUTS_SHA': 3, 'NXNATIVE_SHA': 3, 'sha': 4, 'REINTRODUCIDOS': 2, 'FUENTE_UPSTREAM': 4, 'AMIIBO_UPSTREAM': 4, 'RC_PRUEBAS': 2, 'f': 16, 'FW': 2, 'LINEA': 7, 'N': 9, 'VECES': 2, 'N_METAL': 6, 'N_SRC': 3, 'M': 5, 'HOME': 33, 'TOOLCHAINS': 15, 'N_TOOLCHAINS': 4, 'b': 1, 'CARGO_HOME': 6, 'RUSTUP_HOME': 6, 'CFG': 21, 'RESTO': 3, 'V': 7, 'PNK': 4, 'encontrado': 2, 'N_TREE': 2, 'TREE': 3, 'ESPERADO': 2, 'PIEZA_PESO': 2, 'BOOT_DEF': 4, 'APP': 37, 'm': 12, 'N_PY': 3, 'PESO_APP': 3, 'ENT': 6, 'N_LINKMAP': 3, 'PIEZA': 2, 'BIN': 31, 'ARQS': 3, 'MINOS': 5, 'PLATAFORMA': 5, 'DEFINIDOS': 6, 'S': 22, 'NF': 8, 'FALTAN_PY': 4, 'N_PY_EMB': 3, 'N_CAP': 1, 'N_CAP_LIB': 1, 'A': 3, 'P': 3, 'FW_F': 1, 'BASE_F': 2, 'STEM_F': 1, 'BARRIDOS': 3, 'EXPORTADOS': 6, 'DLSYM_SWIFT': 2, 'N_DLSYM': 3, 'N_DLSYM_SITIOS': 3, 'CTYPES_PY': 2, 'N_CTYPES': 3, 'PN_SPV_USO': 2, '_': 4, '_CATEGORY_': 1, 'PAR': 2, 'SEC': 6, 'SEG': 2, 'TAM': 2, 'NENT': 3, 'MIN': 3, 'INIT_TAM': 1, 'N_INIT': 3, 'FIRMAS': 3, 'PLIST': 31, 'VERSION': 3, 'BUILD': 3, 'K': 4, 'O': 4, 'CAR': 2, 'NO_REG': 2, 'TAM_IPA': 5, 'TMPDIR': 3, 'R': 3, 'DOTNET_ROOT': 2, 'PATH': 1, 'GLOBAL_PACKAGES': 3, 'N_PACK': 2, 'PACK': 22, 'PACK_VER': 3, 'a': 7, 'BOOT_A': 4, 'DUP': 2, 'GITHUB_STEP_SUMMARY': 2, 'TOTAL': 3}))
         # r135-2: sin trap/eval/exec suelto ni sustitucion
         # de proceso; exec solo tras guion: find -exec x2
         # (+stack-exec en comentario) y backticks solo en
@@ -7286,84 +7156,13 @@ class PruebasIOS(unittest.TestCase):
         # manda la salida a un filtro no afirmado y
         # con pipefail cambia que fallo cierra el paso.
         self.assertEqual((wf.count("|"), wf.count("||"),
-                          wf.count(";")), (1073, 222, 1130))
+                          wf.count(";")), (1063, 219, 1152))
         # r135-9: asignaciones MAYUS a inicio de linea
         # exactas (GUARDIA_LOG x30 y resto): una nueva
         # pisa una variable que otra puerta da por fija.
         self.assertEqual(_Counter127(_re.findall(
             r"(?m)^\s*(?:export )?([A-Z_][A-Z0-9_]*)=", wf)),
-            _Counter127({'A': 1,
-             'AMIIBO_UPSTREAM': 1,
-             'APP': 3,
-             'ARQS': 1,
-             'BARRIDOS': 2,
-             'BASE_F': 1,
-             'BIN': 1,
-             'BOOT': 1,
-             'BOOT_A': 1,
-             'BOOT_DEF': 2,
-             'BOOT_OBJ': 1,
-             'BUILD': 1,
-             'CAR': 1,
-             'CTYPES_PY': 1,
-             'CURRENT_PROJECT_VERSION': 1,
-             'DEFINIDOS': 1,
-             'DLSYM_SWIFT': 1,
-             'DMSH_NATIVE_LIB': 3,
-             'DUP': 1,
-             'ENT': 1,
-             'ESPERADO': 1,
-             'EXPORTADOS': 1,
-             'FALTAN_PY': 2,
-             'FIRMAS': 1,
-             'FUENTE_UPSTREAM': 1,
-             'FW_F': 1,
-             'GLOBAL_PACKAGES': 1,
-             'GUARDIA_LOG': 30,
-             'INIT_TAM': 1,
-             'LINEA': 1,
-             'M': 1,
-             'MINOS': 2,
-             'N': 4,
-             'NENT': 1,
-             'NO_REG': 1,
-             'N_CAP': 2,
-             'N_CAP_LIB': 2,
-             'N_CTYPES': 1,
-             'N_DLSYM': 1,
-             'N_DLSYM_SITIOS': 1,
-             'N_INIT': 1,
-             'N_LINKMAP': 1,
-             'N_METAL': 1,
-             'N_PACK': 1,
-             'N_PY': 1,
-             'N_PY_EMB': 2,
-             'N_SRC': 1,
-             'N_TOOLCHAINS': 2,
-             'N_TREE': 1,
-             'P': 1,
-             'PACK': 1,
-             'PACK_VER': 1,
-             'PESO_APP': 1,
-             'PLATAFORMA': 2,
-             'PLIST': 1,
-             'PNK': 2,
-             'PN_SPV_USO': 1,
-             'PYC': 2,
-             'RC_PRUEBAS': 2,
-             'REINTRODUCIDOS': 1,
-             'RESTO': 3,
-             'SEG': 1,
-             'SOPORTE': 1,
-             'STEM_F': 1,
-             'TAM': 1,
-             'TAM_IPA': 1,
-             'TOOLCHAINS': 2,
-             'TOTAL': 2,
-             'TREE': 1,
-             'V': 2,
-             'VERSION': 1,
-             'XCODEGEN_VERSION': 1}))
+            _Counter127({'PYC': 2, 'XCODE_VER': 2, 'SDK_VER': 2, 'XCODEGEN_VERSION': 1, 'GUARDIA_LOG': 30, 'REINTRODUCIDOS': 1, 'FUENTE_UPSTREAM': 1, 'AMIIBO_UPSTREAM': 1, 'RC_PRUEBAS': 2, 'N': 4, 'N_METAL': 1, 'N_SRC': 1, 'TOOLCHAINS': 2, 'N_TOOLCHAINS': 2, 'RESTO': 3, 'PNK': 2, 'N_TREE': 1, 'TREE': 1, 'ESPERADO': 1, 'BOOT_DEF': 2, 'CURRENT_PROJECT_VERSION': 1, 'APP': 3, 'N_PY': 1, 'PESO_APP': 1, 'ENT': 1, 'BIN': 1, 'N_LINKMAP': 1, 'ARQS': 1, 'MINOS': 2, 'PLATAFORMA': 2, 'DEFINIDOS': 1, 'FALTAN_PY': 2, 'N_PY_EMB': 2, 'N_CAP': 2, 'N_CAP_LIB': 2, 'BARRIDOS': 2, 'A': 1, 'P': 1, 'M': 1, 'BASE_F': 1, 'FW_F': 1, 'STEM_F': 1, 'EXPORTADOS': 1, 'DLSYM_SWIFT': 1, 'N_DLSYM': 1, 'N_DLSYM_SITIOS': 1, 'CTYPES_PY': 1, 'N_CTYPES': 1, 'PN_SPV_USO': 1, 'LINEA': 1, 'SEG': 1, 'TAM': 1, 'NENT': 1, 'INIT_TAM': 1, 'N_INIT': 1, 'FIRMAS': 1, 'PLIST': 1, 'VERSION': 1, 'BUILD': 1, 'V': 2, 'CAR': 1, 'NO_REG': 1, 'TAM_IPA': 1, 'DOTNET_ROOT': 1, 'PATH': 1, 'DMSH_NATIVE_LIB': 3, 'GLOBAL_PACKAGES': 1, 'N_PACK': 1, 'PACK': 1, 'PACK_VER': 1, 'BOOT': 1, 'SOPORTE': 1, 'BOOT_A': 1, 'DUP': 1, 'BOOT_OBJ': 1, 'TOTAL': 2}))
         # r135-10: install exacto (brew xcodegen, rustup
         # toolchain, dotnet workload; xcodegen pin sigue
         # abierto sin inventar) y sin curl/wget/tar/
@@ -7618,14 +7417,14 @@ class PruebasIOS(unittest.TestCase):
                           wf.count("/bin/echo"),
                           wf.count("builtin echo"),
                           len(_re.findall(r"\becho\s+-[ne]", wf))),
-                         (361, 95, 35, 0))
+                         (364, 95, 35, 0))
         # r136-2: export/local/readonly/declare/shift
         # shell exactos (solo shift real; el resto, menciones
         # en comentario/nombre): un export nuevo filtra una
         # variable a todo subproceso del paso.
         self.assertEqual(_Counter127(_re.findall(
             '(?:^|[\\s;&|{])(export|local|readonly|declare|typeset|let|shift)\\s', wf)),
-            _Counter127({'export': 1, 'local': 1, 'shift': 1}))
+            _Counter127({'local': 1, 'shift': 1, 'export': 3}))
         # r136-3: negacion [ ! -X exacta (51): invertir
         # una guarda de symlink/existencia deja pasar el
         # archivo plantado que la puerta rechaza.
@@ -7652,12 +7451,12 @@ class PruebasIOS(unittest.TestCase):
             _Counter127({'!=': 155, '<=': 3, '==': 84, '>=': 17}))
         self.assertEqual(_Counter127(_re.findall(
             '\\b(is|in|not|and|or)\\b', wf)),
-            _Counter127({'in': 463, 'not': 121, 'or': 101, 'and': 88, 'is': 15}))
+            _Counter127({'in': 468, 'not': 121, 'or': 101, 'and': 88, 'is': 15}))
         # r136-7: comillas exactas (' 868, " 8726; $'..'
         # r135-3 y f" r135-6 son subconjuntos): una comilla
         # nueva puede cerrar un heredoc antes de tiempo.
         self.assertEqual((wf.count("'"), wf.count('"')),
-                         (868, 8728))
+                         (862, 8772))
         # r136-8: comentarios/blanco/tabs/trailing exactos
         # (428/16/0/0): un tab en YAML rompe el parseo y
         # un comentario puede tapar una linea ejecutable.
@@ -7666,7 +7465,7 @@ class PruebasIOS(unittest.TestCase):
              len(_re.findall(r"(?m)^$", wf)),
              wf.count("\t"),
              len(_re.findall(r"(?m)[ ]+$", wf))),
-            (441, 16, 0, 0))
+            (447, 16, 0, 0))
         # r136-9: no-ASCII exacto (449 en 14 formas): un
         # caracter nuevo puede ser bidi/invisible y
         # disfrazar una ruta en el log.
@@ -7810,7 +7609,7 @@ class PruebasIOS(unittest.TestCase):
         # (307 + 249 continuaciones): un escape nuevo
         # cambia el patron o la ruta que se afirma.
         self.assertEqual((_Counter127(_re.findall(r'\\(.)', wf)), wf.count('\\\n')),
-                         (_Counter127({' ': 1, '"': 6, '$': 5, '(': 30, ')': 21, '*': 1, '.': 40, '0': 9, '1': 7, ';': 1, 'S': 7, '[': 8, '\\': 13, ']': 8, 'b': 5, 'd': 9, 'n': 80, 's': 38, 't': 3, 'w': 1, 'x': 12, '{': 1, '}': 1}), 249))
+                         (_Counter127({'n': 81, 's': 38, '.': 36, '(': 30, ')': 21, '\\': 13, 'x': 12, '0': 9, 'd': 9, '[': 8, ']': 8, 'S': 7, '1': 7, '"': 6, 'b': 5, '$': 5, 't': 3, ' ': 1, '{': 1, '}': 1, ';': 1, 'w': 1, '*': 1}), 245))
         # r137-2: claves a inicio de linea exactas
         # (683 en 65 formas): una clave nueva puede
         # anadir un paso/env que nadie afirmo.
@@ -7825,40 +7624,40 @@ class PruebasIOS(unittest.TestCase):
         # (1100 en 25): una extension nueva puede
         # empaquetar un tipo de artefacto no afirmado.
         self.assertEqual(_Counter127(_re.findall('\\.(a|o|dylib|framework|plist|json|swift|m|c|h|py|sh|txt|log|ipa|zip|toml|tsv|entitlements|xcconfig|yml|yaml|md|pnk|bin|metal|tbd)\\b', wf)),
-                         _Counter127({'a': 65, 'bin': 4, 'c': 8, 'dylib': 32, 'entitlements': 12, 'framework': 39, 'h': 25, 'ipa': 10, 'json': 29, 'log': 291, 'm': 7, 'metal': 6, 'o': 69, 'plist': 53, 'pnk': 2, 'py': 71, 'sh': 184, 'swift': 9, 'tbd': 8, 'toml': 35, 'tsv': 12, 'txt': 97, 'yaml': 1, 'yml': 23, 'zip': 8}))
+                         _Counter127({'json': 31, 'log': 291, 'txt': 97, 'ipa': 10, 'bin': 4, 'swift': 9, 'py': 71, 'sh': 184, 'tsv': 12, 'm': 7, 'yml': 23, 'h': 25, 'c': 8, 'framework': 39, 'plist': 53, 'entitlements': 12, 'toml': 35, 'tbd': 8, 'a': 65, 'o': 69, 'metal': 6, 'pnk': 2, 'yaml': 1, 'zip': 8, 'dylib': 32}))
         # r137-5: literales decimales exactos (2111 en
         # 137; hex en r136-10): un numero nuevo cambia
         # un limite, timeout o tamano afirmado.
         self.assertEqual(_Counter127(_re.findall('\\b\\d+(?:\\.\\d+)?\\b', wf)),
-                         _Counter127({'8': 148, '365': 1, '19': 7, '26': 22, '26.0': 21, '15': 15, '16.4': 1, '4': 39, '460': 1, '275': 1, '180': 4, '60': 5, '30': 51, '150': 1, '2026': 2, '09': 3, '0.1': 8, '10': 33, '29': 40, '1': 692, '8589934592': 2, '0': 176, '2': 211, '9': 24, '14': 26, '100644': 2, '100755': 2, '32': 14, '127': 2, '39': 4, '5': 23, '11': 5, '100': 6, '50': 4, '3': 38, '2.3': 1, '66': 1, '262144': 60, '34': 1, '1000': 4, '1024': 5, '40': 8, '250': 2, '600': 2, '700': 1, '6': 25, '7': 17, '20': 26, '5.0': 2, '12': 12, '78': 6, '88': 2, '64': 10, '08': 2, '23': 8, '1.100': 7, '2024': 1, '1.85': 1, '3.0': 3, '0.22': 3, '2.0': 4, '1.8': 1, '0.10': 4, '1.0': 20, '0.9': 2, '0.2': 9, '17': 10, '1.5': 1, '4.1': 1, '0.7': 3, '2.2': 3, '0.14': 1, '0.17': 1, '0.4': 2, '2.15': 1, '191': 1, '2.8': 2, '0.8': 2, '107': 1, '47': 1, '0.6': 3, '28': 7, '228': 3, '157': 1, '2.6': 1, '119': 1, '27': 2, '1.20': 1, '0.11': 1, '1.9': 1, '55': 1, '59': 1, '256': 2, '500000': 3, '16': 39, '3.14': 2, '2000000': 1, '50000': 2, '13': 5, '1000000': 3, '100000000': 1, '37': 2, '38': 2, '81': 2, '500': 3, '314': 1, '170000000': 3, '18': 3, '21': 7, '400': 5, '86': 1, '24': 13, '72': 9, '16384': 3, '56': 2, '68': 4, '80': 11, '200': 7, '22': 3, '25': 2, '900': 1, '48': 2, '85': 1, '6.0': 3, '21000': 1, '123': 1, '120000000': 3, '1073741824': 4, '190': 1, '210': 1, '6442450944': 2, '1.2': 1, '10.0': 10, '405': 3, '104': 1, '106': 1, '108': 1}))
+                         _Counter127({'8': 148, '365': 1, '19': 7, '26': 22, '26.0': 21, '15': 15, '16.4': 1, '4': 39, '460': 1, '275': 1, '180': 4, '60': 5, '30': 51, '150': 1, '2026': 2, '09': 3, '0.1': 8, '10': 33, '29': 40, '1': 693, '8589934592': 2, '0': 176, '2': 211, '9': 24, '14': 26, '100644': 2, '100755': 2, '32': 14, '127': 2, '39': 4, '5': 23, '11': 6, '100': 6, '50': 4, '3': 38, '2.3': 1, '66': 1, '262144': 60, '34': 1, '1000': 4, '1024': 5, '40': 8, '250': 2, '600': 2, '700': 1, '6': 25, '7': 17, '20': 26, '5.0': 2, '12': 12, '78': 6, '88': 2, '64': 10, '08': 2, '23': 8, '1.100': 7, '2024': 1, '1.85': 1, '3.0': 3, '0.22': 3, '2.0': 4, '1.8': 1, '0.10': 4, '1.0': 20, '0.9': 2, '0.2': 9, '17': 10, '1.5': 1, '4.1': 1, '0.7': 3, '2.2': 3, '0.14': 1, '0.17': 1, '0.4': 2, '2.15': 1, '191': 1, '2.8': 2, '0.8': 2, '107': 1, '47': 1, '0.6': 3, '28': 7, '228': 3, '157': 1, '2.6': 1, '119': 1, '27': 2, '1.20': 1, '0.11': 1, '1.9': 1, '55': 1, '59': 1, '256': 2, '500000': 3, '16': 39, '3.14': 2, '2000000': 1, '50000': 2, '13': 5, '1000000': 3, '100000000': 1, '37': 2, '38': 2, '81': 2, '500': 3, '314': 1, '170000000': 3, '18': 3, '21': 7, '400': 5, '86': 1, '24': 13, '72': 9, '16384': 3, '56': 2, '68': 4, '80': 11, '200': 7, '22': 3, '25': 2, '900': 1, '48': 2, '85': 1, '6.0': 3, '21000': 1, '123': 1, '120000000': 3, '1073741824': 4, '190': 1, '210': 1, '6442450944': 2, '1.2': 1, '10.0': 15, '405': 8, '104': 1, '106': 1, '108': 1}))
         # r137-6: comodines exactos (** 330, * 456,
         # ? 164): un glob nuevo puede arrastrar al
         # artefacto archivos que nadie reviso.
         self.assertEqual(_Counter127(_re.findall(
             r'(\*\*|\*|\?)', wf)),
-            _Counter127({'*': 456, '**': 330, '?': 164}))
+            _Counter127({'**': 330, '*': 464, '?': 164}))
         # r137-7: anchos de sangria exactos (5365 en
         # 37; tabs/trailing en r136-8): resangrar un
         # bloque YAML lo cuelga de otro paso.
         self.assertEqual(_Counter127(len(_m) for _m in
             _re.findall(r'(?m)^( +)\S', wf)),
-            _Counter127({2: 10, 4: 19, 6: 54, 8: 241, 10: 2095, 12: 316, 14: 818, 18: 579, 33: 29, 21: 13, 25: 10, 22: 359, 20: 41, 26: 219, 30: 154, 19: 62, 24: 15, 29: 17, 31: 11, 27: 27, 23: 36, 16: 37, 37: 13, 32: 30, 35: 7, 28: 8, 36: 7, 34: 94, 44: 1, 41: 5, 38: 50, 39: 3, 52: 1, 47: 3, 42: 7, 40: 1, 17: 1}))
+            _Counter127({2: 10, 4: 19, 6: 54, 8: 241, 10: 2110, 12: 313, 14: 818, 18: 579, 33: 29, 21: 13, 25: 10, 22: 359, 20: 41, 26: 219, 30: 154, 19: 62, 24: 15, 29: 17, 31: 11, 27: 27, 23: 36, 16: 37, 37: 13, 32: 30, 35: 7, 28: 8, 36: 7, 34: 94, 44: 1, 41: 5, 38: 50, 39: 3, 52: 1, 47: 3, 42: 7, 40: 1, 17: 1}))
         # r137-8: herramientas externas exactas (636;
         # sin curl/wget/tar/chmod/ln/ditto/plutil): una
         # descarga o un symlink nuevo no esta afirmado.
         self.assertEqual(_Counter127(_re.findall('\\b(bash|sh|python3|env|cargo|rustup|dotnet|xcodebuild|clang|clang\\+\\+|curl|wget|tar|unzip|chmod|chown|ln|ditto|plutil|security|swiftc|osascript|launchctl)\\b', wf)),
-                         _Counter127({'bash': 140, 'cargo': 61, 'clang': 3, 'dotnet': 15, 'env': 88, 'python3': 97, 'rustup': 37, 'sh': 186, 'xcodebuild': 9}))
+                         _Counter127({'dotnet': 21, 'env': 88, 'rustup': 37, 'cargo': 61, 'bash': 140, 'python3': 97, 'xcodebuild': 8, 'sh': 186, 'clang': 3}))
         # r137-9: operadores shell de asignacion/
         # desplazamiento exactos (184; >=/<= en
         # r136-6): un += nuevo muta el contador.
         self.assertEqual(_Counter127(_re.findall('(\\+\\+|--|\\+=|\\*=|<<|>>)', wf)),
-                         _Counter127({'*=': 4, '++': 9, '+=': 20, '--': 86, '<<': 36, '>>': 9}))
+                         _Counter127({'<<': 36, '--': 84, '++': 9, '+=': 20, '*=': 4, '>>': 9}))
         # r137-10: delimitadores exactos (){}[];: : un
         # parentesis nuevo reabre un subshell o cierra
         # antes la guarda que se afirma.
         self.assertEqual(tuple(wf.count(_c) for _c in
             "(){}[];:"),
-            (2863, 2943, 800, 799, 3847, 3847, 1130, 3005))
+            (2868, 2956, 799, 798, 3850, 3850, 1152, 3015))
         # r137-11: VideoToolbox/CoreVideo VT*/CV* por ruta
         # (39 en 2): una sesion VT nueva decodifica
         # video fuera de la ruta afirmada.
@@ -7956,19 +7755,19 @@ class PruebasIOS(unittest.TestCase):
         # r138-2: tokens camelCase exactos (55 en 19;
         # una clave camelCase nueva cambia el ajuste generado)
         self.assertEqual(_Counter127(_re.findall('\\b[a-z]+(?:[A-Z][a-z]+)+\\b', wf)),
-                         _Counter127({'buildPhase': 3, 'bundleIdPrefix': 2, 'codeSign': 3, 'compilerFlags': 5, 'deploymentTarget': 4, 'derivedDataPath': 3, 'expectedFailure': 2, 'forResource': 2, 'forTaskWithIdentifier': 1, 'hashFiles': 2, 'iPad': 2, 'iPhone': 10, 'identificadorTareaFondo': 1, 'libPeanutsMotor': 5, 'libRuntime': 2, 'lowSpeedLimit': 2, 'lowSpeedTime': 2, 'showBuildSettings': 3, 'withExtension': 1}))
+                         _Counter127({'lowSpeedLimit': 2, 'lowSpeedTime': 2, 'expectedFailure': 2, 'buildPhase': 3, 'codeSign': 3, 'bundleIdPrefix': 2, 'deploymentTarget': 4, 'compilerFlags': 5, 'libPeanutsMotor': 5, 'hashFiles': 2, 'iPhone': 10, 'derivedDataPath': 3, 'showBuildSettings': 3, 'iPad': 2, 'forResource': 2, 'withExtension': 1, 'identificadorTareaFondo': 1, 'forTaskWithIdentifier': 1, 'rollForward': 2, 'libRuntime': 2}))
         # r138-3: prefijos de ruta del sistema exactos (466 en 10;
         # una ruta del sistema nueva sale del workspace afirmado)
         self.assertEqual(_Counter127(_re.findall('(/usr|/bin|/tmp|/Users|/opt|/System|/Library|/Applications|/dev|/etc|/var|/private)\\b', wf)),
-                         _Counter127({'/Applications': 1, '/Library': 5, '/System': 5, '/Users': 2, '/bin': 241, '/dev': 71, '/opt': 2, '/private': 1, '/tmp': 2, '/usr': 136}))
+                         _Counter127({'/dev': 71, '/bin': 241, '/usr': 137, '/Applications': 1, '/Users': 2, '/opt': 5, '/System': 5, '/Library': 5, '/private': 1, '/tmp': 2}))
         # r138-4: caracteres especiales exactos (5511 en 11;
         # un |/>/@ nuevo reencauza salida o fija otra revision)
         self.assertEqual(_Counter127(_re.findall('([~@#%^&|<>/`])', wf)),
-                         _Counter127({'#': 516, '/': 3133, '>': 232, '@': 46, '|': 1073, '&': 205, '<': 209, '^': 67, '`': 2, '~': 19, '%': 23}))
+                         _Counter127({'#': 522, '/': 3152, '>': 233, '@': 46, '|': 1063, '&': 207, '<': 209, '^': 63, '`': 2, '~': 19, '%': 23}))
         # r138-5: contextos de expresion exactos (43 en 5;
         # un contexto nuevo lee estado del runner no afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b(github|runner|env|secrets|matrix|needs|steps|inputs|vars|strategy|job)\\.', wf)),
-                         _Counter127({'env': 1, 'github': 25, 'job': 1, 'runner': 11, 'steps': 5}))
+                         _Counter127({'github': 25, 'runner': 11, 'steps': 5, 'env': 1, 'job': 2}))
         # r138-6: sin sudo/red cruda/notarizacion (0):
         # un sudo/ssh/notarytool nuevo no esta afirmado.
         self.assertEqual(_re.findall('\\b(sudo|doas|scp|rsync|ssh|ftp|nc|ncat|openssl|notarytool|stapler|spctl)\\b', wf), [])
@@ -7982,7 +7781,7 @@ class PruebasIOS(unittest.TestCase):
             sum(1 for _l in wf.splitlines() if not _l.strip()),
             max(map(len, wf.splitlines())),
             wf.endswith(chr(10)), wf.count(chr(13))),
-            (5415, 15, 15477, True, 0))
+            (5427, 15, 15477, True, 0))
         # r138-9: identificadores con digito exactos (136 en 53;
         # un hash/identificador nuevo fija otra pieza)
         self.assertEqual(_Counter127(_re.findall('\\b[A-Za-z_]*\\d[A-Za-z_][\\w]*\\b', wf)),
@@ -7990,7 +7789,7 @@ class PruebasIOS(unittest.TestCase):
         # r138-10: tokens con guion exactos (529 en 134;
         # un token con guion nuevo cambia accion/artefacto)
         self.assertEqual(_Counter127(_re.findall('\\b[a-z]+(?:-[a-z]+)+\\b', wf)),
-                         _Counter127({'a-z': 6, 'ad-hoc': 12, 'ajustes-app': 2, 'ajustes-motor': 2, 'android-pack-jni': 1, 'anti-vacio': 1, 'app-category': 2, 'apple-darwin': 2, 'apple-ios': 12, 'apple-ios-sim': 1, 'assets-car': 2, 'auto-importada': 3, 'auto-importado': 3, 'auto-importen': 1, 'auto-imports': 1, 'block-buffer': 1, 'boot-obj': 2, 'build-log': 1, 'cache-hit': 3, 'cache-rustup': 4, 'cancel-in-progress': 1, 'capstone-lib': 2, 'cargo-test': 2, 'cfg-if': 1, 'ci-repo': 6, 'compression-level': 1, 'const-oid': 1, 'continue-on-error': 2, 'controller-art': 5, 'crate-type': 1, 'crates-io': 1, 'crypto-common': 1, 'cs-exportados': 2, 'cs-fw': 2, 'cs-lib': 2, 'dalek-derive': 1, 'dead-strip': 2, 'dead-stripeado': 2, 'dead-stripped': 1, 'default-features': 1, 'dev-dependencies': 1, 'dmsh-osx': 4, 'dmsh-shared': 13, 'dmsh-source': 1, 'dmsh-static': 8, 'dmsh-tree': 1, 'dmsh-xlate-ios': 5, 'dotnet-tools': 1, 'dotnet-version': 1, 'download-artifact': 1, 'ent-firmados': 3, 'ent-verificar': 2, 'expurgar-log': 3, 'fassociative-math': 2, 'fast-math': 2, 'fexperimental-library': 1, 'ffast-math': 2, 'ffinite-math-only': 2, 'ffp-contract': 1, 'fiat-crypto': 1, 'first-run': 1, 'fno-signed-zeros': 1, 'fno-trapping-math': 1, 'freciprocal-math': 2, 'fuentes-motor': 10, 'funsafe-math': 2, 'fvisibility-inlines-hidden': 2, 'generate-entitlement-der': 2, 'generic-array': 1, 'git-fetch-with-cli': 3, 'global-packages': 2, 'if-no-files-found': 4, 'increased-memory-limit': 6, 'interactive-comments': 35, 'io-index': 1, 'ios-pack-ffi': 10, 'kits-feed': 4, 'ld-warnings': 3, 'lib-dynload': 2, 'libeventpipe-enabled': 1, 'library-validation': 1, 'libstandalonegc-enabled': 1, 'list-sdks': 1, 'ls-files': 7, 'missing-field-initializers': 2, 'mobile-librarybuilder': 3, 'motor-origenes': 2, 'native-static-libs': 1, 'nm-embebido': 2, 'no-regulares': 2, 'opt-level': 2, 'or-later': 1, 'packer-stage': 42, 'peanuts-native': 46, 'persist-credentials': 4, 'pnk-crates': 8, 'pnk-format': 3, 'pnk-patchops': 1, 'pnk-profile': 3, 'pruebas-locales': 5, 'py-embebido': 3, 'py-exportados': 3, 'py-importados': 3, 'replace-with': 2, 'retention-days': 4, 'rev-parse': 4, 'runs-on': 2, 'rust-lang': 1, 'rust-toolchain': 7, 'rust-version': 2, 'setup-dotnet': 1, 'show-build': 8, 'show-sdk-version': 4, 'site-packages': 2, 'solo-marcas': 2, 'source-sha': 3, 'sparse-checkout': 1, 'spirv-cross': 1, 'stack-exec': 1, 'thiserror-impl': 1, 'timeout-minutes': 48, 'tree-sha': 5, 'two-level': 2, 'unicode-ident': 1, 'unused-but-set-variable': 2, 'unused-function': 4, 'unused-parameter': 2, 'unused-variable': 2, 'upload-artifact': 6, 'upstream-dir': 2, 'vendored-sources': 3, 'vulkan-headers': 1, 'wasi-snapshot': 1, 'working-directory': 11}))
+                         _Counter127({'auto-importada': 3, 'dotnet-tools': 1, 'persist-credentials': 4, 'cancel-in-progress': 1, 'dmsh-xlate-ios': 5, 'runs-on': 2, 'timeout-minutes': 48, 'interactive-comments': 35, 'packer-stage': 42, 'ls-files': 7, 'show-sdk-version': 3, 'peanuts-native': 46, 'rev-parse': 4, 'motor-origenes': 2, 'ci-repo': 6, 'controller-art': 5, 'fuentes-motor': 10, 'upstream-dir': 2, 'solo-marcas': 2, 'pruebas-locales': 5, 'increased-memory-limit': 6, 'unused-function': 4, 'fvisibility-inlines-hidden': 2, 'fexperimental-library': 1, 'vulkan-headers': 1, 'spirv-cross': 1, 'unused-parameter': 2, 'unused-variable': 2, 'unused-but-set-variable': 2, 'missing-field-initializers': 2, 'apple-ios': 12, 'ios-pack-ffi': 10, 'crates-io': 1, 'replace-with': 2, 'vendored-sources': 3, 'pnk-crates': 8, 'rust-toolchain': 7, 'apple-ios-sim': 1, 'rust-version': 2, 'or-later': 1, 'default-features': 1, 'pnk-format': 3, 'pnk-profile': 3, 'opt-level': 2, 'android-pack-jni': 1, 'crate-type': 1, 'dev-dependencies': 1, 'block-buffer': 1, 'cfg-if': 1, 'const-oid': 1, 'crypto-common': 1, 'dalek-derive': 1, 'fiat-crypto': 1, 'generic-array': 1, 'pnk-patchops': 1, 'thiserror-impl': 1, 'unicode-ident': 1, 'wasi-snapshot': 1, 'rust-lang': 1, 'io-index': 1, 'auto-importen': 1, 'cache-rustup': 4, 'continue-on-error': 2, 'cache-hit': 3, 'apple-darwin': 2, 'working-directory': 11, 'git-fetch-with-cli': 3, 'cargo-test': 2, 'native-static-libs': 1, 'download-artifact': 1, 'upload-artifact': 6, 'tree-sha': 5, 'ad-hoc': 12, 'ajustes-app': 2, 'ajustes-motor': 2, 'ffast-math': 2, 'ffinite-math-only': 2, 'fassociative-math': 2, 'freciprocal-math': 2, 'funsafe-math': 2, 'fno-signed-zeros': 1, 'fno-trapping-math': 1, 'ffp-contract': 1, 'fast-math': 2, 'lib-dynload': 2, 'site-packages': 2, 'generate-entitlement-der': 2, 'ent-firmados': 3, 'dead-stripped': 1, 'show-build': 8, 'ld-warnings': 3, 'two-level': 2, 'stack-exec': 1, 'dead-strip': 2, 'a-z': 6, 'py-importados': 3, 'py-exportados': 3, 'nm-embebido': 2, 'py-embebido': 3, 'cs-exportados': 2, 'capstone-lib': 2, 'cs-lib': 2, 'cs-fw': 2, 'library-validation': 1, 'dead-stripeado': 2, 'ent-verificar': 2, 'kits-feed': 4, 'app-category': 2, 'assets-car': 2, 'no-regulares': 2, 'if-no-files-found': 4, 'retention-days': 4, 'compression-level': 1, 'expurgar-log': 3, 'build-log': 1, 'first-run': 1, 'sparse-checkout': 1, 'auto-importado': 3, 'auto-imports': 1, 'setup-dotnet': 2, 'dotnet-version': 1, 'list-sdks': 1, 'mobile-librarybuilder': 3, 'dmsh-static': 8, 'dmsh-shared': 13, 'global-packages': 2, 'anti-vacio': 1, 'libeventpipe-enabled': 1, 'libstandalonegc-enabled': 1, 'boot-obj': 2, 'dmsh-osx': 4, 'dmsh-tree': 1, 'source-sha': 3, 'dmsh-source': 1}))
         # r138-11: CoreMedia/CoreMotion CM* por ruta (21 en 3
         # archivos, 12 formas; CMSampleBuffer quedo fuera de r137-11)
         self.assertEqual({
@@ -8089,7 +7888,7 @@ class PruebasIOS(unittest.TestCase):
         # r139-1: flags largos --* exactos (80 en 26;
         # un --flag nuevo cambia la herramienta afirmada)
         self.assertEqual(_Counter127(_re.findall('(?<![\\w-])(--[a-z][a-z0-9-]*)', wf)),
-                         _Counter127({'--check': 4, '--depth': 2, '--entitlements': 5, '--force': 1, '--generate-entitlement-der': 2, '--identifier': 1, '--include': 5, '--info': 1, '--list': 1, '--list-sdks': 1, '--locked': 3, '--min': 1, '--print': 1, '--release': 2, '--runtimeopt': 2, '--sdk': 7, '--show-sdk-version': 4, '--sign': 1, '--solo-marcas': 2, '--source-sha': 3, '--target': 2, '--tree-sha': 4, '--upstream-dir': 2, '--verify': 4, '--version': 16, '--xml': 3}))
+                         _Counter127({'--sdk': 6, '--show-sdk-version': 3, '--version': 16, '--depth': 2, '--upstream-dir': 2, '--check': 4, '--solo-marcas': 2, '--min': 1, '--locked': 3, '--release': 2, '--target': 2, '--print': 1, '--generate-entitlement-der': 2, '--force': 1, '--sign': 1, '--identifier': 1, '--entitlements': 5, '--xml': 3, '--verify': 4, '--include': 5, '--info': 1, '--runtimeopt': 2, '--list-sdks': 1, '--tree-sha': 4, '--list': 1, '--source-sha': 3}))
         # r139-2: tokens PascalCase exactos (340 en 116; r238 reconciliado: 338->340, MediaAccessibility +2 en workflow (02-6);
         # un PascalCase nuevo es una clase/target no afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\\b', wf)),
@@ -8097,11 +7896,11 @@ class PruebasIOS(unittest.TestCase):
         # r139-3: tokens SCREAMING_SNAKE exactos (1134 en 151;
         # una constante MAYUS nueva fija otro entorno/ajuste)
         self.assertEqual(_Counter127(_re.findall('\\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\\b', wf)),
-                         _Counter127({'ACTIONS_RUNTIME_TOKEN': 35, 'AMIIBO_UPSTREAM': 5, 'ASSETCATALOG_COMPILER_APPICON_NAME': 3, 'BASE_F': 3, 'BASH_ENV': 35, 'BOOT_A': 6, 'BOOT_DEF': 6, 'BOOT_OBJ': 5, 'BUILT_PRODUCTS_DIR': 2, 'CARGO_BUILD_RUSTFLAGS': 2, 'CARGO_BUILD_TARGET': 2, 'CARGO_HOME': 15, 'CARGO_INCREMENTAL': 2, 'CARGO_TARGET_AARCH64_APPLE_IOS_LINKER': 1, 'CARGO_TARGET_DIR': 4, 'CLANG_CXX_LANGUAGE_STANDARD': 3, 'CLANG_ENABLE_OBJC_ARC': 3, 'CODE_SIGNING_ALLOWED': 4, 'CODE_SIGN_ENTITLEMENTS': 3, 'COPY_PHASE_STRIP': 5, 'CTYPES_PY': 3, 'CURRENT_PROJECT_VERSION': 3, 'DEAD_CODE_STRIPPING': 6, 'DEPLOYMENT_POSTPROCESSING': 3, 'DLSYM_SWIFT': 3, 'DMSH_NATIVE_LIB': 12, 'DM_LAN_SERVICE': 1, 'DM_MIC': 1, 'DM_NSP_DIRECT': 2, 'DM_NUP_ZSTD': 1, 'DOTNET_CLI_TELEMETRY_OPTOUT': 1, 'DOTNET_NOLOGO': 1, 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE': 1, 'DYLD_FRAMEWORK_PATH': 11, 'DYLD_INSERT_LIBRARIES': 11, 'DYLD_LIBRARY_PATH': 11, 'D_GNU_SOURCE': 2, 'EDEN_DSMOD_BUILD_DEV_TOOLS': 1, 'ENABLE_BITCODE': 3, 'ENABLE_NS_ASSERTIONS': 5, 'ENABLE_TESTABILITY': 5, 'EOF_AR': 2, 'FALTAN_PY': 6, 'FETCH_HEAD': 2, 'FUENTE_UPSTREAM': 5, 'FW_F': 2, 'GCC_C_LANGUAGE_STANDARD': 3, 'GCC_FAST_MATH': 3, 'GCC_OPTIMIZATION_LEVEL': 5, 'GCC_PREPROCESSOR_DEFINITIONS': 6, 'GITHUB_ENV': 7, 'GITHUB_STEP_SUMMARY': 2, 'GITHUB_WORKSPACE': 122, 'GLOBAL_PACKAGES': 4, 'GUARDIA_EXTRA': 30, 'GUARDIA_HERRAMIENTAS': 30, 'GUARDIA_LOG': 30, 'GUARDIA_MSG': 30, 'HEADER_SEARCH_PATHS': 9, 'HOMEBREW_NO_ANALYTICS': 1, 'HOMEBREW_NO_AUTO_UPDATE': 1, 'HOST_AR': 2, 'HOST_CC': 2, 'HOST_CXX': 2, 'HOST_MSL_COMPILER': 3, 'HOST_MSL_SDK': 2, 'INFOPLIST_FILE': 3, 'INIT_TAM': 2, 'IPHONEOS_DEPLOYMENT_TARGET': 8, 'LC_ALL': 35, 'LC_CODE_SIGNATURE': 9, 'LC_DYLD_CHAINED_FIXUPS': 2, 'LC_DYLD_INFO': 1, 'LC_ENCRYPTION_INFO_64': 1, 'LC_ID_DYLIB': 7, 'LC_RPATH': 14, 'LC_SEGMENT_64': 2, 'LC_UUID': 5, 'LD_GENERATE_MAP_FILE': 4, 'LD_RUNPATH_SEARCH_PATHS': 4, 'MARKETING_VERSION': 3, 'MBEDTLS_USER_CONFIG_FILE': 1, 'MH_ALLOW_STACK_EXECUTION': 3, 'MH_BUNDLE': 1, 'MH_DYLIB': 1, 'MH_EXECUTE': 1, 'MH_FORCE_FLAT': 4, 'MH_PIE': 2, 'MH_TWOLEVEL': 3, 'NODE_EXTRA_CA_CERTS': 11, 'NODE_OPTIONS': 11, 'NODE_PATH': 11, 'NODE_TLS_REJECT_UNAUTHORIZED': 11, 'NO_REG': 3, 'NXNATIVE_SHA': 5, 'NX_COOP_VENDOR': 2, 'N_CAP': 4, 'N_CAP_LIB': 4, 'N_CTYPES': 4, 'N_DLSYM': 4, 'N_DLSYM_SITIOS': 4, 'N_INIT': 8, 'N_LINKMAP': 4, 'N_METAL': 8, 'N_PACK': 3, 'N_PY': 4, 'N_PY_EMB': 6, 'N_SRC': 4, 'N_TOOLCHAINS': 6, 'N_TREE': 3, 'ONLY_ACTIVE_ARCH': 5, 'OPENSSL_CONF': 11, 'OTHER_C': 1, 'OTHER_CFLAGS': 7, 'OTHER_CPLUSPLUSFLAGS': 7, 'OTHER_LDFLAGS': 16, 'OTHER_SWIFT': 1, 'OTHER_SWIFT_FLAGS': 1, 'O_RDONLY': 1, 'PACK_VER': 4, 'PEANUTS_FUNCIONES_IMPORTADAS': 70, 'PEANUTS_SHA': 7, 'PESO_APP': 4, 'PIEZA_PESO': 4, 'PN_AMIIBO': 2, 'PN_SPV_USO': 3, 'PRODUCT_BUNDLE_IDENTIFIER': 3, 'PRODUCT_NAME': 6, 'PY_VERSION': 1, 'RC_PRUEBAS': 4, 'RTLD_DEFAULT': 1, 'RUNNER_TEMP': 127, 'RUSTC_WRAPPER': 2, 'RUSTUP_HOME': 15, 'RUSTUP_TOOLCHAIN': 4, 'SG_READ_ONLY': 2, 'STEM_F': 2, 'STRIP_INSTALLED_PRODUCT': 4, 'STRIP_SWIFT_SYMBOLS': 3, 'SUPPORTED_PLATFORMS': 5, 'SWIFT_ACTIVE_COMPILATION_CONDITIONS': 1, 'SWIFT_COMPILATION_MODE': 3, 'SWIFT_OBJC_BRIDGING_HEADER': 3, 'SWIFT_OPTIMIZATION_LEVEL': 4, 'SWIFT_VERSION': 4, 'TAM_IPA': 6, 'TARGETED_DEVICE_FAMILY': 3, 'TARGET_AR': 2, 'TARGET_CC': 2, 'TARGET_CXX': 2, 'XCODEGEN_VERSION': 3}))
+                         _Counter127({'PEANUTS_SHA': 7, 'NXNATIVE_SHA': 5, 'GITHUB_ENV': 7, 'NODE_OPTIONS': 11, 'NODE_TLS_REJECT_UNAUTHORIZED': 11, 'NODE_EXTRA_CA_CERTS': 11, 'NODE_PATH': 11, 'OPENSSL_CONF': 11, 'DYLD_INSERT_LIBRARIES': 11, 'DYLD_LIBRARY_PATH': 11, 'DYLD_FRAMEWORK_PATH': 11, 'BASH_ENV': 35, 'LC_ALL': 35, 'HOMEBREW_NO_AUTO_UPDATE': 1, 'HOMEBREW_NO_ANALYTICS': 1, 'PEANUTS_FUNCIONES_IMPORTADAS': 70, 'ACTIONS_RUNTIME_TOKEN': 35, 'RUNNER_TEMP': 127, 'XCODE_VER': 7, 'SDK_VER': 7, 'XCODEGEN_VERSION': 3, 'GUARDIA_LOG': 30, 'GUARDIA_HERRAMIENTAS': 30, 'GUARDIA_EXTRA': 30, 'GUARDIA_MSG': 30, 'GITHUB_WORKSPACE': 123, 'FETCH_HEAD': 2, 'FUENTE_UPSTREAM': 5, 'AMIIBO_UPSTREAM': 5, 'RC_PRUEBAS': 4, 'MARKETING_VERSION': 3, 'GCC_PREPROCESSOR_DEFINITIONS': 6, 'DM_NUP_ZSTD': 1, 'DM_NSP_DIRECT': 2, 'PN_AMIIBO': 2, 'NX_COOP_VENDOR': 2, 'EDEN_DSMOD_BUILD_DEV_TOOLS': 1, 'MBEDTLS_USER_CONFIG_FILE': 1, 'OTHER_CFLAGS': 7, 'OTHER_CPLUSPLUSFLAGS': 7, 'HEADER_SEARCH_PATHS': 9, 'GCC_C_LANGUAGE_STANDARD': 3, 'CLANG_CXX_LANGUAGE_STANDARD': 3, 'CLANG_ENABLE_OBJC_ARC': 3, 'CODE_SIGNING_ALLOWED': 4, 'SUPPORTED_PLATFORMS': 5, 'IPHONEOS_DEPLOYMENT_TARGET': 8, 'PRODUCT_NAME': 6, 'PRODUCT_BUNDLE_IDENTIFIER': 3, 'CURRENT_PROJECT_VERSION': 3, 'INFOPLIST_FILE': 3, 'CODE_SIGN_ENTITLEMENTS': 3, 'TARGETED_DEVICE_FAMILY': 3, 'SWIFT_VERSION': 4, 'GCC_OPTIMIZATION_LEVEL': 5, 'DEAD_CODE_STRIPPING': 6, 'ENABLE_NS_ASSERTIONS': 5, 'ONLY_ACTIVE_ARCH': 5, 'ENABLE_TESTABILITY': 5, 'COPY_PHASE_STRIP': 5, 'STRIP_SWIFT_SYMBOLS': 3, 'SWIFT_OPTIMIZATION_LEVEL': 4, 'SWIFT_COMPILATION_MODE': 3, 'ASSETCATALOG_COMPILER_APPICON_NAME': 3, 'ENABLE_BITCODE': 3, 'LD_GENERATE_MAP_FILE': 4, 'LD_RUNPATH_SEARCH_PATHS': 4, 'DEPLOYMENT_POSTPROCESSING': 3, 'STRIP_INSTALLED_PRODUCT': 4, 'SWIFT_OBJC_BRIDGING_HEADER': 3, 'OTHER_C': 1, 'OTHER_LDFLAGS': 16, 'D_GNU_SOURCE': 2, 'BUILT_PRODUCTS_DIR': 2, 'HOST_MSL_SDK': 2, 'N_METAL': 8, 'N_SRC': 4, 'HOST_MSL_COMPILER': 3, 'RUSTUP_TOOLCHAIN': 4, 'CARGO_TARGET_DIR': 4, 'N_TOOLCHAINS': 6, 'CARGO_HOME': 15, 'RUSTUP_HOME': 15, 'CARGO_BUILD_RUSTFLAGS': 2, 'RUSTC_WRAPPER': 2, 'CARGO_BUILD_TARGET': 2, 'CARGO_INCREMENTAL': 2, 'TARGET_CC': 2, 'TARGET_CXX': 2, 'TARGET_AR': 2, 'HOST_CC': 2, 'HOST_CXX': 2, 'HOST_AR': 2, 'CARGO_TARGET_AARCH64_APPLE_IOS_LINKER': 1, 'N_TREE': 3, 'PIEZA_PESO': 4, 'BOOT_DEF': 6, 'PY_VERSION': 1, 'SWIFT_ACTIVE_COMPILATION_CONDITIONS': 1, 'GCC_FAST_MATH': 3, 'OTHER_SWIFT': 1, 'OTHER_SWIFT_FLAGS': 1, 'N_PY': 4, 'PESO_APP': 4, 'LC_CODE_SIGNATURE': 9, 'N_LINKMAP': 4, 'LC_RPATH': 14, 'MH_PIE': 2, 'MH_TWOLEVEL': 3, 'MH_ALLOW_STACK_EXECUTION': 3, 'MH_FORCE_FLAT': 4, 'LC_SEGMENT_64': 2, 'SG_READ_ONLY': 2, 'LC_ENCRYPTION_INFO_64': 1, 'LC_DYLD_CHAINED_FIXUPS': 2, 'LC_UUID': 5, 'FALTAN_PY': 6, 'N_PY_EMB': 6, 'N_CAP': 4, 'N_CAP_LIB': 4, 'BASE_F': 3, 'FW_F': 2, 'STEM_F': 2, 'MH_EXECUTE': 1, 'MH_DYLIB': 1, 'MH_BUNDLE': 1, 'LC_ID_DYLIB': 7, 'RTLD_DEFAULT': 1, 'DLSYM_SWIFT': 3, 'N_DLSYM': 4, 'N_DLSYM_SITIOS': 4, 'CTYPES_PY': 3, 'N_CTYPES': 4, 'PN_SPV_USO': 3, 'INIT_TAM': 2, 'N_INIT': 8, 'LC_DYLD_INFO': 1, 'DM_MIC': 1, 'DM_LAN_SERVICE': 1, 'NO_REG': 3, 'TAM_IPA': 6, 'O_RDONLY': 1, 'DOTNET_CLI_TELEMETRY_OPTOUT': 1, 'DOTNET_NOLOGO': 1, 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE': 1, 'DMSH_NATIVE_LIB': 12, 'DOTNET_ROOT': 6, 'GLOBAL_PACKAGES': 4, 'N_PACK': 3, 'PACK_VER': 4, 'BOOT_A': 6, 'BOOT_OBJ': 5, 'EOF_AR': 2, 'GITHUB_STEP_SUMMARY': 2}))
         # r139-4: literales entre comillas simples exactos (369 en 202;
         # un literal nuevo cambia el patron/comando afirmado)
         self.assertEqual(_Counter127(_re.findall("'([^'\\n]{1,60})'", wf)),
-                         _Counter127({' ': 11, '    1': 1, '    2': 1, '    UIInterfaceOrientationPortraitUpsideDown': 1, '    dev.peanuts.ios.kits-feed': 1, '    es': 1, '    fetch': 1, '    iOS: "26.0"': 1, '    iPhoneOS': 1, ' \\t': 1, ' _dmsh_xlate_main$': 3, '"': 1, '"([^"]+)"': 1, '"(_[A-Za-z0-9-]+\\._(?:tcp|udp))"': 1, '"(pnk|nximport|zbic|cra|rws|dmsh_xlate)_[a-z][a-z0-9_]*"': 1, '"aarch64-apple-ios-sim"]': 1, '#define\\s+DM_LAN_SERVICE\\s+"([^"]+)"': 1, '$(AppleMinOSVersion)': 1, '$(Configuration)': 1, '$(DMSH_NATIVE_LIB)': 1, '$(ExtraDefineConstants)': 1, '$(MSBuildThisFileDirectory)../../': 1, '$(NativeLib)': 1, '$(PeanutsSrc)': 1, '$(RuntimeIdentifier)': 2, '$(RyuSrc)': 1, '$1 == "minos" {print $2}': 3, '$1 == "platform" {print $2}': 3, '$1 == s {print $2, $3}': 1, '$ARQS': 1, '$MINOS': 1, '$NF ~ /^_Py/ { print $NF }': 1, '$PLATAFORMA': 1, '%s': 2, '(fork sin JNI de android-pack-jni)"': 1, '(getattr|hasattr)\\((lib|L), *"[a-z][a-z0-9_]*"\\)': 1, '(simbolo|direccion)\\("[a-z][a-z0-9_]*"': 1, '*.c': 1, '*.cpp': 1, '*.h': 1, '*.m': 1, '*.mm': 1, '*.py': 1, '*.pyc': 4, '*/capstone/lib/libcapstone.dylib': 2, '*LinkMap*': 2, '*capstone*': 1, '*lz4*': 1, '-D_GNU_SOURCE': 2, '-Dmain=peanuts_host_main': 3, '-O2': 4, '-Wno-missing-field-initializers': 2, '-Wno-unused-but-set-variable': 2, '-Wno-unused-function': 2, '-Wno-unused-parameter': 2, '-Wno-unused-variable': 2, '-w': 4, '/System/Library/PrivateFrameworks/': 2, '/Users/runner|/opt/homebrew|/usr/local/': 2, '/cmd LC_RPATH/{r=1} r && /path /{print $2; r=0}': 1, '/ld: warning:/ && !/ignoring duplicate libraries/': 1, '83b7e6d9f576a301" }': 1, '@executable_path/Frameworks': 2, 'CFBundleAlternateIcons': 1, 'CFBundleExecutable': 1, 'DTPlatformName': 1, 'END { exit !(NR == 1 && $0 ~ /^[0-9a-f]{16}$/) }': 2, 'EOF': 2, 'Identifier=dev.peanuts.ios': 1, 'LC_CODE_SIGNATURE': 1, 'LINEAS': 1, 'Mach-O': 2, 'NF == 3 && $2 ~ /^[TtDdBbSsCc]$/ {n++} END {print n+0}': 2, 'NF == 3 && $2 ~ /^[TtDdBbSsCc]$/ {print $3}': 1, 'NF { print $NF }': 2, 'PYEOF': 32, 'Peanuts Native para iOS: libpeanuts_kits.a ': 1, 'Print :BGTaskSchedulerPermittedIdentifiers': 2, 'Print :CFBundleDevelopmentRegion': 1, 'Print :CFBundleDisplayName': 1, 'Print :CFBundleInfoDictionaryVersion': 1, 'Print :CFBundleLocalizations': 1, 'Print :CFBundleName': 1, 'Print :CFBundleShortVersionString': 1, 'Print :CFBundleSupportedPlatforms': 1, 'Print :CFBundleVersion': 1, 'Print :GCSupportedGameControllers:0:ProfileName': 1, 'Print :GCSupportsControllerUserInteraction': 1, 'Print :LSApplicationCategoryType': 1, 'Print :LSSupportsOpeningDocumentsInPlace': 1, 'Print :NSBonjourServices': 1, 'Print :UIBackgroundModes': 1, 'Print :UIDeviceFamily': 2, 'Print :UIFileSharingEnabled': 1, 'Print :UILaunchScreen': 1, 'Print :UISupportedInterfaceOrientations': 2, 'Print :UISupportedInterfaceOrientations~ipad': 1, 'Release': 1, 'SIN definir en el bundle': 2, 'Signature=adhoc': 1, 'TeamIdentifier=not set': 1, 'UILaunchScreen': 1, '[0-9]+\\.[0-9]+\\.[0-9]+': 1, '[source."git+https://github.com/davdxpx/': 1, '\\[\\[package\\]\\]\\nname = "([^"]+)"\\n': 1, '\\b(lib|L)\\.(nximport|zbic|cra|rws|dmsh|pnk|pn)_[a-z0-9_]*': 1, '\\n': 35, '\\nBASH_FUNC_': 35, '\\n\\n': 1, '^#define HOST_MSL_(SDK|COMPILER)': 1, '^#define HOST_MSL_COMPILER "([^"]*)"': 1, '^#define HOST_MSL_COMPILER "none"$': 1, '^#define HOST_MSL_SDK "iphoneos"$': 1, '^26\\.': 2, '^Authority=': 1, '^OK$': 1, '^Ran 26 tests in ': 1, '^Timestamp=': 1, '^Timestamp=none$': 1, '^Xcode 26\\.': 2, '^[[:space:]]*@rpath/Python\\.framework/Python([[:space:]]|$)': 1, '^[[:space:]]*\\*': 1, '^[^/][^;]*\\bpn_spv_msl_main[[:space:]]*\\(': 1, '^\\s*\\{"([a-z0-9_]+)", k_host_msl_src_\\1, ': 1, '^_Py': 1, '^_[A-Za-z0-9_]+$': 1, '^cargo 1\\.100\\.1 ': 1, '^rustc 1\\.100\\.1 ': 2, '^source = "([^"]+)"': 1, '^static const char k_host_msl_src_': 1, '^test_': 1, '_Py_InitializeFromConfig': 1, 'base64 = "0.22"': 1, 'bec8cc9a83b7e6d9f576a301" }': 2, 'build\\.rs': 1, 'channel = "1.100.1"': 1, 'com.apple.developer.kernel.increased-memory-limit: true': 1, 'components = ["rustfmt", "clippy"]': 1, 'crate-type = ["staticlib", "rlib"]': 1, 'd9f576a301"]': 1, 'davdxpx/pnk-crates", rev = "093ee326a8871569': 2, 'default-features = false, ': 1, 'definido en el bundle': 2, 'description = "Verificador de kits .pnk de ': 1, 'directory = "vendor"': 1, 'dlsym\\(': 1, 'dlsym\\([^,]+, "[a-z][a-z0-9_]*"\\)': 1, 'ed25519-dalek = { version = "2", ': 1, 'edition = "2024"': 1, 'engine/kits/rust-toolchain.toml': 2, 'features = ["std", "fast"] }': 1, 'flags=0x[0-9a-f]+\\(adhoc\\)': 1, 'forResource:\\s*"([^"]+)"\\s*,\\s*': 1, 'git = "https://github.com/davdxpx/pnk-crates"': 1, 'identificadorTareaFondo\\s*=\\s*"([^"]+)"': 1, 'ios-arm64': 1, 'k_host_msl_lib_\\1, (\\d+)\\},': 1, 'libcapstone.dylib': 1, 'license = "GPL-3.0-or-later"': 1, 'linking in .*built for|built for newer|ignoring file': 2, 'lto = true': 1, 'members = ["ios-pack-ffi"]': 2, 'name = "ios-pack-ffi"': 1, 'name = "peanuts_kits"': 1, 'obj/tree.sha': 1, 'opt-level = 3': 1, 'pnk = { git = "https://github.com/davdxpx/': 1, 'pnk-crates", rev = "093ee326a8871569bec8cc9a': 1, 'pnk-crates?rev=093ee326a8871569bec8cc9a83b7e6': 1, 'pnk-format = { git = "https://github.com/': 1, 'pnk-profile = { git = "https://github.com/': 1, 'profile = "minimal"': 1, 'push': 1, 'register\\(\\s*forTaskWithIdentifier:\\s*': 1, 'replace': 1, 'replace-with = "vendored-sources"': 2, 'resolver = "2"': 1, 'rev = "093ee326a8871569bec8cc9a83b7e6d9f576a301"': 2, 'rust-version = "1.85"': 1, 's/.*"(.*)"/\\1/': 1, 's/.*"([a-z0-9_]+)".*/\\1/': 1, 's/.*\\("([a-z0-9_]+)".*/\\1/': 1, 's/^(lib|L)\\.//': 1, 's/^global-packages: //': 1, 's/tiene\\("([a-z0-9_]+)"\\)/\\1/': 1, 'sectname __(mod_init_func|init_offsets)': 2, 'serde_json = "1"': 1, 'strip = true': 1, 'success': 2, 's|.*/([^/]+)\\.framework/Versions/.*|\\1|': 1, 'targets = ["aarch64-apple-ios", ': 1, 'tiene\\("[a-z][a-z0-9_]*"\\)': 1, 'tras la C ABI de include/PeanutsKits.h ': 1, 'true': 3, 'version = "([^"]+)"': 1, 'version = "0.1.0"': 1, 'withExtension:\\s*"([^"]+)"': 1, '{print $1}': 1, '{print $2}': 1, '{print $NF}': 4, '{t+=$1} END {print t+0}': 1, '|': 2}))
+                         _Counter127({'push': 1, '\\n': 35, '\\nBASH_FUNC_': 35, 'PYEOF': 32, '*.pyc': 4, '[0-9]+\\.[0-9]+\\.[0-9]+': 1, '^Ran 26 tests in ': 1, '^OK$': 1, '^test_': 1, '|': 2, 'com.apple.developer.kernel.increased-memory-limit: true': 1, 'LINEAS': 1, '    iOS: "26.0"': 1, '-Dmain=peanuts_host_main': 3, '-w': 4, '-O2': 4, '-D_GNU_SOURCE': 2, '-Wno-unused-parameter': 2, '-Wno-unused-function': 2, '-Wno-unused-variable': 2, '-Wno-unused-but-set-variable': 2, '-Wno-missing-field-initializers': 2, '^#define HOST_MSL_(SDK|COMPILER)': 1, '^#define HOST_MSL_SDK "iphoneos"$': 1, ' ': 11, '^static const char k_host_msl_src_': 1, '^\\s*\\{"([a-z0-9_]+)", k_host_msl_src_\\1, ': 1, 'k_host_msl_lib_\\1, (\\d+)\\},': 1, '^#define HOST_MSL_COMPILER "([^"]*)"': 1, '^#define HOST_MSL_COMPILER "none"$': 1, 'replace-with = "vendored-sources"': 2, '[source."git+https://github.com/davdxpx/': 1, 'pnk-crates?rev=093ee326a8871569bec8cc9a83b7e6': 1, 'd9f576a301"]': 1, 'git = "https://github.com/davdxpx/pnk-crates"': 1, 'rev = "093ee326a8871569bec8cc9a83b7e6d9f576a301"': 2, 'directory = "vendor"': 1, 'channel = "1.100.1"': 1, 'profile = "minimal"': 1, 'components = ["rustfmt", "clippy"]': 1, 'targets = ["aarch64-apple-ios", ': 1, '"aarch64-apple-ios-sim"]': 1, 'resolver = "2"': 1, 'members = ["ios-pack-ffi"]': 2, 'edition = "2024"': 1, 'rust-version = "1.85"': 1, 'license = "GPL-3.0-or-later"': 1, 'version = "0.1.0"': 1, 'base64 = "0.22"': 1, 'ed25519-dalek = { version = "2", ': 1, 'default-features = false, ': 1, 'features = ["std", "fast"] }': 1, 'pnk = { git = "https://github.com/davdxpx/': 1, 'pnk-crates", rev = "093ee326a8871569bec8cc9a': 1, '83b7e6d9f576a301" }': 1, 'pnk-format = { git = "https://github.com/': 1, 'davdxpx/pnk-crates", rev = "093ee326a8871569': 2, 'bec8cc9a83b7e6d9f576a301" }': 2, 'pnk-profile = { git = "https://github.com/': 1, 'serde_json = "1"': 1, 'name = "ios-pack-ffi"': 1, 'description = "Verificador de kits .pnk de ': 1, 'Peanuts Native para iOS: libpeanuts_kits.a ': 1, 'tras la C ABI de include/PeanutsKits.h ': 1, '(fork sin JNI de android-pack-jni)"': 1, 'name = "peanuts_kits"': 1, 'crate-type = ["staticlib", "rlib"]': 1, '\\[\\[package\\]\\]\\nname = "([^"]+)"\\n': 1, 'version = "([^"]+)"': 1, '^source = "([^"]+)"': 1, 'lto = true': 1, 'opt-level = 3': 1, 'strip = true': 1, 'build\\.rs': 1, 'engine/kits/rust-toolchain.toml': 2, 'true': 3, '%s': 2, '^rustc 1\\.100\\.1 ': 2, '^cargo 1\\.100\\.1 ': 1, 'END { exit !(NR == 1 && $0 ~ /^[0-9a-f]{16}$/) }': 2, ' _dmsh_xlate_main$': 3, 'NF == 3 && $2 ~ /^[TtDdBbSsCc]$/ {n++} END {print n+0}': 2, 'sectname __(mod_init_func|init_offsets)': 2, '*.py': 1, '*capstone*': 1, '*lz4*': 1, '{t+=$1} END {print t+0}': 1, 'Identifier=dev.peanuts.ios': 1, 'TeamIdentifier=not set': 1, 'flags=0x[0-9a-f]+\\(adhoc\\)': 1, 'Signature=adhoc': 1, '^Authority=': 1, '^Timestamp=': 1, '^Timestamp=none$': 1, '*LinkMap*': 2, 'linking in .*built for|built for newer|ignoring file': 2, '/ld: warning:/ && !/ignoring duplicate libraries/': 1, '$ARQS': 1, '$1 == "minos" {print $2}': 3, '$MINOS': 1, '$1 == "platform" {print $2}': 3, '$PLATAFORMA': 1, 'NF == 3 && $2 ~ /^[TtDdBbSsCc]$/ {print $3}': 1, 'NF { print $NF }': 2, '_Py_InitializeFromConfig': 1, '^[[:space:]]*@rpath/Python\\.framework/Python([[:space:]]|$)': 1, '/Users/runner|/opt/homebrew|/usr/local/': 2, '/System/Library/PrivateFrameworks/': 2, '^_Py': 1, '{print $NF}': 4, 'Mach-O': 2, '$NF ~ /^_Py/ { print $NF }': 1, 'libcapstone.dylib': 1, '*/capstone/lib/libcapstone.dylib': 2, 's|.*/([^/]+)\\.framework/Versions/.*|\\1|': 1, '@executable_path/Frameworks': 2, 'replace': 1, 'definido en el bundle': 2, 'SIN definir en el bundle': 2, '/cmd LC_RPATH/{r=1} r && /path /{print $2; r=0}': 1, ' \\t': 1, '\\n\\n': 1, '^_[A-Za-z0-9_]+$': 1, '(simbolo|direccion)\\("[a-z][a-z0-9_]*"': 1, 's/.*\\("([a-z0-9_]+)".*/\\1/': 1, 'dlsym\\([^,]+, "[a-z][a-z0-9_]*"\\)': 1, 's/.*"([a-z0-9_]+)".*/\\1/': 1, 'dlsym\\(': 1, '\\b(lib|L)\\.(nximport|zbic|cra|rws|dmsh|pnk|pn)_[a-z0-9_]*': 1, 's/^(lib|L)\\.//': 1, 'tiene\\("[a-z][a-z0-9_]*"\\)': 1, 's/tiene\\("([a-z0-9_]+)"\\)/\\1/': 1, '"(pnk|nximport|zbic|cra|rws|dmsh_xlate)_[a-z][a-z0-9_]*"': 1, '"': 1, '(getattr|hasattr)\\((lib|L), *"[a-z][a-z0-9_]*"\\)': 1, 's/.*"(.*)"/\\1/': 1, '^[^/][^;]*\\bpn_spv_msl_main[[:space:]]*\\(': 1, '*.h': 1, '*.c': 1, '*.cpp': 1, '*.m': 1, '*.mm': 1, '^[[:space:]]*\\*': 1, '$1 == s {print $2, $3}': 1, '{print $1}': 1, '{print $2}': 1, 'LC_CODE_SIGNATURE': 1, 'Print :BGTaskSchedulerPermittedIdentifiers': 2, '    dev.peanuts.ios.kits-feed': 1, 'Print :UIBackgroundModes': 1, '    fetch': 1, 'Print :UIFileSharingEnabled': 1, 'Print :LSSupportsOpeningDocumentsInPlace': 1, 'Print :CFBundleShortVersionString': 1, 'Print :CFBundleVersion': 1, 'Print :UIDeviceFamily': 2, '    1': 1, 'Print :CFBundleSupportedPlatforms': 1, '    iPhoneOS': 1, 'Print :NSBonjourServices': 1, '    2': 1, 'Print :UISupportedInterfaceOrientations~ipad': 1, 'Print :GCSupportedGameControllers:0:ProfileName': 1, 'Print :LSApplicationCategoryType': 1, 'Print :CFBundleDevelopmentRegion': 1, 'Print :UISupportedInterfaceOrientations': 2, '    UIInterfaceOrientationPortraitUpsideDown': 1, 'Print :CFBundleLocalizations': 1, '    es': 1, 'Print :GCSupportsControllerUserInteraction': 1, 'Print :CFBundleName': 1, 'Print :UILaunchScreen': 1, 'Print :CFBundleDisplayName': 1, 'Print :CFBundleInfoDictionaryVersion': 1, 'UILaunchScreen': 1, 'DTPlatformName': 1, 'CFBundleAlternateIcons': 1, 'forResource:\\s*"([^"]+)"\\s*,\\s*': 1, 'withExtension:\\s*"([^"]+)"': 1, '"(_[A-Za-z0-9-]+\\._(?:tcp|udp))"': 1, '#define\\s+DM_LAN_SERVICE\\s+"([^"]+)"': 1, 'identificadorTareaFondo\\s*=\\s*"([^"]+)"': 1, 'register\\(\\s*forTaskWithIdentifier:\\s*': 1, '"([^"]+)"': 1, 'CFBundleExecutable': 1, 'success': 2, '$(RuntimeIdentifier)': 2, '$(AppleMinOSVersion)': 1, 'ios-arm64': 1, '$(DMSH_NATIVE_LIB)': 1, '$(NativeLib)': 1, '$(MSBuildThisFileDirectory)../../': 1, '$(PeanutsSrc)': 1, '$(RyuSrc)': 1, 'obj/tree.sha': 1, '$(Configuration)': 1, 'Release': 1, '$(ExtraDefineConstants)': 1, '{"sdk":{"version":"10.0.405","rollForward":"disable"}}\\n': 1, 's/^global-packages: //': 1, 'EOF': 2}))
         # r139-5: basenames .py exactos (63 en 32;
         # un .py nuevo ejecuta una herramienta no afirmada)
         self.assertEqual(_Counter127(_re.findall('\\b([a-z0-9_]+\\.py)\\b', wf)),
@@ -8217,7 +8016,7 @@ class PruebasIOS(unittest.TestCase):
         # r140-2: tokens MAYUS de una palabra exactos (1479 en 132;
         # una MAYUS nueva fija otro nivel/constante no afirmada)
         self.assertEqual(_Counter127(_re.findall('\\b[A-Z]{2,}\\b', wf)),
-                         _Counter127({'CI': 14, 'SDK': 9, 'ABIERTO': 3, 'SHELLOPTS': 35, 'BASHOPTS': 35, 'LANG': 35, 'UTF': 72, 'SHELL': 35, 'TZ': 35, 'UTC': 35, 'LANGUAGE': 35, 'ERROR': 340, 'PYEOF': 64, 'NFC': 2, 'OK': 42, 'PYC': 6, 'JSON': 3, 'PY': 2, 'MB': 2, 'SHA': 3, 'HEAD': 4, 'REINTRODUCIDOS': 3, 'LICENSE': 16, 'MIT': 7, 'RGB': 3, 'CC': 3, 'IFS': 7, 'VERSION': 10, 'PNRT': 2, 'SRCROOT': 48, 'FW': 3, 'VECES': 3, 'LINEA': 10, 'LINEAS': 2, 'YES': 8, 'NO': 23, 'SDKROOT': 6, 'ARCHS': 6, 'NOTICE': 4, 'OFL': 4, 'CPLUSPLUSFLAGS': 1, 'COMPILER': 1, 'AVISO': 1, 'GPL': 1, 'ABI': 2, 'JNI': 1, 'TOOLCHAINS': 17, 'HOME': 42, 'CFG': 24, 'RESTO': 6, 'ANTES': 1, 'RUSTFLAGS': 2, 'RUSTC': 2, 'CXX': 2, 'AR': 2, 'CFLAGS': 2, 'CXXFLAGS': 2, 'LDFLAGS': 2, 'LLVM': 1, 'PNK': 6, 'TREE': 4, 'END': 5, 'NR': 2, 'ESPERADO': 3, 'NF': 13, 'DEBUG': 3, 'APP': 40, 'ENT': 10, 'DER': 5, 'II': 11, 'XML': 3, 'BIN': 32, 'PIEZA': 3, 'ARQS': 4, 'MINOS': 7, 'PLATAFORMA': 7, 'IOS': 7, 'PAGEZERO': 1, 'QQ': 1, 'UUID': 1, 'PIE': 1, 'DEFINIDOS': 9, 'JIT': 2, 'DEBIL': 6, 'BARRIDOS': 6, 'NULL': 2, 'SIN': 2, 'EXPORTADOS': 7, 'SPV': 1, 'MSL': 1, 'LC': 4, 'NS': 2, 'UI': 2, 'CA': 2, 'MTL': 2, 'WK': 2, 'AV': 2, 'CL': 2, 'MK': 2, 'PAR': 4, 'SEC': 7, 'MIN': 4, 'SEG': 3, 'TAM': 5, 'NENT': 4, 'FIRMAS': 4, 'PLIST': 32, 'BUILD': 4, 'APPL': 2, 'DT': 1, 'CAR': 3, 'IPA': 9, 'FIFO': 1, 'TMPDIR': 6, 'ENOSPC': 2, 'EDQUOT': 2, 'ILC': 1, 'ET': 6, 'NET': 6, 'IO': 4, 'PACK': 23, 'BOOT': 6, 'MENOS': 1, 'SOPORTE': 6, 'DUP': 3, 'EOF': 4, 'SONDA': 1, 'ENLACE': 1, 'ESTATICO': 1, 'AOT': 2, 'EJECUTA': 1, 'CDLL': 1, 'POINTER': 1, 'TOTAL': 6}))
+                         _Counter127({'CI': 14, 'SDK': 12, 'ABIERTO': 3, 'SHELLOPTS': 35, 'BASHOPTS': 35, 'LANG': 35, 'UTF': 72, 'SHELL': 35, 'TZ': 35, 'UTC': 35, 'LANGUAGE': 35, 'ERROR': 341, 'PYEOF': 64, 'NFC': 2, 'OK': 42, 'PYC': 6, 'JSON': 3, 'PY': 2, 'MB': 2, 'SHA': 3, 'HEAD': 4, 'REINTRODUCIDOS': 3, 'LICENSE': 16, 'MIT': 7, 'RGB': 3, 'CC': 3, 'IFS': 7, 'VERSION': 10, 'PNRT': 2, 'SRCROOT': 48, 'FW': 3, 'VECES': 3, 'LINEA': 10, 'LINEAS': 2, 'YES': 8, 'NO': 23, 'SDKROOT': 6, 'ARCHS': 6, 'NOTICE': 4, 'OFL': 4, 'CPLUSPLUSFLAGS': 1, 'COMPILER': 1, 'AVISO': 1, 'GPL': 1, 'ABI': 2, 'JNI': 1, 'TOOLCHAINS': 17, 'HOME': 43, 'CFG': 24, 'RESTO': 6, 'ANTES': 1, 'RUSTFLAGS': 2, 'RUSTC': 2, 'CXX': 2, 'AR': 2, 'CFLAGS': 2, 'CXXFLAGS': 2, 'LDFLAGS': 2, 'LLVM': 1, 'PNK': 6, 'TREE': 4, 'END': 5, 'NR': 2, 'ESPERADO': 3, 'NF': 13, 'DEBUG': 3, 'APP': 40, 'ENT': 10, 'DER': 5, 'II': 11, 'XML': 3, 'BIN': 32, 'PIEZA': 3, 'ARQS': 4, 'MINOS': 7, 'PLATAFORMA': 7, 'IOS': 7, 'PAGEZERO': 1, 'QQ': 1, 'UUID': 1, 'PIE': 1, 'DEFINIDOS': 9, 'JIT': 2, 'DEBIL': 6, 'BARRIDOS': 6, 'NULL': 2, 'SIN': 2, 'EXPORTADOS': 7, 'SPV': 1, 'MSL': 1, 'LC': 4, 'NS': 2, 'UI': 2, 'CA': 2, 'MTL': 2, 'WK': 2, 'AV': 2, 'CL': 2, 'MK': 2, 'PAR': 4, 'SEC': 7, 'MIN': 4, 'SEG': 3, 'TAM': 5, 'NENT': 4, 'FIRMAS': 4, 'PLIST': 32, 'BUILD': 4, 'APPL': 2, 'DT': 1, 'CAR': 3, 'IPA': 9, 'FIFO': 1, 'TMPDIR': 6, 'ENOSPC': 2, 'EDQUOT': 2, 'ILC': 1, 'ET': 6, 'NET': 6, 'IO': 4, 'PATH': 4, 'PACK': 23, 'BOOT': 6, 'MENOS': 1, 'SOPORTE': 6, 'DUP': 3, 'EOF': 4, 'SONDA': 1, 'ENLACE': 1, 'ESTATICO': 1, 'AOT': 2, 'EJECUTA': 1, 'CDLL': 1, 'POINTER': 1, 'TOTAL': 6}))
         # r140-3: identificadores con puntos exactos (109 en 36;
         # un dotted nuevo apunta a otro modulo/bundle no afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b[a-z][a-z0-9]*(?:\\.[a-z][a-z0-9-]*){2,}\\b', wf)),
@@ -8245,7 +8044,7 @@ class PruebasIOS(unittest.TestCase):
         # r140-9: versiones x.y.z exactas (81 en 60;
         # una version triple nueva fija otra herramienta no afirmada)
         self.assertEqual(_Counter127(_re.findall('\\b\\d+\\.\\d+\\.\\d+\\b', wf)),
-                         _Counter127({'0.1.0': 2, '0.1.1': 1, '0.1.2': 1, '0.1.7': 1, '0.10.2': 1, '0.10.4': 1, '0.10.7': 1, '0.10.9': 1, '0.11.1': 1, '0.14.7': 1, '0.17.2': 1, '0.2.17': 2, '0.2.191': 1, '0.2.9': 1, '0.22.1': 1, '0.22.27': 1, '0.4.1': 1, '0.4.3': 1, '0.6.11': 1, '0.6.4': 1, '0.6.9': 1, '0.7.10': 1, '0.7.15': 1, '0.7.3': 1, '0.8.23': 1, '0.8.9': 1, '0.9.5': 1, '0.9.6': 1, '1.0.0': 4, '1.0.1': 1, '1.0.107': 1, '1.0.157': 1, '1.0.19': 1, '1.0.228': 3, '1.0.23': 1, '1.0.27': 1, '1.0.28': 1, '1.0.3': 1, '1.0.47': 1, '1.0.5': 1, '1.100.1': 6, '1.20.1': 1, '1.5.6': 1, '1.8.3': 1, '1.9.2': 1, '10.0.16': 6, '10.0.405': 3, '2.0.1': 1, '2.0.119': 1, '2.0.17': 2, '2.15.0': 1, '2.2.0': 2, '2.2.3': 1, '2.6.1': 1, '2.8.1': 1, '2.8.4': 1, '3.0.1': 1, '3.0.10': 1, '3.14.6': 1, '4.1.3': 1}))
+                         _Counter127({'1.100.1': 6, '0.1.0': 2, '2.0.1': 1, '0.22.1': 1, '1.8.3': 1, '0.10.4': 1, '1.0.5': 1, '0.9.6': 1, '0.2.17': 2, '1.5.6': 1, '0.1.7': 1, '4.1.3': 1, '0.1.1': 1, '0.7.10': 1, '0.10.7': 1, '2.2.3': 1, '2.2.0': 2, '1.0.3': 1, '0.2.9': 1, '0.14.7': 1, '0.17.2': 1, '0.4.3': 1, '2.15.0': 1, '1.0.19': 1, '0.2.191': 1, '2.8.4': 1, '0.8.9': 1, '0.10.2': 1, '1.0.0': 4, '1.0.107': 1, '1.0.47': 1, '0.6.4': 1, '0.4.1': 1, '1.0.28': 1, '1.0.228': 3, '1.0.157': 1, '0.6.9': 1, '0.10.9': 1, '0.7.3': 1, '2.6.1': 1, '2.0.119': 1, '2.0.17': 2, '0.8.23': 1, '0.6.11': 1, '0.22.27': 1, '0.1.2': 1, '1.20.1': 1, '1.0.27': 1, '0.9.5': 1, '0.11.1': 1, '0.7.15': 1, '1.9.2': 1, '1.0.23': 1, '3.14.6': 1, '2.8.1': 1, '3.0.10': 1, '3.0.1': 1, '1.0.1': 1, '10.0.405': 8, '10.0.16': 6}))
         # r140-10: tamanos con unidad exactos (8 en 6;
         # un tamano nuevo cambia el limite afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b\\d+(?:\\.\\d+)?\\s?(?:MB|MiB|KB|KiB|GB|GiB|%)\\b', wf)),
@@ -8357,7 +8156,7 @@ class PruebasIOS(unittest.TestCase):
         # r141-4: basenames .json exactos (29 en 7;
         # un .json nuevo fija otra configuracion no afirmada)
         self.assertEqual(_Counter127(_re.findall('\\b([A-Za-z0-9_.-]+\\.json)\\b', wf)),
-                         _Counter127({'assets-car.json': 2, 'catalogo.json': 8, 'dotnet-tools.json': 1, 'global.json': 7, 'interruptores.json': 8, 'package.json': 1, 'project.json': 2}))
+                         _Counter127({'dotnet-tools.json': 1, 'package.json': 1, 'project.json': 2, 'catalogo.json': 8, 'interruptores.json': 8, 'global.json': 9, 'assets-car.json': 2}))
         # r141-5: basenames .yml/.yaml exactos (24 en 2;
         # un .yml nuevo genera otro proyecto no afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b([A-Za-z0-9_.-]+\\.(?:yml|yaml))\\b', wf)),
@@ -8481,11 +8280,11 @@ class PruebasIOS(unittest.TestCase):
         # r142-8: arquitecturas/triples exactos (88 en 5;
         # una arquitectura nueva compila para otro destino no afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b(arm64e?|x86_64|aarch64(?:-apple-ios(?:-sim)?)?|arm64-apple-ios26(?:\\.0)?|iphoneos|iphonesimulator|ios-arm64)\\b', wf)),
-                         _Counter127({'aarch64-apple-ios': 12, 'aarch64-apple-ios-sim': 1, 'arm64': 19, 'ios-arm64': 24, 'iphoneos': 32}))
+                         _Counter127({'iphoneos': 31, 'ios-arm64': 24, 'arm64': 19, 'aarch64-apple-ios': 12, 'aarch64-apple-ios-sim': 1}))
         # r142-9: formas exit/return con codigo exactas (248 en 2;
         # un exit nuevo cambia el resultado de un paso no afirmado)
         self.assertEqual(_Counter127(_re.findall('\\b(exit\\s+\\d+|return\\s+\\d+)', wf)),
-                         _Counter127({'exit 1': 247, 'return 0': 1}))
+                         _Counter127({'exit 1': 248, 'return 0': 1}))
         # r142-10: sin artefactos ajenos .dll/.exe/.so/.tar/.gz (0;
         # un artefacto ajeno nuevo se empaqueta no afirmado)
         self.assertEqual(_re.findall('\\b([A-Za-z0-9_.-]+\\.(?:dll|exe|so|tar|tgz|gz|xz|bz2|zst|nupkg|pdb|elf))\\b', wf), [])
@@ -8586,7 +8385,7 @@ class PruebasIOS(unittest.TestCase):
         # r143-8: flags cortos genericos exactos (924 en 31;
         # un flag corto nuevo cambia una herramienta no afirmada)
         self.assertEqual(_Counter127(_re.findall('(?<![\\w-])(-[A-Za-z])(?![\\w-])', wf)),
-                         _Counter127({'-A': 70, '-B': 1, '-C': 12, '-D': 2, '-E': 19, '-I': 46, '-L': 52, '-O': 2, '-R': 1, '-S': 46, '-U': 11, '-a': 248, '-c': 75, '-d': 29, '-e': 9, '-f': 103, '-h': 1, '-l': 20, '-m': 7, '-n': 16, '-o': 46, '-p': 6, '-q': 26, '-r': 14, '-s': 13, '-u': 20, '-v': 8, '-w': 7, '-x': 3, '-y': 2, '-z': 9}))
+                         _Counter127({'-A': 70, '-o': 46, '-I': 46, '-S': 46, '-c': 75, '-a': 248, '-e': 9, '-L': 52, '-s': 13, '-z': 9, '-d': 30, '-v': 8, '-n': 17, '-f': 103, '-p': 6, '-C': 12, '-q': 22, '-B': 1, '-m': 7, '-r': 14, '-O': 2, '-w': 7, '-u': 20, '-U': 11, '-E': 19, '-l': 20, '-x': 4, '-D': 2, '-R': 1, '-y': 2, '-h': 1}))
         # r143-9: sin basenames artefacto .dSYM/.xcarchive/.pkg/.dmg/.modulemap/.xcprivacy/.strings/.S/.inc (0 en 0;
         # un artefacto artesanal nuevo se empaqueta no afirmado)
         self.assertEqual(_re.findall('\\b([A-Za-z0-9_.-]+\\.(?:dSYM|xcarchive|pkg|dmg|modulemap|xcprivacy|strings|S|inc|def|map))(?![A-Za-z0-9])', wf), [])
@@ -8675,7 +8474,7 @@ class PruebasIOS(unittest.TestCase):
         # r144-4: reservadas python class/lambda/global exactas (12 en 2;
         # una clase/lambda/global artesanal nueva esconde estado no afirmado; del/isinstance en r136-4)
         self.assertEqual(_Counter127(_re.findall('\\b(class|lambda|yield|async|await|global|nonlocal|pass|assert|issubclass)\\b', wf)),
-                         _Counter127({'global': 10, 'lambda': 2}))
+                         _Counter127({'global': 12, 'lambda': 2}))
         # r144-5: funciones GHA exactas (13 en 4;
         # una funcion GHA artesanal nueva cambia cuando corre un paso no afirmado; contextos en r138-5)
         self.assertEqual(_Counter127(_re.findall('\\b(hashFiles|contains|startsWith|endsWith|format|toJSON|fromJSON|success|failure|cancelled|always)\\s*\\(', wf)),
@@ -9117,7 +8916,7 @@ class PruebasIOS(unittest.TestCase):
         # r148-5: pertenencia in sobre literal por forma exacta (62 en 6;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; is/in en r136-6, identidad None en r147-5)
         self.assertEqual(_Counter127(_a + ' ' + _b for _a, _b in _re.findall('\\b(not in|in)\\s+(\\[|\\(|\\{|\\"|\')', wf)),
-                         _Counter127({'not in (': 7, 'in (': 38, 'in "': 13, "in '": 3, 'not in {': 1, 'not in [': 1}))
+                         _Counter127({'not in (': 7, 'in (': 38, 'in "': 16, "in '": 3, 'not in {': 1, 'not in [': 1}))
         # r148-6: read_text/read_bytes sin cota por forma exactos (5 en 3;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; read() en r135-7, metodos pathlib en r144-8)
         self.assertEqual(_Counter127(_a + '(' + _b + ')' for _a, _b in _re.findall('\\.(read_text|read_bytes)\\(([^)]*)\\)', wf)),
@@ -9333,7 +9132,7 @@ class PruebasIOS(unittest.TestCase):
         # r150-2: asignaciones simples nombre=valor por clase de valor exactas (521 en 9;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; destinos += en r148-2, subindice en r148-3, atributo ctypes en r149-10)
         self.assertEqual(_Counter127('literal-str' if _v.strip()[:1] in "\"'" else 'literal-num' if _re.fullmatch(r'-?\d+(\.\d+)?', _v.strip()) else 'constante' if _v.strip() in ('True', 'False', 'None') else 'tupla' if _v.strip().startswith('(') else 'lista' if _v.strip().startswith('[') else 'dict/set' if _v.strip().startswith('{') else 'llamada' if _re.match(r'[\w.]+\(', _v.strip()) else 'variable' if _re.fullmatch(r'\w+', _v.strip()) else 'indexado' if '[' in _v else 'expresion' for _a, _v in _re.findall('(?m)^\\s*([A-Za-z_]\\w*)\\s*=(?!=)\\s*(.+)$', wf)),
-                         _Counter127({'constante': 5, 'dict/set': 27, 'expresion': 97, 'indexado': 28, 'lista': 60, 'literal-num': 14, 'literal-str': 60, 'llamada': 218, 'tupla': 12}))
+                         _Counter127({'llamada': 218, 'lista': 60, 'expresion': 101, 'dict/set': 27, 'indexado': 28, 'literal-str': 62, 'literal-num': 14, 'tupla': 12, 'constante': 5}))
         # r150-3: argumentos print del python embebido por clase exactos (136 en 3;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; print conteo en r135-5, f-strings en r135-6, salida workflow en r132-10)
         self.assertEqual(_Counter127('vacio' if not _b.strip() else 'fstring' if _b.strip()[:2] in ('f"', "f'") else 'literal' if _b.strip()[:1] in "\"'" else 'numero' if _b.strip()[:1].isdigit() else 'variable' if _re.fullmatch(r'\w+', _b.strip()) else 'llamada' if _re.match(r'[\w.]+\(', _b.strip()) else 'expresion' for _b in _re.findall('\\bprint\\(([^)]*)\\)', wf)),
@@ -9448,7 +9247,7 @@ class PruebasIOS(unittest.TestCase):
         # r151-2: operadores bit/desplazamiento con espacios del workflow exactos sin ^/<< (410 en 3;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; operadores &&/|| en r133-10, redirecciones en r132-6)
         self.assertEqual(_Counter127(_re.findall(r' (&|\||\^|<<|>>) ', wf)),
-                         _Counter127({'&': 33, '>>': 6, '|': 371}))
+                         _Counter127({'|': 367, '&': 33, '>>': 6}))
         # r151-3: identidad is/is not del workflow exacta (15 en 3;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; identidad None en r147-5, reservadas en r144-4)
         self.assertEqual(_Counter127(_a + ' ' + _b for _a, _b in _re.findall(r'\b(is not|is)\s+(\w+)', wf)),
@@ -9558,7 +9357,7 @@ class PruebasIOS(unittest.TestCase):
         # r152-1: claves minusculas entre comillas con dos puntos exactas (40 en 39;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; claves MAYUS en r151-8, claves de ajustes en r124-10)
         self.assertEqual(_Counter127(_re.findall('"([a-z_][a-z0-9_]*)":', wf)),
-                         _Counter127({'__bitcode': 2, '_crash_dump_now': 1, '_dbfz_aspect_attach': 1, '_dm_account_save_dir': 1, '_dm_account_start_uid': 1, '_dm_account_users': 1, '_dm_brightness_now': 1, '_dm_chat_camera_image': 1, '_dm_codec_is_video_mem': 1, '_dm_fps_lock_tick': 1, '_dm_fps_target': 1, '_dm_fs_time': 1, '_dm_guest_suspend_wait': 1, '_dm_hid_opmode_changed': 1, '_dm_keys_stop': 1, '_dm_native_image': 1, '_dm_sdk_major': 1, '_dm_ue_cvar_tick': 1, '_eos_standin_on': 1, '_front_gpu_lost': 1, '_front_ios_boot': 1, '_front_ios_boot_message': 1, '_front_ios_boot_ok': 1, '_front_save_failed': 1, '_front_save_sync_fetch': 1, '_front_save_sync_store': 1, '_front_user_select': 1, '_mk8_cups_attach': 1, '_mk8_hud_attach': 1, '_peanuts_tick': 1, '_svc_hook_views_check': 1, 'iphoneos': 1, 'none': 1, 'objetos': 1, 'pnamiibo': 1, 'pnforce': 1, 'swforce': 1, 'swhle': 1, 'swnvn': 1}))
+                         _Counter127({'none': 1, 'objetos': 1, '_front_ios_boot': 1, '_front_ios_boot_ok': 1, '_front_ios_boot_message': 1, '_front_gpu_lost': 1, '_front_save_failed': 1, '_dm_brightness_now': 1, '_front_user_select': 1, '_front_save_sync_fetch': 1, '_front_save_sync_store': 1, '_crash_dump_now': 1, '_dm_account_save_dir': 1, '_dm_account_users': 1, '_dm_account_start_uid': 1, '_dm_chat_camera_image': 1, '_dm_codec_is_video_mem': 1, '_dm_native_image': 1, '_dm_fps_lock_tick': 1, '_dm_fps_target': 1, '_dm_fs_time': 1, '_dm_guest_suspend_wait': 1, '_dm_keys_stop': 1, '_dm_hid_opmode_changed': 1, '_dm_sdk_major': 1, '_eos_standin_on': 1, '_dm_ue_cvar_tick': 1, '_svc_hook_views_check': 1, '_mk8_cups_attach': 1, '_mk8_hud_attach': 1, '_dbfz_aspect_attach': 1, '_peanuts_tick': 1, '__bitcode': 2, 'swhle': 1, 'swforce': 1, 'swnvn': 1, 'pnamiibo': 1, 'pnforce': 1, 'iphoneos': 1, 'sdk': 1, 'version': 1}))
         # r152-2: archivo resto write/seek/flush/close exacto (5 en 5;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; read/readline en r151-6, modos open en r146-3)
         self.assertEqual(_Counter127(_a + ':' + (_b.strip() or 'vacio') for _a, _b in _re.findall('\\.(write|writelines|seek|tell|truncate|flush|close|fileno|isatty|readable|writable|seekable)\\(([^)]*)\\)', wf)),
@@ -9586,7 +9385,7 @@ class PruebasIOS(unittest.TestCase):
         # r152-8: nombres asignados simples por clase exactos (521 en 5;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; asignaciones por valor en r150-2, destinos for en r150-9)
         self.assertEqual(_Counter127('una-letra' if len(_n) == 1 else 'guion-bajo' if _n.startswith('_') else 'MAYUS' if _re.fullmatch(r'[A-Z][A-Z0-9_]*', _n) else 'camel' if _re.search(r'[a-z][A-Z]', _n) else 'minuscula' for _n in _re.findall(r'(?m)^\s*([A-Za-z_]\w*)\s*=(?!=)', wf)),
-                         _Counter127({'una-letra': 33, 'minuscula': 365, 'guion-bajo': 5, 'camel': 2, 'MAYUS': 116, }))
+                         _Counter127({'minuscula': 365, 'MAYUS': 122, 'una-letra': 33, 'guion-bajo': 5, 'camel': 2}))
         # r152-9: sys resto sin argv/exit ni superficie (0 en 0;
         # un artesanal nuevo aqui aborta o recorre la entrada CI no afirmada; indices argv en r148-9, argumentos exit en r147-6)
         self.assertEqual(_Counter127(_x for _x in _re.findall(r'\bsys\.(\w+)', wf) if _x not in ('argv', 'exit')),
