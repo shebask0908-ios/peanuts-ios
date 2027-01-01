@@ -138,10 +138,26 @@ static unsafe class DmshXlateEntradaIos
             catch (FormatException) { }
             catch (OutOfMemoryException) { }   // r243 (03-3)
         }
+        // r316: CS9108, un ReadOnlySpan (ref-like) no se puede
+        // capturar en la lambda de Seguro; misma proteccion sin lambda.
+        void SeguroSpan(ReadOnlySpan<char> buffer, bool salto)
+        {
+            var destino = Actual;
+            if (destino == null) return;
+            try { if (salto) destino.WriteLine(buffer); else destino.Write(buffer); }
+            catch (ObjectDisposedException) { }
+            catch (IOException) { }
+            catch (ArgumentException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (NotSupportedException) { }
+            catch (InvalidOperationException) { }
+            catch (FormatException) { }
+            catch (OutOfMemoryException) { }
+        }
         public override void Write(char c) => Seguro(d => d.Write(c));
         // r120 (03-8): el span va directo al destino con Seguro, sin
         // depender de que el base lo copie a un char[] prestado.
-        public override void Write(ReadOnlySpan<char> buffer) => Seguro(d => d.Write(buffer));
+        public override void Write(ReadOnlySpan<char> buffer) => SeguroSpan(buffer, false);
         public override void Write(string s) => Seguro(d => d.Write(s));
         public override void Write(char[] buffer, int index, int count)
         {
@@ -158,7 +174,7 @@ static unsafe class DmshXlateEntradaIos
         // disponia entre ambas, quedaba la linea sin salto (o el
         // salto sin linea). Una sola llamada al destino, como
         // WriteLineAsync(ReadOnlyMemory) de r122.
-        public override void WriteLine(ReadOnlySpan<char> buffer) => Seguro(d => d.WriteLine(buffer));
+        public override void WriteLine(ReadOnlySpan<char> buffer) => SeguroSpan(buffer, true);
         public override void WriteLine(char[] buffer)
         {
             if (buffer == null) { WriteLine(); return; }
