@@ -371,20 +371,27 @@ if aspect_tsv.is_file():
                 sys.exit(
                     f"{aspect_tsv}:{_nlinea}: title ID "
                     f"no válido: {_corto(candidato)}")
-            # r116-5: un campo extra no vacio tras el
-            # title ID (segunda columna deformada o
-            # desplazada al editar el TSV) se ignoraba y
-            # el plan contaba como probado sin nombrar
-            # el resto de la fila, al contrario que
-            # games.tsv con mas de 7 campos. Tabuladores
-            # finales vacios no cuentan.
-            _extra = next((c.strip() for c in
-                           campos_aspect[1:] if c.strip()),
-                          "")
-            if _extra:
-                sys.exit(
-                    f"{aspect_tsv}:{_nlinea}: campo extra "
-                    f"tras el title ID: {_corto(_extra[:80])}")
+            # r116-5/r320: tras el title ID el original
+            # admite una columna de nota libre (la fila
+            # valida de la linea 6 la trae, con comas:
+            # las comas son texto de la nota, no
+            # separadores). La nota no viaja al catalogo;
+            # solo se acota y se le quitan controles
+            # para que una fila deformada siga parando
+            # con causa visible en vez de contar como
+            # probada en silencio. Tabuladores finales
+            # vacios no cuentan.
+            _nota = " ".join(
+                c.strip() for c in campos_aspect[1:]
+                if c.strip())
+            if _nota:
+                acotado(aspect_tsv,
+                        f"aspect-tested nota linea {_nlinea}",
+                        _nota, 512)
+                sin_controles(
+                    aspect_tsv,
+                    f"aspect-tested nota linea {_nlinea}",
+                    _nota)
             aspect_probados.add(candidato.upper())
 
 # Versión de la app (VERSION del original): «nuevo en
