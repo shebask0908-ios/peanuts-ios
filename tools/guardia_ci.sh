@@ -312,7 +312,9 @@ while True:
                     os.path.join(
                         ws, "engine/kits/trust",
                         "root_keys.toml").casefold()):
-            errores.append(f"configuración auto-importada en ancestro: {actual}/{nombre}")
+            # r312: solo global.json exacto del pin SDK
+            if not (nombre == "global.json" and actual.casefold() == ws.casefold() and _leer_config(os.path.join(actual, nombre)) == '{"sdk":{"version":"10.0.405","rollForward":"disable"}}\n'):
+                errores.append(f"configuración auto-importada en ancestro: {actual}/{nombre}")
     if os.path.lexists(os.path.join(
             actual, ".config", "dotnet-tools.json")):
         errores.append(
